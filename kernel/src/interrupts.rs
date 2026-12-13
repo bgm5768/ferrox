@@ -19,7 +19,7 @@ use crate::gdt::{TablePointer, DOUBLE_FAULT_IST, KERNEL_CODE};
 use crate::keyboard::KeyEvent;
 use crate::pic::{self, KEYBOARD_VECTOR, TIMER_VECTOR};
 use crate::scheduler::EXIT_FAULT;
-use crate::{keyboard, kstack, memory, println, process, scheduler, serial_println, vga};
+use crate::{keyboard, kstack, memory, println, process, scheduler, serial_println, console};
 use core::arch::asm;
 use core::fmt;
 use core::mem::size_of;
@@ -181,7 +181,7 @@ extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code
         // 그러면 PIC가 다음 타이머를 안 보내니, 여기서 대신 보내요(처리 중인 게 없으면 아무 일도 안 해요).
         pic::end_of_interrupt(TIMER_VECTOR);
         let id = scheduler::current_id();
-        vga::kernel_message(format_args!(
+        console::kernel_message(format_args!(
             "task #{} overflowed its kernel stack (guard page {:#x})",
             id, address
         ));
@@ -200,7 +200,7 @@ fn from_user(frame: &InterruptStackFrame) -> bool {
 fn kill_user(what: &str, frame: &InterruptStackFrame) -> ! {
     let id = scheduler::current_id();
     let name = scheduler::with_current(|t| t.name.clone());
-    vga::kernel_message(format_args!("process #{} {} killed: {}", id, name, what));
+    console::kernel_message(format_args!("process #{} {} killed: {}", id, name, what));
     serial_println!("[kernel] #{} {} 강제 종료: {} ({:?})", id, name, what, frame);
     scheduler::exit_current(EXIT_FAULT);
 }
@@ -261,7 +261,7 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u
     let action = if code & 16 != 0 { "execute" } else if code & 2 != 0 { "write" } else { "read" };
     if from_user(&frame) {
         use core::fmt::Write;
-        let mut text = vga::PanelText::new();
+        let mut text = console::PanelText::new();
         let _ = if address >= memory::USER_END || address < memory::USER_START {
             if address < 0x1000 {
                 write!(text, "null pointer {} at {:#x}", action, address)
@@ -300,8 +300,9 @@ pub static TICKS: AtomicU64 = AtomicU64::new(0);
 extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     if ticks % 10 == 0 {
-        vga::draw_status(ticks);
+        console::draw_status(ticks);
     }
+    console::tick(ticks);
     pic::end_of_interrupt(TIMER_VECTOR);
     scheduler::on_timer_tick(ticks);
 }
@@ -347,7 +348,7 @@ extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
         // Ctrl+C: 셸이 기다리고 있는 앞쪽 프로그램을 끝내요. 없으면 셸의 입력 줄만 비워요.
         KeyEvent::Interrupt => {
             if let Some((pid, name, was_current)) = scheduler::interrupt_foreground() {
-                vga::kernel_message(format_args!("process #{} {} interrupted (Ctrl+C)", pid, name));
+                console::kernel_message(format_args!("process #{} {} interrupted (Ctrl+C)", pid, name));
                 if was_current {
                     // 끝낸 게 하필 지금 돌던 프로세스라면 바로 다른 태스크로 넘겨요.
                     // 끝난 프로세스로는 다시 돌아오지 않아요.

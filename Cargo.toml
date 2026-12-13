@@ -1,40 +1,10 @@
 [package]
 name = "my_os"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-# 커널보다 먼저 build.rs가 돌아서 사용자 프로그램(user/)을 빌드하고 램디스크 이미지를 만들어요.
-# 5단계부터는 데이터 디스크 이미지(disk.img)가 없으면 빈 것을 하나 만들어 두기도 해요.
 build = "build.rs"
 
-[dependencies]
-# BIOS 부트로더: CPU를 64비트 모드로 바꾸고, 페이지 테이블을 만든 다음 우리 커널로 점프해 줘요.
-# map_physical_memory: 물리 메모리 전체를 가상 주소 공간 어딘가에 통째로 매핑해 달라는 옵션이에요.
-# 그래야 커널이 페이지 테이블(물리 주소에 있음)을 읽고 고칠 수 있어요.
-bootloader = { version = "0.9", features = ["map_physical_memory"] }
+[build-dependencies]
+bootloader = "0.11.17"
 
-[package.metadata.bootloader]
-# 4단계부터는 가상 주소 공간을 "누가 어디를 쓰는지" 정해 두고 써요(README의 주소 지도 참고).
-# 사용자 프로그램은 L4 칸 1번(0x80_0000_0000부터 512 GiB)을 쓰니,
-# 부트로더가 만드는 매핑은 그 칸을 피해 높은 곳에 두라고 직접 정해 줘요.
-physical-memory-offset = "0x0000400000000000" # 물리 메모리 전체 매핑: L4 칸 128번
-kernel-stack-address = "0x0000700000000000"   # 부팅 스택(커널 태스크 0번이 써요): L4 칸 224번
-
-[package.metadata.bootimage]
-# QEMU에 넘길 추가 옵션.
-#   -serial stdio: 시리얼 포트를 터미널로 연결해요.
-#   -drive ...: 두 번째 디스크로 disk.img를 붙여요. index=1은 주 IDE 버스의 슬레이브 자리예요
-#               (index=0 마스터는 bootimage가 붙이는 부팅 디스크). format=raw는 "가공 없는 섹터 덩어리"라는 뜻.
-#               경로가 상대 경로라서 `cargo run`은 이 폴더(Cargo.toml이 있는 곳)에서 해야 해요.
-run-args = ["-serial", "stdio", "-drive", "file=disk.img,format=raw,index=1,media=disk",
-    "-netdev", "user,id=net0,hostfwd=udp::5555-:7",
-    "-device", "e1000,netdev=net0"]
-
-[profile.dev]
-panic = "abort"
-# 최적화를 아주 조금(1단계)만 켜요. 0이면 디스크 드라이버의 폴링 반복문이 너무 느려서 QEMU에서
-# 디스크 읽기가 몇 배 느려져요. 1은 변수와 줄 번호가 대부분 남아서 gdb로 따라가기에도 괜찮아요.
-opt-level = 1
-
-[profile.release]
-panic = "abort"
-
+[workspace]

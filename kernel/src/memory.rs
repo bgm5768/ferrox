@@ -19,7 +19,7 @@
 //!     사용자 프로그램이 커널 메모리를 건드리면 페이지 폴트가 나요.
 
 use crate::lock::IrqLock;
-use bootloader::bootinfo::{MemoryMap, MemoryRegionType};
+use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -57,7 +57,9 @@ static KERNEL_L4: AtomicU64 = AtomicU64::new(0);
 static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::new(None);
 
 /// 부팅 때 한 번 불러요. 안전하지 않은 이유: offset이나 메모리 지도가 틀리면 엉뚱한 메모리를 망가뜨려요.
-pub unsafe fn init(physical_memory_offset: u64, memory_map: &'static MemoryMap) {
+/// (7단계) 메모리 지도는 이제 bootloader_api의 MemoryRegion 목록이에요. UEFI 펌웨어가 준 지도를
+/// 부트로더가 정리해서 넘겨줘요(BIOS로 부팅하면 E820 지도를 정리한 것이고요).
+pub unsafe fn init(physical_memory_offset: u64, memory_map: &'static [MemoryRegion]) {
     PHYS_OFFSET.store(physical_memory_offset, Ordering::Relaxed);
     KERNEL_L4.store(current_l4(), Ordering::Relaxed);
     *FRAMES.lock() = Some(FrameAllocator::new(memory_map));
@@ -322,8 +324,11 @@ pub fn free_address_space(l4: u64) -> usize {
 /// 4단계에서 "반납"이 생겼어요. 프로세스가 끝나면 그 페이지들을 돌려받아야 하거든요.
 /// 반납된 프레임은 연결 리스트에 꿰어 두고 다음 할당 때 먼저 써요.
 /// 연결 정보(다음 프레임 주소)는 빈 프레임 자기 안에 적어요(힙의 빈 조각 목록과 같은 생각이에요).
+/// 이 주소 아래의 물리 메모리는 프레임 할당기가 나눠 주지 않아요.
+const LOW_MEMORY_END: u64 = 0x10_0000;
+
 pub struct FrameAllocator {
-    memory_map: &'static MemoryMap,
+    memory_map: &'static [MemoryRegion],
     region: usize, // 지금 나눠 주고 있는 구역의 번호
     next: u64,     // 그 구역에서 다음에 줄 프레임의 물리 주소
     free_list: Option<u64>,
@@ -331,7 +336,7 @@ pub struct FrameAllocator {
 }
 
 impl FrameAllocator {
-    fn new(memory_map: &'static MemoryMap) -> FrameAllocator {
+    fn new(memory_map: &'static [MemoryRegion]) -> FrameAllocator {
         FrameAllocator { memory_map, region: 0, next: 0, free_list: None, in_use: 0 }
     }
 
@@ -346,9 +351,12 @@ impl FrameAllocator {
         // 2. 없으면 메모리 지도에서 아직 안 나눠 준 프레임을 줘요.
         while self.region < self.memory_map.len() {
             let region = &self.memory_map[self.region];
-            if region.region_type == MemoryRegionType::Usable {
-                let start = region.range.start_addr();
-                let end = region.range.end_addr();
+            if region.kind == MemoryRegionKind::Usable {
+                // (7단계) 1 MiB 아래는 쓰지 않아요. UEFI 지도에서는 0번지 근처도 "쓸 수 있음"으로
+                // 나오는데, 물리 주소 0은 "없음"과 헷갈리기 쉽고, 나중에 다른 CPU 코어를 깨울 때
+                // (리얼 모드 코드는 1 MiB 아래에 있어야 해요) 이 영역이 필요해요.
+                let start = region.start.max(LOW_MEMORY_END);
+                let end = region.end;
                 if self.next < start {
                     self.next = start;
                 }
@@ -359,7 +367,9 @@ impl FrameAllocator {
                     return Some(frame);
                 }
             }
+            // 다음 구역으로. 구역이 주소 순서대로라는 보장이 없어서 시작점을 새로 잡아요.
             self.region += 1;
+            self.next = 0;
         }
         None
     }
@@ -375,8 +385,8 @@ impl FrameAllocator {
     fn usable_bytes(&self) -> u64 {
         self.memory_map
             .iter()
-            .filter(|r| r.region_type == MemoryRegionType::Usable)
-            .map(|r| r.range.end_addr() - r.range.start_addr())
+            .filter(|r| r.kind == MemoryRegionKind::Usable && r.end > LOW_MEMORY_END)
+            .map(|r| r.end - r.start.max(LOW_MEMORY_END))
             .sum()
     }
 }

@@ -1,0 +1,6 @@
+# 사용자 프로그램도 커널과 같은 타깃(../kernel/x86_64-my_os.json)이라 core와 alloc을 직접 빌드해요.
+# (6단계까지는 프로젝트 맨 위의 설정을 물려받았는데, 7단계에서 커널이 kernel/로 옮겨 가서 따로 둬요.)
+[unstable]
+build-std = ["core", "compiler_builtins", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true

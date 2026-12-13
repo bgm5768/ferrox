@@ -11,7 +11,7 @@
 //! Ctrl+C를 누르면 지금 셸이 기다리고 있는 프로그램을 끝내요.
 
 use crate::lock::IrqLock;
-use crate::{print, vga};
+use crate::{print, console};
 
 /// 미국식 배열. 스캔 코드를 배열 위치로 써서 글자를 찾아요. 0은 "글자 없는 키".
 const NORMAL: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
@@ -142,7 +142,7 @@ pub fn handle_scancode(code: u8) -> KeyEvent {
             // 백스페이스: 줄에 글자가 있을 때만 하나 지워요. 프롬프트는 지우면 안 되니까요.
             if state.editing.len > 0 {
                 state.editing.len -= 1;
-                vga::backspace();
+                console::backspace();
             }
         }
         0x20..=0x7e => {

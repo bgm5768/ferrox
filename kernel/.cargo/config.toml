@@ -8,6 +8,5 @@ json-target-spec = true
 [build]
 target = "x86_64-my_os.json"
 
-# `cargo run` 하면 bootimage가 부팅 디스크 이미지를 만들고 QEMU로 실행해요.
-[target.'cfg(target_os = "none")']
-runner = "bootimage runner"
+# 7단계부터 `cargo run`은 맨 위 폴더에서 해요(그 폴더의 프로그램이 디스크 이미지를 만들고 QEMU를 띄워요).
+# 이 폴더에서는 `cargo build`로 커널만 빌드할 수 있어요.

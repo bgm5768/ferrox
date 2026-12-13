@@ -1,7 +1,8 @@
-Welcome to my_os stage 6!
+Welcome to my_os stage 7!
 
-This file lives in a RAM disk. It was packed into the kernel at build
-time (rootfs/README.txt) and unpacked into memory when the kernel booted.
+This file lives in a RAM disk. It was packed into an initrd file at build
+time (rootfs/README.txt). The bootloader loaded that file into memory next
+to the kernel, and the kernel unpacked it when it booted.
 Files under / and /tmp live in RAM and are lost at reboot.
 
 New in stage 5: a real disk. Everything under /disk is stored on the
@@ -9,6 +10,10 @@ second QEMU hard disk (disk.img) and survives a reboot.
 
 New in stage 6: networking. An e1000 network card driver and our own
 TCP/IP stack (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, a small TCP client).
+
+New in stage 7: UEFI boot. bootloader 0.11 starts us from UEFI (or BIOS)
+and hands over a linear framebuffer. There is no text mode any more: the
+kernel draws every letter itself with an 8x16 bitmap font (Spleen).
 
 Network things to try:
   ifconfig                   address, gateway, packet counters

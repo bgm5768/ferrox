@@ -1,0 +1,31 @@
+# 커널 크레이트. 6단계까지는 프로젝트 맨 위에 있었는데, 7단계부터는 kernel/ 폴더로 옮겼어요.
+# 맨 위 폴더에는 "이미지를 만들고 QEMU를 띄우는" 호스트 프로그램이 있어요(../build.rs, ../src/main.rs).
+# 커널은 그 빌드 스크립트가 이 폴더에서 cargo를 한 번 더 실행해서 빌드해요.
+[package]
+name = "my_os_kernel"
+version = "0.7.0"
+edition = "2021"
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+# bootloader 0.11의 커널 쪽 절반: BootInfo(부트 정보) 구조체와 entry_point! 매크로만 들어 있어요.
+# 진짜 부트로더(BIOS/UEFI 프로그램)는 맨 위 폴더의 빌드 스크립트가 커널 파일과 묶어서 디스크 이미지로 만들어요.
+# 외부 크레이트는 여전히 이것 하나뿐이에요.
+bootloader_api = "0.11.17"
+
+# 이 폴더는 맨 위 폴더와 따로 빌드되는 독립된 프로젝트라고 cargo에게 알려요.
+[workspace]
+
+[profile.dev]
+panic = "abort"
+# 최적화를 아주 조금(1단계)만 켜요. 0이면 디스크 드라이버의 폴링 반복문과 글자 그리기가 너무 느려요.
+# 1은 변수와 줄 번호가 대부분 남아서 gdb로 따라가기에도 괜찮아요.
+opt-level = 1
+
+[profile.release]
+panic = "abort"

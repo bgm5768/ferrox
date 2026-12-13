@@ -1,20 +1,20 @@
-//! 빌드 스크립트: `cargo build`/`cargo run`을 하면 커널을 컴파일하기 "전에" 먼저 실행돼요.
+//! 빌드 스크립트: 맨 위 폴더에서 `cargo build`/`cargo run`을 하면 먼저 이게 돌아요.
+//! 7단계부터 이 스크립트가 "OS 한 벌"을 조립해요.
 //!
-//! 하는 일 세 가지:
-//!   1. user/ 폴더의 사용자 프로그램들(shell, ls, cat, ...)을 따로 빌드해요.
-//!      결과물은 보통의 ELF 실행 파일이에요. 커널과 같은 타깃을 쓰지만,
-//!      링커 스크립트(user/link.ld)로 사용자 공간 주소(0x80_0000_0000)에 배치해요.
-//!   2. rootfs/ 폴더의 파일들과 사용자 프로그램을 묶어 "초기 램디스크 이미지"(initrd.img)를 만들어요.
-//!      프로그램은 /bin/ 아래에 들어가요.
+//!   1. user/ 폴더의 사용자 프로그램들(shell, ls, cat, ...)을 빌드해요.
+//!   2. rootfs/ 폴더의 파일과 사용자 프로그램을 묶어 초기 램디스크 이미지(initrd.img)를 만들어요.
+//!   3. kernel/ 폴더의 커널을 빌드해요.
+//!   4. bootloader 크레이트(0.11)로 부팅 디스크 이미지 두 개를 만들어요.
+//!        my_os-uefi.img: GPT 디스크. 그 안의 FAT "EFI 시스템 파티션"에
+//!                        UEFI 부트로더(efi/boot/bootx64.efi), 커널, 램디스크가 들어가요.
+//!        my_os-bios.img: MBR 디스크. 옛 BIOS용 부트로더 단계들과 같은 커널, 램디스크.
+//!      커널 파일은 하나예요. 어느 부트로더로 왔든 커널은 같은 BootInfo를 받아요.
 //!
-//!   3. (5단계) 데이터 디스크 이미지 disk.img가 없으면, 4 MiB짜리 빈(0으로 채운) 파일을 만들어요.
-//!      QEMU가 이걸 두 번째 디스크로 붙이고, 커널은 빈 디스크를 보면 직접 포맷해요.
-//!      이미 있으면 절대 건드리지 않아요. 그 안에 저장한 파일이 있으니까요.
+//! 만든 이미지의 경로는 환경 변수(UEFI_IMAGE, BIOS_IMAGE)로 src/main.rs에 넘겨요.
+//! src/main.rs는 그 이미지로 QEMU를 띄우는 작은 프로그램이에요. 데이터 디스크(disk.img)가 없으면
+//! 그 프로그램이 만들어요(6단계까지는 이 빌드 스크립트가 만들었어요).
 //!
-//! 커널은 `include_bytes!`로 이 이미지를 통째로 품고 있다가, 부팅할 때 램디스크
-//! 파일 시스템에 풀어 놓아요. 디스크 드라이버가 없어도 파일을 가질 수 있는 방법이에요.
-//!
-//! 이미지 형식(직접 정한 아주 단순한 형식, 숫자는 모두 리틀 엔디언):
+//! 램디스크 이미지 형식(직접 정한 아주 단순한 형식, 숫자는 모두 리틀 엔디언, 6단계와 같아요):
 //!   "MYOSINIT" (8바이트) | 파일 수 u32 |
 //!   파일마다: 경로 길이 u16 | 경로 바이트 | 내용 길이 u32 | 내용 바이트
 
@@ -28,47 +28,32 @@ const PROGRAMS: &[&str] = &["shell", "ls", "cat", "cp", "hello", "counter", "bad
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let user_dir = root.join("user");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target_json = root.join("kernel/x86_64-my_os.json");
 
-    // 이 파일들이 바뀌었을 때만 다시 실행해요. (user/target은 빼야 해요. 빌드할 때마다
-    // 바뀌는 폴더라, 넣으면 매번 처음부터 다시 빌드해요.)
-    for path in ["user/src", "user/Cargo.toml", "user/link.ld", "user/build.rs", "rootfs", "x86_64-my_os.json"] {
+    // 이 파일들이 바뀌었을 때만 다시 실행해요. (kernel/target, user/target은 빼야 해요.
+    // 빌드할 때마다 바뀌는 폴더라, 넣으면 매번 처음부터 다시 빌드해요.)
+    for path in [
+        "user/src", "user/Cargo.toml", "user/link.ld", "user/build.rs", "user/.cargo",
+        "kernel/src", "kernel/Cargo.toml", "kernel/x86_64-my_os.json", "kernel/.cargo",
+        "rootfs",
+    ] {
         println!("cargo:rerun-if-changed={}", path);
     }
 
-    // --- 1. 사용자 프로그램 빌드 ---------------------------------------------
-    // 바깥 cargo가 넘겨준 환경 변수(CARGO_..., RUSTFLAGS 등)가 안쪽 cargo에 섞이면
-    // 설정이 꼬여요. 그래서 그런 변수를 지운 깨끗한 환경에서 cargo를 하나 더 실행해요.
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut command = Command::new(cargo);
-    command
-        .current_dir(&user_dir)
-        .args(["build", "--release", "--bins", "--target"])
-        .arg(root.join("x86_64-my_os.json"));
-    for (key, _) in env::vars() {
-        let inherited_by_cargo = (key.starts_with("CARGO_") && key != "CARGO_HOME")
-            || key.starts_with("RUSTC")
-            || key == "RUSTFLAGS"
-            || key == "RUSTDOC";
-        if inherited_by_cargo {
-            command.env_remove(&key);
-        }
-    }
-    let status = command.status().expect("could not run cargo for user programs");
-    if !status.success() {
-        panic!("building the user programs in user/ failed (see the errors above)");
-    }
+    // --- 1. 사용자 프로그램 ----------------------------------------------------
+    // 사용자 프로그램은 크기가 작은 게 좋아서 언제나 release로 빌드해요.
+    run_cargo(&root.join("user"), &["build", "--release", "--bins", "--target", target_json.to_str().unwrap()], "user programs in user/");
 
-    // --- 2. 램디스크 이미지 만들기 --------------------------------------------
+    // --- 2. 램디스크 이미지 ----------------------------------------------------
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     collect_dir(&root.join("rootfs"), "", &mut files);
-    let bin_dir = user_dir.join("target/x86_64-my_os/release");
+    let bin_dir = root.join("user/target/x86_64-my_os/release");
     for name in PROGRAMS {
         let data = fs::read(bin_dir.join(name)).unwrap_or_else(|e| panic!("missing user program {}: {}", name, e));
         files.push((format!("/bin/{}", name), data));
     }
     files.sort();
-
     let mut image = Vec::new();
     image.extend_from_slice(b"MYOSINIT");
     image.extend_from_slice(&(files.len() as u32).to_le_bytes());
@@ -78,22 +63,61 @@ fn main() {
         image.extend_from_slice(&(data.len() as u32).to_le_bytes());
         image.extend_from_slice(data);
     }
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("initrd.img");
-    fs::write(&out, &image).expect("could not write initrd.img");
+    let initrd = out_dir.join("initrd.img");
+    fs::write(&initrd, &image).expect("could not write initrd.img");
 
-    // --- 3. 데이터 디스크 이미지 ---------------------------------------------
-    // 주의: disk.img를 지운 뒤에는 이 스크립트가 다시 돌지 않을 수 있어요(위의 rerun-if-changed 목록에
-    // 없으니까요). 그때는 README의 "디스크 이미지 다시 만들기"를 보세요.
-    let disk = root.join("disk.img");
-    if !disk.exists() {
-        let file = fs::File::create(&disk).expect("could not create disk.img");
-        file.set_len(DISK_IMAGE_SIZE).expect("could not size disk.img");
-        println!("cargo:warning=created an empty data disk: {}", disk.display());
+    // --- 3. 커널 -------------------------------------------------------------
+    // 바깥 빌드가 release(`cargo run --release`)면 커널도 release로 빌드해요.
+    let release = env::var("PROFILE").map(|p| p == "release").unwrap_or(false);
+    let mut args = vec!["build"];
+    if release {
+        args.push("--release");
     }
+    run_cargo(&root.join("kernel"), &args, "the kernel in kernel/");
+    let kernel = root
+        .join("kernel/target/x86_64-my_os")
+        .join(if release { "release" } else { "debug" })
+        .join("kernel");
+
+    // --- 4. 부팅 디스크 이미지 --------------------------------------------------
+    let uefi_image = out_dir.join("my_os-uefi.img");
+    let bios_image = out_dir.join("my_os-bios.img");
+    let mut builder = bootloader::DiskImageBuilder::new(kernel.clone());
+    builder.set_ramdisk(initrd.clone());
+    builder.create_uefi_image(&uefi_image).expect("could not create the UEFI disk image");
+    builder.create_bios_image(&bios_image).expect("could not create the BIOS disk image");
+    println!("cargo:rustc-env=UEFI_IMAGE={}", uefi_image.display());
+    println!("cargo:rustc-env=BIOS_IMAGE={}", bios_image.display());
+    println!("cargo:rustc-env=KERNEL_ELF={}", kernel.display());
 }
 
-/// 새로 만드는 데이터 디스크 크기: 4 MiB (블록 4096개)
-const DISK_IMAGE_SIZE: u64 = 4 * 1024 * 1024;
+/// 폴더 `dir`에서 cargo를 한 번 더 실행해요.
+/// 바깥 cargo가 넘겨준 환경 변수(CARGO_..., RUSTFLAGS 등)가 안쪽 cargo에 섞이면 설정이 꼬여요.
+/// 그래서 그런 변수를 지운 깨끗한 환경에서 실행해요. 안쪽 cargo는 그 폴더의 .cargo/config.toml을 읽어요.
+fn run_cargo(dir: &Path, args: &[&str], what: &str) {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = Command::new(cargo);
+    command.current_dir(dir).args(args);
+    for (key, _) in env::vars() {
+        let inherited_by_cargo = (key.starts_with("CARGO_") && key != "CARGO_HOME")
+            || key.starts_with("RUSTC")
+            || key == "RUSTFLAGS"
+            || key == "RUSTDOC"
+            || key == "OUT_DIR"
+            || key == "TARGET"
+            || key == "HOST"
+            || key == "PROFILE"
+            || key == "OPT_LEVEL"
+            || key == "DEBUG";
+        if inherited_by_cargo {
+            command.env_remove(&key);
+        }
+    }
+    let status = command.status().unwrap_or_else(|e| panic!("could not run cargo for {}: {}", what, e));
+    if !status.success() {
+        panic!("building {} failed (see the errors above)", what);
+    }
+}
 
 /// rootfs/ 아래 파일을 모두 모아요. 경로는 "/docs/fs.txt" 처럼 램디스크 안의 경로로 바꿔요.
 fn collect_dir(dir: &Path, prefix: &str, files: &mut Vec<(String, Vec<u8>)>) {

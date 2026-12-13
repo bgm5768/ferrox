@@ -23,7 +23,7 @@ use crate::{fs, vfs};
 use crate::net::{self, tcp, udp, wire};
 use crate::memory::{self, PAGE_SIZE, USER_END, USER_START};
 use crate::task::{Handle, MAX_FILES};
-use crate::{allocator, interrupts, keyboard, pic, port, process, scheduler, vga};
+use crate::{allocator, interrupts, keyboard, pic, port, process, scheduler, console};
 use core::arch::global_asm;
 use core::sync::atomic::Ordering;
 
@@ -270,7 +270,7 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
     let bytes = user_bytes(ptr, len)?;
     match handle(fd)? {
         Handle::Console => {
-            vga::console_write(bytes);
+            console::console_write(bytes);
             Ok(len)
         }
         Handle::File { file, offset, writable: true } => {
@@ -434,7 +434,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysR
 fn sys_kill(pid: u64) -> SysResult {
     match scheduler::kill(pid) {
         Ok(name) => {
-            vga::kernel_message(format_args!("process #{} {} was killed", pid, name));
+            console::kernel_message(format_args!("process #{} {} was killed", pid, name));
             Ok(0)
         }
         Err("no such process") | Err("already finished") => Err(SysError::NoProcess),
@@ -498,7 +498,7 @@ fn sys_ps(out: u64, max: u64) -> SysResult {
 fn sys_panel(ptr: u64, len: u64) -> SysResult {
     let text = user_str(ptr, len.min(80))?;
     let panel = scheduler::current_panel().ok_or(SysError::NoSpace)?;
-    vga::draw_panel(panel, text, vga::Color::LightCyan);
+    console::draw_panel(panel, text, console::Color::LightCyan);
     Ok(0)
 }
 
@@ -548,9 +548,9 @@ fn sys_statfs(ptr: u64, len: u64, out: u64) -> SysResult {
 fn sys_shutdown() -> SysResult {
     let result = vfs::unmount_all();
     if result.is_ok() {
-        vga::kernel_message(format_args!("disk synced and marked clean. powering off..."));
+        console::kernel_message(format_args!("disk synced and marked clean. powering off..."));
     } else {
-        vga::kernel_message(format_args!("disk error while syncing! powering off anyway..."));
+        console::kernel_message(format_args!("disk error while syncing! powering off anyway..."));
     }
     crate::serial_println!("[my_os] shutdown: unmount result {:?}", result);
     unsafe {
@@ -560,7 +560,7 @@ fn sys_shutdown() -> SysResult {
         port::outw(0xB004, 0x2000);
         core::arch::asm!("cli");
     }
-    vga::kernel_message(format_args!("power-off did not work. it is now safe to turn off the computer."));
+    console::kernel_message(format_args!("power-off did not work. it is now safe to turn off the computer."));
     loop {
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
     }

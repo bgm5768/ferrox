@@ -16,7 +16,7 @@
 use crate::interrupts::without_interrupts;
 use crate::lock::IrqLock;
 use crate::task::{switch_context, Entry, State, Task, UserInfo};
-use crate::{gdt, memory, serial_println, vga};
+use crate::{gdt, memory, serial_println, console};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// 타이머가 몇 번 울릴 때마다 다음 태스크로 넘길지. 100 Hz라서 2면 20 ms예요.
 pub const TIME_SLICE_TICKS: u64 = 2;
 
-const PANELS: usize = vga::PANEL_COUNT;
+const PANELS: usize = console::PANEL_COUNT;
 /// 끝난 프로세스의 종료 코드를 기억해 두는 개수(아무도 기다리지 않는 백그라운드 프로세스 몫)
 const KEEP_EXIT_CODES: usize = 32;
 
@@ -440,7 +440,7 @@ fn reap(s: &mut Scheduler) {
         let dead = t.state == State::Finished && t.id != current;
         if dead {
             if let Some(panel) = t.panel {
-                vga::clear_panel(panel);
+                console::clear_panel(panel);
             }
             let mut frames = t.kstack.as_ref().map_or(0, |k| k.size() / memory::PAGE_SIZE) as usize;
             if let Some(user) = &t.user {
