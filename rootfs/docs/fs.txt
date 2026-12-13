@@ -1,0 +1,14 @@
+The RAM disk file system
+------------------------
+Every file and directory is a node in a list kept in kernel memory.
+A directory holds (name, node number) pairs. A file holds its bytes.
+
+Programs never touch these nodes. They ask the kernel:
+  open(path, flags)  -> file descriptor (a small number)
+  read(fd, buf)      -> bytes from the current position
+  write(fd, buf)     -> bytes at the current position
+  close(fd)
+  list(path, buf)    -> directory entries
+
+fd 0 is the keyboard, fd 1 and 2 are the screen.
+Limits: names up to 30 bytes, files up to 256 KiB, 2 MiB in total.

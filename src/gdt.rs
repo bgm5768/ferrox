@@ -1,7 +1,10 @@
 //! GDT(전역 디스크립터 테이블)와 TSS(태스크 상태 세그먼트).
 //!
 //! 64비트 모드에서는 세그먼트가 거의 쓰이지 않지만, CPU는 여전히 GDT를 요구해요.
-//! 우리가 GDT를 직접 만드는 진짜 이유는 TSS 때문이에요.
+//! 우리가 GDT를 직접 만드는 진짜 이유는 두 가지예요.
+//!   1. 권한 수준: 코드 세그먼트의 DPL(0 또는 3)이 곧 CPU의 "지금 권한"(CPL)이 돼요.
+//!      4단계에서 사용자 모드(링 3)용 코드/데이터 세그먼트를 새로 넣었어요.
+//!   2. TSS: 아래 설명처럼 비상 스택과, 사용자 모드에서 커널로 들어올 때 쓸 스택을 알려 줘요.
 //! TSS 안의 IST(인터럽트 스택 테이블)에 "비상용 스택" 주소를 적어 두면,
 //! 더블 폴트가 났을 때 CPU가 망가진 스택 대신 그 비상 스택으로 갈아타요.
 //! 이게 없으면 스택이 넘쳐서(스택 오버플로) 생긴 예외를 처리하다가
@@ -14,15 +17,22 @@ use core::mem::size_of;
 pub const DOUBLE_FAULT_IST: u8 = 1;
 
 /// 세그먼트 선택자: GDT 안의 위치(바이트 단위)예요. 항목 하나가 8바이트라서 8의 배수예요.
+/// 사용자용 선택자는 아래 2비트(RPL, 요청 권한)를 3으로 채워서 "링 3에서 쓰는 선택자"로 만들어요.
 pub const KERNEL_CODE: u16 = 0x08;
 pub const KERNEL_DATA: u16 = 0x10;
-pub const TSS_SELECTOR: u16 = 0x18;
+pub const USER_DATA: u16 = 0x18 | 3;
+pub const USER_CODE: u16 = 0x20 | 3;
+pub const TSS_SELECTOR: u16 = 0x28;
 
 /// 64비트 TSS. 하드웨어가 정한 모양 그대로 배치해야 해서 packed로 만들어요.
 #[repr(C, packed)]
 struct TaskStateSegment {
     _reserved1: u32,
-    /// 권한이 낮은 코드(사용자 프로그램)에서 커널로 넘어올 때 쓸 스택. 아직은 안 써요.
+    /// 권한이 낮은 코드(사용자 프로그램)에서 커널로 넘어올 때 쓸 스택.
+    /// privilege_stacks[0]이 "링 0으로 들어올 때의 스택"(흔히 rsp0)이에요.
+    /// 사용자 모드에서 인터럽트나 시스템 호출이 오면 CPU가 자동으로 이 스택으로 갈아타요.
+    /// 사용자 스택은 믿을 수 없으니까요(망가졌거나 일부러 이상한 주소일 수 있어요).
+    /// 스케줄러가 사용자 프로세스로 전환할 때마다 그 프로세스의 커널 스택 꼭대기로 바꿔 줘요.
     privilege_stacks: [u64; 3],
     _reserved2: u64,
     /// 인터럽트 스택 테이블 7칸. 여기서 IST 1번은 ist[0]에 있어요.
@@ -52,13 +62,21 @@ struct Stack([u8; EMERGENCY_STACK_SIZE]);
 
 static mut EMERGENCY_STACK: Stack = Stack([0; EMERGENCY_STACK_SIZE]);
 
-/// GDT 항목 5칸: 빈 칸, 코드, 데이터, TSS(TSS 디스크립터는 16바이트라 2칸을 써요).
-static mut GDT: [u64; 5] = [
+/// GDT 항목 7칸: 빈 칸, 커널 코드, 커널 데이터, 사용자 데이터, 사용자 코드,
+/// TSS(TSS 디스크립터는 16바이트라 2칸을 써요).
+/// 사용자 데이터가 사용자 코드보다 앞에 있는 건 syscall/sysret 명령이 요구하는 순서라서예요.
+/// 지금은 int 0x80을 쓰지만, 나중에 syscall로 바꾸기 쉽게 이 순서로 뒀어요.
+const GDT_ENTRIES: usize = 7;
+static mut GDT: [u64; GDT_ENTRIES] = [
     0,
     // 커널 코드 세그먼트: 존재함(P), 권한 0, 코드, 64비트(L 비트).
     0x00af_9a00_0000_ffff,
     // 커널 데이터 세그먼트: 존재함, 권한 0, 읽기/쓰기.
     0x00cf_9200_0000_ffff,
+    // 사용자 데이터 세그먼트: 커널 데이터와 같고 권한(DPL)만 3. (0x92 -> 0xf2)
+    0x00cf_f200_0000_ffff,
+    // 사용자 코드 세그먼트: 커널 코드와 같고 권한(DPL)만 3. (0x9a -> 0xfa)
+    0x00af_fa00_0000_ffff,
     0, // TSS 아랫부분 (init에서 채워요)
     0, // TSS 윗부분
 ];
@@ -94,12 +112,12 @@ pub fn init() {
         let tss_addr = (&raw const TSS) as u64;
         let (low, high) = tss_descriptor(tss_addr, size_of::<TaskStateSegment>() as u64 - 1);
         let gdt = &mut *(&raw mut GDT);
-        gdt[3] = low;
-        gdt[4] = high;
+        gdt[5] = low;
+        gdt[6] = high;
 
         // 3. lgdt로 새 GDT를 CPU에 알려요.
         let pointer = TablePointer {
-            limit: (size_of::<[u64; 5]>() - 1) as u16,
+            limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
             base: gdt.as_ptr() as u64,
         };
         asm!("lgdt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
@@ -130,4 +148,11 @@ pub fn init() {
         // 6. ltr로 TSS를 등록해요.
         asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nostack, preserves_flags));
     }
+}
+
+/// 사용자 모드에서 커널로 들어올 때 쓸 스택(rsp0)을 바꿔요. 스케줄러가 사용자 프로세스로
+/// 전환하기 직전에 불러요. 프로세스마다 커널 스택이 따로 있어서, 한 프로세스가 시스템 호출
+/// 안에서 잠들어 있어도 다른 프로세스의 시스템 호출이 그 스택을 덮어쓰지 않아요.
+pub fn set_kernel_stack(top: u64) {
+    unsafe { (*(&raw mut TSS)).privilege_stacks[0] = top };
 }

@@ -3,7 +3,7 @@
 //! 1. 가상 주소 HEAP_START부터 HEAP_SIZE만큼의 페이지를 빈 프레임에 매핑해요.
 //! 2. 그 구역을 나눠 주는 할당기를 `#[global_allocator]`로 등록해요.
 //!
-//! 3단계에서 할당기를 바꿨어요. 2단계의 범프 할당기는 하나씩 돌려받지 못해서,
+//! 3단계에서 할당기를 바꿨어요(4단계도 같아요). 2단계의 범프 할당기는 하나씩 돌려받지 못해서,
 //! 태스크를 만들고 지울 때마다 스택(16 KiB)이 쌓이기만 하고 회수되지 않거든요.
 //!
 //! 새 할당기는 "빈 조각 목록(free list)" 방식이에요.
@@ -16,14 +16,15 @@
 //!     붙이지 않으면 힙이 잘게 쪼개져서 큰 할당이 실패해요(단편화).
 
 use crate::lock::IrqLock;
-use crate::memory::{FrameAllocator, Paging, PAGE_SIZE, WRITABLE};
+use crate::memory::{self, PAGE_SIZE, WRITABLE};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 
 /// 힙이 시작되는 가상 주소. 아무도 쓰지 않는 곳으로 골랐어요(L4 칸 160번).
 pub const HEAP_START: u64 = 0x0000_5000_0000_0000;
-/// 태스크 스택도 여기서 받으니 2단계(128 KiB)보다 넉넉하게 1 MiB로 늘렸어요.
-pub const HEAP_SIZE: u64 = 1024 * 1024;
+/// 4단계에서는 램디스크 파일 시스템의 파일 내용도 힙에 들어가서 4 MiB로 늘렸어요.
+/// (태스크 스택은 이제 힙이 아니라 가드 페이지가 있는 따로 영역에서 받아요. kstack.rs)
+pub const HEAP_SIZE: u64 = 4 * 1024 * 1024;
 
 /// 빈 조각의 머리. 빈 조각의 맨 앞 16바이트에 그대로 적혀 있어요.
 struct FreeBlock {
@@ -53,11 +54,11 @@ pub static ALLOCATOR: Locked =
     Locked(IrqLock::new(ListHeap { head: null_mut(), size: 0, used: 0, live: 0, total_allocs: 0 }));
 
 /// 힙 페이지들을 매핑하고, 힙 전체를 커다란 빈 조각 하나로 등록해요.
-pub fn init(paging: &Paging, frames: &mut FrameAllocator) -> Result<(), &'static str> {
+pub fn init() -> Result<(), &'static str> {
     let mut page = HEAP_START;
     while page < HEAP_START + HEAP_SIZE {
-        let frame = frames.allocate().ok_or("out of physical frames")?;
-        paging.map(page, frame, WRITABLE, frames)?;
+        let frame = memory::alloc_frame().ok_or("out of physical frames")?;
+        memory::map(memory::kernel_l4(), page, frame, WRITABLE | memory::NO_EXECUTE)?;
         page += PAGE_SIZE;
     }
     let mut heap = ALLOCATOR.0.lock();
@@ -66,7 +67,8 @@ pub fn init(paging: &Paging, frames: &mut FrameAllocator) -> Result<(), &'static
     Ok(())
 }
 
-/// 힙 상태 한눈에 보기.
+/// 힙 상태 한눈에 보기. (4단계에서는 used와 size만 sysinfo로 보여 줘요.)
+#[allow(dead_code)]
 pub struct Stats {
     pub used: u64,
     pub size: u64,

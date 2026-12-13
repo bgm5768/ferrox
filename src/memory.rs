@@ -7,151 +7,313 @@
 //! 가상 주소 48비트는 이렇게 쪼개져요.
 //!   [ L4 번호 9비트 | L3 번호 9비트 | L2 번호 9비트 | L1 번호 9비트 | 페이지 안 위치 12비트 ]
 //! CR3 레지스터가 L4 테이블의 물리 주소를 갖고 있고, 각 테이블은 칸이 512개예요.
-//! L4 칸 -> L3 테이블 -> L2 테이블 -> L1 테이블 -> 프레임, 이렇게 네 번 따라가요.
 //!
-//! 그런데 커널이 테이블을 읽으려면 테이블의 "물리 주소"에 접근해야 해요.
-//! 부트로더에게 물리 메모리 전체를 가상 주소 `physical_memory_offset`부터 통째로
-//! 매핑해 달라고 했어요(Cargo.toml의 map_physical_memory 기능).
-//! 그래서 물리 주소 p는 가상 주소 `offset + p`로 읽을 수 있어요.
+//! 4단계에서 달라진 점: 주소 공간이 여러 개예요.
+//!   - 커널 주소 공간: 부트로더가 만든 페이지 테이블. 커널 태스크가 써요.
+//!   - 사용자 주소 공간: 프로세스마다 하나. L4 테이블을 새로 만들고,
+//!     커널이 쓰는 L4 칸은 커널 것을 그대로 "복사"해서 같은 아래 단계 테이블을 가리키게 해요(공유).
+//!     L4 칸 1번(USER_SLOT)만 그 프로세스 전용이에요. 그래서 CR3를 바꾸면
+//!     사용자 영역만 통째로 바뀌고, 커널 코드와 데이터는 어느 주소 공간에서나 그대로 보여요.
+//!   - 페이지 칸의 USER 비트: 이 비트가 L4부터 L1까지 "모든 단계"에서 켜져 있어야
+//!     링 3(사용자 모드) 코드가 그 페이지에 접근할 수 있어요. 커널 페이지에는 이 비트가 없어서,
+//!     사용자 프로그램이 커널 메모리를 건드리면 페이지 폴트가 나요.
 
+use crate::lock::IrqLock;
 use bootloader::bootinfo::{MemoryMap, MemoryRegionType};
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const PAGE_SIZE: u64 = 4096;
 
 /// 페이지 테이블 칸(64비트)의 플래그들.
 pub const PRESENT: u64 = 1 << 0; // 이 칸이 쓰이고 있음
 pub const WRITABLE: u64 = 1 << 1; // 쓰기 가능
+pub const USER: u64 = 1 << 2; // 사용자 모드(링 3)에서도 접근 가능
 const HUGE_PAGE: u64 = 1 << 7; // L3/L2에서 켜져 있으면 1 GiB/2 MiB짜리 큰 페이지
+pub const NO_EXECUTE: u64 = 1 << 63; // 이 페이지의 바이트를 명령으로 실행하면 안 됨
 /// 칸에서 다음 테이블(또는 프레임)의 물리 주소가 들어 있는 비트(12~51번).
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
-/// 페이지 테이블 하나: 8바이트 칸 512개 = 딱 4 KiB. 4 KiB 경계에 놓여야 해요.
+/// 사용자 공간: L4 칸 1번이 맡는 512 GiB. 사용자 프로그램은 모두 이 안에서만 살아요.
+pub const USER_SLOT: usize = 1;
+pub const USER_START: u64 = 0x0000_0080_0000_0000;
+pub const USER_END: u64 = 0x0000_0100_0000_0000;
+
+/// 페이지 테이블 하나: 8바이트 칸 512개 = 딱 4 KiB.
 #[repr(align(4096))]
 pub struct PageTable {
     pub entries: [u64; 512],
 }
 
-/// 물리 주소를 다룰 때 필요한 정보를 묶어 둬요.
-pub struct Paging {
-    physical_memory_offset: u64,
+/// 물리 메모리 전체가 매핑된 가상 주소의 시작. 물리 주소 p는 가상 주소 PHYS_OFFSET + p로 읽어요.
+static PHYS_OFFSET: AtomicU64 = AtomicU64::new(0);
+/// 부트로더가 만든 커널 주소 공간의 L4 테이블 물리 주소.
+static KERNEL_L4: AtomicU64 = AtomicU64::new(0);
+/// 물리 프레임 할당기. 여러 곳(힙, 커널 스택, 프로세스 로더, 인터럽트 중 정리)에서 쓰니 전역으로 둬요.
+static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::new(None);
+
+/// 부팅 때 한 번 불러요. 안전하지 않은 이유: offset이나 메모리 지도가 틀리면 엉뚱한 메모리를 망가뜨려요.
+pub unsafe fn init(physical_memory_offset: u64, memory_map: &'static MemoryMap) {
+    PHYS_OFFSET.store(physical_memory_offset, Ordering::Relaxed);
+    KERNEL_L4.store(current_l4(), Ordering::Relaxed);
+    *FRAMES.lock() = Some(FrameAllocator::new(memory_map));
 }
 
-impl Paging {
-    /// 안전하지 않은 이유: offset이 틀리면 엉뚱한 메모리를 테이블로 착각해요.
-    pub unsafe fn new(physical_memory_offset: u64) -> Paging {
-        Paging { physical_memory_offset }
-    }
+pub fn kernel_l4() -> u64 {
+    KERNEL_L4.load(Ordering::Relaxed)
+}
 
-    /// CR3 레지스터에서 지금 쓰는 L4 테이블의 물리 주소를 읽어요.
-    pub fn level4_physical(&self) -> u64 {
-        let cr3: u64;
-        unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
-        cr3 & ADDRESS_MASK
-    }
+/// 물리 주소를 커널이 읽고 쓸 수 있는 가상 주소로 바꿔요.
+pub fn phys_to_virt(physical: u64) -> u64 {
+    PHYS_OFFSET.load(Ordering::Relaxed) + physical
+}
 
-    /// 물리 주소에 있는 페이지 테이블을 가상 주소를 통해 빌려 와요.
-    fn table_at(&self, physical: u64) -> &'static mut PageTable {
-        let virt = self.physical_memory_offset + physical;
-        unsafe { &mut *(virt as *mut PageTable) }
-    }
+/// CR3 레지스터에서 지금 쓰는 L4 테이블의 물리 주소를 읽어요.
+pub fn current_l4() -> u64 {
+    let cr3: u64;
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    cr3 & ADDRESS_MASK
+}
 
-    /// 가상 주소를 물리 주소로 바꿔요. CPU가 하는 일을 소프트웨어로 똑같이 따라 해 봐요.
-    /// 매핑이 없으면 None이에요.
-    pub fn translate(&self, virt: u64) -> Option<u64> {
-        let mut table_phys = self.level4_physical();
-        // 단계 4, 3, 2, 1 순서로 내려가요. 단계마다 쓰는 9비트가 달라요.
-        for level in (1..=4).rev() {
-            let index = table_index(virt, level);
-            let entry = self.table_at(table_phys).entries[index];
-            if entry & PRESENT == 0 {
-                return None;
-            }
-            let next = entry & ADDRESS_MASK;
-            // L3나 L2에서 큰 페이지를 만나면 여기서 끝이에요.
-            // 남은 아래쪽 비트가 전부 "페이지 안 위치"가 돼요.
-            if (level == 3 || level == 2) && entry & HUGE_PAGE != 0 {
-                let page_bits = 12 + 9 * (level - 1); // L3: 30비트(1 GiB), L2: 21비트(2 MiB)
-                let low_mask = (1u64 << page_bits) - 1;
-                return Some((next & !low_mask) + (virt & low_mask));
-            }
-            table_phys = next;
-        }
-        // 마지막 table_phys는 프레임의 시작 주소예요. 페이지 안 위치(아래 12비트)를 더해요.
-        Some(table_phys + (virt & 0xfff))
-    }
+/// 주소 공간을 바꿔요. CR3에 쓰면 CPU가 주소 변환 캐시(TLB)도 함께 비워요.
+/// 안전하지 않은 이유: 지금 실행 중인 코드와 스택이 새 주소 공간에도 매핑돼 있어야 해요.
+/// (커널 영역은 모든 주소 공간이 공유하니 괜찮아요.)
+pub unsafe fn switch_l4(l4: u64) {
+    unsafe { asm!("mov cr3, {}", in(reg) l4, options(nostack, preserves_flags)) };
+}
 
-    /// 가상 페이지 `page`를 물리 프레임 `frame`에 연결해요(매핑).
-    /// 중간 단계 테이블이 없으면 프레임 할당기에서 새 프레임을 받아 테이블을 만들어요.
-    pub fn map(
-        &self,
-        page: u64,
-        frame: u64,
-        flags: u64,
-        frames: &mut FrameAllocator,
-    ) -> Result<(), &'static str> {
-        if page % PAGE_SIZE != 0 || frame % PAGE_SIZE != 0 {
-            return Err("address is not 4 KiB aligned");
-        }
-        let mut table = self.table_at(self.level4_physical());
-        // L4, L3, L2 칸을 따라 내려가면서, 비어 있으면 새 테이블을 만들어 붙여요.
-        for level in (2..=4).rev() {
-            let entry = &mut table.entries[table_index(page, level)];
-            if *entry & PRESENT == 0 {
-                let new_table = frames.allocate().ok_or("out of physical frames")?;
-                // 새 테이블은 깨끗해야 해요. 쓰레기 값이 "존재함"으로 읽히면 큰일 나요.
-                self.table_at(new_table).entries = [0; 512];
-                // 중간 단계 칸은 넉넉하게 PRESENT|WRITABLE로 둬요.
-                // 실제 권한은 마지막 L1 칸의 플래그로 정해져요.
-                *entry = new_table | PRESENT | WRITABLE;
-            } else if *entry & HUGE_PAGE != 0 {
-                return Err("already covered by a huge page");
-            }
-            table = self.table_at(*entry & ADDRESS_MASK);
-        }
-        let entry = &mut table.entries[table_index(page, 1)];
-        if *entry & PRESENT != 0 {
-            return Err("page is already mapped");
-        }
-        *entry = frame | flags | PRESENT;
-        // CPU는 주소 변환 결과를 TLB라는 캐시에 기억해 둬요.
-        // 테이블을 고쳤으니 이 페이지에 대한 옛 기억을 지우라고 알려요.
-        unsafe { asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags)) };
-        Ok(())
-    }
-
-    /// 물리 주소의 내용을 (물리 메모리 매핑을 통해) 직접 읽어요. 확인용이에요.
-    pub fn read_physical_u64(&self, physical: u64) -> u64 {
-        unsafe { ((self.physical_memory_offset + physical) as *const u64).read_volatile() }
-    }
+/// 물리 주소에 있는 페이지 테이블을 가상 주소를 통해 빌려 와요.
+fn table_at(physical: u64) -> &'static mut PageTable {
+    unsafe { &mut *(phys_to_virt(physical) as *mut PageTable) }
 }
 
 /// 가상 주소에서 level 단계 테이블의 칸 번호(0~511)를 꺼내요.
-/// L1은 12번 비트부터, 한 단계 올라갈 때마다 9비트씩 위쪽을 봐요.
 pub fn table_index(virt: u64, level: u64) -> usize {
     ((virt >> (12 + 9 * (level - 1))) & 0x1ff) as usize
 }
 
+// ---------------------------------------------------------------------------
+// 프레임 할당과 반납
+// ---------------------------------------------------------------------------
+
+pub fn alloc_frame() -> Option<u64> {
+    FRAMES.lock().as_mut()?.allocate()
+}
+
+/// 0으로 채운 프레임. 페이지 테이블과 사용자 페이지는 반드시 깨끗해야 해요.
+/// (쓰레기 값이 "존재함"으로 읽히거나, 다른 프로세스가 쓰던 데이터가 보이면 큰일이에요.)
+pub fn alloc_zeroed_frame() -> Option<u64> {
+    let frame = alloc_frame()?;
+    unsafe { core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, PAGE_SIZE as usize) };
+    Some(frame)
+}
+
+pub fn free_frame(frame: u64) {
+    if let Some(frames) = FRAMES.lock().as_mut() {
+        frames.free(frame);
+    }
+}
+
+/// (지금 쓰고 있는 프레임 수, 쓸 수 있는 메모리 바이트 수)
+pub fn frame_stats() -> (usize, u64) {
+    let guard = FRAMES.lock();
+    let frames = guard.as_ref().unwrap();
+    (frames.in_use, frames.usable_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// 매핑
+// ---------------------------------------------------------------------------
+
+/// 주소 공간 `l4`에서 가상 페이지 `page`를 물리 프레임 `frame`에 연결해요.
+/// 중간 단계 테이블이 없으면 새 프레임으로 만들어요.
+/// flags에 USER가 있으면 중간 단계 칸에도 USER를 켜요(모든 단계에 있어야 효과가 있으니까요).
+pub fn map(l4: u64, page: u64, frame: u64, flags: u64) -> Result<(), &'static str> {
+    if page % PAGE_SIZE != 0 || frame % PAGE_SIZE != 0 {
+        return Err("address is not 4 KiB aligned");
+    }
+    let mut table = table_at(l4);
+    for level in (2..=4).rev() {
+        let entry = &mut table.entries[table_index(page, level)];
+        if *entry & PRESENT == 0 {
+            let new_table = alloc_zeroed_frame().ok_or("out of physical frames")?;
+            *entry = new_table | PRESENT | WRITABLE | (flags & USER);
+        } else if *entry & HUGE_PAGE != 0 {
+            return Err("already covered by a huge page");
+        } else {
+            *entry |= flags & USER;
+        }
+        table = table_at(*entry & ADDRESS_MASK);
+    }
+    let entry = &mut table.entries[table_index(page, 1)];
+    if *entry & PRESENT != 0 {
+        return Err("page is already mapped");
+    }
+    *entry = frame | flags | PRESENT;
+    flush(page);
+    Ok(())
+}
+
+/// 매핑을 지우고, 그 페이지가 쓰던 프레임 주소를 돌려줘요(프레임 반납은 부른 쪽이 해요).
+pub fn unmap(l4: u64, page: u64) -> Option<u64> {
+    let mut table = table_at(l4);
+    for level in (2..=4).rev() {
+        let entry = table.entries[table_index(page, level)];
+        if entry & PRESENT == 0 || entry & HUGE_PAGE != 0 {
+            return None;
+        }
+        table = table_at(entry & ADDRESS_MASK);
+    }
+    let entry = &mut table.entries[table_index(page, 1)];
+    if *entry & PRESENT == 0 {
+        return None;
+    }
+    let frame = *entry & ADDRESS_MASK;
+    *entry = 0;
+    flush(page);
+    Some(frame)
+}
+
+/// CPU의 주소 변환 캐시(TLB)에서 이 페이지에 대한 옛 기억을 지워요.
+fn flush(page: u64) {
+    unsafe { asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags)) };
+}
+
+/// 주소 하나를 변환한 결과.
+pub struct Translation {
+    pub physical: u64,
+    /// 모든 단계에 USER 비트가 있어서 사용자 모드가 접근할 수 있는지
+    pub user: bool,
+    /// 모든 단계에 WRITABLE 비트가 있어서 쓸 수 있는지
+    pub writable: bool,
+}
+
+/// 가상 주소를 물리 주소로 바꿔요. CPU가 하는 일을 소프트웨어로 똑같이 따라 해요.
+/// 권한 비트는 단계마다 AND로 모아요(한 단계라도 막혀 있으면 막힌 거예요).
+pub fn translate(l4: u64, virt: u64) -> Option<Translation> {
+    let mut table_phys = l4;
+    let (mut user, mut writable) = (true, true);
+    for level in (1..=4).rev() {
+        let entry = table_at(table_phys).entries[table_index(virt, level)];
+        if entry & PRESENT == 0 {
+            return None;
+        }
+        user &= entry & USER != 0;
+        writable &= entry & WRITABLE != 0;
+        let next = entry & ADDRESS_MASK;
+        if (level == 3 || level == 2) && entry & HUGE_PAGE != 0 {
+            let low_mask = (1u64 << (12 + 9 * (level - 1))) - 1;
+            return Some(Translation { physical: (next & !low_mask) + (virt & low_mask), user, writable });
+        }
+        table_phys = next;
+    }
+    Some(Translation { physical: table_phys + (virt & 0xfff), user, writable })
+}
+
+/// 커널 주소 공간에서 L4 칸이 비어 있으면 빈 L3 테이블을 미리 만들어 둬요.
+/// 프로세스 주소 공간은 "만들 때" 커널 L4 칸을 복사하므로, 나중에 새 L4 칸을 쓰기 시작하면
+/// 이미 만들어진 프로세스에는 안 보여요. 그래서 커널이 쓸 영역의 L4 칸은 부팅 때 미리 채워요.
+pub fn prepare_kernel_slot(virt: u64) -> Result<(), &'static str> {
+    let entry = &mut table_at(kernel_l4()).entries[table_index(virt, 4)];
+    if *entry & PRESENT == 0 {
+        let new_table = alloc_zeroed_frame().ok_or("out of physical frames")?;
+        *entry = new_table | PRESENT | WRITABLE;
+    }
+    Ok(())
+}
+
+/// 커널 주소 공간에서 쓰이고 있는 L4 칸 번호들(부팅 로그와 README 설명용).
+pub fn used_kernel_slots() -> impl Iterator<Item = usize> {
+    let table = table_at(kernel_l4());
+    (0..512).filter(move |&i| table.entries[i] & PRESENT != 0)
+}
+
+pub fn user_slot_is_free() -> bool {
+    table_at(kernel_l4()).entries[USER_SLOT] & PRESENT == 0
+}
+
+// ---------------------------------------------------------------------------
+// 프로세스 주소 공간 만들기와 지우기
+// ---------------------------------------------------------------------------
+
+/// 새 사용자 주소 공간을 만들어 그 L4 테이블의 물리 주소를 돌려줘요.
+/// 커널의 L4 칸을 모두 복사하되 USER 비트는 지워서, 사용자 모드에서는 커널 쪽이 안 보이게 해요.
+pub fn new_address_space() -> Option<u64> {
+    let l4 = alloc_zeroed_frame()?;
+    let kernel = table_at(kernel_l4());
+    let new = table_at(l4);
+    for i in 0..512 {
+        if i != USER_SLOT {
+            new.entries[i] = kernel.entries[i] & !USER;
+        }
+    }
+    Some(l4)
+}
+
+/// 사용자 주소 공간을 지워요: 사용자 칸 아래의 모든 페이지 프레임과 페이지 테이블,
+/// 그리고 L4 테이블 자체를 반납해요. 반납한 프레임 수를 돌려줘요.
+/// 커널 칸은 공유하는 것이라 건드리지 않아요. 지금 쓰고 있는 주소 공간을 지우면 안 돼요.
+pub fn free_address_space(l4: u64) -> usize {
+    fn free_table(table_phys: u64, level: u64) -> usize {
+        let mut freed = 0;
+        // 주의: `for entry in table.entries`라고 쓰면 4 KiB 배열 전체가 스택에 복사돼요.
+        // 커널 스택은 16 KiB뿐이라, 재귀까지 더해지면 넘쳐요(실제로 겪은 버그예요). 그래서 참조로 돌아요.
+        for &entry in table_at(table_phys).entries.iter() {
+            if entry & PRESENT == 0 {
+                continue;
+            }
+            let next = entry & ADDRESS_MASK;
+            if level > 1 {
+                freed += free_table(next, level - 1); // 아래 단계 테이블
+            } else {
+                free_frame(next); // L1 칸이 가리키는 건 진짜 데이터 프레임
+                freed += 1;
+            }
+        }
+        free_frame(table_phys);
+        freed + 1
+    }
+    let user_entry = table_at(l4).entries[USER_SLOT];
+    let mut freed = 0;
+    if user_entry & PRESENT != 0 {
+        freed += free_table(user_entry & ADDRESS_MASK, 3);
+    }
+    free_frame(l4);
+    freed + 1
+}
+
+// ---------------------------------------------------------------------------
+// 물리 프레임 할당기
+// ---------------------------------------------------------------------------
+
 /// 물리 프레임 할당기.
 ///
-/// 부트로더가 넘겨준 메모리 지도에서 "쓸 수 있음(Usable)" 구역만 골라
-/// 앞에서부터 4 KiB씩 차례로 나눠 줘요. 돌려받는 기능은 아직 없어요.
-/// 지금 몇 번째 구역의 어디까지 나눠 줬는지만 기억하면 돼서 아주 단순해요.
+/// 부트로더가 넘겨준 메모리 지도에서 "쓸 수 있음(Usable)" 구역을 앞에서부터 4 KiB씩 나눠 줘요.
+/// 4단계에서 "반납"이 생겼어요. 프로세스가 끝나면 그 페이지들을 돌려받아야 하거든요.
+/// 반납된 프레임은 연결 리스트에 꿰어 두고 다음 할당 때 먼저 써요.
+/// 연결 정보(다음 프레임 주소)는 빈 프레임 자기 안에 적어요(힙의 빈 조각 목록과 같은 생각이에요).
 pub struct FrameAllocator {
     memory_map: &'static MemoryMap,
     region: usize, // 지금 나눠 주고 있는 구역의 번호
     next: u64,     // 그 구역에서 다음에 줄 프레임의 물리 주소
-    pub allocated: usize,
+    free_list: Option<u64>,
+    pub in_use: usize,
 }
 
 impl FrameAllocator {
-    /// 안전하지 않은 이유: 메모리 지도가 틀리면 이미 쓰고 있는 메모리를 또 나눠 줘요.
-    pub unsafe fn new(memory_map: &'static MemoryMap) -> FrameAllocator {
-        FrameAllocator { memory_map, region: 0, next: 0, allocated: 0 }
+    fn new(memory_map: &'static MemoryMap) -> FrameAllocator {
+        FrameAllocator { memory_map, region: 0, next: 0, free_list: None, in_use: 0 }
     }
 
-    /// 빈 프레임 하나의 물리 주소를 돌려줘요. 다 떨어지면 None.
-    pub fn allocate(&mut self) -> Option<u64> {
+    fn allocate(&mut self) -> Option<u64> {
+        // 1. 반납된 프레임이 있으면 그것부터 써요.
+        if let Some(frame) = self.free_list {
+            let next = unsafe { (phys_to_virt(frame) as *const u64).read() };
+            self.free_list = if next == u64::MAX { None } else { Some(next) };
+            self.in_use += 1;
+            return Some(frame);
+        }
+        // 2. 없으면 메모리 지도에서 아직 안 나눠 준 프레임을 줘요.
         while self.region < self.memory_map.len() {
             let region = &self.memory_map[self.region];
             if region.region_type == MemoryRegionType::Usable {
@@ -163,18 +325,24 @@ impl FrameAllocator {
                 if self.next + PAGE_SIZE <= end {
                     let frame = self.next;
                     self.next += PAGE_SIZE;
-                    self.allocated += 1;
+                    self.in_use += 1;
                     return Some(frame);
                 }
             }
-            // 이 구역은 다 썼거나 쓸 수 없는 구역이에요. 다음 구역으로 넘어가요.
             self.region += 1;
         }
         None
     }
 
-    /// 쓸 수 있는 메모리의 총량(바이트).
-    pub fn usable_bytes(&self) -> u64 {
+    fn free(&mut self, frame: u64) {
+        // 빈 프레임의 첫 8바이트에 "다음 빈 프레임"을 적어요. 목록 끝은 u64::MAX로 표시해요.
+        let next = self.free_list.unwrap_or(u64::MAX);
+        unsafe { (phys_to_virt(frame) as *mut u64).write(next) };
+        self.free_list = Some(frame);
+        self.in_use -= 1;
+    }
+
+    fn usable_bytes(&self) -> u64 {
         self.memory_map
             .iter()
             .filter(|r| r.region_type == MemoryRegionType::Usable)

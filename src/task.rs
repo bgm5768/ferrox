@@ -1,23 +1,21 @@
-//! 태스크(커널 스레드)와 문맥 전환.
+//! 태스크와 문맥 전환.
 //!
-//! 태스크 = "실행 중인 일 하나". 태스크마다 자기 스택이 따로 있어요.
-//! CPU는 하나라서 한 순간에는 태스크 하나만 실행돼요. 다른 태스크로 넘어가려면
-//! 지금 태스크의 CPU 상태를 어딘가 저장하고, 다음 태스크의 상태를 꺼내 와야 해요.
-//! 이걸 "문맥 전환(context switch)"이라고 해요.
+//! 태스크 = "실행 중인 일 하나". 4단계에는 두 종류가 있어요.
+//!   - 커널 태스크: 커널 안의 함수 하나를 커널 권한(링 0)으로 실행해요. idle 같은 것.
+//!   - 사용자 프로세스: 파일에서 읽은 프로그램을 사용자 권한(링 3)으로, 자기만의 주소 공간에서
+//!     실행해요. 셸, ls, cat 같은 프로그램이에요.
+//! 둘 다 같은 스케줄러가 돌려요. 사용자 프로세스도 커널 스택이 하나씩 있어요.
+//! 인터럽트나 시스템 호출로 커널에 들어오면 그 스택을 쓰거든요.
 //!
-//! 무엇을 저장해야 할까요? 전환은 항상 `switch_context`라는 "함수 호출"로 일어나요.
-//! Rust/C 호출 규약에서 함수를 부르는 쪽은 이미 rax, rcx, rdx, rsi, rdi, r8~r11을
-//! 망가져도 되는 레지스터로 여겨요(호출자 저장 레지스터). 그래서 우리는 나머지
-//! "피호출자 저장 레지스터" 6개(rbx, rbp, r12~r15)와 스택 포인터(rsp)만 지키면 돼요.
-//! rip(다음에 실행할 주소)는 `call`이 스택에 쌓아 둔 돌아갈 주소라서, 스택만 바꾸면 따라와요.
-//! (타깃 설정에서 SSE를 껐으니 부동소수점 레지스터는 저장할 필요가 없어요.)
+//! 문맥 전환(`switch_context`)은 3단계와 같아요. 전환은 항상 함수 호출로 일어나니
+//! 피호출자 저장 레지스터 6개(rbx, rbp, r12~r15)와 rsp만 지키면 돼요.
+//! 사용자 프로세스로 바뀔 때는 스케줄러가 CR3(주소 공간)와 TSS의 rsp0도 같이 바꿔요.
 
-use alloc::boxed::Box;
-use alloc::vec;
+use crate::kstack::KernelStack;
+use crate::memory;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::arch::global_asm;
-
-/// 태스크 하나의 스택 크기. 커널 태스크라 16 KiB면 충분해요.
-pub const STACK_SIZE: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -29,34 +27,61 @@ pub enum State {
     Sleeping { until: u64 },
     /// 키보드 입력이 올 때까지 기다리는 중
     WaitingForKey,
-    /// 끝났음. 스케줄러가 다음 차례에 스택을 돌려받고 목록에서 지워요.
+    /// 다른 태스크가 끝나기를 기다리는 중 (셸이 프로그램을 실행하고 기다릴 때)
+    WaitingForExit { pid: u64 },
+    /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
     Finished,
 }
 
-impl State {
-    pub fn name(&self) -> &'static str {
-        match self {
-            State::Ready => "ready",
-            State::Running => "running",
-            State::Sleeping { .. } => "sleeping",
-            State::WaitingForKey => "wait-key",
-            State::Finished => "finished",
-        }
-    }
+/// 커널 태스크가 처음 실행할 함수. 인자 하나(usize)를 받아요.
+pub type Entry = fn(usize);
+
+/// 사용자 프로세스에만 있는 정보.
+pub struct UserInfo {
+    /// 이 프로세스 주소 공간의 L4 테이블(물리 주소). CR3에 넣는 값이에요.
+    pub l4: u64,
+    /// 프로그램 시작 주소(ELF의 진입점)
+    pub entry: u64,
+    /// 처음 사용자 모드로 들어갈 때의 스택 포인터
+    pub stack_pointer: u64,
+    /// 프로그램에게 넘길 인자 문자열의 주소와 길이 (사용자 스택 꼭대기에 복사해 둬요)
+    pub arg_ptr: u64,
+    pub arg_len: u64,
+    /// 이 프로세스에 매핑한 사용자 페이지 수 (ps에 보여요)
+    pub pages: usize,
 }
 
-/// 태스크가 처음 실행할 함수. 인자 하나(usize)를 받아요.
-pub type Entry = fn(usize);
+/// 파일 디스크립터 하나가 가리키는 것.
+#[derive(Clone, Copy)]
+pub enum Handle {
+    /// 0번(표준 입력): 키보드에서 한 줄씩
+    Keyboard,
+    /// 1, 2번(표준 출력, 표준 오류): 화면
+    Console,
+    /// 램디스크 파일. inode는 파일 시스템 안의 번호, offset은 다음에 읽고 쓸 위치.
+    File { inode: usize, offset: usize, writable: bool },
+}
+
+/// 한 프로세스가 동시에 열 수 있는 파일 수
+pub const MAX_FILES: usize = 16;
 
 pub struct Task {
     pub id: u64,
-    pub name: &'static str,
+    pub name: String,
+    /// 이 태스크를 만든 태스크의 id
+    pub parent: u64,
     pub state: State,
-    /// 이 태스크가 쉬고 있을 때의 스택 포인터. 레지스터들은 이 주소 위에 쌓여 있어요.
+    /// 이 태스크가 쉬고 있을 때의 커널 스택 포인터. 레지스터들은 이 주소 위에 쌓여 있어요.
     pub rsp: u64,
-    /// 스택 메모리(힙에서 받아요). 부팅할 때부터 돌던 셸 태스크는 부트로더 스택을 써서 None이에요.
-    pub stack: Option<Box<[u8]>>,
-    /// 화면 위쪽 태스크 칸 번호(없으면 None)
+    /// 커널 스택(가드 페이지가 있어요). 부팅 때부터 돌던 커널 태스크 0번은 부트로더 스택을 써서 None.
+    pub kstack: Option<KernelStack>,
+    /// 사용자 프로세스면 Some
+    pub user: Option<UserInfo>,
+    /// 파일 디스크립터 표: 번호가 곧 이 Vec의 위치예요.
+    pub files: Vec<Option<Handle>>,
+    /// 지금 디렉터리(상대 경로를 풀 때 써요). 새 프로세스는 부모의 것을 물려받아요.
+    pub cwd: String,
+    /// 화면 위쪽 칸 번호(panel 시스템 호출을 처음 부를 때 받아요)
     pub panel: Option<usize>,
     /// 이 태스크가 실행 중일 때 타이머가 몇 번 울렸는지 = 대략 쓴 CPU 시간
     pub cpu_ticks: u64,
@@ -64,49 +89,126 @@ pub struct Task {
 
 impl Task {
     /// 부팅할 때부터 돌고 있던 흐름(kernel_main)을 태스크로 등록해요.
-    /// 처음 다른 태스크로 바뀌는 순간 rsp가 채워져요.
-    pub fn from_boot(id: u64, name: &'static str) -> Task {
-        Task { id, name, state: State::Running, rsp: 0, stack: None, panel: None, cpu_ticks: 0 }
+    pub fn from_boot(id: u64, name: &str) -> Task {
+        Task::blank(id, name, 0, State::Running, None)
     }
 
-    /// 새 태스크를 만들어요. 스택을 "방금 switch_context가 레지스터를 저장한 모양"으로
-    /// 미리 꾸며 두면, 처음 전환될 때 switch_context가 그걸 꺼내서 task_trampoline으로 `ret`해요.
-    ///
-    /// 스택 꼭대기(높은 주소)부터 이렇게 쌓아요.
-    ///   [top-8 ] task_trampoline 주소   <- ret이 여기로 점프
-    ///   [top-16] rbp = 0
-    ///   [top-24] rbx = 0
-    ///   [top-32] r12 = entry 함수 주소  <- 트램펄린이 꺼내 써요
-    ///   [top-40] r13 = arg
-    ///   [top-48] r14 = 0
-    ///   [top-56] r15 = 0               <- rsp가 여기를 가리켜요
-    pub fn new(id: u64, name: &'static str, entry: Entry, arg: usize, panel: Option<usize>) -> Task {
-        let mut stack = vec![0u8; STACK_SIZE].into_boxed_slice();
-        // 스택 꼭대기는 16바이트 경계에 맞춰요(호출 규약이 요구해요).
-        let top = (stack.as_mut_ptr() as u64 + STACK_SIZE as u64) & !0xf;
-        let frame: [u64; 7] = [
-            0,                                     // r15
-            0,                                     // r14
-            arg as u64,                            // r13
-            entry as *const () as u64,             // r12
-            0,                                     // rbx
-            0,                                     // rbp
-            task_trampoline as *const () as u64,   // 돌아갈 주소
-        ];
-        let rsp = top - 8 * frame.len() as u64;
-        unsafe { (rsp as *mut [u64; 7]).write(frame) };
-        Task { id, name, state: State::Ready, rsp, stack: Some(stack), panel, cpu_ticks: 0 }
+    fn blank(id: u64, name: &str, parent: u64, state: State, kstack: Option<KernelStack>) -> Task {
+        Task {
+            id,
+            name: String::from(name),
+            parent,
+            state,
+            rsp: 0,
+            kstack,
+            user: None,
+            files: Vec::new(),
+            cwd: String::from("/"),
+            panel: None,
+            cpu_ticks: 0,
+        }
+    }
+
+    /// 새 커널 태스크. 커널 스택이 모자라면 None.
+    pub fn new_kernel(id: u64, name: &str, parent: u64, entry: Entry, arg: usize) -> Option<Task> {
+        let kstack = KernelStack::new()?;
+        let rsp = prepare_stack(kstack.top(), entry, arg);
+        let mut task = Task::blank(id, name, parent, State::Ready, Some(kstack));
+        task.rsp = rsp;
+        Some(task)
+    }
+
+    /// 새 사용자 프로세스. 주소 공간과 프로그램은 process.rs가 미리 만들어 와요.
+    /// 처음 차례가 오면 커널 스택에서 `enter_user_mode`가 돌아서 링 3으로 내려가요.
+    pub fn new_user(id: u64, name: &str, parent: u64, cwd: String, user: UserInfo) -> Option<Task> {
+        let mut task = Task::new_kernel(id, name, parent, enter_user_mode, 0)?;
+        task.user = Some(user);
+        task.cwd = cwd;
+        // 0, 1, 2번은 키보드와 화면으로 미리 열어 둬요(유닉스의 표준 입출력과 같아요).
+        task.files = alloc::vec![Some(Handle::Keyboard), Some(Handle::Console), Some(Handle::Console)];
+        Some(task)
+    }
+
+    /// 이 태스크가 쓸 주소 공간(CR3 값). 커널 태스크는 커널 주소 공간을 써요.
+    pub fn l4(&self) -> u64 {
+        self.user.as_ref().map_or_else(memory::kernel_l4, |u| u.l4)
+    }
+
+    pub fn is_user(&self) -> bool {
+        self.user.is_some()
+    }
+}
+
+/// 새 스택을 "방금 switch_context가 레지스터를 저장한 모양"으로 미리 꾸며요(3단계와 같아요).
+/// 처음 전환될 때 switch_context가 이걸 꺼내서 task_trampoline으로 `ret`해요.
+///
+/// 스택 꼭대기(높은 주소)부터 이렇게 쌓아요.
+///   [top-8 ] task_trampoline 주소   <- ret이 여기로 점프
+///   [top-16] rbp = 0
+///   [top-24] rbx = 0
+///   [top-32] r12 = entry 함수 주소  <- 트램펄린이 꺼내 써요
+///   [top-40] r13 = arg
+///   [top-48] r14 = 0
+///   [top-56] r15 = 0               <- rsp가 여기를 가리켜요
+fn prepare_stack(top: u64, entry: Entry, arg: usize) -> u64 {
+    let top = top & !0xf; // 16바이트 경계
+    let frame: [u64; 7] = [
+        0,                                   // r15
+        0,                                   // r14
+        arg as u64,                          // r13
+        entry as *const () as u64,           // r12
+        0,                                   // rbx
+        0,                                   // rbp
+        task_trampoline as *const () as u64, // 돌아갈 주소
+    ];
+    let rsp = top - 8 * frame.len() as u64;
+    unsafe { (rsp as *mut [u64; 7]).write(frame) };
+    rsp
+}
+
+/// 사용자 프로세스가 처음 실행될 때 커널 스택 위에서 도는 함수: 링 3으로 "내려가요".
+///
+/// CPU에는 "권한을 낮추는 점프" 명령이 따로 없어요. 대신 인터럽트에서 돌아갈 때 쓰는
+/// `iretq`를 이용해요. iretq는 스택에서 (rip, cs, rflags, rsp, ss) 다섯 값을 꺼내
+/// 그대로 CPU에 넣는데, cs가 링 3 코드 세그먼트면 그 순간부터 링 3이 돼요.
+/// 그래서 "사용자 모드에서 인터럽트가 걸렸던 것처럼" 다섯 값을 손으로 쌓고 iretq해요.
+fn enter_user_mode(_: usize) {
+    let (entry, stack, arg_ptr, arg_len) = crate::scheduler::with_current(|t| {
+        let u = t.user.as_ref().expect("enter_user_mode on a kernel task");
+        (u.entry, u.stack_pointer, u.arg_ptr, u.arg_len)
+    });
+    unsafe {
+        core::arch::asm!(
+            "cli",                 // 쌓는 도중에 인터럽트가 끼어들지 않게 해요.
+            "push {ss}",           // ss: 사용자 데이터 세그먼트
+            "push {stack}",        // rsp: 사용자 스택
+            "push 0x202",          // rflags: 인터럽트 켬(IF, 9번 비트) + 항상 1인 1번 비트
+            "push {cs}",           // cs: 사용자 코드 세그먼트 -> 링 3
+            "push {entry}",        // rip: 프로그램 시작 주소
+            // 커널에서 쓰던 값이 사용자에게 새어 나가지 않게 레지스터를 비워요.
+            // rdi, rsi는 프로그램의 _start(arg_ptr, arg_len) 인자라 남겨요.
+            "xor eax, eax", "xor ebx, ebx", "xor ecx, ecx", "xor edx, edx", "xor ebp, ebp",
+            "xor r8d, r8d", "xor r9d, r9d", "xor r10d, r10d", "xor r11d, r11d",
+            "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d",
+            "iretq",
+            ss = const crate::gdt::USER_DATA as u64,
+            cs = const crate::gdt::USER_CODE as u64,
+            stack = in(reg) stack,
+            entry = in(reg) entry,
+            in("rdi") arg_ptr,
+            in("rsi") arg_len,
+            options(noreturn),
+        );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 어셈블리 부분
+// 어셈블리 부분 (3단계와 같아요)
 // ---------------------------------------------------------------------------
 
 unsafe extern "C" {
     /// 지금 태스크의 레지스터를 스택에 저장하고 rsp를 *old_rsp에 적은 다음,
     /// new_rsp로 스택을 바꿔서 그 태스크의 레지스터를 꺼내고 돌아가요.
-    /// 호출한 쪽에서 보면 "함수를 불렀는데 한참 뒤에(다시 차례가 왔을 때) 돌아오는" 모양이에요.
     pub fn switch_context(old_rsp: *mut u64, new_rsp: u64);
     fn task_trampoline();
 }
@@ -114,46 +216,39 @@ unsafe extern "C" {
 global_asm!(
     ".global switch_context",
     "switch_context:", // rdi = old_rsp를 적을 곳, rsi = new_rsp
-    // 1. 지금 태스크의 피호출자 저장 레지스터를 자기 스택에 쌓아요.
     "push rbp",
     "push rbx",
     "push r12",
     "push r13",
     "push r14",
     "push r15",
-    // 2. 스택 포인터를 태스크 구조체에 적어 둬요.
     "mov [rdi], rsp",
-    // 3. 다른 태스크의 스택으로 갈아타요. 이 줄부터는 다른 태스크예요.
     "mov rsp, rsi",
-    // 4. 그 태스크가 예전에 쌓아 둔 레지스터를 꺼내요(쌓은 순서의 반대).
     "pop r15",
     "pop r14",
     "pop r13",
     "pop r12",
     "pop rbx",
     "pop rbp",
-    // 5. 그 태스크가 switch_context를 불렀던 곳으로 돌아가요.
-    //    처음 실행되는 태스크라면 Task::new가 넣어 둔 task_trampoline으로 가요.
     "ret",
     "",
     ".global task_trampoline",
     "task_trampoline:",
-    // 새 태스크의 첫 출발점. r12 = entry, r13 = arg (Task::new가 넣어 둠)
+    // 새 태스크의 첫 출발점. r12 = entry, r13 = arg (prepare_stack이 넣어 둠)
     "mov rdi, r12",
     "mov rsi, r13",
     "call {start}",
-    "ud2", // task_start는 돌아오지 않아요. 혹시 돌아오면 일부러 예외를 내요.
+    "ud2",
     start = sym task_start,
 );
 
 /// 모든 새 태스크가 처음 실행하는 Rust 함수.
-/// entry는 어셈블리에서 숫자로 넘어와서, 여기서 다시 함수 포인터로 바꿔요.
 extern "C" fn task_start(entry: usize, arg: usize) -> ! {
     let entry: Entry = unsafe { core::mem::transmute(entry) };
     // 스케줄러는 인터럽트를 끈 채로 전환해요. 새 태스크는 돌아갈 인터럽트 처리 함수가
-    // 없으니(iretq로 IF가 복원되지 않으니) 여기서 직접 켜야 타이머가 다시 와요.
+    // 없으니 여기서 직접 켜야 타이머가 다시 와요.
     unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
     entry(arg);
-    // 함수가 끝나면 태스크도 끝. 스케줄러에게 알리고 다시는 돌아오지 않아요.
-    crate::scheduler::exit_current()
+    // 커널 태스크 함수가 끝나면 태스크도 끝. (사용자 프로세스는 여기까지 오지 않아요.)
+    crate::scheduler::exit_current(0)
 }

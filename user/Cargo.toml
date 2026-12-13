@@ -1,0 +1,27 @@
+# 사용자 프로그램 묶음. 커널과 따로 빌드돼요(커널의 build.rs가 이 폴더에서 cargo를 한 번 더 실행해요).
+# src/lib.rs는 모든 프로그램이 같이 쓰는 작은 라이브러리(ulib)이고,
+# src/bin/*.rs 하나하나가 램디스크의 /bin/<이름> 프로그램이 돼요.
+[package]
+name = "my_os_user"
+version = "0.4.0"
+edition = "2024"
+build = "build.rs"
+
+[lib]
+name = "ulib"
+path = "src/lib.rs"
+
+[dependencies]
+
+# 이 폴더는 커널과 다른 독립된 프로젝트라고 cargo에게 알려요.
+[workspace]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"     # 크기를 줄이는 최적화 (램디스크에 들어가니 작을수록 좋아요)
+lto = true
+codegen-units = 1
+strip = true        # 디버그 정보 빼기

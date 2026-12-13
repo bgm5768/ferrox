@@ -5,11 +5,17 @@
 //!   - 1바이트: 글자 (ASCII 코드)
 //!   - 1바이트: 색 (위 4비트 = 배경색, 아래 4비트 = 글자색)
 //!
-//! 3단계의 화면 배치:
+//! 화면 배치(3단계와 같아요):
 //!   0번 줄      상태 표시줄 (타이머 인터럽트가 그려요)
-//!   1~4번 줄    태스크 칸 8개 (2열 x 4줄, 칸마다 40글자). 데모 태스크가 자기 칸에만 그려요.
+//!   1~4번 줄    프로세스 칸 8개 (2열 x 4줄, 칸마다 40글자). panel 시스템 호출로 그려요.
 //!   5번 줄      구분선
-//!   6~24번 줄   셸이 쓰는 글 영역 (여기만 스크롤돼요)
+//!   6~24번 줄   글 영역 (여기만 스크롤돼요)
+//!
+//! 4단계: 사용자 프로그램은 화면 메모리를 직접 볼 수 없어요(0xb8000은 커널 페이지예요).
+//! write(1, ...) 시스템 호출을 하면 커널이 console_write로 대신 찍어 줘요.
+//! 그때 몇 가지 제어 문자를 알아들어요.
+//!   \x0c (폼 피드)       글 영역 지우기 (셸의 clear 명령)
+//!   ESC [ 숫자 m       글자색 바꾸기 (터미널에서 쓰는 ANSI 색 코드의 일부)
 //!
 //! 화면은 여러 태스크가 같이 쓰는 자원이라 WRITER 락(IrqLock)으로 보호해요.
 //! 락을 잡는 동안은 인터럽트가 꺼져서, 글을 쓰다가 다른 태스크로 바뀌는 일이 없어요.
@@ -45,7 +51,13 @@ pub struct Writer {
     row: usize,
     column: usize,
     color: u8,
+    /// ANSI 색 코드를 읽는 중인지: 0 = 보통, 1 = ESC를 봤음, 2 = ESC [ 다음 숫자를 읽는 중
+    escape: u8,
+    escape_number: u16,
 }
+
+/// 기본 글자색
+const DEFAULT_COLOR: u8 = (Color::Black as u8) << 4 | Color::LightGray as u8;
 
 /// 빈 칸과 스크롤로 새로 생긴 줄은 항상 검은 바탕으로 채워요.
 const BLANK: u16 = (Color::Black as u16) << 12 | (Color::LightGray as u16) << 8 | b' ' as u16;
@@ -54,7 +66,9 @@ const BLANK: u16 = (Color::Black as u16) << 12 | (Color::LightGray as u16) << 8 
 pub static WRITER: IrqLock<Writer> = IrqLock::new(Writer {
     row: TOP,
     column: 0,
-    color: (Color::Black as u8) << 4 | Color::LightGreen as u8,
+    color: DEFAULT_COLOR,
+    escape: 0,
+    escape_number: 0,
 });
 
 impl Writer {
@@ -85,6 +99,60 @@ impl Writer {
                 self.column += 1;
             }
         }
+    }
+
+    /// 사용자 프로그램이 보낸 바이트를 찍어요. 제어 문자와 ANSI 색 코드를 처리해요.
+    pub fn write_console_byte(&mut self, byte: u8) {
+        match (self.escape, byte) {
+            (0, 0x1b) => self.escape = 1,
+            (0, 0x0c) => self.clear_screen(),
+            (0, b'\t') => {
+                // 탭: 다음 4의 배수 칸까지 띄워요.
+                let spaces = 4 - self.column % 4;
+                for _ in 0..spaces {
+                    self.write_byte(b' ');
+                }
+            }
+            (0, b'\n') | (0, 0x20..=0x7e) => self.write_byte(byte),
+            (0, b'\r') => {}
+            (0, _) => self.write_byte(0xfe), // 다른 글자(한글 등)는 VGA 글꼴에 없어서 ■로 대신해요.
+            (1, b'[') => {
+                self.escape = 2;
+                self.escape_number = 0;
+            }
+            (2, b'0'..=b'9') => {
+                self.escape_number = self.escape_number.saturating_mul(10).saturating_add((byte - b'0') as u16);
+            }
+            (2, b';') => {
+                self.apply_ansi(self.escape_number);
+                self.escape_number = 0;
+            }
+            (2, b'm') => {
+                self.apply_ansi(self.escape_number);
+                self.escape = 0;
+            }
+            _ => self.escape = 0, // 모르는 코드는 버려요.
+        }
+    }
+
+    fn apply_ansi(&mut self, code: u16) {
+        let fg = match code {
+            0 => {
+                self.color = DEFAULT_COLOR;
+                return;
+            }
+            1 => return, // 굵게: 그냥 넘어가요.
+            30 | 90 => Color::DarkGray,
+            31 | 91 => Color::LightRed,
+            32 | 92 => Color::LightGreen,
+            33 | 93 => Color::Yellow,
+            34 | 94 => Color::LightBlue,
+            35 | 95 => Color::Pink,
+            36 | 96 => Color::LightCyan,
+            37 | 97 => Color::White,
+            _ => return,
+        };
+        self.color = (self.color & 0xf0) | fg as u8;
     }
 
     pub fn write_str_bytes(&mut self, s: &str) {
@@ -185,7 +253,7 @@ pub fn draw_status(ticks: u64) {
     let _ = fmt::write(
         &mut line,
         format_args!(
-            " my_os stage 3   uptime {}.{}s   tasks {}   switches {}",
+            " my_os stage 4   uptime {}.{}s   tasks {}   switches {}   user mode + files",
             ticks / hz,
             ticks % hz / 10,
             crate::scheduler::TASK_COUNT.load(Ordering::Relaxed),
@@ -222,6 +290,39 @@ impl fmt::Write for Writer {
         self.move_cursor();
         Ok(())
     }
+}
+
+/// write 시스템 호출이 부르는 화면 출력. 한 번의 write는 락 하나로 통째로 찍혀요.
+/// 시리얼 포트에도 똑같이 보내서, 테스트할 때 터미널에서도 볼 수 있어요.
+pub fn console_write(bytes: &[u8]) {
+    let mut writer = WRITER.lock();
+    for &b in bytes {
+        writer.write_console_byte(b);
+        if b != 0x0c && b != 0x1b {
+            crate::serial::write_raw(b);
+        }
+    }
+    writer.move_cursor();
+}
+
+/// 커널이 사용자에게 알리는 한 줄(빨간 글씨). 프로세스를 강제로 끝낼 때 써요.
+/// 인터럽트 처리 함수에서도 부르니 힙을 쓰지 않아요.
+pub fn kernel_message(args: fmt::Arguments) {
+    use core::fmt::Write;
+    {
+        let mut writer = WRITER.lock();
+        if writer.column != 0 {
+            writer.write_byte(b'\n');
+        }
+        let saved = writer.color;
+        writer.set_color(Color::LightRed, Color::Black);
+        let _ = writer.write_str("[kernel] ");
+        let _ = writer.write_fmt(args);
+        writer.write_byte(b'\n');
+        writer.color = saved;
+        writer.move_cursor();
+    }
+    crate::serial_println!("[kernel] {}", args);
 }
 
 /// 키보드 처리 함수가 부르는 백스페이스.

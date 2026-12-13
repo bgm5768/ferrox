@@ -7,10 +7,19 @@
 //! 처리 함수는 `extern "x86-interrupt"` 방식으로 만들어요. 보통 함수와 달리,
 //! 모든 레지스터를 저장했다가 되돌려 놓고 `ret` 대신 `iretq`로 돌아가요.
 //! 인터럽트는 아무 때나 끼어들기 때문에, 원래 하던 일이 아무것도 모르게 해야 하거든요.
+//!
+//! 4단계에서 바뀐 점
+//!   - 0x80번: 시스템 호출 입구. 링 3에서도 부를 수 있게 문을 열어 둔(DPL 3) 유일한 칸이에요.
+//!   - 사용자 프로그램이 일으킨 예외(잘못된 메모리, 금지된 명령, 0으로 나누기)는 커널을 멈추지 않고
+//!     그 프로세스만 끝내요. 예외가 링 3에서 났는지는 CPU가 쌓아 준 cs의 아래 2비트로 알아요.
+//!   - 더블 폴트가 커널 스택의 보호 페이지 때문이면 그 태스크만 끝내요.
+//!   - 키보드의 Ctrl+C가 앞에서 돌던 사용자 프로그램을 끝내요.
 
 use crate::gdt::{TablePointer, DOUBLE_FAULT_IST, KERNEL_CODE};
+use crate::keyboard::KeyEvent;
 use crate::pic::{self, KEYBOARD_VECTOR, TIMER_VECTOR};
-use crate::{keyboard, println, scheduler, serial_println, vga};
+use crate::scheduler::EXIT_FAULT;
+use crate::{keyboard, kstack, memory, println, process, scheduler, serial_println, vga};
 use core::arch::asm;
 use core::fmt;
 use core::mem::size_of;
@@ -60,9 +69,16 @@ impl IdtEntry {
     };
 
     fn new(handler: u64, ist: u8) -> IdtEntry {
+        IdtEntry::with_privilege(handler, ist, 0)
+    }
+
+    /// dpl = 이 칸을 `int n` 명령으로 직접 부를 수 있는 가장 낮은 권한.
+    /// 0이면 커널만, 3이면 사용자 프로그램도 부를 수 있어요. 하드웨어 인터럽트와 CPU 예외는
+    /// dpl과 상관없이 언제나 들어와요. dpl은 "소프트웨어로 부르는 것"만 막아요.
+    fn with_privilege(handler: u64, ist: u8, dpl: u16) -> IdtEntry {
         // 0xE = 인터럽트 게이트: 들어올 때 CPU가 인터럽트를 자동으로 꺼 줘요.
-        // 0x8000 = 존재 비트. 아래 3비트는 IST 번호(0이면 지금 스택을 그대로 써요).
-        let options = 0x8000 | (0xE << 8) | (ist as u16 & 0b111);
+        // 0x8000 = 존재 비트. 13~14번 비트 = dpl. 아래 3비트는 IST 번호(0이면 지금 스택을 써요).
+        let options = 0x8000 | (dpl << 13) | (0xE << 8) | (ist as u16 & 0b111);
         IdtEntry {
             offset_low: handler as u16,
             selector: KERNEL_CODE,
@@ -75,10 +91,14 @@ impl IdtEntry {
 }
 
 /// CPU 예외 번호들.
+const DIVIDE_ERROR: usize = 0;
 const BREAKPOINT: usize = 3;
+const INVALID_OPCODE: usize = 6;
 const DOUBLE_FAULT: usize = 8;
 const GENERAL_PROTECTION: usize = 13;
 const PAGE_FAULT: usize = 14;
+/// 시스템 호출 번호. 리눅스가 옛날에 쓰던 번호를 따라 했어요.
+pub const SYSCALL_VECTOR: usize = 0x80;
 
 static mut IDT: [IdtEntry; 256] = [IdtEntry::EMPTY; 256];
 
@@ -86,13 +106,17 @@ static mut IDT: [IdtEntry; 256] = [IdtEntry::EMPTY; 256];
 pub fn init() {
     unsafe {
         let idt = &mut *(&raw mut IDT);
+        idt[DIVIDE_ERROR] = IdtEntry::new(divide_error_handler as *const () as u64, 0);
         idt[BREAKPOINT] = IdtEntry::new(breakpoint_handler as *const () as u64, 0);
+        idt[INVALID_OPCODE] = IdtEntry::new(invalid_opcode_handler as *const () as u64, 0);
         // 더블 폴트만 비상 스택(IST 1번)을 써요.
         idt[DOUBLE_FAULT] = IdtEntry::new(double_fault_handler as *const () as u64, DOUBLE_FAULT_IST);
         idt[GENERAL_PROTECTION] = IdtEntry::new(general_protection_handler as *const () as u64, 0);
         idt[PAGE_FAULT] = IdtEntry::new(page_fault_handler as *const () as u64, 0);
         idt[TIMER_VECTOR as usize] = IdtEntry::new(timer_handler as *const () as u64, 0);
         idt[KEYBOARD_VECTOR as usize] = IdtEntry::new(keyboard_handler as *const () as u64, 0);
+        // 사용자 프로그램이 `int 0x80`으로 부를 수 있게 dpl 3으로 열어 둬요.
+        idt[SYSCALL_VECTOR] = IdtEntry::with_privilege(crate::syscall::syscall_entry as *const () as u64, 0, 3);
 
         let pointer = TablePointer {
             limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,
@@ -144,24 +168,116 @@ extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
 
 /// 8번: 예외를 처리하는 도중에 또 예외가 나면 와요.
 /// 이 함수는 IST 비상 스택에서 실행되니 원래 스택이 망가져 있어도 괜찮아요.
-/// 되돌아갈 수 없는 상황이라 화면에 알리고 멈춰요.
+///
+/// 4단계: 커널 스택이 넘쳐 보호 페이지를 건드리면 페이지 폴트가 나는데, CPU가 그 페이지 폴트
+/// 정보를 같은 (넘친) 스택에 쌓으려다 또 실패해서 더블 폴트가 돼요. 이때 CR2에는 보호 페이지
+/// 주소가 남아 있어요. 그 경우엔 그 태스크만 끝내고 커널은 계속 돌아요.
+/// 이 함수는 돌아가지 않아요(넘친 스택으로 돌아갈 수는 없으니까요). 다른 태스크로 넘어가요.
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code: u64) -> ! {
-    serial_println!("[예외] 더블 폴트! {:?}", frame);
+    let address = read_cr2();
+    serial_println!("[예외] 더블 폴트! cr2={:#x} {:?}", address, frame);
+    if kstack::is_guard_page(address) {
+        // 넘친 게 타이머 인터럽트를 받던 순간이었다면 그 인터럽트의 EOI가 영영 안 가요.
+        // 그러면 PIC가 다음 타이머를 안 보내니, 여기서 대신 보내요(처리 중인 게 없으면 아무 일도 안 해요).
+        pic::end_of_interrupt(TIMER_VECTOR);
+        let id = scheduler::current_id();
+        vga::kernel_message(format_args!(
+            "task #{} overflowed its kernel stack (guard page {:#x})",
+            id, address
+        ));
+        scheduler::exit_current(EXIT_FAULT);
+    }
     panic!("DOUBLE FAULT (ran on the emergency IST stack)\n{:?}", frame);
 }
 
+/// 예외가 사용자 모드(링 3)에서 났나요? CPU가 쌓아 준 cs의 아래 2비트가 그때의 권한이에요.
+fn from_user(frame: &InterruptStackFrame) -> bool {
+    frame.code_segment & 3 == 3
+}
+
+/// 사용자 프로그램이 규칙을 어겼어요. 커널은 멈추지 않고 그 프로세스만 끝내요.
+/// 화면에 빨간 글씨로 이유를 남겨요. 이 함수는 돌아가지 않아요.
+fn kill_user(what: &str, frame: &InterruptStackFrame) -> ! {
+    let id = scheduler::current_id();
+    let name = scheduler::with_current(|t| t.name.clone());
+    vga::kernel_message(format_args!("process #{} {} killed: {}", id, name, what));
+    serial_println!("[kernel] #{} {} 강제 종료: {} ({:?})", id, name, what, frame);
+    scheduler::exit_current(EXIT_FAULT);
+}
+
+/// 사용자 코드의 rip 자리에 있는 첫 바이트를 봐요(어떤 명령이었는지 설명하려고요).
+/// 그 페이지가 사용자 페이지로 매핑돼 있을 때만 읽어요.
+fn user_byte_at(address: u64) -> Option<u8> {
+    let t = memory::translate(memory::current_l4(), address)?;
+    t.user.then(|| unsafe { *(memory::phys_to_virt(t.physical) as *const u8) })
+}
+
+/// 0번: 0으로 나누기
+extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
+    if from_user(&frame) {
+        kill_user("divide by zero", &frame);
+    }
+    panic!("DIVIDE ERROR\n{:?}", frame);
+}
+
+/// 6번: CPU가 모르는 명령(ud2 같은)
+extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
+    if from_user(&frame) {
+        kill_user("invalid instruction", &frame);
+    }
+    panic!("INVALID OPCODE\n{:?}", frame);
+}
+
 /// 13번: 권한이나 세그먼트 규칙을 어기면 와요.
+/// 사용자 모드에서 cli, hlt, in/out 같은 "특권 명령"을 쓰면 여기로 와요.
 extern "x86-interrupt" fn general_protection_handler(frame: InterruptStackFrame, code: u64) {
+    if from_user(&frame) {
+        let what = match user_byte_at(frame.instruction_pointer) {
+            Some(0xfa) => "privileged instruction (cli)",
+            Some(0xf4) => "privileged instruction (hlt)",
+            Some(0xe4..=0xe7) | Some(0xec..=0xef) => "privileged instruction (port I/O)",
+            Some(0x0f) => "privileged instruction",
+            _ => "general protection fault",
+        };
+        kill_user(what, &frame);
+    }
     panic!("GENERAL PROTECTION FAULT code={:#x}\n{:?}", code, frame);
+}
+
+fn read_cr2() -> u64 {
+    let address: u64;
+    unsafe { core::arch::asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+    address
 }
 
 /// 14번: 매핑되지 않았거나 권한이 없는 메모리를 건드리면 와요.
 /// CR2 레지스터에 문제의 주소가, 에러 코드에 이유가 들어 있어요.
+///   비트 0: 1이면 매핑은 있지만 권한 위반, 0이면 매핑이 없음
+///   비트 1: 1이면 쓰기, 0이면 읽기
+///   비트 2: 1이면 사용자 모드에서 남
+///   비트 4: 1이면 명령을 가져오다가 남(실행 금지 페이지를 실행)
 extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u64) {
-    let address: u64;
-    unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+    let address = read_cr2();
+    let action = if code & 16 != 0 { "execute" } else if code & 2 != 0 { "write" } else { "read" };
+    if from_user(&frame) {
+        use core::fmt::Write;
+        let mut text = vga::PanelText::new();
+        let _ = if address >= memory::USER_END || address < memory::USER_START {
+            if address < 0x1000 {
+                write!(text, "null pointer {} at {:#x}", action, address)
+            } else {
+                write!(text, "tried to {} kernel memory at {:#x}", action, address)
+            }
+        } else if (process::USER_STACK_GUARD..process::USER_STACK_GUARD + memory::PAGE_SIZE).contains(&address) {
+            write!(text, "stack overflow (hit guard page {:#x})", address)
+        } else if code & 1 != 0 {
+            write!(text, "{} not allowed at {:#x}", action, address)
+        } else {
+            write!(text, "{} of unmapped memory at {:#x}", action, address)
+        };
+        kill_user(text.as_str(), &frame);
+    }
     let present = if code & 1 != 0 { "protection violation" } else { "page not mapped" };
-    let action = if code & 2 != 0 { "write" } else { "read" };
     panic!("PAGE FAULT at {:#x} ({}, {})\n{:?}", address, action, present, frame);
 }
 
@@ -195,9 +311,26 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
 /// 키보드가 다음 키를 보내 줘요.
 extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
     let scancode = unsafe { crate::port::inb(0x60) };
-    if keyboard::handle_scancode(scancode) {
-        // 한 줄이 완성됐어요. 입력을 기다리며 자던 셸 태스크를 깨워요.
-        scheduler::wake_key_waiters();
-    }
+    let event = keyboard::handle_scancode(scancode);
+    // EOI를 먼저 보내요. Ctrl+C 처리에서 다른 태스크로 넘어갈 수 있거든요.
     pic::end_of_interrupt(KEYBOARD_VECTOR);
+    match event {
+        KeyEvent::None => {}
+        // 한 줄이 완성됐어요. 입력을 기다리며 자던 프로세스(보통 셸)를 깨워요.
+        KeyEvent::Line => scheduler::wake_key_waiters(),
+        // Ctrl+C: 셸이 기다리고 있는 앞쪽 프로그램을 끝내요. 없으면 셸의 입력 줄만 비워요.
+        KeyEvent::Interrupt => {
+            if let Some((pid, name, was_current)) = scheduler::interrupt_foreground() {
+                vga::kernel_message(format_args!("process #{} {} interrupted (Ctrl+C)", pid, name));
+                if was_current {
+                    // 끝낸 게 하필 지금 돌던 프로세스라면 바로 다른 태스크로 넘겨요.
+                    // 끝난 프로세스로는 다시 돌아오지 않아요.
+                    scheduler::reschedule();
+                }
+            } else {
+                keyboard::finish_empty_line();
+                scheduler::wake_key_waiters();
+            }
+        }
+    }
 }

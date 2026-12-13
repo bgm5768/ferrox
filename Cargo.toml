@@ -1,13 +1,22 @@
 [package]
 name = "my_os"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
+# 커널보다 먼저 build.rs가 돌아서 사용자 프로그램(user/)을 빌드하고 램디스크 이미지를 만들어요.
+build = "build.rs"
 
 [dependencies]
 # BIOS 부트로더: CPU를 64비트 모드로 바꾸고, 페이지 테이블을 만든 다음 우리 커널로 점프해 줘요.
 # map_physical_memory: 물리 메모리 전체를 가상 주소 공간 어딘가에 통째로 매핑해 달라는 옵션이에요.
 # 그래야 커널이 페이지 테이블(물리 주소에 있음)을 읽고 고칠 수 있어요.
 bootloader = { version = "0.9", features = ["map_physical_memory"] }
+
+[package.metadata.bootloader]
+# 4단계부터는 가상 주소 공간을 "누가 어디를 쓰는지" 정해 두고 써요(README의 주소 지도 참고).
+# 사용자 프로그램은 L4 칸 1번(0x80_0000_0000부터 512 GiB)을 쓰니,
+# 부트로더가 만드는 매핑은 그 칸을 피해 높은 곳에 두라고 직접 정해 줘요.
+physical-memory-offset = "0x0000400000000000" # 물리 메모리 전체 매핑: L4 칸 128번
+kernel-stack-address = "0x0000700000000000"   # 부팅 스택(커널 태스크 0번이 써요): L4 칸 224번
 
 [package.metadata.bootimage]
 # QEMU에 넘길 추가 옵션: 시리얼 포트를 터미널로 연결해요.

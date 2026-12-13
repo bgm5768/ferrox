@@ -49,6 +49,11 @@ impl fmt::Write for Serial {
     }
 }
 
+/// 바이트 하나를 그대로 보내요(사용자 프로그램의 출력을 시리얼에도 비춰 줄 때 써요).
+pub fn write_raw(byte: u8) {
+    SERIAL.lock().write_byte(byte);
+}
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;

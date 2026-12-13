@@ -1,0 +1,101 @@
+//! 가드 페이지가 있는 커널 스택 (3단계 한계 고치기).
+//!
+//! 3단계에서는 태스크 스택을 힙에서 받았어요. 스택은 아래로 자라는데, 바로 아래가
+//! 다른 힙 데이터라서 스택이 넘치면 옆 데이터를 "조용히" 망가뜨렸어요.
+//!
+//! 4단계에서는 스택을 전용 영역에 따로 만들어요. 스택마다 칸(32 KiB)을 하나씩 주고,
+//!   [ 가드 페이지 4 KiB (매핑 안 함) | 스택 16 KiB (매핑함) | 빈 공간 12 KiB (매핑 안 함) ]
+//! 이렇게 배치해요. 스택 맨 아래 바로 밑이 매핑되지 않은 "가드 페이지"라서, 스택이 넘쳐
+//! 한 바이트라도 내려가면 즉시 페이지 폴트가 나요. 조용히 망가지는 대신 시끄럽게 멈추는 거예요.
+//!
+//! 페이지 폴트를 처리하려면 CPU가 스택에 정보를 쌓아야 하는데, 스택이 넘친 상태라 그것도
+//! 가드 페이지에 걸려요. 그래서 이 경우는 더블 폴트가 되고, 더블 폴트는 비상 스택(IST)에서
+//! 처리돼요(2단계). 더블 폴트 처리 함수가 CR2(문제의 주소)가 가드 페이지인지 보고,
+//! 맞으면 그 태스크만 멈추고 시스템은 계속 돌아요(interrupts.rs).
+//!
+//! 이 영역은 커널 주소 공간에 있어서 모든 프로세스 주소 공간이 공유해요. 사용자 프로세스도
+//! 커널 모드로 들어오면(인터럽트, 시스템 호출) 자기 커널 스택을 여기서 써요.
+
+use crate::lock::IrqLock;
+use crate::memory::{self, NO_EXECUTE, PAGE_SIZE, WRITABLE};
+
+/// 커널 스택 영역의 시작(L4 칸 192번).
+const REGION_START: u64 = 0x0000_6000_0000_0000;
+/// 스택 하나가 차지하는 칸의 크기
+const SLOT_SIZE: u64 = 32 * 1024;
+/// 실제로 매핑하는 스택 크기: 16 KiB
+pub const STACK_PAGES: u64 = 4;
+/// 동시에 있을 수 있는 커널 스택(= 태스크) 수
+const MAX_STACKS: usize = 64;
+
+/// 칸마다 쓰고 있는지 표시해요.
+static SLOTS: IrqLock<[bool; MAX_STACKS]> = IrqLock::new([false; MAX_STACKS]);
+
+/// 부팅 때 한 번: 이 영역의 L4 칸을 미리 만들어 둬요(memory::prepare_kernel_slot 설명 참고).
+pub fn init() -> Result<(), &'static str> {
+    memory::prepare_kernel_slot(REGION_START)
+}
+
+pub struct KernelStack {
+    slot: usize,
+}
+
+impl KernelStack {
+    /// 빈 칸을 하나 골라 스택 페이지 4개를 매핑해요. 칸이 다 찼거나 메모리가 없으면 None.
+    pub fn new() -> Option<KernelStack> {
+        let slot = {
+            let mut slots = SLOTS.lock();
+            let slot = slots.iter().position(|used| !used)?;
+            slots[slot] = true;
+            slot
+        };
+        let stack = KernelStack { slot };
+        for i in 0..STACK_PAGES {
+            let Some(frame) = memory::alloc_frame() else {
+                return None; // 여기서 stack이 drop되며 매핑한 만큼 되돌려요.
+            };
+            // 스택은 데이터라 실행 금지(NO_EXECUTE)로 매핑해요.
+            if memory::map(memory::kernel_l4(), stack.bottom() + i * PAGE_SIZE, frame, WRITABLE | NO_EXECUTE).is_err() {
+                memory::free_frame(frame);
+                return None;
+            }
+        }
+        Some(stack)
+    }
+
+    fn slot_start(&self) -> u64 {
+        REGION_START + self.slot as u64 * SLOT_SIZE
+    }
+
+    /// 스택의 가장 낮은 주소(가드 페이지 바로 위)
+    pub fn bottom(&self) -> u64 {
+        self.slot_start() + PAGE_SIZE
+    }
+
+    /// 스택의 꼭대기. 스택은 여기서부터 아래로 자라요.
+    pub fn top(&self) -> u64 {
+        self.bottom() + STACK_PAGES * PAGE_SIZE
+    }
+
+    pub fn size(&self) -> u64 {
+        STACK_PAGES * PAGE_SIZE
+    }
+}
+
+impl Drop for KernelStack {
+    /// 스택을 돌려줄 때: 매핑을 지우고 프레임을 반납하고 칸을 비워요.
+    fn drop(&mut self) {
+        for i in 0..STACK_PAGES {
+            if let Some(frame) = memory::unmap(memory::kernel_l4(), self.bottom() + i * PAGE_SIZE) {
+                memory::free_frame(frame);
+            }
+        }
+        SLOTS.lock()[self.slot] = false;
+    }
+}
+
+/// 이 주소가 어떤 커널 스택의 가드 페이지 안인가요? 더블 폴트 처리 함수가 물어봐요.
+pub fn is_guard_page(address: u64) -> bool {
+    let end = REGION_START + MAX_STACKS as u64 * SLOT_SIZE;
+    (REGION_START..end).contains(&address) && (address - REGION_START) % SLOT_SIZE < PAGE_SIZE
+}
