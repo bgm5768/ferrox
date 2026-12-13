@@ -36,7 +36,8 @@ pub struct FileSystem {
     total: usize,
 }
 
-pub static FS: IrqLock<Option<FileSystem>> = IrqLock::new(None);
+pub static FS_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("ramfs", crate::lock::rank::DISK);
+pub static FS: IrqLock<Option<FileSystem>> = IrqLock::named(&FS_CLASS, None);
 
 const ROOT: usize = 0;
 

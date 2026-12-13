@@ -28,7 +28,7 @@ pub fn init() {
 }
 
 impl Serial {
-    fn write_byte(&mut self, byte: u8) {
+    pub fn write_byte(&mut self, byte: u8) {
         unsafe {
             // 상태 레지스터의 5번 비트가 1이 되면 "보낼 준비 됨"이에요.
             while inb(COM1 + 5) & 0x20 == 0 {

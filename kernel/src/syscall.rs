@@ -79,6 +79,8 @@ pub mod nr {
     pub const IGNORE_SIGINT: u64 = 42;
     // 9단계: 사용자 힙
     pub const SBRK: u64 = 43;
+    // (15단계)
+    pub const LOCKSTAT: u64 = 44;
 }
 
 /// open의 flags 비트
@@ -181,7 +183,7 @@ unsafe extern "C" {
 /// 다른 태스크에게 빼앗기지 않아요(스스로 잠드는 경우만 빼고요).
 extern "C" fn dispatch(regs: &mut Registers) {
     // (14단계) 큰 커널 잠금. 함수가 끝나면(사용자 모드로 돌아가기 직전) 저절로 풀려요.
-    let _bkl = crate::smp::bkl_enter();
+    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_INT80);
     scheduler::exit_if_dying();
     let (a, b, c, d, e) = (regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8);
     let result = match regs.rax {
@@ -240,6 +242,7 @@ extern "C" fn dispatch(regs: &mut Registers) {
         }
         nr::FD_KIND => sys_fd_kind(a),
         nr::SBRK => sys_sbrk(a),
+        nr::LOCKSTAT => sys_lockstat(a, b, c),
         nr::IGNORE_SIGINT => {
             scheduler::with_current(|t| t.ignore_sigint = a != 0);
             Ok(0)
@@ -278,9 +281,16 @@ pub(crate) fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), SysError
             Some(t) if t.user && (t.writable || !write) => {}
             // (8단계) fork 뒤 나눠 쓰는(copy-on-write) 페이지예요. 커널이 대신 써 주기 전에 먼저
             // 자기 것으로 복사해 둬요. 그냥 쓰면 다른 프로세스의 메모리까지 바뀌어 버려요.
-            Some(t) if t.user && write && memory::break_cow(l4, page) => {}
+            // (15단계) 페이지 테이블을 고치는 일은 아직 큰 커널 잠금 아래에서 해요(잠금 없이 들어온 시스템 호출도요).
+            Some(t) if t.user && write && {
+                let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_USERMEM);
+                memory::break_cow(l4, page)
+            } => {}
             // (11단계) 아직 안 붙인 스택/brk/mmap 페이지면 지금 붙여요(프로그램이 직접 건드린 것처럼).
-            None if crate::vm::fault_in(page, write, false) => {}
+            None if {
+                let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_USERMEM);
+                crate::vm::fault_in(page, write, false)
+            } => {}
             _ => return Err(SysError::Fault),
         }
         page += PAGE_SIZE;
@@ -331,7 +341,10 @@ fn user_path(ptr: u64, len: u64) -> Result<alloc::string::String, SysError> {
 /// 잠든 사이에 이 프로세스가 kill되면 커널 스택이 그냥 버려져서 Arc가 영영 줄지 않거든요.
 /// (그러면 파이프가 "아직 열려 있다"고 믿어서 상대가 EOF를 못 받아요.)
 pub(crate) fn file(fd: u64) -> Result<Fd, SysError> {
-    scheduler::with_current(|t| t.files.lock().fds.get(fd as usize).cloned().flatten()).ok_or(SysError::BadFd)
+    // (15단계) 스케줄러 락 없이: CPU별로 기억해 둔 "지금 태스크의 파일 표"에서 찾아요.
+    let files = scheduler::current_files();
+    let found = files.lock().fds.get(fd as usize).cloned().flatten();
+    found.ok_or(SysError::BadFd)
 }
 
 pub(crate) fn handle(fd: u64) -> Result<Handle, SysError> {
@@ -641,7 +654,7 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         let mut child = crate::task::Task::new_kernel(id, &parent.name, parent.tgid, fork_child_start, boxed)?;
         child.user = Some(user);
         // 파일 디스크립터 표는 복사본(칸마다 Arc 복제: 같은 열린 파일을 가리켜요. cloexec 표시도 같이요).
-        child.files = alloc::sync::Arc::new(crate::lock::IrqLock::new(parent.files.lock().clone()));
+        child.files = crate::task::new_files_from(parent.files.lock().clone());
         child.cwd = parent.cwd.clone();
         child.pgid = parent.pgid;
         child.ignore_sigint = parent.ignore_sigint;
@@ -692,7 +705,7 @@ pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u
         child.files = if flags & CLONE_FILES != 0 {
             parent.files.clone()
         } else {
-            alloc::sync::Arc::new(crate::lock::IrqLock::new(parent.files.lock().clone()))
+            crate::task::new_files_from(parent.files.lock().clone())
         };
         child.cwd = parent.cwd.clone();
         child.pgid = parent.pgid;
@@ -856,6 +869,7 @@ pub(crate) fn pipe_read(fd: u64, buf: &mut [u8]) -> SysResult {
         return Ok(0);
     }
     loop {
+        let seq = scheduler::poll_seq();
         let (progress, id) = match handle(fd)? {
             Handle::PipeRead(pipe) => (pipe.try_read(buf), pipe.id),
             _ => return Err(SysError::BadFd),
@@ -864,7 +878,7 @@ pub(crate) fn pipe_read(fd: u64, buf: &mut [u8]) -> SysResult {
             Progress::Done(n) => return Ok(n as u64),
             _ if scheduler::signal_pending() => return Err(SysError::Interrupted),
             _ if nonblocking(fd) => return Err(SysError::Again),
-            _ => scheduler::wait_for_pipe(id),
+            _ => scheduler::wait_for_pipe(id, seq),
         }
     }
 }
@@ -874,6 +888,7 @@ pub(crate) fn pipe_read(fd: u64, buf: &mut [u8]) -> SysResult {
 pub(crate) fn pipe_write(fd: u64, bytes: &[u8]) -> SysResult {
     let mut done = 0;
     while done < bytes.len() {
+        let seq = scheduler::poll_seq();
         let (progress, id) = match handle(fd)? {
             Handle::PipeWrite(pipe) => (pipe.try_write(&bytes[done..]), pipe.id),
             _ => return Err(SysError::BadFd),
@@ -883,7 +898,7 @@ pub(crate) fn pipe_write(fd: u64, bytes: &[u8]) -> SysResult {
             Progress::WouldBlock if scheduler::signal_pending() || nonblocking(fd) => {
                 return if done > 0 { Ok(done as u64) } else if nonblocking(fd) { Err(SysError::Again) } else { Err(SysError::Interrupted) };
             }
-            Progress::WouldBlock => scheduler::wait_for_pipe(id),
+            Progress::WouldBlock => scheduler::wait_for_pipe(id, seq),
             Progress::Broken => {
                 // (12단계) SIGPIPE를 보내요. 기본 동작이면 여기서 끝나고(돌아오지 않아요),
                 // 무시하거나 처리 함수가 있으면 EPIPE 오류를 받아요(처리 함수는 돌아갈 때 불려요).
@@ -1453,4 +1468,76 @@ fn sys_sbrk(increment: u64) -> SysResult {
         }
     });
     Ok(old_end)
+}
+
+/// (15단계) lockstat: 락마다 붐비는 정도, 큰 커널 잠금을 어디서 기다렸는지, 락 순서 위반을 글로 써 줘요.
+/// flags 1이면 숫자를 모두 0으로 되돌려요(부하 시험 직전에 써요).
+fn sys_lockstat(ptr: u64, len: u64, flags: u64) -> SysResult {
+    use core::fmt::Write;
+    if flags & 1 != 0 {
+        for c in crate::lock::classes() {
+            c.reset();
+        }
+        crate::smp::reset_stats();
+        crate::scheduler::WAKE_KICKS.store(0, Ordering::Relaxed);
+        return Ok(0);
+    }
+    if flags & 2 != 0 {
+        crate::scheduler::WAKE_KICK.store(flags & 4 != 0, Ordering::Relaxed);
+        return Ok(0);
+    }
+    let mut out = alloc::string::String::new();
+    let _ = writeln!(out, "LOCK          ACQUIRED   CONTENDED  SPINS");
+    for c in crate::lock::classes() {
+        let (a, w, sp) = c.totals();
+        if a == 0 {
+            continue;
+        }
+        let _ = writeln!(out, "{:<12} {:>9}  {:>9}  {:>12}", c.name, a, w, sp);
+    }
+    let mut sites = crate::smp::bkl_sites();
+    sites.sort_by(|x, y| y.3.cmp(&x.3).then(y.1.cmp(&x.1)));
+    let _ = writeln!(out, "BKL by place  TAKEN      WAITED     SPINS");
+    for (site, taken, waited, spins) in sites.iter().take(12) {
+        let name = site_name(*site);
+        let _ = writeln!(out, "{:<12} {:>9}  {:>9}  {:>12}", name, taken, waited, spins);
+    }
+    let _ = writeln!(
+        out,
+        "lock order violations {}, wake kicks {} ({}), TLB shootdowns {}, IPIs {}",
+        crate::lock::VIOLATIONS.load(Ordering::Relaxed),
+        crate::scheduler::WAKE_KICKS.load(Ordering::Relaxed),
+        if crate::scheduler::WAKE_KICK.load(Ordering::Relaxed) { "on" } else { "off" },
+        crate::smp::SHOOTDOWNS.load(Ordering::Relaxed),
+        crate::smp::IPIS.load(Ordering::Relaxed)
+    );
+    for (outer, inner, n) in crate::lock::violations() {
+        let _ = writeln!(out, "  {} held while taking {} ({} times)", outer, inner, n);
+    }
+    let bytes = out.as_bytes();
+    let n = bytes.len().min(len as usize);
+    user_bytes_mut(ptr, n as u64)?.copy_from_slice(&bytes[..n]);
+    Ok(n as u64)
+}
+
+fn site_name(site: usize) -> alloc::string::String {
+    use crate::smp::*;
+    let s = match site {
+        SITE_INT80 => "int80",
+        SITE_FAULT => "pagefault",
+        SITE_EXCEPTION => "exception",
+        SITE_TIMER => "timer",
+        SITE_LAPIC => "lapic-timer",
+        SITE_RESCHED => "resched-ipi",
+        SITE_NIC => "nic-irq",
+        SITE_KEYBOARD => "keyboard",
+        SITE_SWITCH => "after-sleep",
+        SITE_KERNEL => "kernel-task",
+        SITE_USERMEM => "user-memory",
+        SITE_SIGNAL => "signal",
+        SITE_OTHER => "other",
+        n if n >= SITE_LINUX => return alloc::format!("linux#{}", n - SITE_LINUX),
+        _ => "?",
+    };
+    alloc::string::String::from(s)
 }

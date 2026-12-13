@@ -1,4 +1,4 @@
-Welcome to my_os stage 14!
+Welcome to my_os stage 15!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -69,6 +69,11 @@ now run on 4 CPUs at once (csmp, csmp bench). At boot, svd starts the
 servers listed in /etc/services and starts them again if they die; their
 output goes to /var/log/NAME.log. Try: svc, svc log web, mem. Hardening:
 W^X, ASLR, SMEP and UMIP (csecure).
+
+New in stage 15: the big kernel lock is split. Pipes, sockets, epoll,
+poll/select, timers and the scheduler now run on several CPUs at once with
+their own locks. Try: lockstat (lock counts and order violations),
+cstress quick (stress test on every CPU).
 
 Network things to try:
   ifconfig                   address, gateway, packet counters

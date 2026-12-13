@@ -40,7 +40,8 @@ enum Slot {
     /// 한 번에 비우고 Free로 바꿔요. 태스크가 끝날 때마다 CPU들을 8번씩 부르던 것을 없앴어요.
     Dirty,
 }
-static SLOTS: IrqLock<[Slot; MAX_STACKS]> = IrqLock::new([Slot::Free; MAX_STACKS]);
+pub static KSTACK_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("kstack", crate::lock::rank::KSTACK);
+static SLOTS: IrqLock<[Slot; MAX_STACKS]> = IrqLock::named(&KSTACK_CLASS, [Slot::Free; MAX_STACKS]);
 
 /// 부팅 때 한 번: 이 영역의 L4 칸을 미리 만들어 둬요(memory::prepare_kernel_slot 설명 참고).
 pub fn init() -> Result<(), &'static str> {

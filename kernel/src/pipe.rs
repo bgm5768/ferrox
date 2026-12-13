@@ -30,6 +30,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// 파이프 버퍼 크기. 리눅스는 64 KiB지만 작게 해도 잘 돌아요(작으면 잠들고 깨는 게 더 자주 보여요).
 pub const PIPE_SIZE: usize = 4096;
 
+pub static PIPE_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("pipe", crate::lock::rank::PIPE);
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Pipe {
@@ -58,7 +60,7 @@ impl Pipe {
     pub fn new() -> Pipe {
         Pipe {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            inner: IrqLock::new(Inner { buffer: VecDeque::with_capacity(PIPE_SIZE), reader_open: true, writer_open: true }),
+            inner: IrqLock::named(&PIPE_CLASS, Inner { buffer: VecDeque::with_capacity(PIPE_SIZE), reader_open: true, writer_open: true }),
         }
     }
 

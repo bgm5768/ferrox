@@ -47,6 +47,8 @@ struct Item {
     disarmed: bool,
 }
 
+pub static EPOLL_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("epoll", crate::lock::rank::EPOLL);
+
 pub struct Epoll {
     items: IrqLock<Vec<Item>>,
 }
@@ -91,7 +93,7 @@ pub fn create(flags: u64) -> SysResult {
     if flags & !EPOLL_CLOEXEC != 0 {
         return Err(SysError::Invalid);
     }
-    let ep = Arc::new(Epoll { items: IrqLock::new(Vec::new()) });
+    let ep = Arc::new(Epoll { items: IrqLock::named(&EPOLL_CLASS, Vec::new()) });
     let fd = syscall::alloc_fd(OpenFile::new(Handle::Epoll(ep)))?;
     if flags & EPOLL_CLOEXEC != 0 {
         crate::linux::set_cloexec(fd, true);
@@ -159,7 +161,7 @@ pub fn wait(epfd: u64, out: u64, max: u64, timeout_ms: i64, sigmask: u64) -> Sys
         crate::linux::now_tick_pub().saturating_add((timeout_ms as u64 * crate::pic::TIMER_HZ as u64).div_ceil(1000))
     };
     loop {
-        let seq = scheduler::POLL_SEQ.load(core::sync::atomic::Ordering::Relaxed);
+        let seq = scheduler::poll_seq();
         // 목록을 복사해 두고 락 밖에서 확인해요(fd_revents가 다른 락을 잡을 수 있어서요).
         let snapshot: Vec<(usize, u64, Weak<OpenFile>, u32)> = {
             let mut items = ep.items.lock();
@@ -211,6 +213,6 @@ pub fn wait(epfd: u64, out: u64, max: u64, timeout_ms: i64, sigmask: u64) -> Sys
         if scheduler::signal_pending() {
             return Err(SysError::Interrupted);
         }
-        scheduler::wait_for_poll(deadline);
+        scheduler::wait_for_poll(deadline, seq);
     }
 }

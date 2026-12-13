@@ -49,9 +49,10 @@ unsafe impl Send for ListHeap {}
 
 pub struct Locked(IrqLock<ListHeap>);
 
+pub static HEAP_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("heap", crate::lock::rank::HEAP);
 #[global_allocator]
 pub static ALLOCATOR: Locked =
-    Locked(IrqLock::new(ListHeap { head: null_mut(), size: 0, used: 0, live: 0, total_allocs: 0 }));
+    Locked(IrqLock::named(&HEAP_CLASS, ListHeap { head: null_mut(), size: 0, used: 0, live: 0, total_allocs: 0 }));
 
 /// 힙 페이지들을 매핑하고, 힙 전체를 커다란 빈 조각 하나로 등록해요.
 pub fn init() -> Result<(), &'static str> {

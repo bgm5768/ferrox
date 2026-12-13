@@ -65,26 +65,97 @@ static BKL_DEPTH: [AtomicUsize; MAX_CPUS] = {
 pub static BKL_CONTENDED: AtomicU64 = AtomicU64::new(0);
 /// CPU끼리 보낸 인터럽트(IPI) 수
 pub static IPIS: AtomicU64 = AtomicU64::new(0);
+/// (15단계) lockstat에 함께 보이는 큰 커널 잠금의 통계 칸
+pub static BKL_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("BKL", 0);
+
+/// (15단계) 큰 커널 잠금을 "어디서" 잡으려다 기다렸는지 세요. 무엇부터 잠금 밖으로 빼낼지 정하려고요.
+/// 0..SITE_COUNT: 아래 SITE_* 번호, 리눅스 시스템 호출은 SITE_LINUX + 호출 번호.
+pub const SITE_INT80: usize = 0;
+pub const SITE_FAULT: usize = 1;
+pub const SITE_EXCEPTION: usize = 2;
+pub const SITE_TIMER: usize = 3;
+pub const SITE_LAPIC: usize = 4;
+pub const SITE_RESCHED: usize = 5;
+pub const SITE_NIC: usize = 6;
+pub const SITE_KEYBOARD: usize = 7;
+pub const SITE_SWITCH: usize = 8; // 잠들었다 깨어난 태스크가 다시 잡을 때
+pub const SITE_KERNEL: usize = 9; // 커널 태스크, 부팅
+pub const SITE_USERMEM: usize = 10; // 사용자 메모리를 붙이거나 COW를 깰 때
+pub const SITE_SIGNAL: usize = 11; // 시그널 전달
+pub const SITE_OTHER: usize = 12;
+pub const SITE_LINUX: usize = 16;
+pub const SITE_COUNT: usize = SITE_LINUX + 512;
+/// 자리마다: (기다린 횟수, 기다리며 돈 바퀴 수)
+static SITE_WAITS: [AtomicU64; SITE_COUNT] = [const { AtomicU64::new(0) }; SITE_COUNT];
+static SITE_SPINS: [AtomicU64; SITE_COUNT] = [const { AtomicU64::new(0) }; SITE_COUNT];
+/// 자리마다 잡은 횟수
+static SITE_TAKES: [AtomicU64; SITE_COUNT] = [const { AtomicU64::new(0) }; SITE_COUNT];
+
+/// (자리 번호, 잡은 횟수, 기다린 횟수, 돈 바퀴 수) 중 잡은 적이 있는 것만
+pub fn bkl_sites() -> alloc::vec::Vec<(usize, u64, u64, u64)> {
+    (0..SITE_COUNT)
+        .map(|i| (i, SITE_TAKES[i].load(Ordering::Relaxed), SITE_WAITS[i].load(Ordering::Relaxed), SITE_SPINS[i].load(Ordering::Relaxed)))
+        .filter(|s| s.1 > 0)
+        .collect()
+}
+
+pub fn reset_stats() {
+    for i in 0..SITE_COUNT {
+        SITE_TAKES[i].store(0, Ordering::Relaxed);
+        SITE_WAITS[i].store(0, Ordering::Relaxed);
+        SITE_SPINS[i].store(0, Ordering::Relaxed);
+    }
+    BKL_CONTENDED.store(0, Ordering::Relaxed);
+    SHOOTDOWNS.store(0, Ordering::Relaxed);
+    IPIS.store(0, Ordering::Relaxed);
+}
 
 /// 큰 커널 잠금을 잡아요. 같은 CPU가 이미 쥐고 있으면 깊이만 하나 늘려요.
 /// 기다리는 동안 다른 CPU가 TLB를 비워 달라고 하면 들어줘요. 그러지 않으면 잠금을 쥔 CPU가
 /// "TLB 다 비웠어?" 하고 기다리고, 이쪽은 "잠금 언제 풀어?" 하고 기다려서 둘 다 멈춰요.
 pub fn bkl_lock() {
+    bkl_lock_at(SITE_OTHER)
+}
+
+pub fn bkl_lock_at(site: usize) {
     let me = cpu_id();
     if BKL_OWNER.load(Ordering::Relaxed) == me + 1 {
         BKL_DEPTH[me].fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let mut waited = false;
+    // (15단계) 다른 락을 쥔 채 큰 커널 잠금을 기다리면 안 돼요(그 락을 기다리는 CPU가 잠금을 쥐고 있을 수 있어요).
+    crate::lock::check_before_bkl(&BKL_CLASS);
+    let mut spins = 0u64;
     while BKL_OWNER.compare_exchange_weak(0, me + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        waited = true;
-        service_flush(me);
-        core::hint::spin_loop();
+        while BKL_OWNER.load(Ordering::Relaxed) != 0 {
+            spins += 1;
+            service_flush(me);
+            core::hint::spin_loop();
+        }
     }
-    if waited {
+    let site = site.min(SITE_COUNT - 1);
+    SITE_TAKES[site].fetch_add(1, Ordering::Relaxed);
+    if spins > 0 {
         BKL_CONTENDED.fetch_add(1, Ordering::Relaxed);
+        SITE_WAITS[site].fetch_add(1, Ordering::Relaxed);
+        SITE_SPINS[site].fetch_add(spins, Ordering::Relaxed);
     }
+    BKL_CLASS.record(me, spins > 0, spins);
     BKL_DEPTH[me].store(1, Ordering::Relaxed);
+}
+
+/// 비어 있을 때만 잡아요(이미 내가 쥐고 있으면 한 겹 더). 못 잡으면 None.
+pub fn bkl_try_enter() -> Option<BklGuard> {
+    let me = cpu_id();
+    if BKL_OWNER.load(Ordering::Relaxed) == me + 1 {
+        BKL_DEPTH[me].fetch_add(1, Ordering::Relaxed);
+        return Some(BklGuard(()));
+    }
+    if BKL_OWNER.compare_exchange(0, me + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        BKL_DEPTH[me].store(1, Ordering::Relaxed);
+        return Some(BklGuard(()));
+    }
+    None
 }
 
 /// 한 겹 풀어요. 마지막 겹이면 잠금을 내놔요.
@@ -108,17 +179,40 @@ pub fn bkl_release_all() {
 }
 
 fn leave(me: usize) {
-    // 잠금을 내놓기 전에, 놀고 있는 다른 CPU가 할 일이 있으면 깨워요.
+    BKL_DEPTH[me].store(0, Ordering::Relaxed);
+    BKL_OWNER.store(0, Ordering::Release);
+    // 잠금을 내놓은 뒤, 놀고 있는 다른 CPU가 할 일이 있으면 깨워요.
     if online() > 1 && crate::scheduler::take_kick() {
         crate::scheduler::kick_idle_cpus();
     }
-    BKL_DEPTH[me].store(0, Ordering::Relaxed);
-    BKL_OWNER.store(0, Ordering::Release);
 }
 
-/// 태스크를 바꿀 때 쓰는 깊이 읽기/쓰기(잠금 자체는 CPU가 계속 쥐고 있어요).
+/// (15단계) 태스크를 바꾸기 직전: 이 태스크가 쥔 큰 커널 잠금을 몇 겹이든 내놓고, 몇 겹이었는지 돌려줘요.
+/// 잠금은 이제 CPU가 아니라 태스크 몫이에요. 잠든 태스크가 잠금을 쥐고 있으면 다른 CPU가 커널에 못 들어와요.
+pub fn bkl_switch_out() -> usize {
+    let me = cpu_id();
+    if BKL_OWNER.load(Ordering::Relaxed) != me + 1 {
+        return 0;
+    }
+    let depth = BKL_DEPTH[me].load(Ordering::Relaxed);
+    BKL_DEPTH[me].store(0, Ordering::Relaxed);
+    BKL_OWNER.store(0, Ordering::Release);
+    depth
+}
+
+/// (15단계) 다시 돌게 된 태스크가 전에 쥐고 있던 만큼 다시 잡아요(다른 CPU에서 깨어날 수도 있어요).
+pub fn bkl_switch_in(depth: usize) {
+    if depth == 0 {
+        return;
+    }
+    bkl_lock_at(SITE_SWITCH);
+    BKL_DEPTH[cpu_id()].store(depth, Ordering::Relaxed);
+}
+
+/// 지금 이 CPU가 쥔 깊이
 pub fn bkl_depth() -> usize {
-    BKL_DEPTH[cpu_id()].load(Ordering::Relaxed)
+    let me = cpu_id();
+    if BKL_OWNER.load(Ordering::Relaxed) == me + 1 { BKL_DEPTH[me].load(Ordering::Relaxed) } else { 0 }
 }
 
 pub fn bkl_set_depth(depth: usize) {
@@ -146,6 +240,13 @@ pub fn bkl_enter() -> BklGuard {
     BklGuard(())
 }
 
+/// 어디서 잡는지 적으며 잡아요(통계용).
+#[must_use]
+pub fn bkl_enter_at(site: usize) -> BklGuard {
+    bkl_lock_at(site);
+    BklGuard(())
+}
+
 // ---------------------------------------------------------------------------
 // TLB 비우기
 // ---------------------------------------------------------------------------
@@ -161,12 +262,28 @@ pub fn note_l4(l4: u64) {
     CUR_L4[cpu_id()].store(l4, Ordering::Relaxed);
 }
 
+/// (15단계) CPU마다 요청 번호표: 보낸 쪽이 SEQ를 하나 올리고, 받은 쪽이 처리한 SEQ를 DONE에 적어요.
+/// 보내는 CPU가 여럿이어도, 각자 "내 번호까지 처리됐나"만 보면 돼요.
+static FLUSH_SEQ: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static FLUSH_DONE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// 이 CPU에 온 "TLB 비워 줘" 요청을 들어줘요. 락을 기다리며 도는 곳(lock.rs)에서도 불러요.
+#[inline]
+pub fn service_flush_here() {
+    let me = cpu_id();
+    if FLUSH_SEQ[me].load(Ordering::Relaxed) != FLUSH_DONE[me].load(Ordering::Relaxed) {
+        service_flush(me);
+    }
+}
+
 fn service_flush(me: usize) {
-    let req = FLUSH_REQ[me].load(Ordering::Acquire);
-    if req == 0 {
+    let seq = FLUSH_SEQ[me].load(Ordering::Acquire);
+    if seq == FLUSH_DONE[me].load(Ordering::Acquire) {
         return;
     }
-    if req == FLUSH_ALL {
+    let req = FLUSH_REQ[me].swap(0, Ordering::AcqRel);
+    if req == 0 || req == FLUSH_ALL {
+        // req가 0이면 앞선 처리가 이미 가져갔어요. 그래도 번호표를 맞추려면 확실하게 전부 비워요.
         let cr3: u64;
         unsafe {
             asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
@@ -175,12 +292,13 @@ fn service_flush(me: usize) {
     } else {
         unsafe { asm!("invlpg [{}]", in(reg) req, options(nostack, preserves_flags)) };
     }
-    FLUSH_REQ[me].store(0, Ordering::Release);
+    // 번호표는 앞으로만 가요(다른 처리가 더 큰 번호를 이미 적었을 수 있어요).
+    FLUSH_DONE[me].fetch_max(seq, Ordering::AcqRel);
 }
 
 /// 주소 공간 `l4`의 페이지 하나(또는 전부)를 바꿨으니, 그 주소 공간을 쓰고 있는 다른 CPU에게 TLB를
 /// 비우라고 하고 끝날 때까지 기다려요. 커널 주소(커널 L4)는 모든 주소 공간에 있으니 모든 CPU에게 보내요.
-/// 큰 커널 잠금을 쥔 CPU만 부르므로 보내는 쪽은 한 번에 하나예요.
+/// (15단계) 이제 여러 CPU가 동시에 보낼 수 있어요. 요청을 합치고(다르면 "전부"), 번호표로 끝났는지 봐요.
 pub fn shootdown(l4: u64, page: Option<u64>) {
     let n = online();
     if n <= 1 {
@@ -188,6 +306,7 @@ pub fn shootdown(l4: u64, page: Option<u64>) {
     }
     let me = cpu_id();
     let everyone = l4 == memory::kernel_l4();
+    let mut tickets = [0u64; MAX_CPUS];
     let mut sent = 0u32;
     for cpu in 0..MAX_CPUS {
         if cpu == me || !is_online(cpu) {
@@ -200,10 +319,16 @@ pub fn shootdown(l4: u64, page: Option<u64>) {
             Some(p) if p != 0 && p != FLUSH_ALL => p,
             _ => FLUSH_ALL,
         };
-        // 이미 다른 요청이 남아 있으면 전부 비우기로 바꿔요.
-        if FLUSH_REQ[cpu].swap(req, Ordering::AcqRel) != 0 {
-            FLUSH_REQ[cpu].store(FLUSH_ALL, Ordering::Release);
+        // 이미 다른 요청이 남아 있으면 전부 비우기로 합쳐요.
+        let mut cur = FLUSH_REQ[cpu].load(Ordering::Acquire);
+        loop {
+            let want = if cur == 0 || cur == req { req } else { FLUSH_ALL };
+            match FLUSH_REQ[cpu].compare_exchange(cur, want, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => cur = now,
+            }
         }
+        tickets[cpu] = FLUSH_SEQ[cpu].fetch_add(1, Ordering::AcqRel) + 1;
         IPIS.fetch_add(1, Ordering::Relaxed);
         apic::send_ipi(APIC_IDS[cpu].load(Ordering::Relaxed), VECTOR_FLUSH);
         sent |= 1 << cpu;
@@ -215,8 +340,8 @@ pub fn shootdown(l4: u64, page: Option<u64>) {
     for cpu in 0..MAX_CPUS {
         if sent & (1 << cpu) != 0 {
             let mut spins = 0u64;
-            while FLUSH_REQ[cpu].load(Ordering::Acquire) != 0 {
-                // 다른 CPU가 나에게 보낸 요청도 들어줘요(보내는 쪽은 하나지만 혹시 모르니까요).
+            while FLUSH_DONE[cpu].load(Ordering::Acquire) < tickets[cpu] {
+                // 다른 CPU가 나에게 보낸 요청도 들어줘요(서로 기다리다 멈추지 않게).
                 service_flush(me);
                 core::hint::spin_loop();
                 spins += 1;

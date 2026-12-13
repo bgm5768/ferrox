@@ -505,7 +505,7 @@ pub fn draw_status(ticks: u64) {
     let _ = fmt::write(
         &mut line,
         format_args!(
-            " my_os stage 14 ({} {}x{}, {} CPU)   uptime {}.{}s   tasks {}   switches {}   ip {}",
+            " my_os stage 15 ({} {}x{}, {} CPU)   uptime {}.{}s   tasks {}   switches {}   ip {}",
             s.firmware,
             s.width,
             s.height,
@@ -567,12 +567,16 @@ impl fmt::Write for Writer {
 /// 시리얼 포트에도 똑같이 보내서, 테스트할 때 터미널에서도 볼 수 있어요.
 pub fn console_write(bytes: &[u8]) {
     let mut writer = WRITER.lock();
+    // (15단계) 시리얼 락도 write 한 번 동안 쥐어요. 큰 커널 잠금 없이 도는 커널 메시지(net, 정리 등)가
+    // 프로그램 출력 한 줄 한가운데 끼어들지 않게요. 순서: WRITER -> SERIAL.
+    let mut serial = crate::serial::SERIAL.lock();
     for &b in bytes {
         writer.write_console_byte(b);
         if b != 0x0c && b != 0x1b {
-            crate::serial::write_raw(b);
+            serial.write_byte(b);
         }
     }
+    drop(serial);
     writer.move_cursor();
 }
 

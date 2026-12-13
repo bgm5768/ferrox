@@ -143,7 +143,8 @@ pub struct E1000 {
 unsafe impl Send for E1000 {}
 
 /// 카드는 하나만 다뤄요.
-pub static NIC: IrqLock<Option<E1000>> = IrqLock::new(None);
+pub static NIC_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("nic", crate::lock::rank::NIC);
+pub static NIC: IrqLock<Option<E1000>> = IrqLock::named(&NIC_CLASS, None);
 
 /// 카드를 켜지 못한 까닭(부팅 화면에 Debug 모양으로 찍어요)
 #[derive(Debug)]

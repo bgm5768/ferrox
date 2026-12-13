@@ -65,7 +65,8 @@ static PHYS_OFFSET: AtomicU64 = AtomicU64::new(0);
 /// 부트로더가 만든 커널 주소 공간의 L4 테이블 물리 주소.
 static KERNEL_L4: AtomicU64 = AtomicU64::new(0);
 /// 물리 프레임 할당기. 여러 곳(힙, 커널 스택, 프로세스 로더, 인터럽트 중 정리)에서 쓰니 전역으로 둬요.
-static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::new(None);
+pub static FRAMES_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("frames", crate::lock::rank::FRAMES);
+static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::named(&FRAMES_CLASS, None);
 
 /// 부팅 때 한 번 불러요. 안전하지 않은 이유: offset이나 메모리 지도가 틀리면 엉뚱한 메모리를 망가뜨려요.
 /// (7단계) 메모리 지도는 이제 bootloader_api의 MemoryRegion 목록이에요. UEFI 펌웨어가 준 지도를
@@ -395,7 +396,8 @@ pub fn free_address_space(l4: u64) -> usize {
 use alloc::collections::BTreeMap;
 
 /// 나눠 쓰는 프레임 -> 나눠 쓰는 주소 공간 수(2 이상)
-static SHARED: IrqLock<BTreeMap<u64, u32>> = IrqLock::new(BTreeMap::new());
+pub static SHARED_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("cow-shared", crate::lock::rank::SHARED);
+static SHARED: IrqLock<BTreeMap<u64, u32>> = IrqLock::named(&SHARED_CLASS, BTreeMap::new());
 /// 통계: copy-on-write 때문에 실제로 복사한 페이지 수, 복사 없이 다시 쓰기 가능으로 바꾼 수
 pub static COW_COPIES: AtomicU64 = AtomicU64::new(0);
 pub static COW_REUSES: AtomicU64 = AtomicU64::new(0);

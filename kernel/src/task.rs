@@ -74,6 +74,13 @@ pub struct Mm {
 }
 
 pub type SharedMm = Arc<SpinLock<Mm>>;
+pub static MM_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("mm", crate::lock::rank::MM);
+pub static FD_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("fd-table", crate::lock::rank::FD_TABLE);
+
+/// (15단계) 파일 표 복사본으로 새 표를 만들어요(fork).
+pub fn new_files_from(table: FdTable) -> Files {
+    Arc::new(SpinLock::named(&FD_CLASS, table))
+}
 
 /// 사용자 프로세스(스레드)에만 있는 정보.
 pub struct UserInfo {
@@ -99,7 +106,7 @@ impl UserInfo {
     pub fn new(l4: u64, entry: u64, stack_pointer: u64, arg_ptr: u64, arg_len: u64, pages: usize) -> UserInfo {
         UserInfo {
             l4, entry, stack_pointer, arg_ptr, arg_len,
-            mm: Arc::new(SpinLock::new(Mm {
+            mm: Arc::new(SpinLock::named(&MM_CLASS, Mm {
                 pages,
                 heap_end: crate::process::HEAP_START,
                 regions: Vec::new(),
@@ -116,7 +123,7 @@ impl UserInfo {
         let m = self.mm.lock();
         let copy = Mm { pages: m.pages, heap_end: m.heap_end, regions: m.regions.clone(), brk_start: m.brk_start, brk_end: m.brk_end, mmap_base: m.mmap_base };
         drop(m);
-        UserInfo { l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, mm: Arc::new(SpinLock::new(copy)), fs_base: self.fs_base }
+        UserInfo { l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, mm: Arc::new(SpinLock::named(&MM_CLASS, copy)), fs_base: self.fs_base }
     }
 
     /// (13단계) 같은 프로세스의 새 스레드: 주소 공간과 장부를 그대로 함께 써요. FS 기준 주소만 따로예요.
@@ -284,7 +291,7 @@ pub struct FdTable {
 pub type Files = Arc<SpinLock<FdTable>>;
 
 pub fn new_files(fds: Vec<Option<Fd>>) -> Files {
-    Arc::new(SpinLock::new(FdTable { fds, cloexec: 0 }))
+    Arc::new(SpinLock::named(&FD_CLASS, FdTable { fds, cloexec: 0 }))
 }
 
 impl OpenFile {
@@ -577,8 +584,11 @@ extern "C" fn task_start(entry: usize, arg: usize) -> ! {
     let entry: Entry = unsafe { core::mem::transmute(entry) };
     // 스케줄러는 인터럽트를 끈 채로 전환해요. 새 태스크는 돌아갈 인터럽트 처리 함수가
     // 없으니 여기서 직접 켜야 타이머가 다시 와요.
-    // (14단계) schedule()이 큰 커널 잠금을 쥔 채로 여기로 바꿔 줬어요. 새 태스크는 한 겹 쥔 셈이에요.
-    crate::smp::bkl_set_depth(1);
+    // (15단계) schedule()이 스케줄러 락을 쥔 채로 여기로 건너왔어요. 먼저 그 락을 풀어요.
+    crate::scheduler::finish_switch();
+    // 새 태스크는 큰 커널 잠금을 한 겹 쥐고 시작해요(커널 태스크는 대부분 잠금 아래에서 짠 코드예요).
+    // 사용자 프로세스는 사용자 모드로 내려가면서 바로 내놓고, net 태스크는 처음에 스스로 내놔요.
+    crate::smp::bkl_lock_at(crate::smp::SITE_KERNEL);
     unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
     entry(arg);
     // 커널 태스크 함수가 끝나면 태스크도 끝. (사용자 프로세스는 여기까지 오지 않아요.)

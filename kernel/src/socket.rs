@@ -21,6 +21,7 @@
 //! 락 순서: 소켓의 inner 락 → NET 락. 잠들 때는 소켓 락을 쥐고 있지 않아요.
 
 use crate::lock::IrqLock;
+pub static SOCKET_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("socket", crate::lock::rank::SOCKET);
 use crate::net::wire::{Ipv4, ZERO_IP};
 use crate::net::{self, tcp, udp, Stack};
 use crate::scheduler;
@@ -101,7 +102,7 @@ pub struct Socket {
 impl Socket {
     fn new(kind: Kind) -> Socket {
         Socket {
-            inner: IrqLock::new(Inner {
+            inner: IrqLock::named(&SOCKET_CLASS, Inner {
                 kind,
                 udp: None,
                 tcp: None,

@@ -26,7 +26,8 @@ use alloc::vec::Vec;
 pub const MOUNT_POINT: &str = "/disk";
 
 /// 마운트된 디스크 파일 시스템. 디스크가 없으면 None이고, 그때 /disk는 없어요.
-pub static DISK: IrqLock<Option<DiskFs>> = IrqLock::new(None);
+pub static DISK_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("disk", crate::lock::rank::DISK);
+pub static DISK: IrqLock<Option<DiskFs>> = IrqLock::named(&DISK_CLASS, None);
 
 /// 열린 파일이 가리키는 것: 어느 파일 시스템의 몇 번 아이노드
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

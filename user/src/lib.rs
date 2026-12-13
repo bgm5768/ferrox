@@ -72,6 +72,7 @@ pub mod nr {
     pub const IGNORE_SIGINT: u64 = 42;
     // 9단계
     pub const SBRK: u64 = 43;
+    pub const LOCKSTAT: u64 = 44;
 }
 
 /// 시스템 호출 하나. rax = 번호, rdi, rsi, rdx, r10 = 인자, 돌아오면 rax = 결과.
@@ -499,6 +500,11 @@ pub struct SysInfo {
     pub bkl_contended: u64,
     pub shootdowns: u64,
     pub ipis: u64,
+}
+
+/// (15단계) 락 통계를 글로 받아요. flags 1 = 0으로 되돌리기, 2|4 = 깨울 때 놀던 CPU 깨우기 켜기, 2 = 끄기
+pub fn lockstat(buf: &mut [u8], flags: u64) -> i64 {
+    syscall(nr::LOCKSTAT, buf.as_mut_ptr() as u64, buf.len() as u64, flags, 0)
 }
 
 pub fn sysinfo() -> SysInfo {

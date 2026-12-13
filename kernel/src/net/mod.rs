@@ -120,7 +120,8 @@ pub struct Stack {
     last_cleanup: u64,
 }
 
-pub static NET: IrqLock<Option<Stack>> = IrqLock::new(None);
+pub static NET_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("net", crate::lock::rank::NET);
+pub static NET: IrqLock<Option<Stack>> = IrqLock::named(&NET_CLASS, None);
 
 /// 소켓에 뭔가 도착해서 기다리던 프로세스를 깨워야 하나요? (락을 놓은 뒤에 깨우려고 표시만 해 둬요)
 /// 상태 표시줄에 보일 지금 주소(인터럽트 안에서 락 없이 읽으려고 따로 적어 둬요)
@@ -418,6 +419,8 @@ pub fn uses_irq() -> bool {
 
 /// net 커널 태스크: 받은 패킷 처리 -> 타이머 일 -> 잠들기, 를 끝없이 반복해요.
 fn net_task(_: usize) {
+    // (15단계) net 태스크는 큰 커널 잠금 없이 돌아요. NIC, NET, 스케줄러 락만 써요.
+    crate::smp::bkl_release_all();
     serial_println!("[net] net 태스크 시작 (인터럽트 {})", if uses_irq() { "사용" } else { "없음, 폴링" });
     loop {
         // 1. 받은 패킷을 모두 처리해요. 너무 많이 몰려와도 타이머 일을 굶기지 않게 한 번에 64개까지만.
@@ -466,6 +469,9 @@ pub fn on_interrupt() {
 /// deadline이 u64::MAX면 끝없이 기다려요(Ctrl+C로만 끝나요).
 pub fn wait_until<T>(deadline: u64, mut check: impl FnMut(&mut Stack) -> Option<Result<T, SysError>>) -> Result<T, SysError> {
     loop {
+        // (15단계) 확인하기 전에 POLL_SEQ를 읽어 둬요. 확인과 잠들기 사이에 net 태스크가 다른 CPU에서
+        // 일을 끝내고 깨우면 POLL_SEQ가 바뀌어 있어서 잠들지 않아요.
+        let seq = crate::scheduler::poll_seq();
         {
             let mut guard = NET.lock();
             let stack = guard.as_mut().ok_or(SysError::NoDevice)?;
@@ -482,7 +488,7 @@ pub fn wait_until<T>(deadline: u64, mut check: impl FnMut(&mut Stack) -> Option<
         }
         // 시스템 호출 안이라 인터럽트는 이미 꺼져 있어요. 그래서 위의 확인과 잠들기 사이에
         // net 태스크가 끼어들 틈이 없어요.
-        scheduler::wait_for_net(deadline);
+        scheduler::wait_for_net(deadline, seq);
     }
 }
 

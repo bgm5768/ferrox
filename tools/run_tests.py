@@ -301,7 +301,7 @@ def stage11_tests(m, check):
 
     out = m.run("cinfo") or ""
     check("C: uname says my_os, environment comes from /etc/environment",
-          "uname: my_os 14.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+          "uname: my_os 15.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -626,6 +626,16 @@ def stage13_tests(m, check):
     out = m.run("cepoll", timeout=120) or ""
     check("epoll: create/ctl/wait, level and edge triggered, oneshot, HUP, EINTR, TCP, nested (cepoll)",
           bool(re.search(r"cepoll: all \d+ checks passed", out)), out)
+
+    # (15단계) 잠금을 쪼갠 커널: 프로세스 여러 개가 여러 CPU에서 동시에 파이프, 소켓, poll, epoll을 써요.
+    out = m.run("cstress", timeout=600) or ""
+    check("SMP stress: pipes, TCP + epoll, UDP, poll and short system calls from many processes at once (cstress)",
+          bool(re.search(r"cstress: all \d+ checks passed", out)), out)
+    # (15단계) 잠금 순서 검사기: 지금까지 잠금을 정해진 순서와 다르게 잡은 적이 한 번도 없어야 해요.
+    out = m.run("lockstat") or ""
+    found = re.search(r"lock order violations (\d+)", out)
+    check("lock order checker: no lock was ever taken out of order (lockstat)",
+          bool(found) and int(found.group(1)) == 0, out)
 
     # (14단계) 보안 장치: W^X, NX, UMIP, ASLR
     out = m.run("csecure", timeout=60) or ""

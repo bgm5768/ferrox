@@ -503,7 +503,7 @@ const DISK_BIN: &str = "/disk/bin";
 
 const BUILTINS: &[&str] = &[
     "help", "cd", "pwd", "echo", "mkdir", "rm", "ps", "kill", "sleep", "mem", "df", "sync", "format", "ifconfig", "dhcp", "arp",
-    "lspci", "netstat", "shutdown", "poweroff", "clear", "exit", "jobs", "wait",
+    "lspci", "netstat", "shutdown", "poweroff", "clear", "exit", "jobs", "wait", "lockstat",
 ];
 
 fn is_builtin(command: &str) -> bool {
@@ -534,6 +534,7 @@ fn builtin(shell: &mut Shell, command: &str, rest: &str) -> Option<i64> {
             Err(_) => println!("usage: sleep SECONDS"),
         },
         "mem" => mem(),
+        "lockstat" => lockstat(rest),
         "df" => df(),
         "sync" => match ulib::sync() {
             Ok(()) => println!("synced: everything written so far is on the disk"),
@@ -669,6 +670,26 @@ fn mem() {
         "cpus          {} online, kernel lock waited {} times, {} TLB shootdowns, {} IPIs",
         info.cpus, info.bkl_contended, info.shootdowns, info.ipis
     );
+}
+
+/// (15단계) lockstat: 락마다 몇 번 잡혔고 몇 번 기다렸는지, 큰 커널 잠금을 어디서 기다렸는지.
+/// `lockstat reset`은 숫자를 0으로, `lockstat kick on|off`는 깨울 때 놀던 CPU를 깨울지 바꿔요(실험용).
+fn lockstat(rest: &str) {
+    let mut buf = [0u8; 4096];
+    match rest.trim() {
+        "reset" => {
+            ulib::lockstat(&mut buf, 1);
+            println!("lock statistics reset");
+        }
+        "kick on" => { ulib::lockstat(&mut buf, 2 | 4); }
+        "kick off" => { ulib::lockstat(&mut buf, 2); }
+        _ => {
+            let n = ulib::lockstat(&mut buf, 0);
+            if n > 0 {
+                print!("{}", core::str::from_utf8(&buf[..n as usize]).unwrap_or("?"));
+            }
+        }
+    }
 }
 
 /// df: 파일 시스템마다 크기와 사용량. / 는 램디스크, /disk 는 디스크예요.

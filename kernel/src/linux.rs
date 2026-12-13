@@ -238,16 +238,59 @@ mod nr {
 
 /// 번호를 보고 알맞은 함수를 불러요. 인자는 rdi, rsi, rdx, r10, r8, r9 (리눅스 규칙: rcx 대신 r10).
 extern "C" fn linux_dispatch(regs: &mut Registers) {
-    // (14단계) 커널 코드는 한 번에 CPU 하나만: 큰 커널 잠금을 잡아요. 함수가 끝나면 저절로 풀려요.
-    let _bkl = crate::smp::bkl_enter();
     // 다른 CPU가 이 스레드를 이미 끝냈으면(kill, exit_group) 시스템 호출을 하지 않고 끝나요.
     scheduler::exit_if_dying();
     let number = regs.rax;
+    // (14단계) 커널 코드는 한 번에 CPU 하나만: 큰 커널 잠금을 잡아요. 함수가 끝나면 저절로 풀려요.
+    // (15단계) 네트워크·파이프·epoll·시간처럼 자기 락으로 지키는 일은 잠금 없이 해요(needs_bkl 참고).
+    let _bkl = needs_bkl(number, regs)
+        .then(|| crate::smp::bkl_enter_at(crate::smp::SITE_LINUX + (number as usize).min(511)));
     let result = call(regs);
     let interrupted = (result == Err(SysError::Interrupted)).then_some(number);
     set_result(regs, result);
     // (12단계) 사용자 모드로 돌아가기 전에, 처리할 시그널이 있으면 처리 함수로 보내요.
     crate::signal::deliver(regs, interrupted);
+}
+
+/// (15단계) 이 시스템 호출에 큰 커널 잠금이 필요한가요?
+///
+/// 잠금 없이 하는 것(자기 락이 따로 있어요)
+///   - 시간, 번호(pid/tid), CPU 번호, 양보, 잠자기: 어느 프로세스든
+///   - 소켓, epoll, poll/select, 파이프 만들기, 그리고 소켓·파이프·epoll 번호에 대한 read/write/close/fcntl/ioctl:
+///     스레드가 하나뿐인 프로세스만
+/// 스레드가 여럿이면 잠금을 잡아요. 다른 스레드가 munmap으로 버퍼를 떼어 내는 동안 커널이 그 버퍼에 쓰면 안 되는데,
+/// 주소 공간(mm)을 지키는 일은 아직 큰 커널 잠금이 해요. 파일 시스템, 메모리, 프로세스(fork/exec/exit), 시그널도 아직 잠금 아래예요.
+fn needs_bkl(number: u64, regs: &Registers) -> bool {
+    match number {
+        nr::GETPID | nr::GETTID | nr::GETPPID | nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID
+        | nr::CLOCK_GETTIME | nr::CLOCK_GETRES | nr::GETTIMEOFDAY | nr::TIME | nr::SCHED_YIELD | nr::GETCPU
+        | nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => return false,
+        _ => {}
+    }
+    if scheduler::current_is_multithreaded() {
+        return true;
+    }
+    match number {
+        nr::SOCKET | nr::BIND | nr::LISTEN | nr::ACCEPT | nr::ACCEPT4 | nr::CONNECT | nr::SENDTO | nr::RECVFROM
+        | nr::SENDMSG | nr::RECVMSG | nr::SHUTDOWN | nr::SETSOCKOPT | nr::GETSOCKOPT | nr::GETSOCKNAME
+        | nr::GETPEERNAME | nr::SOCKETPAIR | nr::EPOLL_CREATE | nr::EPOLL_CREATE1 | nr::EPOLL_CTL | nr::EPOLL_WAIT
+        | nr::EPOLL_PWAIT | nr::POLL | nr::PPOLL | nr::SELECT | nr::PSELECT6 | nr::PIPE | nr::PIPE2 => false,
+        nr::READ | nr::WRITE | nr::READV | nr::WRITEV | nr::CLOSE | nr::FCNTL | nr::IOCTL | nr::FSTAT => {
+            !fd_has_own_lock(regs.rdi)
+        }
+        _ => true,
+    }
+}
+
+/// 이 번호가 소켓·파이프·epoll·/dev/null처럼 자기 락으로 지키는 것인가요?
+fn fd_has_own_lock(fd: u64) -> bool {
+    syscall::file(fd).is_ok_and(|f| {
+        matches!(
+            f.handle,
+            Handle::Socket(_) | Handle::PipeRead(_) | Handle::PipeWrite(_) | Handle::Epoll(_) | Handle::Null
+                | Handle::Tcp { .. } | Handle::Udp { .. }
+        )
+    })
 }
 
 fn call(regs: &mut Registers) -> SysResult {
@@ -811,6 +854,22 @@ fn sys_readv(fd: u64, iov: u64, count: u64) -> SysResult {
 }
 
 fn sys_writev(fd: u64, iov: u64, count: u64) -> SysResult {
+    // (15단계) 화면에 쓰는 writev는 조각들을 모아 한 번에 찍어요. 조각마다 따로 찍으면 다른 CPU의
+    // 커널 메시지가 한 줄 한가운데(예: 글자와 줄바꿈 사이) 끼어들 수 있어요.
+    if matches!(syscall::handle(fd)?, Handle::Console | Handle::Keyboard) {
+        let mut all = alloc::vec::Vec::new();
+        for i in 0..count.min(1024) {
+            let base = read_u64(iov + i * 16)?;
+            let len = read_u64(iov + i * 16 + 8)?;
+            let room = (syscall::MAX_IO as usize).saturating_sub(all.len());
+            let take = (len as usize).min(room);
+            if take > 0 {
+                all.extend_from_slice(syscall::user_bytes(base, take as u64)?);
+            }
+        }
+        console::console_write(&all);
+        return Ok(all.len() as u64);
+    }
     let mut total = 0;
     for i in 0..count.min(1024) {
         let base = read_u64(iov + i * 16)?;
@@ -875,6 +934,15 @@ fn sys_pipe2(out: u64, flags: u64) -> SysResult {
         set_cloexec(r, true);
         set_cloexec(w, true);
     }
+    // (15단계) pipe2(O_NONBLOCK): 두 끝 모두 기다리지 않게 열어요(전에는 이 깃발을 빠뜨렸어요).
+    let nb = crate::task::O_NONBLOCK;
+    if flags & nb as u64 != 0 {
+        for fd in [r, w] {
+            if let Ok(open) = syscall::file(fd) {
+                open.flags.fetch_or(nb, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
     Ok(0)
 }
 
@@ -898,7 +966,7 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
             }
             Ok(new)
         }
-        F_GETFD => Ok(scheduler::with_current(|t| (fd < 64 && t.files.lock().cloexec & (1 << fd) != 0) as u64)),
+        F_GETFD => Ok((fd < 64 && scheduler::current_files().lock().cloexec & (1 << fd) != 0) as u64),
         F_SETFD => {
             set_cloexec(fd, arg & 1 != 0);
             Ok(0)
@@ -1243,8 +1311,10 @@ fn swap_mask_for_wait(set: u64) -> Result<(), SysError> {
     scheduler::with_current(|t| {
         if t.saved_mask.is_none() {
             t.saved_mask = Some(t.sigmask);
+            crate::scheduler::attention();
         }
         t.sigmask = mask;
+        crate::scheduler::attention();
     });
     Ok(())
 }
@@ -1258,6 +1328,7 @@ fn do_poll(fds: u64, count: u64, deadline: u64) -> SysResult {
     }
     syscall::check_user(fds, count * 8, true)?;
     loop {
+        let seq = scheduler::poll_seq();
         let mut ready = 0;
         for i in 0..count {
             let at = fds + i * 8;
@@ -1276,7 +1347,7 @@ fn do_poll(fds: u64, count: u64, deadline: u64) -> SysResult {
         if scheduler::signal_pending() {
             return Err(SysError::Interrupted);
         }
-        scheduler::wait_for_poll(deadline);
+        scheduler::wait_for_poll(deadline, seq);
     }
 }
 
@@ -1308,6 +1379,7 @@ fn do_select(nfds: u64, sets: [u64; 3], deadline: u64) -> SysResult {
         }
     }
     loop {
+        let seq = scheduler::poll_seq();
         let mut got = [[0u64; 16]; 3];
         let mut count = 0;
         for fd in 0..nfds as usize {
@@ -1341,7 +1413,7 @@ fn do_select(nfds: u64, sets: [u64; 3], deadline: u64) -> SysResult {
         if scheduler::signal_pending() {
             return Err(SysError::Interrupted);
         }
-        scheduler::wait_for_poll(deadline);
+        scheduler::wait_for_poll(deadline, seq);
     }
 }
 
@@ -1573,6 +1645,7 @@ fn sys_rt_sigprocmask(how: u64, set: u64, old: u64) -> SysResult {
         };
         // SIGKILL, SIGSTOP은 막을 수 없어요. 막기를 풀어 준 시그널이 와 있었다면 돌아갈 때 처리해요(deliver).
         scheduler::with_current(|t| t.sigmask = new & !scheduler::UNBLOCKABLE_BITS);
+        crate::scheduler::attention();
     }
     Ok(0)
 }
@@ -1584,8 +1657,10 @@ fn sys_rt_sigsuspend(set: u64) -> SysResult {
     scheduler::with_current(|t| {
         if t.saved_mask.is_none() {
             t.saved_mask = Some(t.sigmask);
+            crate::scheduler::attention();
         }
         t.sigmask = mask;
+        crate::scheduler::attention();
     });
     loop {
         if scheduler::signal_pending() {
@@ -2065,7 +2140,7 @@ fn getrlimit(resource: u64, out: u64) -> SysResult {
 
 fn sys_uname(out: u64) -> SysResult {
     let mut b = [0u8; 65 * 6];
-    let fields = ["my_os", "my_os", "14.0", "my_os stage 14 (hobby OS in Rust, SMP)", "x86_64", "(none)"];
+    let fields = ["my_os", "my_os", "15.0", "my_os stage 15 (hobby OS in Rust, SMP)", "x86_64", "(none)"];
     for (i, f) in fields.iter().enumerate() {
         b[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
     }

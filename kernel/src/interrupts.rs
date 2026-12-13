@@ -230,7 +230,7 @@ fn user_byte_at(address: u64) -> Option<u8> {
 
 /// 0번: 0으로 나누기
 extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
-    let _bkl = crate::smp::bkl_enter();
+    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_EXCEPTION);
     if from_user(&frame) {
         kill_user("divide by zero", &frame);
     }
@@ -239,7 +239,7 @@ extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
 
 /// 6번: CPU가 모르는 명령(ud2 같은)
 extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
-    let _bkl = crate::smp::bkl_enter();
+    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_EXCEPTION);
     if from_user(&frame) {
         kill_user("invalid instruction", &frame);
     }
@@ -249,7 +249,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
 /// 13번: 권한이나 세그먼트 규칙을 어기면 와요.
 /// 사용자 모드에서 cli, hlt, in/out 같은 "특권 명령"을 쓰면 여기로 와요.
 extern "x86-interrupt" fn general_protection_handler(frame: InterruptStackFrame, code: u64) {
-    let _bkl = crate::smp::bkl_enter();
+    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_EXCEPTION);
     if from_user(&frame) {
         let what = match user_byte_at(frame.instruction_pointer) {
             Some(0xfa) => "privileged instruction (cli)",
@@ -278,7 +278,7 @@ fn read_cr2() -> u64 {
 extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u64) {
     let address = read_cr2();
     // (14단계) 다른 CPU가 커널 안에 있으면 기다려요(페이지 테이블은 한 번에 한 CPU만 고쳐요).
-    let _bkl = crate::smp::bkl_enter();
+    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_FAULT);
     // (14단계) 다른 CPU가 이미 이 페이지를 고쳐 놨는데(COW 복사 등) 내 TLB에 옛 값이 남아서 난 폴트면,
     // TLB만 비우고 다시 해 보면 돼요.
     if from_user(&frame) && (memory::USER_START..memory::USER_END).contains(&address)
@@ -396,13 +396,21 @@ unsafe extern "C" {
     fn resched_entry();
 }
 
+/// (15단계) 상태 줄을 마지막으로 그린 틱
+static LAST_STATUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 extern "C" fn timer_handler(regs: &mut crate::syscall::Registers) {
-    let _bkl = crate::smp::bkl_enter();
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    if ticks % 10 == 0 {
-        console::draw_status(ticks);
+    // (15단계) 타이머는 큰 커널 잠금 없이 돌아요. 화면 그리기만 아직 잠금 아래라서, 잠금이 비어 있을 때만 그려요
+    // (다른 CPU가 오래 쥐고 있으면 이번 틱은 건너뛰어요. 상태 줄이 한 번 늦게 바뀔 뿐이에요).
+    if let Some(_bkl) = crate::smp::bkl_try_enter() {
+        // 지난번에 못 그렸으면(잠금이 바빴으면) 다음에 잠금이 빌 때 바로 그려요.
+        if ticks >= LAST_STATUS.load(Ordering::Relaxed) + 10 {
+            LAST_STATUS.store(ticks, Ordering::Relaxed);
+            console::draw_status(ticks);
+        }
+        console::tick(ticks);
     }
-    console::tick(ticks);
     pic::end_of_interrupt(TIMER_VECTOR);
     scheduler::on_timer_tick(ticks);
     crate::signal::deliver(regs, None);
@@ -412,7 +420,7 @@ extern "C" fn timer_handler(regs: &mut crate::syscall::Registers) {
 /// 여기서는 이 CPU에서 도는 태스크의 시간 조각만 세요.
 extern "C" fn lapic_timer_handler(regs: &mut crate::syscall::Registers) {
     crate::apic::eoi();
-    let _bkl = crate::smp::bkl_enter();
+    // (15단계) 큰 커널 잠금 없이: 스케줄러는 자기 락이 있어요.
     scheduler::on_cpu_tick();
     crate::signal::deliver(regs, None);
 }
@@ -420,7 +428,6 @@ extern "C" fn lapic_timer_handler(regs: &mut crate::syscall::Registers) {
 /// (14단계) 다른 CPU가 "할 일이 생겼어" 또는 "네가 돌리는 태스크가 끝났어"라고 알려 왔어요.
 extern "C" fn resched_handler(regs: &mut crate::syscall::Registers) {
     crate::apic::eoi();
-    let _bkl = crate::smp::bkl_enter();
     scheduler::on_resched();
     crate::signal::deliver(regs, None);
 }
@@ -453,7 +460,7 @@ pub fn set_nic_irq(irq: u8) {
 /// 여기서는 원인 레지스터를 읽어 카드를 진정시키고, net 태스크를 깨우기만 해요.
 /// 패킷 처리는 시간이 걸리니 인터럽트 안에서 하지 않고 net 태스크가 해요.
 extern "x86-interrupt" fn nic_handler(_frame: InterruptStackFrame) {
-    let _bkl = crate::smp::bkl_enter();
+    // (15단계) 큰 커널 잠금 없이: 카드는 NIC 락, 깨우기는 스케줄러 락으로 지켜요.
     crate::net::on_interrupt();
     pic::end_of_interrupt(NIC_VECTOR.load(Ordering::Relaxed));
     scheduler::wake_net_task();
@@ -465,7 +472,7 @@ extern "x86-interrupt" fn nic_handler(_frame: InterruptStackFrame) {
 /// 0x60번 포트에서 "스캔 코드"(어느 키가 눌렸는지를 나타내는 숫자)를 꼭 읽어야
 /// 키보드가 다음 키를 보내 줘요.
 extern "C" fn keyboard_handler(regs: &mut crate::syscall::Registers) {
-    let _bkl = crate::smp::bkl_enter();
+    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_KEYBOARD);
     let scancode = unsafe { crate::port::inb(0x60) };
     let event = keyboard::handle_scancode(scancode);
     // EOI를 먼저 보내요. Ctrl+C 처리에서 다른 태스크로 넘어갈 수 있거든요.

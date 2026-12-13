@@ -86,6 +86,22 @@ pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
     if regs.cs & 3 != 3 {
         return;
     }
+    // (15단계) 대부분은 할 일이 없어요. 락 한 번으로 확인하고, 할 일이 있을 때만 큰 커널 잠금을 잡아요.
+    if scheduler::current_quiet() {
+        return;
+    }
+    let gen = scheduler::attention_snapshot();
+    let busy = scheduler::with_current(|t| {
+        t.state == crate::task::State::Finished
+            || t.exiting.is_some()
+            || t.saved_mask.is_some()
+            || t.pending & !(t.sigmask & !UNBLOCKABLE_BITS) != 0
+    });
+    if !busy {
+        scheduler::mark_quiet(gen);
+        return;
+    }
+    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_SIGNAL);
     // (13단계) 프로세스 전체가 끝나는 중이면(다른 스레드가 exit_group을 불렀거나 끝내는 시그널) 여기서 끝나요.
     scheduler::exit_if_dying();
     let mut reset_sig = 0u64;
@@ -99,6 +115,7 @@ pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
                 // sigsuspend/ppoll이 잠깐 바꾼 마스크를 되돌려요.
                 if let Some(mask) = t.saved_mask.take() {
                     t.sigmask = mask;
+                    crate::scheduler::attention();
                 }
                 return None;
             }
@@ -116,6 +133,7 @@ pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
                         mask |= bit;
                     }
                     t.sigmask = mask & !UNBLOCKABLE_BITS;
+                    crate::scheduler::attention();
                     if act.flags & SA_RESETHAND != 0 {
                         reset_sig = sig;
                     }
@@ -287,6 +305,7 @@ pub fn sigreturn(regs: &mut Registers) -> Result<u64, SysError> {
     regs.rflags = (regs.rflags & !USER_FLAGS) | (g(17) & USER_FLAGS) | 0x202;
     let mask = get(&frame, SIGMASK) & !UNBLOCKABLE_BITS;
     scheduler::with_current(|t| t.sigmask = mask);
+    crate::scheduler::attention();
     Ok(g(13))
 }
 
