@@ -10,26 +10,26 @@ Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 부트로더가 �
 
 ## 단계별 기록
 
-커밋 하나가 한 단계예요. 태그로 그 단계의 전체 코드를 볼 수 있어요(`git checkout stage-8`).
+커밋 하나가 한 단계예요. 표의 커밋을 누르면 그 단계의 전체 코드를 볼 수 있어요(`git checkout 커밋번호`로도 돼요).
 
-| 단계 | 태그 | 내용 |
+| 단계 | 커밋 | 내용 |
 |---|---|---|
-| 1 | `stage-1` | BIOS 부팅과 VGA 텍스트 출력, 시리얼 로그 |
-| 2 | `stage-2` | CPU 예외, 타이머·키보드 인터럽트, 페이징과 커널 힙 |
-| 3 | `stage-3` | 멀티태스킹: 태스크 스택, 문맥 전환, 타이머 스케줄러 |
-| 4 | `stage-4` | 사용자 모드(링 3) 프로그램과 시스템 호출 |
-| 5 | `stage-5` | ATA 디스크 드라이버와 재부팅해도 남는 파일 시스템 |
-| 6 | `stage-6` | e1000 네트워크 카드와 직접 만든 TCP/IP 스택 |
-| 7 | `stage-7` | UEFI 부팅과 픽셀 프레임버퍼 콘솔 |
-| 8 | `stage-8` | fork(쓰기 시 복사), exec, waitpid, 파이프와 새 셸 |
-| 9 | `stage-9` | 패키지 관리자: sbrk와 사용자 힙, .mpk 형식, pkg 명령 |
-| 10 | `stage-10` | Ed25519 패키지 서명과 키 교체, 롤백 방지 |
-| 11 | `stage-11` | 리눅스 x86_64 시스템 호출 호환: musl 정적 C 프로그램과 Lua 5.4 |
-| 12 | `stage-12` | POSIX 시그널과 리눅스 TCP/UDP 소켓, busybox wget/nc/httpd |
-| 13 | `stage-13` | 리눅스 스레드(clone, futex)와 pigz 2.8 |
-| 14 | `stage-14` | SMP, epoll, 서비스 관리자 svd, W^X·ASLR·SMEP·UMIP |
-| 15 | `stage-15` | 큰 커널 잠금(BKL) 쪼개기, 락 순서 검사기와 lockstat |
-| 16 | `stage-16` | CPU별 실행 대기열과 작업 훔치기 |
+| 1 | [`070d605`](https://github.com/bgm5768/ferrox/tree/070d605558494e8026294f48614b875746fe04f0) | BIOS 부팅과 VGA 텍스트 출력, 시리얼 로그 |
+| 2 | [`ad24319`](https://github.com/bgm5768/ferrox/tree/ad243192b1acb8302afa461e4d3301961add2bc2) | CPU 예외, 타이머·키보드 인터럽트, 페이징과 커널 힙 |
+| 3 | [`46e374c`](https://github.com/bgm5768/ferrox/tree/46e374c7aba17f96ce01c13cff709d043c6a2a75) | 멀티태스킹: 태스크 스택, 문맥 전환, 타이머 스케줄러 |
+| 4 | [`ec841c9`](https://github.com/bgm5768/ferrox/tree/ec841c9be1a510ac6d7e22cf729fdaf36c3dd932) | 사용자 모드(링 3) 프로그램과 시스템 호출 |
+| 5 | [`839c57c`](https://github.com/bgm5768/ferrox/tree/839c57ca58895814082c97db28c5680f254f67b3) | ATA 디스크 드라이버와 재부팅해도 남는 파일 시스템 |
+| 6 | [`e762793`](https://github.com/bgm5768/ferrox/tree/e762793de77b2fa6e7921220711d2f86f460ef72) | e1000 네트워크 카드와 직접 만든 TCP/IP 스택 |
+| 7 | [`16ab210`](https://github.com/bgm5768/ferrox/tree/16ab210750a3b74ccb72f7e4f8543f0b419cfb4b) | UEFI 부팅과 픽셀 프레임버퍼 콘솔 |
+| 8 | [`303f87f`](https://github.com/bgm5768/ferrox/tree/303f87f284436d87c69fa9c924e19728b129ffec) | fork(쓰기 시 복사), exec, waitpid, 파이프와 새 셸 |
+| 9 | [`b37b418`](https://github.com/bgm5768/ferrox/tree/b37b418ea939a323bc69e08371bfddbf034b3753) | 패키지 관리자: sbrk와 사용자 힙, .mpk 형식, pkg 명령 |
+| 10 | [`cc09763`](https://github.com/bgm5768/ferrox/tree/cc09763394d30778dd6aa032f59514e403d22f7e) | Ed25519 패키지 서명과 키 교체, 롤백 방지 |
+| 11 | [`9005af3`](https://github.com/bgm5768/ferrox/tree/9005af3309fccfa972224e652f5e1253163188cd) | 리눅스 x86_64 시스템 호출 호환: musl 정적 C 프로그램과 Lua 5.4 |
+| 12 | [`e174eae`](https://github.com/bgm5768/ferrox/tree/e174eae3d2f12f6987f8f91498b54a621194f7f9) | POSIX 시그널과 리눅스 TCP/UDP 소켓, busybox wget/nc/httpd |
+| 13 | [`c1382a5`](https://github.com/bgm5768/ferrox/tree/c1382a57e47302894f0c5acf48279a25f080b9d1) | 리눅스 스레드(clone, futex)와 pigz 2.8 |
+| 14 | [`11608ce`](https://github.com/bgm5768/ferrox/tree/11608ce52ff121c38f792fd460e8de0c71e6ca95) | SMP, epoll, 서비스 관리자 svd, W^X·ASLR·SMEP·UMIP |
+| 15 | [`f45ea6b`](https://github.com/bgm5768/ferrox/tree/f45ea6b2d68c94a5e8460051ba19fb20a4fd06df) | 큰 커널 잠금(BKL) 쪼개기, 락 순서 검사기와 lockstat |
+| 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | CPU별 실행 대기열과 작업 훔치기 |
 
 ## 함께 들어 있는 다른 사람의 코드
 
