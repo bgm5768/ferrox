@@ -1,0 +1,15 @@
+A kernel is just a program that refuses to exit.
+%
+Every page fault is the CPU asking a question. Answer it kindly.
+%
+The first version of anything runs in QEMU. The second runs on Tuesday.
+%
+Copy on write: why do today what you can share until tomorrow?
+%
+If it boots, commit it. If it boots twice, write a test.
+%
+A pipe is a promise that someone is listening.
+%
+The scheduler is fair. It is just fair to everyone at once.
+%
+Checksums catch accidents. Signatures catch people.

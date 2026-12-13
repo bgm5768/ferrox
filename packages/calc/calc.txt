@@ -1,0 +1,8 @@
+calc - a small calculator for my_os
+
+  calc 2+3*4          14
+  calc (1+2)^10 % 7   4
+  calc 7/2            3.5
+  calc                ask line by line, 'ans' is the last answer
+
+Numbers are fixed point with 4 decimal places.

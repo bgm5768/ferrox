@@ -1,0 +1,6 @@
+# games: 수 맞히기 놀이. 이기면 banner로 크게 축하해서 banner가 필요해요.
+name: games
+version: 1.0.0
+description: guess, a number guessing game
+depends: banner
+file: bin/guess <- @guess

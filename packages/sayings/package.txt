@@ -1,0 +1,6 @@
+# 한마디 모음. 프로그램이 없는 "데이터만 있는" 패키지예요. fortune이 이 글들을 읽어요.
+name: sayings
+version: 1.0.0
+description: a small collection of sayings for fortune
+file: share/sayings/computing.txt <- computing.txt
+file: share/sayings/everyday.txt <- everyday.txt

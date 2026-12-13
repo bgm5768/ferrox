@@ -1,4 +1,4 @@
-Welcome to my_os stage 7!
+Welcome to my_os stage 9!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -14,6 +14,18 @@ TCP/IP stack (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, a small TCP client).
 New in stage 7: UEFI boot. bootloader 0.11 starts us from UEFI (or BIOS)
 and hands over a linear framebuffer. There is no text mode any more: the
 kernel draws every letter itself with an 8x16 bitmap font (Spleen).
+
+New in stage 9: a package manager. Programs like fortune, calc and motd
+are not on the RAM disk. They come as packages from a small server on the
+host (python3 tools/pkgtool.py serve repo) and are installed to /disk:
+  pkg update                 fetch the package list from 10.0.2.2:8080
+  pkg search                 list everything (pkg search WORD to filter)
+  pkg install motd           installs motd and what it needs (4 packages)
+  motd                       installed programs in /disk/bin run by name
+  pkg list                   what is installed
+  pkg remove motd            remove it (refused while another needs it)
+  pkg upgrade                install newer versions
+  pkg help                   all commands
 
 Network things to try:
   ifconfig                   address, gateway, packet counters

@@ -77,6 +77,8 @@ pub mod nr {
     pub const SET_FOREGROUND: u64 = 40;
     pub const FD_KIND: u64 = 41;
     pub const IGNORE_SIGINT: u64 = 42;
+    // 9단계: 사용자 힙
+    pub const SBRK: u64 = 43;
 }
 
 /// open의 flags 비트
@@ -209,6 +211,7 @@ extern "C" fn dispatch(regs: &mut Registers) {
             Ok(0)
         }
         nr::FD_KIND => sys_fd_kind(a),
+        nr::SBRK => sys_sbrk(a),
         nr::IGNORE_SIGINT => {
             scheduler::with_current(|t| t.ignore_sigint = a != 0);
             Ok(0)
@@ -547,7 +550,7 @@ fn sys_fork(regs: &Registers) -> SysResult {
     let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(child_regs)) as usize;
 
     let pid = scheduler::add_child(|id, parent| {
-        let user = crate::task::UserInfo { l4: child_l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, pages: parent.user.as_ref()?.pages };
+        let user = crate::task::UserInfo { l4: child_l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, pages: parent.user.as_ref()?.pages, heap_end: parent.user.as_ref()?.heap_end };
         let mut child = crate::task::Task::new_kernel(id, &parent.name, parent.id, fork_child_start, boxed)?;
         child.user = Some(user);
         child.files = parent.files.clone(); // Arc 복제: 같은 열린 파일을 가리켜요.
@@ -1202,4 +1205,56 @@ fn sys_netstat(out: u64, max: u64) -> SysResult {
         unsafe { (buf[i * size as usize..].as_mut_ptr() as *mut SocketEntry).write_unaligned(*e) };
     }
     Ok(entries.len() as u64)
+}
+
+// ---------------------------------------------------------------------------
+// (9단계) 사용자 힙: sbrk
+// ---------------------------------------------------------------------------
+
+/// sbrk(늘릴 바이트 수): 힙 끝을 그만큼 올리고, "늘리기 전의 끝" 주소를 돌려줘요.
+/// 0을 주면 지금 끝만 알려 줘요. 사용자 라이브러리의 메모리 할당기(ulib의 Heap)가 이걸 불러서
+/// Vec이나 String이 쓸 메모리를 받아요. 유닉스의 옛 brk/sbrk와 같은 생각이에요.
+///
+/// 새로 필요한 페이지는 지금 바로 0으로 채운 프레임을 붙여요(게으른 할당은 하지 않아요).
+/// 줄이기(음수)는 받지 않아요. 힙 페이지는 프로세스가 끝날 때 주소 공간과 같이 반납되고,
+/// fork하면 다른 사용자 페이지처럼 copy-on-write로 나눠 가져요.
+fn sys_sbrk(increment: u64) -> SysResult {
+    use crate::process::{HEAP_MAX, HEAP_START};
+    let (l4, old_end) = scheduler::with_current(|t| t.user.as_ref().map(|u| (u.l4, u.heap_end))).ok_or(SysError::Invalid)?;
+    if increment == 0 {
+        return Ok(old_end);
+    }
+    let new_end = old_end.checked_add(increment).ok_or(SysError::NoMemory)?;
+    if new_end - HEAP_START > HEAP_MAX {
+        return Err(SysError::NoMemory);
+    }
+    // 이미 매핑된 마지막 페이지 다음부터, 새 끝을 덮는 페이지까지 붙여요.
+    let first_new = (old_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let mut page = first_new;
+    let mut added = 0usize;
+    while page < new_end {
+        let ok = memory::alloc_zeroed_frame()
+            .map(|frame| memory::map(l4, page, frame, memory::USER | memory::WRITABLE | memory::NO_EXECUTE).is_ok())
+            .unwrap_or(false);
+        if !ok {
+            // 메모리가 모자라요. 이번에 붙인 것을 되돌리고 거절해요.
+            let mut undo = first_new;
+            while undo < page {
+                if let Some(frame) = memory::unmap(l4, undo) {
+                    memory::free_frame(frame);
+                }
+                undo += PAGE_SIZE;
+            }
+            return Err(SysError::NoMemory);
+        }
+        added += 1;
+        page += PAGE_SIZE;
+    }
+    scheduler::with_current(|t| {
+        if let Some(u) = t.user.as_mut() {
+            u.heap_end = new_end;
+            u.pages += added;
+        }
+    });
+    Ok(old_end)
 }

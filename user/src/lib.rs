@@ -6,9 +6,16 @@
 //!
 //! 표준 라이브러리(std)는 리눅스나 윈도우 같은 OS에 맞춰 만들어져서 우리 OS에서는 쓸 수 없어요.
 //! 그래서 println!, 파일 열기, 프로그램 시작 같은 걸 여기서 아주 작게 직접 만들어요.
-//! 힙(메모리 할당)도 없어요. 모든 버퍼는 스택이나 고정 크기 배열이에요.
+//! 8단계까지는 힙(메모리 할당)이 없어서 모든 버퍼가 스택이나 고정 크기 배열이었어요.
+//! (9단계) heap.rs에 할당기를 만들어서 이제 Vec, String, Box도 쓸 수 있어요. 커널의 sbrk가 바탕이에요.
 
 #![no_std]
+
+extern crate alloc;
+
+pub mod heap;
+pub mod files;
+pub mod httpget;
 
 use core::arch::asm;
 use core::fmt;
@@ -63,6 +70,8 @@ pub mod nr {
     pub const SET_FOREGROUND: u64 = 40;
     pub const FD_KIND: u64 = 41;
     pub const IGNORE_SIGINT: u64 = 42;
+    // 9단계
+    pub const SBRK: u64 = 43;
 }
 
 /// 시스템 호출 하나. rax = 번호, rdi, rsi, rdx, r10 = 인자, 돌아오면 rax = 결과.

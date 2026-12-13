@@ -1,0 +1,6 @@
+# motd는 banner와 fortune을 불러 써요. fortune은 또 sayings가 필요하니, 설치하면 넷이 같이 깔려요.
+name: motd
+version: 1.0.0
+description: message of the day: a big title and a saying
+depends: fortune, banner
+file: bin/motd <- @motd

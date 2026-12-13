@@ -9,6 +9,10 @@ rax = number, rdi rsi rdx r10 r8 = arguments, rax = result (<0 = error)
 20 statfs  21 format  22 shutdown
 23 net_info 24 net_config 25 arp_list 26 ping  27 udp_bind
 28 udp_send 29 udp_recv 30 tcp_connect 31 lspci 32 netstat
+33 fork    34 exec    35 waitpid 36 dup    37 dup2
+38 pipe    39 setpgid 40 set_foreground 41 fd_kind
+42 ignore_sigint       (33-42 are new in stage 8)
+43 sbrk     grow the user heap; returns the old end (new in stage 9)
 (r8, the 5th argument, is new in stage 6)
 
 Errors: -2 no such file, -5 disk I/O error, -14 bad address,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""8단계 자동 부팅 테스트.
+"""9단계 자동 부팅 테스트 (8단계까지의 21개 + 패키지 관리자).
 
 QEMU를 화면 없이 띄우고, QEMU 모니터의 sendkey로 셸에 명령을 "타이핑"한 뒤,
 시리얼 포트(커널이 화면 글자를 시리얼로도 보내요)에 찍힌 결과를 확인해요.
@@ -10,6 +10,12 @@ QEMU를 화면 없이 띄우고, QEMU 모니터의 sendkey로 셸에 명령을 "
 
 필요한 것: QEMU, (uefi면) OVMF, 파이썬 3. 사진을 저장하려면 Pillow(pip install pillow).
 테스트용 데이터 디스크는 target/test-disk.img를 새로 만들어 써요(내 disk.img는 건드리지 않아요).
+
+(9단계) 패키지 시험을 위해 패키지 서버 세 개를 이 컴퓨터의 127.0.0.1에 잠깐 띄워요(테스트가 끝나면 꺼요).
+  target/test-repo      보통 저장소 (packages/의 7개)
+  target/test-repo2     sayings, fortune을 1.1.0으로 올린 저장소 + 일부러 잘못 만든 패키지(순환, 없는 의존성)
+  target/test-repobad   games 패키지의 한 바이트를 뒤집은 저장소 (색인은 그대로라 SHA-256이 안 맞아요)
+OS 안에서는 10.0.2.2:포트로 불러요. 바깥 인터넷은 쓰지 않아요.
 """
 
 import os
@@ -19,7 +25,9 @@ import subprocess
 import sys
 import threading
 import time
+import atexit
 import codecs
+import shutil
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -32,6 +40,7 @@ KEYS = {
 SHIFTED = {
     "|": "backslash", ">": "dot", "<": "comma", "&": "7", "_": "minus", "+": "equal", "%": "5",
     ":": "semicolon", '"': "apostrophe", "?": "slash", "!": "1", "*": "8", "(": "9", ")": "0",
+    "^": "6", "#": "3", "@": "2", "$": "4", "~": "grave_accent", "{": "bracket_left", "}": "bracket_right",
 }
 
 
@@ -139,6 +148,65 @@ class Machine:
             self.proc.kill()
 
 
+def free_port():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def make_test_repos():
+    """(9단계) 시험용 저장소 세 개를 만들어요. 돌려주는 값: {이름: 폴더}"""
+    tool = [sys.executable, os.path.join(ROOT, "tools", "pkgtool.py")]
+    quiet = dict(cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    repos = {k: os.path.join(ROOT, "target", "test-" + k) for k in ("repo", "repo2", "repobad")}
+    for d in repos.values():
+        shutil.rmtree(d, ignore_errors=True)
+    subprocess.run(tool + ["all", "--out", repos["repo"]], **quiet)
+    # repo2: 1.1.0으로 올린 sayings, fortune + 잘못 만든 패키지들
+    shutil.copytree(repos["repo"], repos["repo2"])
+    subprocess.run(tool + ["build", "packages/sayings", "packages/fortune", "--version", "1.1.0", "--out", repos["repo2"]], **quiet)
+    recipes = os.path.join(ROOT, "target", "test-recipes")
+    shutil.rmtree(recipes, ignore_errors=True)
+    for name, deps in (("loop-a", "loop-b"), ("loop-b", "loop-a"), ("lonely", "ghost")):
+        os.makedirs(os.path.join(recipes, name))
+        with open(os.path.join(recipes, name, "note.txt"), "w") as f:
+            f.write("test file of %s\n" % name)
+        with open(os.path.join(recipes, name, "package.txt"), "w") as f:
+            f.write("name: %s\nversion: 1.0\ndescription: broken on purpose\ndepends: %s\nfile: share/%s.txt <- note.txt\n" % (name, deps, name))
+        subprocess.run(tool + ["build", os.path.join(recipes, name), "--out", repos["repo2"]], **quiet)
+    subprocess.run(tool + ["index", repos["repo2"]], **quiet)
+    # repobad: games 패키지 한가운데 한 바이트를 뒤집어요. 색인(INDEX)은 원래 파일의 지문 그대로예요.
+    shutil.copytree(repos["repo"], repos["repobad"])
+    bad = os.path.join(repos["repobad"], "games-1.0.0.mpk")
+    data = bytearray(open(bad, "rb").read())
+    data[len(data) // 2] ^= 0x01
+    open(bad, "wb").write(data)
+    shutil.copy(bad, os.path.join(repos["repobad"], "broken.mpk"))
+    return repos
+
+
+def start_servers(repos):
+    """저장소마다 pkgtool.py serve를 하나씩 띄워요. 돌려주는 값: ({이름: 포트}, [프로세스])"""
+    ports, procs = {}, []
+    for name, folder in repos.items():
+        port = free_port()
+        log = open(os.path.join(ROOT, "target", "test-server-%s.log" % name), "w")
+        procs.append(subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "pkgtool.py"), "serve", folder, "--port", str(port)],
+                                      cwd=ROOT, stdout=log, stderr=subprocess.STDOUT))
+        atexit.register(procs[-1].terminate)  # 테스트가 도중에 멈춰도 서버는 꺼요.
+        ports[name] = port
+    for port in ports.values():
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+    return ports, procs
+
+
 def main():
     argv = sys.argv[1:]
     shots = None
@@ -153,6 +221,8 @@ def main():
     disk = os.path.join(ROOT, "target", "test-disk.img")
     if os.path.exists(disk):
         os.remove(disk)
+    repos = make_test_repos()
+    ports, servers = start_servers(repos)
 
     results = []
 
@@ -233,6 +303,72 @@ def main():
         out = m.run("mem") or ""
         check("mem shows copy-on-write counters", "copied on write" in out, out)
         m.screenshot("03-after-tests")
+
+        # ---- 9단계: 패키지 관리자 ----
+        m.run("pkg repo 10.0.2.2 %d" % ports["repo"])
+        out = m.run("pkg update") or ""
+        check("pkg update: fetches the index (7 packages)", "7 packages available" in out, out)
+        out = m.run("pkg search game") or ""
+        check("pkg search game: finds only games", "games" in out and "calc" not in out, out)
+        out = m.run("pkg install motd", timeout=90) or ""
+        plan = re.search(r"will install 4 package\(s\)[^:]*: (.*)", out)
+        check("pkg install motd: pulls in 3 dependencies, dependencies first",
+              bool(plan) and plan.group(1).split()[::2] == ["sayings", "fortune", "banner", "motd"] and "done." in out, out)
+        check("pkg install: every download passed the SHA-256 check", out.count("sha256 ok") == 4, out)
+        m.screenshot("04-pkg-install")
+        out = m.run("motd") or ""
+        sayings = [x.strip() for f in ("computing.txt", "everyday.txt")
+                   for x in open(os.path.join(ROOT, "packages", "sayings", f)).read().split("%") if x.strip()]
+        check("installed program runs by name (motd -> banner + fortune + sayings)",
+              "#   # #   #" in out and any(x in out for x in sayings), out)
+        out = m.run("fortune -c") or ""
+        check("fortune reads the sayings package (13 sayings)", out.strip() == "13", out)
+        m.screenshot("05-motd")
+        out = m.run("pkg remove fortune") or ""
+        check("pkg remove refuses a package another one needs", "motd needs it" in out, out)
+
+        # 망가진 다운로드: 색인의 지문과 다른 파일
+        m.run("pkg repo 10.0.2.2 %d" % ports["repobad"])
+        m.run("pkg update")
+        out = m.run("pkg install games", timeout=60) or ""
+        check("corrupted download refused (SHA-256 mismatch)", "SHA-256 mismatch" in out and "refused" in out, out)
+        out = m.run("pkg list") or ""
+        check("nothing was installed from the corrupted package", "games" not in out and "motd" in out, out)
+        out = m.run("ls /disk/bin") or ""
+        check("guess was not unpacked", "guess" not in out, out)
+        m.screenshot("06-corrupted")
+        out = m.run("http 10.0.2.2 %d /broken.mpk -o /disk/broken.mpk" % ports["repobad"]) or ""
+        check("http -o saves a file", "saved" in out, out)
+        out = m.run("pkg install /disk/broken.mpk") or ""
+        check("corrupted local package file refused (CRC-32 mismatch)", "CRC-32 mismatch" in out, out)
+
+        # 내 파일은 덮어쓰지 않아요.
+        m.run("pkg repo 10.0.2.2 %d" % ports["repo"])
+        m.run("pkg update")
+        m.run("echo my own file > /disk/bin/calc")
+        out = m.run("pkg install calc") or ""
+        check("pkg refuses to overwrite a file that is not from a package", "already exists" in out, out)
+        m.run("rm /disk/bin/calc")
+        out = m.run("pkg install calc") or ""
+        check("pkg install calc after moving the file away", "done." in out, out)
+        out = m.run("calc (1+2)^10 % 7") or ""
+        check("calc (1+2)^10 % 7 = 4", out.strip() == "4", out)
+
+        # 올리기와 잘못 만든 저장소
+        m.run("pkg repo 10.0.2.2 %d" % ports["repo2"])
+        out = m.run("pkg update") or ""
+        check("pkg update notices newer versions", "2 installed package(s) can be upgraded" in out, out)
+        out = m.run("pkg upgrade", timeout=60) or ""
+        order = re.search(r"will install 2 package\(s\)[^:]*: (.*)", out)
+        check("pkg upgrade: sayings and fortune to 1.1.0, sayings first",
+              bool(order) and order.group(1).split() == ["sayings", "1.1.0", "fortune", "1.1.0"] and "done." in out, out)
+        out = m.run("pkg upgrade") or ""
+        check("second pkg upgrade: up to date", "up to date" in out, out)
+        out = m.run("pkg install loop-a") or ""
+        check("dependency cycle refused", "dependency cycle: loop-a -> loop-b -> loop-a" in out, out)
+        out = m.run("pkg install lonely") or ""
+        check("missing dependency refused", "needs 'ghost', which is not in the repository" in out, out)
+        m.screenshot("07-upgrade")
         m.run("sync")
     finally:
         m.quit()
@@ -244,8 +380,21 @@ def main():
         m.wait_for(r"my_os:[^\n]*\$ $", 0, 90)
         out = m.run("cat /disk/nums.txt | wc -l") or ""
         check("stage 5: /disk file survives a reboot", out.strip() == "5", out)
+        out = m.run("pkg list") or ""
+        check("installed packages survive a reboot", bool(re.search(r"motd\s+1\.0\.0", out)) and bool(re.search(r"fortune\s+1\.1\.0", out)), out)
+        out = m.run("motd AFTER") or ""
+        check("installed program still runs after the reboot", "#####" in out and "saying" in out, out)
+        out = m.run("pkg remove motd") or ""
+        check("pkg remove motd", "removed motd 1.0.0" in out, out)
+        out = m.run("motd") or ""
+        check("removed program is gone", "command not found" in out, out)
+        out = m.run("pkg info banner") or ""
+        check("dependencies stay installed after removing motd", "installed  : version 1.0.0" in out and "needed by" not in out, out)
+        m.screenshot("08-after-reboot")
     finally:
         m.quit()
+        for p in servers:
+            p.terminate()
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

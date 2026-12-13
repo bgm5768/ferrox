@@ -1,0 +1,9 @@
+Small steps, saved to disk, survive the reboot.
+%
+Read the error message twice before you read the code once.
+%
+The best tool is the one you finally wrote down.
+%
+A good name saves a long comment.
+%
+Rest is part of the build process.

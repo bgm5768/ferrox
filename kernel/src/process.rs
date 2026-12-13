@@ -27,6 +27,17 @@ pub const USER_STACK_PAGES: u64 = 16;
 /// 스택 바로 아래의 가드 페이지 (매핑하지 않아요)
 pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE_SIZE;
 
+/// (9단계) 사용자 힙이 시작하는 주소. 프로그램(0x80_0000_0000)에서 64 GiB 위라 프로그램과 겹칠 일이 없고,
+/// 스택(512 GiB 영역의 맨 꼭대기)과도 아주 멀어요. 힙은 sbrk 시스템 호출로 위쪽으로 자라요.
+///
+///   0x80_0000_0000  프로그램 (.text .rodata .data .bss)
+///   0x90_0000_0000  힙  ->  자라는 방향 (최대 HEAP_MAX)
+///   ...             (비어 있음)
+///   0xFF_FFFE_F000  <- 사용자 스택 (아래로 자라요)
+pub const HEAP_START: u64 = 0x0000_0090_0000_0000;
+/// 프로세스 하나의 힙 최대 크기: 16 MiB. 넘치게 달라고 하면 NoMemory로 거절해요.
+pub const HEAP_MAX: u64 = 16 * 1024 * 1024;
+
 /// 프로그램 파일을 실행해요. 새 프로세스의 pid를 돌려줘요.
 /// cwd는 상대 경로를 풀 기준 디렉터리, args는 프로그램에게 넘길 인자 문자열이에요.
 pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
@@ -53,7 +64,7 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
     };
     pages += USER_STACK_PAGES as usize;
 
-    let user = UserInfo { l4, entry, stack_pointer, arg_ptr, arg_len: args.len() as u64, pages };
+    let user = UserInfo { l4, entry, stack_pointer, arg_ptr, arg_len: args.len() as u64, pages, heap_end: HEAP_START };
     match scheduler::add_user(name, user) {
         Some(pid) => {
             crate::serial_println!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, path, entry, pages, l4);
@@ -105,7 +116,7 @@ pub fn exec(cwd: &str, path: &str, args: &str) -> Result<NewImage, SysError> {
     let old_l4 = scheduler::with_current(|t| {
         let user = t.user.as_mut().expect("exec on a kernel task");
         let old = user.l4;
-        *user = UserInfo { l4, entry, stack_pointer, arg_ptr, arg_len: args.len() as u64, pages: pages + USER_STACK_PAGES as usize };
+        *user = UserInfo { l4, entry, stack_pointer, arg_ptr, arg_len: args.len() as u64, pages: pages + USER_STACK_PAGES as usize, heap_end: HEAP_START };
         t.name = alloc::string::String::from(name);
         t.ignore_sigint = false;
         old

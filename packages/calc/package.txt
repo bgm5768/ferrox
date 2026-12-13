@@ -1,0 +1,5 @@
+name: calc
+version: 1.0.0
+description: calculator with + - * / % ^ and parentheses
+file: bin/calc <- @calc
+file: share/doc/calc.txt <- calc.txt

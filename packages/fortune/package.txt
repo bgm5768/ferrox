@@ -1,0 +1,6 @@
+# fortune: 한마디를 골라 보여 주는 프로그램. 글은 sayings 패키지에 있어서 그걸 필요로 해요.
+name: fortune
+version: 1.0.0
+description: prints a random saying
+depends: sayings>=1.0
+file: bin/fortune <- @fortune

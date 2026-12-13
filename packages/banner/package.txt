@@ -1,0 +1,4 @@
+name: banner
+version: 1.0.0
+description: prints text in big letters
+file: bin/banner <- @banner

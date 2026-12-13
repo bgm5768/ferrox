@@ -60,6 +60,8 @@ pub struct UserInfo {
     pub arg_len: u64,
     /// 이 프로세스에 매핑한 사용자 페이지 수 (ps에 보여요)
     pub pages: usize,
+    /// (9단계) 사용자 힙의 끝(break). HEAP_START에서 시작해서 sbrk로 늘어나요.
+    pub heap_end: u64,
 }
 
 /// 열린 파일 하나가 가리키는 것.

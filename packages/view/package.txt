@@ -1,0 +1,4 @@
+name: view
+version: 1.0.0
+description: text file viewer with line numbers and search
+file: bin/view <- @view

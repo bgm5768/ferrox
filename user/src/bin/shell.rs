@@ -442,7 +442,14 @@ fn child_stage(stage: &Stage, pgid: u64, prev_read: Option<u64>, next: Option<(u
         let _ = write!(path, "/bin/{}", name);
     }
     // 성공하면 여기서 이 프로세스는 그 프로그램이 되고, 아래 줄은 영영 실행되지 않아요.
-    let error = ulib::exec(path.as_str(), args);
+    let mut error = ulib::exec(path.as_str(), args);
+    // (9단계) 찾는 길(PATH): /bin에 없으면 /disk/bin을 봐요. pkg로 설치한 프로그램이 거기 있어요.
+    // 순서가 중요해요. /bin이 먼저라서, 패키지가 ls 같은 기본 프로그램을 가로챌 수 없어요.
+    if error == ulib::Error::NOT_FOUND && !name.contains('/') {
+        path.clear();
+        let _ = write!(path, "{}/{}", DISK_BIN, name);
+        error = ulib::exec(path.as_str(), args);
+    }
     if error == ulib::Error::NOT_FOUND {
         eprintln!("{}: command not found (type help)", name);
     } else {
@@ -454,6 +461,9 @@ fn child_stage(stage: &Stage, pgid: u64, prev_read: Option<u64>, next: Option<(u
 // ---------------------------------------------------------------------------
 // 내장 명령
 // ---------------------------------------------------------------------------
+
+/// (9단계) 패키지로 설치한 프로그램이 사는 곳. /bin 다음으로 여기서 찾아요.
+const DISK_BIN: &str = "/disk/bin";
 
 const BUILTINS: &[&str] = &[
     "help", "cd", "pwd", "echo", "mkdir", "rm", "ps", "kill", "sleep", "mem", "df", "sync", "format", "ifconfig", "dhcp", "arp",
@@ -545,8 +555,10 @@ fn help() {
     println!("{}disk:{} df   sync   shutdown   format yes (erases /disk)", color::WHITE, color::RESET);
     println!("  files under /disk are saved on the disk and survive a reboot. / and /tmp are RAM.");
     println!("{}network:{} ifconfig [IP MASK GW]  dhcp  arp  lspci  netstat", color::WHITE, color::RESET);
-    println!("  ping IP [COUNT]   udpsend IP PORT TEXT   udpecho [PORT]   http IP PORT [PATH]   nslookup NAME [SERVER]");
+    println!("  ping IP [COUNT]   udpsend IP PORT TEXT   udpecho [PORT]   http IP PORT [PATH] [-o FILE]   nslookup NAME [SERVER]");
     println!("{}programs in /bin:{} ls [DIR], cat [FILE...], cp FROM TO, hello [ARGS], counter, bad [WHAT], forktest", color::WHITE, color::RESET);
+    println!("{}packages:{} pkg update | search [WORD] | info NAME | install NAME | remove NAME | list | upgrade", color::WHITE, color::RESET);
+    println!("  installed programs go to /disk/bin. the shell looks in /bin first, then /disk/bin.");
 }
 
 /// kill [-INT|-TERM|-KILL|-2|-9|-15] PID 또는 %PGID(작업 전체)

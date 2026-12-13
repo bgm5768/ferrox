@@ -505,7 +505,7 @@ pub fn draw_status(ticks: u64) {
     let _ = fmt::write(
         &mut line,
         format_args!(
-            " my_os stage 8 ({} {}x{})   uptime {}.{}s   tasks {}   switches {}   ip {}",
+            " my_os stage 9 ({} {}x{})   uptime {}.{}s   tasks {}   switches {}   ip {}",
             s.firmware,
             s.width,
             s.height,

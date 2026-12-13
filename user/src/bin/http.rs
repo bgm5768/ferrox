@@ -1,6 +1,7 @@
 //! http: 아주 작은 HTTP/1.0 클라이언트. 우리 TCP로 연결해서 GET 요청을 보내고 답을 찍어요.
 //!
 //! 쓰는 법: http IP PORT [PATH]   예: http 10.0.2.2 8000 /
+//!          http IP PORT PATH -o FILE   (9단계) 몸통을 화면 대신 FILE에 저장해요(머리말은 빼고). 200이 아니면 저장하지 않아요.
 //! 이름(도메인)은 받지 않아요. 주소가 필요하면 nslookup으로 먼저 찾아요.
 //! 응답이 길면 앞의 3 KiB만 찍고 나머지는 바이트 수만 세요.
 
@@ -15,6 +16,10 @@ ulib::entry!(main);
 const SHOW: usize = 3 * 1024;
 
 fn main(args: &str) -> i64 {
+    // (9단계) "-o FILE"이 있으면 파일로 받아요.
+    if let Some((before, file)) = args.split_once(" -o ") {
+        return save(before, file.trim());
+    }
     let (ip, rest) = ulib::split_first_word(args);
     let (port, path) = ulib::split_first_word(rest);
     let (Some(ip), Some(port)) = (Ipv4::parse(ip), port.parse::<u16>().ok()) else {
@@ -68,5 +73,37 @@ fn main(args: &str) -> i64 {
         println!("{}... ({} more bytes not shown){}", color::GRAY, total - SHOW, color::RESET);
     }
     println!("{}({} bytes received, connection closed by the server){}", color::GRAY, total, color::RESET);
+    0
+}
+
+/// http IP PORT PATH -o FILE: ulib의 httpget으로 받아서 파일에 써요.
+fn save(args: &str, file: &str) -> i64 {
+    let (ip, rest) = ulib::split_first_word(args);
+    let (port, path) = ulib::split_first_word(rest);
+    let (Some(ip), Some(port)) = (Ipv4::parse(ip), port.parse::<u16>().ok()) else {
+        println!("usage: http IP PORT PATH -o FILE");
+        return 2;
+    };
+    let path = if path.is_empty() { "/" } else { path };
+    if file.is_empty() {
+        println!("http: -o needs a file name");
+        return 2;
+    }
+    let response = match ulib::httpget::get(ip, port, path, 4 * 1024 * 1024, |_, _| {}) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("{}http: {}{}", color::RED, e, color::RESET);
+            return 1;
+        }
+    };
+    if response.status != 200 {
+        println!("{}http: the server answered {}. nothing saved{}", color::RED, response.status, color::RESET);
+        return 1;
+    }
+    if let Err(e) = ulib::files::write_file(file, &response.body) {
+        println!("{}http: {}: {}{}", color::RED, file, e, color::RESET);
+        return 1;
+    }
+    println!("saved {} bytes to {}", response.body.len(), file);
     0
 }

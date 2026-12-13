@@ -1,4 +1,4 @@
-//! my_os: 직접 만드는 OS 8단계.
+//! my_os: 직접 만드는 OS 9단계.
 //!
 //! 1단계: 부팅해서 화면에 글자 찍기.
 //! 2단계: 인터럽트(예외, 타이머, 키보드)와 페이징, 그리고 힙 메모리.
@@ -11,9 +11,11 @@
 //! 7단계: UEFI 부팅. bootloader 0.11로 바꿔서 UEFI(와 BIOS) 둘 다로 부팅해요.
 //!              부트로더가 넘겨주는 선형 프레임버퍼에 글자를 직접 그리는 콘솔(console.rs),
 //!              부트로더가 메모리에 올려 주는 램디스크(initrd), 새 메모리 지도 형식.
-//! 8단계(지금): 유닉스식 프로세스. fork(copy-on-write), exec, waitpid와 좀비, 공유되는 파일 디스크립터와
+//! 8단계: 유닉스식 프로세스. fork(copy-on-write), exec, waitpid와 좀비, 공유되는 파일 디스크립터와
 //!              dup/dup2, 파이프(pipe.rs), 프로세스 그룹과 Ctrl+C(SIGINT). 셸이 이걸로 `ls | grep e`,
 //!              `> 파일`, `&`를 만들어요.
+//! 9단계(지금): 패키지 관리자. 커널에는 사용자 힙용 sbrk 시스템 호출만 늘었어요. 나머지(pkg, 패키지 형식,
+//!              의존성 풀기, HTTP로 받기)는 모두 사용자 프로그램(user/src/bin/pkg/)과 호스트 도구(tools/pkgtool.py)예요.
 //!
 //! 초기화 순서
 //!   시리얼 -> 프레임버퍼 콘솔 -> GDT/TSS -> IDT -> PIC + 인터럽트 켜기 -> 물리 메모리와 페이징 -> 힙
@@ -90,7 +92,7 @@ entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial::init();
-    serial_println!("[my_os] 8단계 커널 시작");
+    serial_println!("[my_os] 9단계 커널 시작");
 
     // --- 0. 화면 ------------------------------------------------------------
     // 부트로더가 넘겨준 프레임버퍼를 콘솔에 알려 줘요. 이게 끝나야 println!이 화면에 보여요.
@@ -130,7 +132,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         writer.clear_screen();
     }
     console::draw_status(0);
-    println!("Hello from my_os! Stage 8: booted by {} through bootloader 0.11, now with fork, exec and pipes.", firmware);
+    println!("Hello from my_os! Stage 9: booted by {} through bootloader 0.11, now with a package manager (pkg).", firmware);
     match fb_info {
         Some(fb) => {
             let (cols, rows) = console::size();
@@ -276,7 +278,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
 
-    serial_println!("[my_os] 8단계 초기화 완료. 사용자 셸을 띄워요.");
+    serial_println!("[my_os] 9단계 초기화 완료. 사용자 셸을 띄워요.");
     println!();
 
     // --- 7. 사용자 셸 --------------------------------------------------------

@@ -28,6 +28,8 @@ const PROGRAMS: &[&str] = &[
     "shell", "ls", "cat", "cp", "hello", "counter", "bad", "ping", "udpsend", "udpecho", "http", "nslookup",
     // 8단계: 파이프에 붙여 쓰는 작은 도구들과 fork 실험
     "grep", "wc", "head", "sort", "seq", "forktest",
+    // 9단계: 패키지 관리자. (fortune, calc 같은 데모 프로그램은 램디스크에 넣지 않아요. 패키지로만 받아요.)
+    "pkg",
 ];
 
 fn main() {
