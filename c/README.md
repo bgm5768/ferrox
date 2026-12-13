@@ -1,4 +1,4 @@
-# c/: 리눅스용 C 프로그램 (11단계)
+# c/: 리눅스용 C 프로그램 (11단계부터)
 
 이 폴더의 C 프로그램은 **이 OS를 전혀 모르는 평범한 리눅스 프로그램**이에요. `cargo build`를 하면
 `build.rs`가 musl C 라이브러리로 정적 링크(`-static`)해서 빌드하고, 결과를 램디스크의 `/bin`에 넣어요.
@@ -7,6 +7,7 @@
 |---|---|
 | `programs/*.c` | 파일 하나가 프로그램 하나예요. `programs/이름.c` → `/bin/이름` |
 | `lua/` | Lua 5.4.6 소스 그대로(lua.org 배포판과 같은 파일, 바꾼 곳 없음). `/bin/lua`가 돼요 |
+| `busybox/` | (12단계) busybox 1.36.1 실행 파일과 다시 만드는 `build.sh`. `/bin/busybox`가 돼요 (`busybox/README.md`) |
 | `prebuilt/` | 미리 빌드해 둔 결과. musl C 컴파일러가 없는 컴퓨터에서 `cargo build`하면 이걸 써요 |
 
 ## 필요한 것
@@ -41,7 +42,13 @@ sudo apt install musl-tools      # musl-gcc (Debian, Ubuntu)
 | `ccrash` | NULL 포인터에 써서 죽어요. 이 프로그램만 끝나고 셸은 살아 있어요 |
 | `cdynamic` | 일부러 **동적 링크**로 빌드해요. 커널이 "-static으로 다시 빌드하세요"라고 거절해요 |
 | `lua` | 진짜 프로그램: Lua 5.4 인터프리터. `lua /home/hello.lua`, 그냥 `lua`는 대화형 |
+| `csignal` | (12단계) 시그널 처리 함수, 막기, `sigsuspend`, `alarm`, `SIGCHLD`, `SIGPIPE`, `EINTR`, `sigaltstack`. `csignal ctrlc`는 Ctrl+C를 세 번 잡아요 |
+| `cnettest` | (12단계) 소켓 검사 52가지(127.0.0.1): TCP, UDP, `poll`, `select`, 기다리지 않는 소켓, 옵션 |
+| `chttpget 주소 [포트] [경로]` | (12단계) `getaddrinfo`와 TCP로 웹 페이지 받기 |
+| `cudpecho [포트] [몇 번]` | (12단계) UDP 메아리 서버 |
+| `ctcpserve [포트] [몇 명]` | (12단계) `poll`로 여러 손님을 받는 TCP 서버 |
+| `busybox` | (12단계) 진짜 프로그램: `busybox wget`, `busybox nc`, `busybox httpd` ... |
 
 ## 라이선스
 
-Lua는 MIT 라이선스예요(`lua/doc/readme.html` 끝). musl도 MIT 라이선스이고, `prebuilt/`의 파일에는 musl이 정적으로 들어 있어요.
+Lua는 MIT 라이선스예요(`lua/doc/readme.html` 끝). busybox는 GPL 버전 2예요(`busybox/README.md`). musl도 MIT 라이선스이고, `prebuilt/`의 파일에는 musl이 정적으로 들어 있어요.

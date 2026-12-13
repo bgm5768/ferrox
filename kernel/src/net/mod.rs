@@ -165,6 +165,12 @@ fn calibrate_tsc() {
 }
 
 impl Stack {
+    /// (12단계) 이 곳으로 보낼 때 쓸 내 주소. 127.x(루프백)로 보낼 땐 그 주소 그대로,
+    /// 아니면 DHCP로 받은 내 IP예요. TCP/UDP 체크섬의 "가짜 헤더"에도 같은 주소가 들어가야 해요.
+    pub fn source_ip(&self, dst: Ipv4) -> Ipv4 {
+        if dst[0] == 127 { dst } else { self.config.ip }
+    }
+
     pub fn alloc_socket_id(&mut self) -> u32 {
         self.next_socket_id += 1;
         self.next_socket_id
@@ -239,7 +245,8 @@ impl Stack {
         wire::push16(&mut packet, self.next_ip_id);
         wire::push16(&mut packet, 0x4000); // DF
         packet.extend_from_slice(&[64, protocol, 0, 0]);
-        packet.extend_from_slice(&self.config.ip);
+        let src = self.source_ip(dst);
+        packet.extend_from_slice(&src);
         packet.extend_from_slice(&dst);
         let sum = wire::checksum(&packet[..20], 0);
         wire::put16(&mut packet, 10, sum);
@@ -312,6 +319,8 @@ impl Stack {
         let src = ip_at(data, 12);
         let dst = ip_at(data, 16);
         let for_me = dst == self.config.ip
+            // (12단계) 루프백(카드를 거치지 않은 패킷)이면 127.x도 내 주소예요.
+            || (_src_mac.is_none() && dst[0] == 127)
             || dst == BROADCAST_IP
             || (self.config.configured() && dst == self.config.subnet_broadcast())
             // 주소가 아직 없을 때(DHCP 중)는 내 MAC으로 온 UDP를 받아요. DHCP 답이 그렇게 오거든요.
@@ -466,6 +475,10 @@ pub fn wait_until<T>(deadline: u64, mut check: impl FnMut(&mut Stack) -> Option<
         }
         if now_ticks() >= deadline {
             return Err(SysError::TimedOut);
+        }
+        // (12단계) 처리할 시그널이 왔으면 기다리기를 그만둬요(EINTR).
+        if crate::scheduler::signal_pending() {
+            return Err(SysError::Interrupted);
         }
         // 시스템 호출 안이라 인터럽트는 이미 꺼져 있어요. 그래서 위의 확인과 잠들기 사이에
         // net 태스크가 끼어들 틈이 없어요.

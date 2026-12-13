@@ -100,7 +100,7 @@ pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, ttl: u8, _ip_packet: &[u
     match data[0] {
         // 누가 나에게 ping을 했어요. 받은 그대로(id, seq, 데이터) 돌려줘요.
         // 브로드캐스트 ping에는 답하지 않아요(한 번에 모두가 답하면 네트워크가 시끄러워요).
-        ECHO_REQUEST if dst == stack.config.ip => {
+        ECHO_REQUEST if dst == stack.config.ip || dst[0] == 127 => {
             let mut rest = [0u8; 4];
             rest.copy_from_slice(&data[4..8]);
             stack.icmp.echo_replied += 1;

@@ -104,7 +104,7 @@ fn main() {
             cmd.args(net.split_whitespace());
         }
         Err(_) => {
-            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7", "-device", "e1000,netdev=net0"]);
+            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7,hostfwd=tcp::5577-:7777,hostfwd=tcp::5580-:80", "-device", "e1000,netdev=net0"]);
         }
     }
     // 나머지 인자는 QEMU에 그대로 넘겨요.

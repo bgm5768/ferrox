@@ -1,4 +1,4 @@
-//! 아주 작은 TCP 클라이언트.
+//! 아주 작은 TCP. (12단계부터 서버 쪽도: listen으로 포트를 열어 두고 accept로 연결을 받아요.)
 //!
 //! UDP가 "편지 한 통"이라면 TCP는 "전화 통화"예요. 먼저 연결을 맺고, 그다음 바이트를 순서대로,
 //! 빠짐없이 주고받아요. 그러려고 바이트마다 번호(순번, sequence number)를 매기고,
@@ -18,7 +18,11 @@
 //! 이 구현이 하는 것: 연결 맺기(클라이언트 쪽만), 순서대로 온 데이터 받기, 데이터 보내기(창 크기 지킴),
 //! 시간 안에 ACK가 없으면 다시 보내기(간격을 두 배씩 늘리며 6번까지), FIN으로 끊기, RST 처리,
 //! 닫힌 포트로 온 연결 요청에 RST로 답하기.
-//! 하지 않는 것: 서버 쪽(listen/accept), 순서가 뒤바뀐 조각 모아 두기(버리고 다시 받아요),
+//! (12단계) 서버 쪽 연결 받기(3-way handshake를 거꾸로):
+//!     상대 -> 나   SYN        "통화하실래요?"         -> 새 연결을 SYN_RECEIVED로 만들어요
+//!     나 -> 상대   SYN+ACK    "좋아요"
+//!     상대 -> 나   ACK        -> ESTABLISHED. accept()가 이 연결을 꺼내 가요(그 전까진 대기열에 있어요).
+//! 하지 않는 것: 순서가 뒤바뀐 조각 모아 두기(버리고 다시 받아요),
 //! 혼잡 제어(느린 시작 등), TIME_WAIT 기다리기, 긴급 데이터, 창 크기 배율 옵션.
 
 use super::wire::{self, be16, be32, Ipv4};
@@ -48,6 +52,8 @@ const LINGER_TICKS: u64 = 1000;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     SynSent,
+    /// (12단계) 서버 쪽: SYN을 받고 SYN+ACK를 보냈어요. 상대의 ACK를 기다려요.
+    SynReceived,
     Established,
     /// 내가 FIN을 보냈고 ACK를 기다려요.
     FinWait1,
@@ -64,6 +70,7 @@ impl State {
     pub fn name(&self) -> &'static str {
         match self {
             State::SynSent => "SYN_SENT",
+            State::SynReceived => "SYN_RECEIVED",
             State::Established => "ESTABLISHED",
             State::FinWait1 => "FIN_WAIT_1",
             State::FinWait2 => "FIN_WAIT_2",
@@ -80,6 +87,12 @@ pub struct Conn {
     pub local_port: u16,
     pub remote: Ipv4,
     pub remote_port: u16,
+    /// (12단계) 내 쪽 주소. 보통은 내 IP, 127.0.0.1로 맺은 연결이면 127.0.0.1이에요.
+    pub local_ip: Ipv4,
+    /// (12단계) 서버 쪽 연결이면 어느 listen 소켓으로 들어왔는지(0이면 내가 건 연결).
+    pub listener: u32,
+    /// (12단계) accept()가 이미 꺼내 갔나요?
+    pub accepted: bool,
     pub state: State,
     /// 처음 순번(무작위). 연결마다 달라야 옛 연결의 늦은 패킷과 헷갈리지 않아요.
     iss: u32,
@@ -113,18 +126,29 @@ pub struct Conn {
     pub retransmits: u64,
 }
 
+/// (12단계) listen 중인 포트 하나. 들어온 연결들은 conns에 listener = 이 id로 들어가요.
+pub struct Listener {
+    pub id: u32,
+    pub port: u16,
+    pub owner: u64,
+    /// accept 안 된 연결을 이만큼까지 받아 둬요. 넘치면 새 SYN은 못 들은 척해요(상대가 다시 보내요).
+    pub backlog: usize,
+    pub accepted_total: u64,
+}
+
 pub struct Tcp {
     pub conns: Vec<Conn>,
+    pub listeners: Vec<Listener>,
     pub resets_sent: u64,
 }
 
 impl Tcp {
     pub fn new() -> Tcp {
-        Tcp { conns: Vec::new(), resets_sent: 0 }
+        Tcp { conns: Vec::new(), listeners: Vec::new(), resets_sent: 0 }
     }
 
     pub fn port_in_use(&self, port: u16) -> bool {
-        self.conns.iter().any(|c| c.local_port == port)
+        self.conns.iter().any(|c| c.local_port == port && c.listener == 0) || self.listeners.iter().any(|l| l.port == port)
     }
 
     pub fn find(&mut self, id: u32) -> Option<&mut Conn> {
@@ -174,7 +198,8 @@ impl Conn {
 
     fn segment(&self, my_ip: Ipv4, seq: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
         let ack = if flags & ACK != 0 { self.rcv_nxt } else { 0 };
-        build(my_ip, self.remote, self.local_port, self.remote_port, seq, ack, flags, self.window(), payload)
+        let _ = my_ip;
+        build(self.local_ip, self.remote, self.local_port, self.remote_port, seq, ack, flags, self.window(), payload)
     }
 
     fn arm_timer(&mut self, now: u64) {
@@ -237,6 +262,11 @@ fn send_all(stack: &mut Stack, remote: Ipv4, segments: Vec<Vec<u8>>) {
 
 /// 연결을 시작해요(SYN 보내기). 연결 번호를 돌려주고, 맺어질 때까지는 부른 쪽이 기다려요.
 pub fn connect(stack: &mut Stack, owner: u64, remote: Ipv4, remote_port: u16) -> Result<u32, SysError> {
+    connect_from(stack, owner, 0, remote, remote_port)
+}
+
+/// (12단계) 내 쪽 포트를 정해서(bind 뒤 connect) 연결해요. 0이면 빈 포트를 골라요.
+pub fn connect_from(stack: &mut Stack, owner: u64, local_port: u16, remote: Ipv4, remote_port: u16) -> Result<u32, SysError> {
     if !stack.config.configured() {
         return Err(SysError::NetUnreachable);
     }
@@ -244,7 +274,7 @@ pub fn connect(stack: &mut Stack, owner: u64, remote: Ipv4, remote_port: u16) ->
         return Err(SysError::Invalid);
     }
     let id = stack.alloc_socket_id();
-    let local_port = stack.alloc_port();
+    let local_port = if local_port == 0 { stack.alloc_port() } else { local_port };
     let iss = rdtsc() as u32;
     let now = now_ticks();
     let conn = Conn {
@@ -253,6 +283,9 @@ pub fn connect(stack: &mut Stack, owner: u64, remote: Ipv4, remote_port: u16) ->
         local_port,
         remote,
         remote_port,
+        local_ip: stack.source_ip(remote),
+        listener: 0,
+        accepted: false,
         state: State::SynSent,
         iss,
         snd_una: iss,
@@ -289,7 +322,7 @@ pub fn connect_result(stack: &mut Stack, id: u32) -> Option<Result<(), SysError>
         return Some(Err(e));
     }
     match c.state {
-        State::SynSent => None,
+        State::SynSent | State::SynReceived => None,
         _ => Some(Ok(())),
     }
 }
@@ -343,10 +376,14 @@ pub fn recv(stack: &mut Stack, id: u32, buf: &mut [u8]) -> Option<Result<usize, 
         }
         return Some(Ok(n));
     }
+    // (12단계) 상대가 FIN으로 끝냈다면, 그 뒤에 RST가 왔어도 읽기는 "파일 끝"이에요.
+    if c.fin_received {
+        return Some(Ok(0));
+    }
     if let Some(e) = c.error {
         return Some(Err(e));
     }
-    if c.fin_received || c.state == State::Closed {
+    if c.state == State::Closed {
         return Some(Ok(0));
     }
     None
@@ -400,13 +437,61 @@ pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, data: &[u8]) {
         .iter()
         .position(|c| c.local_port == dst_port && c.remote == src && c.remote_port == src_port && c.state != State::Closed)
     else {
+        // (12단계) listen 중인 포트로 온 새 연결 요청(SYN)이면 받아요.
+        if flags & (SYN | ACK | RST) == SYN && stack.config.configured() {
+            if let Some(l) = stack.tcp.listeners.iter().find(|l| l.port == dst_port) {
+                let (lid, owner, backlog) = (l.id, l.owner, l.backlog);
+                let waiting = stack.tcp.conns.iter().filter(|c| c.listener == lid && !c.accepted).count();
+                if waiting >= backlog {
+                    return; // 대기열이 꽉 찼어요. 못 들은 척하면 상대가 조금 뒤 다시 SYN을 보내요.
+                }
+                let id = stack.alloc_socket_id();
+                let iss = rdtsc() as u32;
+                let conn = Conn {
+                    id,
+                    owner,
+                    local_port: dst_port,
+                    remote: src,
+                    remote_port: src_port,
+                    local_ip: dst,
+                    listener: lid,
+                    accepted: false,
+                    state: State::SynReceived,
+                    iss,
+                    snd_una: iss,
+                    snd_nxt: iss.wrapping_add(1),
+                    snd_wnd: window,
+                    mss: parse_mss(&data[20..header_len]).unwrap_or(536).min(OUR_MSS as usize),
+                    rcv_nxt: seq.wrapping_add(1),
+                    send_buf: VecDeque::new(),
+                    sent: 0,
+                    recv_buf: VecDeque::new(),
+                    fin_wanted: false,
+                    fin_sent: false,
+                    fin_received: false,
+                    error: None,
+                    rto: FIRST_RTO,
+                    retransmit_at: now + FIRST_RTO,
+                    retries: 0,
+                    closed_by_app: false,
+                    closed_at: 0,
+                    bytes_in: 0,
+                    bytes_out: 0,
+                    retransmits: 0,
+                };
+                let syn_ack = conn.segment(my_ip, iss, SYN | ACK, &[]);
+                stack.tcp.conns.push(conn);
+                let _ = stack.send_ip(src, PROTO_TCP, &syn_ack);
+                return;
+            }
+        }
         // 이 포트에서 기다리는 연결이 없어요. RST로 "여기 아무도 없어요"라고 알려요(RST에는 답하지 않아요).
         if flags & RST == 0 && stack.config.configured() {
             let len = payload.len() as u32 + (flags & SYN != 0) as u32 + (flags & FIN != 0) as u32;
             let reset = if flags & ACK != 0 {
-                build(my_ip, src, dst_port, src_port, ack, 0, RST, 0, &[])
+                build(dst, src, dst_port, src_port, ack, 0, RST, 0, &[])
             } else {
-                build(my_ip, src, dst_port, src_port, 0, seq.wrapping_add(len), RST | ACK, 0, &[])
+                build(dst, src, dst_port, src_port, 0, seq.wrapping_add(len), RST | ACK, 0, &[])
             };
             stack.tcp.resets_sent += 1;
             let _ = stack.send_ip(src, PROTO_TCP, &reset);
@@ -425,10 +510,36 @@ pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, data: &[u8]) {
                 c.fail(SysError::ConnRefused, now);
             }
         } else if seq == c.rcv_nxt {
-            c.fail(SysError::ConnReset, now);
+            // (12단계) 리눅스처럼: 상대가 이미 FIN을 보낸 뒤(CLOSE_WAIT)의 RST는 "파이프가 끊겼다"(EPIPE),
+            // 그 밖에는 "연결이 끊겼다"(ECONNRESET).
+            let error = if c.state == State::CloseWait { SysError::Pipe } else { SysError::ConnReset };
+            c.fail(error, now);
         }
         super::wake_users();
         return;
+    }
+
+    // --- (12단계) SYN_RECEIVED: 상대의 ACK를 기다리는 중 ------------------------
+    if c.state == State::SynReceived {
+        if flags & SYN != 0 && flags & ACK == 0 {
+            // 상대가 SYN을 다시 보냈어요(내 SYN+ACK가 사라졌나 봐요). 다시 답해요.
+            out.push(c.segment(my_ip, c.iss, SYN | ACK, &[]));
+            let remote = c.remote;
+            send_all(stack, remote, out);
+            return;
+        }
+        if flags & ACK == 0 || ack != c.snd_nxt {
+            return;
+        }
+        c.snd_una = ack;
+        c.snd_wnd = window;
+        c.state = State::Established;
+        c.retransmit_at = 0;
+        c.retries = 0;
+        c.rto = FIRST_RTO;
+        crate::serial_println!("[tcp] {}:{} 에서 연결이 들어왔어요 (포트 {})", wire::IpFmt(c.remote), c.remote_port, c.local_port);
+        super::wake_users(); // accept()가 기다리고 있을지도 몰라요.
+        // 이 ACK에 데이터나 FIN이 같이 실려 올 수도 있어서, 아래로 이어서 처리해요.
     }
 
     // --- SYN_SENT: SYN+ACK를 기다리는 중 -----------------------------------------
@@ -449,6 +560,17 @@ pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, data: &[u8]) {
         }
         let remote = c.remote;
         send_all(stack, remote, out);
+        return;
+    }
+
+    // --- (12단계) 앱이 이미 닫은 연결에 데이터가 오면 받을 사람이 없어요: RST로 알려요(리눅스와 같아요).
+    if c.closed_by_app && !payload.is_empty() {
+        let reset = c.segment(my_ip, c.snd_nxt, RST | ACK, &[]);
+        c.state = State::Closed;
+        c.retransmit_at = 0;
+        let remote = c.remote;
+        stack.tcp.resets_sent += 1;
+        send_all(stack, remote, alloc::vec![reset]);
         return;
     }
 
@@ -567,6 +689,8 @@ pub fn poll(stack: &mut Stack, now: u64) {
         let mut out = Vec::new();
         if c.state == State::SynSent {
             out.push(c.segment(my_ip, c.iss, SYN, &[]));
+        } else if c.state == State::SynReceived {
+            out.push(c.segment(my_ip, c.iss, SYN | ACK, &[]));
         } else {
             c.sent = 0;
             c.snd_nxt = c.snd_una;
@@ -581,8 +705,11 @@ pub fn poll(stack: &mut Stack, now: u64) {
         send_all(stack, remote, out);
     }
     // 다 끝났고 앱도 닫은 연결, 또는 앱이 닫은 지 오래된 연결을 치워요.
+    // (12단계) accept되기 전에 끝나 버린 서버 쪽 연결도요.
     stack.tcp.conns.retain(|c| {
-        !(c.closed_by_app && (c.state == State::Closed || now > c.closed_at + LINGER_TICKS))
+        let unaccepted = c.listener != 0 && !c.accepted;
+        let done_by_app = c.closed_by_app && (c.state == State::Closed || now > c.closed_at + LINGER_TICKS);
+        !(done_by_app || (unaccepted && c.state == State::Closed))
     });
 }
 
@@ -594,7 +721,7 @@ pub fn close_orphans(stack: &mut Stack) {
         if c.closed_by_app || crate::scheduler::task_alive(c.owner) {
             return true;
         }
-        if c.state != State::Closed && c.state != State::SynSent {
+        if c.state != State::Closed && c.state != State::SynSent && c.state != State::SynReceived {
             resets.push((c.remote, c.segment(my_ip, c.snd_nxt, RST | ACK, &[])));
         }
         false
@@ -602,4 +729,116 @@ pub fn close_orphans(stack: &mut Stack) {
     for (remote, s) in resets {
         let _ = stack.send_ip(remote, PROTO_TCP, &s);
     }
+}
+
+/// (12단계) 포트를 열어 두고 연결을 기다려요(listen). 0이면 빈 포트를 골라요.
+pub fn listen(stack: &mut Stack, port: u16, owner: u64, backlog: usize) -> Result<(u32, u16), SysError> {
+    let port = if port == 0 { stack.alloc_port() } else { port };
+    if stack.tcp.port_in_use(port) {
+        return Err(SysError::AddrInUse);
+    }
+    let id = stack.alloc_socket_id();
+    stack.tcp.listeners.push(Listener { id, port, owner, backlog: backlog.clamp(1, 128), accepted_total: 0 });
+    Ok((id, port))
+}
+
+/// (12단계) 맺어진 연결 하나를 꺼내요. 없으면 None(기다려요).
+pub fn accept(stack: &mut Stack, listener: u32, owner: u64) -> Option<Result<u32, SysError>> {
+    let Some(l) = stack.tcp.listeners.iter_mut().find(|l| l.id == listener) else {
+        return Some(Err(SysError::BadFd));
+    };
+    let c = stack
+        .tcp
+        .conns
+        .iter_mut()
+        .find(|c| c.listener == listener && !c.accepted && !matches!(c.state, State::SynReceived | State::Closed))?;
+    c.accepted = true;
+    c.owner = owner;
+    l.accepted_total += 1;
+    Some(Ok(c.id))
+}
+
+/// (12단계) accept를 기다리는 연결이 있나요? (poll/select가 봐요)
+pub fn accept_ready(stack: &Stack, listener: u32) -> bool {
+    stack.tcp.conns.iter().any(|c| c.listener == listener && !c.accepted && !matches!(c.state, State::SynReceived | State::Closed))
+}
+
+/// (12단계) listen 소켓을 닫아요. 아직 accept 안 된 연결은 RST로 끊어요.
+pub fn close_listener(stack: &mut Stack, listener: u32) {
+    stack.tcp.listeners.retain(|l| l.id != listener);
+    let mut resets = Vec::new();
+    stack.tcp.conns.retain(|c| {
+        if c.listener != listener || c.accepted {
+            return true;
+        }
+        if c.state != State::Closed {
+            resets.push((c.remote, c.segment(c.local_ip, c.snd_nxt, RST | ACK, &[])));
+        }
+        false
+    });
+    for (remote, s) in resets {
+        let _ = stack.send_ip(remote, PROTO_TCP, &s);
+    }
+}
+
+/// (12단계) 한쪽만 닫기(shutdown SHUT_WR): 남은 데이터를 보내고 FIN을 보내지만, 받기는 계속해요.
+pub fn shutdown_write(stack: &mut Stack, id: u32) {
+    let my_ip = stack.config.ip;
+    let now = now_ticks();
+    let Some(c) = stack.tcp.find(id) else { return };
+    let mut out = Vec::new();
+    if matches!(c.state, State::Established | State::CloseWait) && !c.fin_wanted {
+        c.fin_wanted = true;
+        c.output(my_ip, now, &mut out);
+    }
+    let remote = c.remote;
+    send_all(stack, remote, out);
+}
+
+/// (12단계) poll/select용: 읽을 게 있나요(데이터, 파일 끝, 오류)? 쓸 자리가 있나요?
+pub fn readiness(stack: &mut Stack, id: u32) -> (bool, bool, bool) {
+    let Some(c) = stack.tcp.find(id) else { return (true, true, true) };
+    let error = c.error.is_some();
+    let readable = !c.recv_buf.is_empty() || c.fin_received || c.state == State::Closed || error;
+    let writable = error
+        || c.state == State::Closed
+        || (matches!(c.state, State::Established | State::CloseWait) && !c.fin_wanted && c.send_buf.len() < SEND_CAP);
+    (readable, writable, error)
+}
+
+/// (12단계) 받기 버퍼에 쌓인 바이트 수(FIONREAD)
+pub fn pending_bytes(stack: &mut Stack, id: u32) -> usize {
+    stack.tcp.find(id).map_or(0, |c| c.recv_buf.len())
+}
+
+/// (12단계) 보내기가 끝났나요? (shutdown 뒤 남은 상태 확인용) 상대 주소와 포트, 내 주소와 포트.
+pub fn endpoints(stack: &mut Stack, id: u32) -> Option<(Ipv4, u16, Ipv4, u16)> {
+    stack.tcp.find(id).map(|c| (c.local_ip, c.local_port, c.remote, c.remote_port))
+}
+
+/// (12단계) 연결의 오류를 꺼내요(SO_ERROR). 한 번 꺼내면 지워지지는 않아요(간단하게).
+pub fn error_of(stack: &mut Stack, id: u32) -> Option<SysError> {
+    stack.tcp.find(id).and_then(|c| c.error)
+}
+
+/// (12단계) MSG_PEEK: 받기 버퍼를 비우지 않고 들여다봐요.
+pub fn peek(stack: &mut Stack, id: u32, buf: &mut [u8]) -> Option<Result<usize, SysError>> {
+    let c = match stack.tcp.find(id) {
+        None => return Some(Err(SysError::BadFd)),
+        Some(c) => c,
+    };
+    if !c.recv_buf.is_empty() {
+        let n = buf.len().min(c.recv_buf.len());
+        for (dst, src) in buf.iter_mut().zip(c.recv_buf.iter()) {
+            *dst = *src;
+        }
+        return Some(Ok(n));
+    }
+    if let Some(e) = c.error {
+        return Some(Err(e));
+    }
+    if c.fin_received || c.state == State::Closed {
+        return Some(Ok(0));
+    }
+    None
 }

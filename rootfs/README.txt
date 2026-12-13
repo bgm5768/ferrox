@@ -1,4 +1,4 @@
-Welcome to my_os stage 11!
+Welcome to my_os stage 12!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -49,8 +49,20 @@ auxv). So ordinary C programs written for Linux, compiled with musl libc and
   ccrash                     dies on a NULL pointer; the shell survives
   lua /home/hello.lua        the real Lua 5.4 interpreter, rebuilt
   lua                        interactive Lua (Ctrl+D or os.exit() to leave)
-Not there yet: dynamic linking (.so files), threads, signal handlers,
-file permissions, shared memory, sockets for Linux programs.
+
+New in stage 12: signals and sockets for Linux programs. Programs can catch
+signals with their own handlers (Ctrl+C sends SIGINT, SIGCHLD, SIGPIPE,
+alarm), and use BSD sockets (TCP and UDP, listen/accept, poll, select).
+  csignal                    16 signal checks
+  csignal ctrlc              catches Ctrl+C three times
+  cnettest                   52 socket checks over 127.0.0.1
+  chttpget host 8000 /       fetch a page from the host (host = 10.0.2.2)
+  ctcpserve                  TCP server; on the host: nc 127.0.0.1 5577
+  cudpecho                   UDP echo; on the host: UDP to 127.0.0.1:5555
+  busybox wget -O - http://10.0.2.2:8000/
+  busybox httpd -f -p 80 -h /www   then open http://127.0.0.1:5580/ on the host
+Not there yet: dynamic linking (.so files), threads, job control (Ctrl+Z),
+a raw terminal, file permissions, shared memory, AF_UNIX, IPv6, epoll.
 
 Network things to try:
   ifconfig                   address, gateway, packet counters

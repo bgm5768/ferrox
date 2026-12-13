@@ -85,7 +85,7 @@ pub fn send_from(stack: &mut Stack, src_port: u16, dst: Ipv4, dst_port: u16, dat
     wire::push16(&mut d, length as u16);
     wire::push16(&mut d, 0);
     d.extend_from_slice(data);
-    let mut sum = wire::checksum(&d, wire::pseudo_header_sum(stack.config.ip, dst, PROTO_UDP, length));
+    let mut sum = wire::checksum(&d, wire::pseudo_header_sum(stack.source_ip(dst), dst, PROTO_UDP, length));
     if sum == 0 {
         sum = 0xffff; // UDP에서 0은 "체크섬 안 씀"이라는 뜻이라, 계산 결과가 0이면 0xFFFF로 보내요.
     }
@@ -99,6 +99,19 @@ pub fn send(stack: &mut Stack, id: u32, dst: Ipv4, dst_port: u16, data: &[u8]) -
         return Err(SysError::Invalid);
     }
     send_from(stack, port, dst, dst_port, data)
+}
+
+/// (12단계) 줄에 데이터그램이 있나요? 있으면 맨 앞 것의 크기(poll, FIONREAD용)
+pub fn peek_len(stack: &mut Stack, id: u32) -> Option<usize> {
+    stack.udp.find(id).and_then(|s| s.queue.front().map(|d| d.data.len()))
+}
+
+/// (12단계) MSG_PEEK: 맨 앞 데이터그램을 꺼내지 않고 복사해서 줘요.
+pub fn peek(stack: &mut Stack, id: u32) -> Option<Result<Datagram, SysError>> {
+    match stack.udp.find(id) {
+        None => Some(Err(SysError::BadFd)),
+        Some(s) => s.queue.front().map(|d| Ok(Datagram { from: d.from, from_port: d.from_port, data: d.data.clone() })),
+    }
 }
 
 /// 줄에서 데이터그램 하나를 꺼내요.

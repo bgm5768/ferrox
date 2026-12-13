@@ -70,6 +70,11 @@ fn main() {
     files.push(("/bin/sh".to_string(), shell));
     // (11단계) 리눅스용 C 프로그램: c/programs/*.c 와 Lua를 musl로 빌드해서 /bin에 넣어요.
     build_c_programs(&root, &out_dir, &mut files);
+    // (12단계) busybox: 고치지 않은 리눅스 프로그램(wget, nc, httpd). c/busybox/build.sh로 만든 파일을 그대로 넣어요.
+    match fs::read(root.join("c/busybox/busybox")) {
+        Ok(data) => files.push(("/bin/busybox".to_string(), data)),
+        Err(_) => println!("cargo:warning=c/busybox/busybox is missing: /bin/busybox is left out (run sh c/busybox/build.sh)"),
+    }
     // (10단계) 패키지 서명을 확인할 공개 키. 공개 키(.pub)만 넣어요. 비밀 키(.secret)는 절대 넣지 않아요.
     let mut keys = 0;
     if let Ok(entries) = fs::read_dir(&keys_dir) {

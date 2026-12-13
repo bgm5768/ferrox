@@ -40,6 +40,9 @@ pub enum State {
     WaitingForChild,
     /// (8단계) 파이프에 데이터가 들어오거나(읽는 쪽), 자리가 나기를(쓰는 쪽) 기다리는 중
     WaitingForPipe { id: u64 },
+    /// (12단계) poll/select: 여러 파일 번호 중 하나가 준비되기를 기다리는 중. 파이프, 키보드, 네트워크에
+    /// 무슨 일이 생기면 깨어나 다시 확인해요. until이 u64::MAX면 시간 제한 없음
+    WaitingForPoll { until: u64 },
     /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
     Finished,
 }
@@ -161,14 +164,33 @@ pub fn reset_fpu() {
 
 /// (11단계) 시그널마다 프로그램이 정해 둔 처리 방법(rt_sigaction으로 받은 그대로).
 /// handler 0 = 기본 동작(SIG_DFL), 1 = 무시(SIG_IGN), 그 밖 = 프로그램의 함수 주소.
-/// 아직 프로그램 함수를 불러 주지는 못해요(README의 "아직 없는 것"). 무시(SIG_IGN)는 지켜요:
-/// SIGPIPE를 무시하면 끊긴 파이프에 쓸 때 끝나는 대신 EPIPE 오류를 받고, SIGINT를 무시하면 Ctrl+C에 안 끝나요.
+/// (12단계) 이제 프로그램 함수(시그널 처리 함수)를 정말로 불러 줘요(signal.rs).
 #[derive(Clone, Copy, Default)]
 pub struct SigAction {
     pub handler: u64,
     pub flags: u64,
     pub restorer: u64,
     pub mask: u64,
+}
+
+/// (12단계) 기다리고 있는 시그널 하나에 붙는 설명(처리 함수가 SA_SIGINFO로 받는 siginfo의 일부).
+#[derive(Clone, Copy, Default)]
+pub struct SigInfo {
+    /// si_code: 0 = kill로 보냄(SI_USER), 0x80 = 커널이 보냄(SI_KERNEL), -6 = tkill, SIGCHLD면 CLD_EXITED(1) 등
+    pub code: i32,
+    /// 보낸 프로세스(SIGCHLD면 끝난 자식) 번호
+    pub pid: u32,
+    /// SIGCHLD: 자식의 종료 코드나 시그널 번호
+    pub status: i32,
+}
+
+/// (12단계) sigaltstack으로 정한 "시그널 처리 함수 전용 스택"
+#[derive(Clone, Copy, Default)]
+pub struct AltStack {
+    pub sp: u64,
+    pub size: u64,
+    /// 꺼져 있나요(SS_DISABLE)
+    pub disabled: bool,
 }
 
 /// 열린 파일 하나가 가리키는 것.
@@ -194,6 +216,8 @@ pub enum Handle {
     Dir { file: crate::vfs::FileId, path: String },
     /// (11단계) /dev/null: 읽으면 언제나 파일 끝, 쓰면 다 버려요.
     Null,
+    /// (12단계) 리눅스식 소켓(socket()으로 만든 것). TCP 연결, listen 소켓, UDP 소켓 모두 이거예요.
+    Socket(Arc<crate::socket::Socket>),
 }
 
 /// (8단계) "열린 파일" 하나. 파일 디스크립터 표의 칸은 이걸 가리키는 Arc예요.
@@ -208,17 +232,27 @@ pub struct OpenFile {
     pub handle: Handle,
     /// 파일이면 다음에 읽고 쓸 위치
     pub offset: AtomicUsize,
+    /// (12단계) 열린 파일의 상태 플래그(fcntl F_GETFL/F_SETFL). 지금은 O_NONBLOCK(0x800)만 봐요.
+    pub flags: core::sync::atomic::AtomicU32,
 }
+
+/// (12단계) "기다리지 말고 바로 EAGAIN을 줘요"
+pub const O_NONBLOCK: u32 = 0x800;
 
 pub type Fd = Arc<OpenFile>;
 
 impl OpenFile {
     pub fn new(handle: Handle) -> Fd {
-        Arc::new(OpenFile { handle, offset: AtomicUsize::new(0) })
+        Arc::new(OpenFile { handle, offset: AtomicUsize::new(0), flags: core::sync::atomic::AtomicU32::new(0) })
     }
 
     pub fn with_offset(handle: Handle, offset: usize) -> Fd {
-        Arc::new(OpenFile { handle, offset: AtomicUsize::new(offset) })
+        Arc::new(OpenFile { handle, offset: AtomicUsize::new(offset), flags: core::sync::atomic::AtomicU32::new(0) })
+    }
+
+    /// (12단계) O_NONBLOCK이 켜져 있나요?
+    pub fn nonblocking(&self) -> bool {
+        self.flags.load(core::sync::atomic::Ordering::Relaxed) & O_NONBLOCK != 0
     }
 
     /// 디스크(/disk) 위의 파일을 가리키나요? (format이 확인해요)
@@ -283,6 +317,18 @@ pub struct Task {
     /// (11단계) 시그널 처리 방법(1~64번)과 막아 둔 시그널(rt_sigprocmask)
     pub sigactions: [SigAction; 65],
     pub sigmask: u64,
+    /// (12단계) 도착했지만 아직 처리하지 않은 시그널들(비트 n = n번)과 그 설명
+    pub pending: u64,
+    pub siginfo: [SigInfo; 65],
+    /// (12단계) sigaltstack
+    pub altstack: AltStack,
+    /// (12단계) sigsuspend/ppoll/pselect가 잠깐 바꾼 마스크: 시그널을 처리한 뒤 이걸로 되돌려요.
+    pub saved_mask: Option<u64>,
+    /// (12단계) rt_sigtimedwait가 기다리는 시그널들. 막아 둔 시그널이라도 이 안이면 깨워요.
+    pub sigwait: u64,
+    /// (12단계) alarm/setitimer: SIGALRM을 보낼 틱(0이면 없음)과 반복 간격(틱)
+    pub alarm_at: u64,
+    pub alarm_interval: u64,
 }
 
 impl Task {
@@ -310,6 +356,13 @@ impl Task {
             cloexec: 0,
             sigactions: [SigAction::default(); 65],
             sigmask: 0,
+            pending: 0,
+            siginfo: [SigInfo::default(); 65],
+            altstack: AltStack { sp: 0, size: 0, disabled: true },
+            saved_mask: None,
+            sigwait: 0,
+            alarm_at: 0,
+            alarm_interval: 0,
         }
     }
 

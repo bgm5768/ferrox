@@ -1,0 +1,288 @@
+//! (12단계) 시그널 처리 함수 부르기.
+//!
+//! 11단계까지 시그널은 "끝내기"와 "무시" 두 가지뿐이었어요. 이제 리눅스처럼 프로그램이 정해 둔
+//! 함수(시그널 처리 함수)를 불러 줘요. 순서는 이래요.
+//!
+//!   1. 누가 시그널을 보내면(kill, Ctrl+C, 자식이 끝남, alarm ...) 받는 쪽 태스크의 `pending`에
+//!      비트를 켜요(scheduler.rs의 post). 자고 있었으면 깨워요. 깨어난 시스템 호출은 EINTR로 돌아가요.
+//!   2. 그 태스크가 커널에서 사용자 모드로 돌아가기 직전(시스템 호출 끝, 타이머/키보드 인터럽트 끝)에
+//!      `deliver`가 불려요. 처리할 시그널이 있으면 사용자 스택에 "시그널 프레임"을 쌓아요.
+//!      프레임에는 지금 레지스터 전부, 부동소수점 상태, 막아 둔 시그널 목록이 들어가요(리눅스의 rt_sigframe과 같은 모양).
+//!   3. 돌아갈 곳(rip)을 처리 함수로 바꾸고 rdi=시그널 번호, rsi=siginfo, rdx=ucontext를 넣어요.
+//!      처리 함수가 `ret` 하면 프레임 맨 위에 넣어 둔 restorer(C 라이브러리의 작은 함수)로 가요.
+//!   4. restorer가 rt_sigreturn(15번)을 부르면 `sigreturn`이 프레임에서 레지스터를 모두 되돌려요.
+//!      프로그램은 시그널이 오기 전 하던 일을 그대로 이어서 해요.
+//!
+//! 프레임 모양 (낮은 주소부터, 리눅스 x86_64와 같아요. musl이 이 모양을 그대로 읽어요)
+//!   +0    pretcode: restorer 주소 (처리 함수의 "돌아갈 주소")
+//!   +8    ucontext: uc_flags, uc_link, uc_stack(24바이트), uc_mcontext(sigcontext 256바이트), uc_sigmask
+//!   +312  siginfo (128바이트)
+//!   ...   (16바이트 경계에 맞춘) fxsave 512바이트: 부동소수점/SSE 레지스터
+
+use crate::scheduler::{self, Disposition, UNBLOCKABLE_BITS};
+use crate::syscall::{self, Registers, SysError};
+use crate::task::{AltStack, FpuState, SigAction, SigInfo};
+use crate::memory;
+
+#[allow(dead_code)]
+pub const SA_SIGINFO: u64 = 4;
+pub const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+pub const SA_RESETHAND: u64 = 0x8000_0000;
+
+pub const SS_ONSTACK: u32 = 1;
+pub const SS_DISABLE: u32 = 2;
+pub const MINSIGSTKSZ: u64 = 2048;
+
+/// 시그널 처리 함수가 쓰지 않는다고 약속된 스택 아래 128바이트(red zone)는 건너뛰어요.
+const RED_ZONE: u64 = 128;
+const UCONTEXT_SIZE: u64 = 304;
+const SIGINFO_SIZE: u64 = 128;
+const FRAME_SIZE: u64 = 8 + UCONTEXT_SIZE + SIGINFO_SIZE;
+const FPSTATE_SIZE: u64 = 512;
+/// ucontext 안에서 sigcontext(레지스터들)가 시작하는 곳과 uc_sigmask 자리
+const MCONTEXT: usize = 40;
+const SIGMASK: usize = 296;
+
+/// 사용자 프로그램이 바꿀 수 있는 rflags 비트: CF PF AF ZF SF DF OF AC
+const USER_FLAGS: u64 = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x400 | 0x800 | 0x4_0000;
+
+/// 이 시스템 호출이 시그널 때문에 EINTR로 끊겼을 때, 처리 함수가 SA_RESTART면 다시 해도 되나요?
+/// 리눅스처럼 "시간을 재며 기다리는 것"과 "시그널을 기다리는 것"은 다시 하지 않고 EINTR을 줘요.
+fn restartable(number: u64) -> bool {
+    !matches!(
+        number,
+        7 | 23 | 34 | 35 | 130 | 128 | 230 | 232 | 270 | 271 | 281 // poll select pause nanosleep sigsuspend sigtimedwait clock_nanosleep epoll_wait pselect6 ppoll epoll_pwait
+    )
+}
+
+/// 지금 태스크가 rsp에서 sigaltstack 위에 있나요?
+fn on_altstack(alt: &AltStack, rsp: u64) -> bool {
+    !alt.disabled && rsp > alt.sp && rsp <= alt.sp + alt.size
+}
+
+/// sigaltstack에 보여 줄 ss_flags
+pub fn altstack_flags(alt: &AltStack, rsp: u64) -> u32 {
+    if alt.disabled {
+        SS_DISABLE
+    } else if on_altstack(alt, rsp) {
+        SS_ONSTACK
+    } else {
+        0
+    }
+}
+
+enum Next {
+    Terminate(u64),
+    Handle { sig: u64, act: SigAction, info: SigInfo, alt: AltStack, old_mask: u64 },
+}
+
+/// 사용자 모드로 돌아가기 직전에 불러요(인터럽트는 꺼져 있어요). 처리할 시그널이 있으면
+/// 끝내거나(기본 동작), 처리 함수로 가도록 regs를 바꿔요.
+/// interrupted: 방금 끝난 시스템 호출이 EINTR로 끊겼다면 그 번호(SA_RESTART로 다시 할지 정해요).
+pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
+    if regs.cs & 3 != 3 {
+        return;
+    }
+    let next = scheduler::with_current(|t| {
+        if !t.is_user() {
+            return None;
+        }
+        loop {
+            let ready = t.pending & !(t.sigmask & !UNBLOCKABLE_BITS);
+            if ready == 0 {
+                // sigsuspend/ppoll이 잠깐 바꾼 마스크를 되돌려요.
+                if let Some(mask) = t.saved_mask.take() {
+                    t.sigmask = mask;
+                }
+                return None;
+            }
+            let sig = ready.trailing_zeros() as u64 + 1;
+            let bit = scheduler::sig_bit(sig);
+            t.pending &= !bit;
+            match scheduler::disposition(t, sig) {
+                Disposition::Ignore => continue,
+                Disposition::Terminate => return Some(Next::Terminate(sig)),
+                Disposition::Handler => {
+                    let act = t.sigactions[sig as usize];
+                    let old_mask = t.saved_mask.take().unwrap_or(t.sigmask);
+                    let mut mask = t.sigmask | act.mask;
+                    if act.flags & SA_NODEFER == 0 {
+                        mask |= bit;
+                    }
+                    t.sigmask = mask & !UNBLOCKABLE_BITS;
+                    if act.flags & SA_RESETHAND != 0 {
+                        t.sigactions[sig as usize] = SigAction::default();
+                        if sig == scheduler::SIGINT {
+                            t.ignore_sigint = false;
+                        }
+                    }
+                    let info = t.siginfo[sig as usize];
+                    return Some(Next::Handle { sig, act, info, alt: t.altstack, old_mask });
+                }
+            }
+        }
+    });
+    match next {
+        None => {
+            // 처리 함수 없이 끊긴 시스템 호출(막아 둔 시그널이 풀리며 사라진 경우 등)은 조용히 다시 해요.
+            if let Some(number) = interrupted {
+                if restartable(number) {
+                    regs.rax = number;
+                    regs.rip -= 2;
+                }
+            }
+        }
+        Some(Next::Terminate(sig)) => {
+            crate::serial_println!("[signal] #{} 시그널 {}번 기본 동작으로 끝남", scheduler::current_id(), sig);
+            scheduler::exit_current(-(sig as i64));
+        }
+        Some(Next::Handle { sig, act, info, alt, old_mask }) => {
+            if let Some(number) = interrupted {
+                // syscall(0f 05)과 int 0x80(cd 80)은 둘 다 2바이트라서 rip을 2 되돌리면 다시 불러요.
+                if act.flags & SA_RESTART != 0 && restartable(number) {
+                    regs.rax = number;
+                    regs.rip -= 2;
+                }
+            }
+            if setup_frame(regs, sig, &act, &info, &alt, old_mask).is_err() {
+                // 스택에 프레임을 쌓을 수 없어요(스택이 망가졌거나 restorer가 없음). 리눅스처럼 SIGSEGV로 끝내요.
+                let name = scheduler::with_current(|t| t.name.clone());
+                crate::console::kernel_message(format_args!(
+                    "process #{} {} killed: could not deliver signal {}", scheduler::current_id(), name, sig
+                ));
+                scheduler::exit_current(scheduler::EXIT_FAULT);
+            }
+        }
+    }
+}
+
+fn put(buf: &mut [u8], at: usize, value: u64) {
+    buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn get(buf: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(buf[at..at + 8].try_into().unwrap())
+}
+
+/// 사용자 스택에 시그널 프레임을 쌓고 regs를 처리 함수로 돌려요.
+fn setup_frame(regs: &mut Registers, sig: u64, act: &SigAction, info: &SigInfo, alt: &AltStack, old_mask: u64) -> Result<(), SysError> {
+    if act.flags & SA_RESTORER == 0 || act.restorer == 0 {
+        return Err(SysError::Fault);
+    }
+    let mut sp = if act.flags & SA_ONSTACK != 0 && !alt.disabled && !on_altstack(alt, regs.rsp) {
+        alt.sp + alt.size
+    } else {
+        regs.rsp.wrapping_sub(RED_ZONE)
+    };
+    sp = sp.wrapping_sub(FPSTATE_SIZE) & !63;
+    let fp = sp;
+    sp = (sp.wrapping_sub(FRAME_SIZE) & !15).wrapping_sub(8);
+    // 처리 함수에 들어갈 때 rsp % 16 == 8 (방금 call로 들어온 것과 같아요). 프레임 전체를 한 번에 검사해요.
+    let total = fp + FPSTATE_SIZE - sp;
+    let dst = syscall::user_bytes_mut(sp, total)?;
+
+    let mut frame = [0u8; FRAME_SIZE as usize];
+    put(&mut frame, 0, act.restorer);
+    let uc = 8usize;
+    // uc_flags, uc_link = 0. uc_stack:
+    put(&mut frame, uc + 16, alt.sp);
+    frame[uc + 24..uc + 28].copy_from_slice(&altstack_flags(alt, regs.rsp).to_le_bytes());
+    put(&mut frame, uc + 32, alt.size);
+    // sigcontext: r8..r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags, cs/gs/fs/ss, err, trapno, oldmask, cr2, fpstate
+    let mc = uc + MCONTEXT;
+    let gregs = [
+        regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14, regs.r15,
+        regs.rdi, regs.rsi, regs.rbp, regs.rbx, regs.rdx, regs.rax, regs.rcx, regs.rsp, regs.rip, regs.rflags,
+        (regs.cs & 0xffff) | ((regs.ss & 0xffff) << 48),
+        0, 0, old_mask, 0, fp,
+    ];
+    for (i, v) in gregs.iter().enumerate() {
+        put(&mut frame, mc + i * 8, *v);
+    }
+    put(&mut frame, uc + SIGMASK, old_mask);
+    // siginfo
+    let si = 8 + UCONTEXT_SIZE as usize;
+    frame[si..si + 4].copy_from_slice(&(sig as i32).to_le_bytes());
+    frame[si + 8..si + 12].copy_from_slice(&info.code.to_le_bytes());
+    frame[si + 16..si + 20].copy_from_slice(&info.pid.to_le_bytes());
+    if sig == scheduler::SIGCHLD {
+        frame[si + 24..si + 28].copy_from_slice(&info.status.to_le_bytes());
+    }
+    dst[..FRAME_SIZE as usize].copy_from_slice(&frame);
+
+    // 부동소수점/SSE 레지스터: 지금 CPU에 이 태스크의 값이 들어 있어요. 저장하고, 처리 함수는 깨끗한 상태로 시작해요.
+    let mut area = FpuState::initial();
+    crate::task::save_fpu(&mut area);
+    let off = (fp - sp) as usize;
+    dst[off..off + 512].copy_from_slice(&area.0);
+    crate::task::reset_fpu();
+
+    regs.rdi = sig;
+    regs.rsi = sp + si as u64;
+    regs.rdx = sp + uc as u64;
+    regs.rax = 0;
+    regs.rsp = sp;
+    regs.rip = act.handler;
+    regs.rflags &= !(0x400 | 0x100 | 0x4_0000); // DF, TF, AC 끄기
+    Ok(())
+}
+
+/// rt_sigreturn: 처리 함수가 끝났어요. 프레임에 저장해 둔 레지스터와 마스크를 되돌려요.
+/// 돌려주는 값이 rax 자리에 들어가니, 저장해 둔 rax를 돌려줘요.
+pub fn sigreturn(regs: &mut Registers) -> Result<u64, SysError> {
+    // 처리 함수의 ret이 pretcode를 꺼냈으니 지금 rsp가 곧 ucontext예요.
+    let uc = regs.rsp;
+    let b = match syscall::user_bytes(uc, UCONTEXT_SIZE) {
+        Ok(b) => b,
+        Err(_) => bad_frame(),
+    };
+    let mut frame = [0u8; UCONTEXT_SIZE as usize];
+    frame.copy_from_slice(b);
+    let g = |i: usize| get(&frame, MCONTEXT + i * 8);
+    let rip = g(16);
+    let rsp = g(15);
+    // 이상한 주소로 iretq하면 커널 안에서 예외가 나요. 사용자 영역인지 꼭 확인해요.
+    if !(memory::USER_START..memory::USER_END).contains(&rip) || rsp > memory::USER_END {
+        bad_frame();
+    }
+    let fpstate = g(23);
+    if fpstate != 0 {
+        let src = match syscall::user_bytes(fpstate, FPSTATE_SIZE) {
+            Ok(b) => b,
+            Err(_) => bad_frame(),
+        };
+        let mut area = FpuState::initial();
+        area.0.copy_from_slice(src);
+        // MXCSR의 쓰면 안 되는 비트가 켜져 있으면 fxrstor가 커널 안에서 예외를 내요. 걸러 내요.
+        let mut probe = FpuState::initial();
+        crate::task::save_fpu(&mut probe);
+        let mut mask = u32::from_le_bytes(probe.0[28..32].try_into().unwrap());
+        if mask == 0 {
+            mask = 0xffbf;
+        }
+        let mxcsr = u32::from_le_bytes(area.0[24..28].try_into().unwrap()) & mask;
+        area.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+        crate::task::load_fpu(&area);
+    } else {
+        crate::task::reset_fpu();
+    }
+    regs.r8 = g(0); regs.r9 = g(1); regs.r10 = g(2); regs.r11 = g(3);
+    regs.r12 = g(4); regs.r13 = g(5); regs.r14 = g(6); regs.r15 = g(7);
+    regs.rdi = g(8); regs.rsi = g(9); regs.rbp = g(10); regs.rbx = g(11);
+    regs.rdx = g(12); regs.rcx = g(14);
+    regs.rsp = rsp;
+    regs.rip = rip;
+    regs.rflags = (regs.rflags & !USER_FLAGS) | (g(17) & USER_FLAGS) | 0x202;
+    let mask = get(&frame, SIGMASK) & !UNBLOCKABLE_BITS;
+    scheduler::with_current(|t| t.sigmask = mask);
+    Ok(g(13))
+}
+
+fn bad_frame() -> ! {
+    let name = scheduler::with_current(|t| t.name.clone());
+    crate::console::kernel_message(format_args!("process #{} {} killed: bad signal frame", scheduler::current_id(), name));
+    scheduler::exit_current(scheduler::EXIT_FAULT);
+}

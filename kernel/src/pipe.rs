@@ -100,6 +100,17 @@ impl Pipe {
         Progress::Done(n)
     }
 
+    /// (12단계) poll/select용: (읽을 게 있나/파일 끝, 쓸 자리가 있나, 읽는 쪽이 닫혔나, 쓰는 쪽이 닫혔나)
+    pub fn poll_state(&self) -> (bool, bool, bool, bool) {
+        let p = self.inner.lock();
+        (!p.buffer.is_empty(), p.buffer.len() < PIPE_SIZE, !p.reader_open, !p.writer_open)
+    }
+
+    /// (12단계) 지금 쌓여 있는 바이트 수(FIONREAD)
+    pub fn len(&self) -> usize {
+        self.inner.lock().buffer.len()
+    }
+
     pub fn close_reader(&self) {
         self.inner.lock().reader_open = false;
         scheduler::wake_pipe_waiters(self.id);

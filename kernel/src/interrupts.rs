@@ -113,8 +113,10 @@ pub fn init() {
         idt[DOUBLE_FAULT] = IdtEntry::new(double_fault_handler as *const () as u64, DOUBLE_FAULT_IST);
         idt[GENERAL_PROTECTION] = IdtEntry::new(general_protection_handler as *const () as u64, 0);
         idt[PAGE_FAULT] = IdtEntry::new(page_fault_handler as *const () as u64, 0);
-        idt[TIMER_VECTOR as usize] = IdtEntry::new(timer_handler as *const () as u64, 0);
-        idt[KEYBOARD_VECTOR as usize] = IdtEntry::new(keyboard_handler as *const () as u64, 0);
+        // (12단계) 타이머와 키보드는 어셈블리 입구(아래)를 거쳐요. 사용자 모드로 돌아가기 직전에
+        // 시그널 처리 함수를 부를 수 있게 레지스터를 전부 쌓아 두려고요.
+        idt[TIMER_VECTOR as usize] = IdtEntry::new(timer_entry as *const () as u64, 0);
+        idt[KEYBOARD_VECTOR as usize] = IdtEntry::new(keyboard_entry as *const () as u64, 0);
         // 사용자 프로그램이 `int 0x80`으로 부를 수 있게 dpl 3으로 열어 둬요.
         idt[SYSCALL_VECTOR] = IdtEntry::with_privilege(crate::syscall::syscall_entry as *const () as u64, 0, 3);
 
@@ -301,16 +303,49 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u
 /// 부팅 후 타이머 인터럽트가 온 횟수. 초당 TIMER_HZ번 늘어나요.
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// 32번: 타이머. 횟수를 세고, 상태 표시줄을 그리고, 스케줄러에게 알려요.
-///
-/// 3단계의 핵심: 스케줄러가 여기서 다른 태스크로 전환할 수 있어요.
-/// 그러면 이 함수는 "전환한 태스크가 다시 차례를 받을 때까지" 돌아오지 않아요.
-/// 지금 태스크의 레지스터와 iretq로 돌아갈 정보는 모두 지금 태스크의 스택에 남아 있어서,
-/// 나중에 다시 차례가 오면 아무 일 없었던 것처럼 iretq로 원래 하던 일에 돌아가요.
-///
-/// 그래서 EOI는 전환하기 "전에" 보내야 해요. 다음 태스크가 이 함수로 돌아오지 않는
-/// 새 태스크라면, EOI를 안 보낸 PIC가 다음 타이머를 영영 안 보내거든요.
-extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
+// 32번: 타이머. 횟수를 세고, 상태 표시줄을 그리고, 스케줄러에게 알려요.
+//
+// 3단계의 핵심: 스케줄러가 여기서 다른 태스크로 전환할 수 있어요.
+// 그러면 이 함수는 "전환한 태스크가 다시 차례를 받을 때까지" 돌아오지 않아요.
+// 지금 태스크의 레지스터와 iretq로 돌아갈 정보는 모두 지금 태스크의 스택에 남아 있어서,
+// 나중에 다시 차례가 오면 아무 일 없었던 것처럼 iretq로 원래 하던 일에 돌아가요.
+//
+// 그래서 EOI는 전환하기 "전에" 보내야 해요. 다음 태스크가 이 함수로 돌아오지 않는
+// 새 태스크라면, EOI를 안 보낸 PIC가 다음 타이머를 영영 안 보내거든요.
+// (12단계) 타이머와 키보드 인터럽트 입구. syscall_entry와 같은 모양으로 레지스터를 쌓아요(syscall::Registers).
+// 그러면 처리가 끝나고 사용자 모드로 돌아가기 직전에 signal::deliver가 rip/rsp를 처리 함수로 바꿀 수 있어요.
+// 계속 돌던 프로그램(예: while(!flag);)도 Ctrl+C나 kill을 받으면 처리 함수가 곧바로 불려요.
+core::arch::global_asm!(
+    ".global timer_entry",
+    "timer_entry:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "call {timer}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    ".global keyboard_entry",
+    "keyboard_entry:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "call {keyboard}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    timer = sym timer_handler,
+    keyboard = sym keyboard_handler,
+);
+
+unsafe extern "C" {
+    fn timer_entry();
+    fn keyboard_entry();
+}
+
+extern "C" fn timer_handler(regs: &mut crate::syscall::Registers) {
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     if ticks % 10 == 0 {
         console::draw_status(ticks);
@@ -318,6 +353,7 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
     console::tick(ticks);
     pic::end_of_interrupt(TIMER_VECTOR);
     scheduler::on_timer_tick(ticks);
+    crate::signal::deliver(regs, None);
 }
 
 /// (6단계) 네트워크 카드 인터럽트가 들어오는 번호. set_nic_irq가 정해요.
@@ -349,7 +385,7 @@ extern "x86-interrupt" fn nic_handler(_frame: InterruptStackFrame) {
 /// 33번: 키보드. 키를 누르거나 뗄 때마다 와요.
 /// 0x60번 포트에서 "스캔 코드"(어느 키가 눌렸는지를 나타내는 숫자)를 꼭 읽어야
 /// 키보드가 다음 키를 보내 줘요.
-extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
+extern "C" fn keyboard_handler(regs: &mut crate::syscall::Registers) {
     let scancode = unsafe { crate::port::inb(0x60) };
     let event = keyboard::handle_scancode(scancode);
     // EOI를 먼저 보내요. Ctrl+C 처리에서 다른 태스크로 넘어갈 수 있거든요.
@@ -361,12 +397,13 @@ extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
         // Ctrl+C: (8단계) 앞쪽(foreground) 프로세스 그룹 전체에 SIGINT를 보내요.
         // `counter | grep 1`이면 counter와 grep이 같이 끝나요. 셸은 SIGINT를 무시해서 살아남아요.
         // 아무도 안 끝났으면(셸이 프롬프트에서 기다리는 중) 셸의 입력 줄만 비워요.
+        // (12단계) SIGINT 처리 함수를 둔 프로그램은 끝나지 않고 그 함수가 불려요.
         KeyEvent::Interrupt => {
-            let (killed, was_current) = scheduler::interrupt_foreground();
+            let (killed, was_current, caught) = scheduler::interrupt_foreground();
             for (pid, name) in &killed {
                 console::kernel_message(format_args!("process #{} {} interrupted (Ctrl+C)", pid, name));
             }
-            if killed.is_empty() {
+            if killed.is_empty() && !caught {
                 keyboard::finish_empty_line();
                 scheduler::wake_key_waiters();
             } else if was_current {
@@ -376,4 +413,5 @@ extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
             }
         }
     }
+    crate::signal::deliver(regs, None);
 }

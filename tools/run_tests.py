@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""11단계 자동 부팅 테스트 (8단계까지의 21개 + 9단계 패키지 관리자 + 10단계 패키지 서명 + 11단계 리눅스 C 프로그램).
+"""12단계 자동 부팅 테스트 (8단계까지의 21개 + 9단계 패키지 관리자 + 10단계 패키지 서명 + 11단계 리눅스 C 프로그램
++ 12단계 시그널과 소켓).
 
 QEMU를 화면 없이 띄우고, QEMU 모니터의 sendkey로 셸에 명령을 "타이핑"한 뒤,
 시리얼 포트(커널이 화면 글자를 시리얼로도 보내요)에 찍힌 결과를 확인해요.
@@ -16,6 +17,10 @@ QEMU를 화면 없이 띄우고, QEMU 모니터의 sendkey로 셸에 명령을 "
   target/test-repo2     sayings, fortune을 1.1.0으로 올린 저장소 + 일부러 잘못 만든 패키지(순환, 없는 의존성)
   target/test-repobad   games 패키지의 한 바이트를 뒤집은 저장소 (색인은 그대로라 SHA-256이 안 맞아요)
 OS 안에서는 10.0.2.2:포트로 불러요. 바깥 인터넷은 쓰지 않아요.
+
+(12단계) 작은 웹 서버(target/test-www)와 한 줄 주고받는 TCP 서버도 잠깐 띄워요. 거꾸로 이 컴퓨터에서
+OS 안의 서버에 접속할 때는 QEMU가 이어 주는 127.0.0.1의 5555(UDP), 5577, 5580(TCP) 포트를 써요.
+그래서 테스트하는 동안에는 이 세 포트가 비어 있어야 해요.
 
 (10단계) 시험용 서명 키 세 개를 target/test-keys에 새로 만들어요(내 진짜 키는 건드리지 않아요).
   test-main   OS 이미지에 구워 넣는 키 (빌드할 때 MYOS_PKG_KEYS=target/test-keys/public)
@@ -296,7 +301,7 @@ def stage11_tests(m, check):
 
     out = m.run("cinfo") or ""
     check("C: uname says my_os, environment comes from /etc/environment",
-          "uname: my_os 11.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+          "uname: my_os 12.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -363,6 +368,185 @@ def stage11_tests(m, check):
             detail += "%s\n--- Linux:\n%s\n--- my_os:\n%s\n" % (program, host, ours)
     check("same binary, same output on Linux and on my_os (cmem, cfile)", same, detail)
 
+
+
+# ---- (12단계) 시그널과 소켓 ------------------------------------------------------
+# QEMU가 이 컴퓨터의 포트를 OS 안으로 이어 줘요(src/main.rs의 hostfwd).
+#   127.0.0.1:5555/udp -> OS 7번,  127.0.0.1:5577/tcp -> OS 7777번,  127.0.0.1:5580/tcp -> OS 80번
+FWD_UDP, FWD_TCP, FWD_HTTP = 5555, 5577, 5580
+PROMPT = r"my_os:[^\n]*\$ "
+
+
+def start_http_server():
+    """OS 안의 프로그램이 10.0.2.2:포트로 받아 갈 작은 웹 서버. 돌려주는 값: (포트, 본문)"""
+    import http.server
+    import functools
+    folder = os.path.join(ROOT, "target", "test-www")
+    os.makedirs(folder, exist_ok=True)
+    body = "".join("line %03d from the test web server on the host\n" % i for i in range(1, 201))
+    with open(os.path.join(folder, "hello.txt"), "w") as f:
+        f.write(body)
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)
+    handler.func.log_message = lambda *a: None
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    atexit.register(server.shutdown)
+    return server.server_address[1], body
+
+
+def start_line_listener():
+    """busybox nc가 접속할 TCP 서버. 한 줄 받고 한 줄 돌려줘요. 돌려주는 값: (포트, 받은 것 목록)"""
+    got = []
+    ls = socket.socket()
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(1)
+    ls.settimeout(300)
+
+    def serve():
+        try:
+            c, _ = ls.accept()
+            c.settimeout(20)
+            got.append(c.recv(200))
+            c.sendall(b"reply from the host\n")
+            time.sleep(0.3)
+            c.close()
+        except OSError as e:
+            got.append(repr(e).encode())
+    threading.Thread(target=serve, daemon=True).start()
+    return ls.getsockname()[1], got
+
+
+def retry(action, tries=20, pause=0.5):
+    """QEMU 포트 이어 주기는 OS 쪽 서버가 준비되기 전이면 끊겨요. 몇 번 다시 해 봐요."""
+    last = None
+    for _ in range(tries):
+        try:
+            return action()
+        except OSError as e:
+            last = e
+            time.sleep(pause)
+    return "error: %r" % last
+
+
+def stage12_tests(m, check):
+    """(12단계) 리눅스 프로그램의 시그널(처리기, 마스크, Ctrl+C)과 소켓(TCP, UDP, poll)."""
+    out = m.run("csignal", timeout=60) or ""
+    check("signals: handlers, masks, sigsuspend, alarm, SIGCHLD, SIGPIPE, EINTR, sigaltstack (csignal)",
+          bool(re.search(r"csignal: all \d+ checks passed", out)), out)
+
+    start = len(m.output())
+    m.type("csignal ctrlc\n")
+    ok = bool(m.wait_for("press Ctrl", start, 20))
+    for i in (1, 2, 3):
+        time.sleep(0.5)
+        m.monitor("sendkey ctrl-c")
+        ok = ok and bool(m.wait_for("SIGINT %d" % i if i < 3 else "done after 3", start, 20))
+    ok = ok and bool(m.wait_for(PROMPT, start + 5, 20))
+    time.sleep(0.3)
+    check("signals: a C program catches Ctrl+C three times with its own handler and keeps running",
+          ok and "done after 3 Ctrl+C" in m.output()[start:], m.output()[start:][-500:])
+
+    out = m.run("cnettest", timeout=120) or ""
+    check("sockets: TCP and UDP over loopback, listen/accept, poll, select, nonblocking, options (cnettest)",
+          bool(re.search(r"cnettest: all \d+ checks passed", out)), out)
+
+    http_port, body = start_http_server()
+    out = m.run("chttpget 10.0.2.2 %d /hello.txt | wc -l" % http_port, timeout=60) or ""
+    check("sockets: a C program fetches a page from a web server on the host (chttpget)",
+          "HTTP/1.0 200 OK" in out and "%d bytes" % len(body) in out and "200" in out.split(), out)
+    out = m.run("chttpget host %d /hello.txt | grep 200" % http_port, timeout=60) or ""
+    check("sockets: getaddrinfo finds 'host' in /etc/hosts", "line 200 from the test web server" in out, out)
+    out = m.run("busybox wget -q -O - http://10.0.2.2:%d/hello.txt | wc -l" % http_port, timeout=60) or ""
+    check("busybox wget (real program, built unchanged) downloads from the host", out.strip() == "200", out)
+
+    nc_port, got = start_line_listener()
+    out = m.run("echo hello from busybox nc | busybox nc 10.0.2.2 %d" % nc_port, timeout=60) or ""
+    check("busybox nc talks to a TCP server on the host both ways",
+          "reply from the host" in out and got and b"hello from busybox nc" in got[0], "%s / %r" % (out, got))
+
+    # OS 안의 UDP 서버에 이 컴퓨터에서 보내 봐요.
+    start = len(m.output())
+    m.type("cudpecho 7 1\n")
+    m.wait_for("listening on UDP port 7", start, 20)
+
+    def udp():
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.settimeout(1.5)
+        u.sendto(b"ping from the host", ("127.0.0.1", FWD_UDP))
+        return u.recvfrom(200)[0]
+    answer = retry(udp)
+    m.wait_for(PROMPT, start, 20)
+    time.sleep(0.3)
+    check("sockets: a UDP server in the OS echoes a datagram from the host (cudpecho)",
+          answer == b"ping from the host" and "18 bytes from" in m.output()[start:], "%r\n%s" % (answer, m.output()[start:]))
+
+    # OS 안의 TCP 서버에 이 컴퓨터에서 두 번 접속해요(동시에 두 명).
+    start = len(m.output())
+    m.type("ctcpserve 7777 2\n")
+    m.wait_for("listening on TCP port 7777", start, 20)
+
+    def talk(line):
+        c = socket.create_connection(("127.0.0.1", FWD_TCP), 5)
+        c.settimeout(5)
+        data = b""
+        while b"\n" not in data:
+            piece = c.recv(200)
+            if not piece:
+                raise OSError("closed before the greeting")
+            data += piece
+        c.sendall(line + b"\n")
+        while data.count(b"\n") < 2:
+            piece = c.recv(200)
+            if not piece:
+                break
+            data += piece
+        return c, data
+    first = retry(lambda: talk(b"first client"))
+    second = retry(lambda: talk(b"second client"), tries=5)
+    replies = []
+    for item in (first, second):
+        if isinstance(item, tuple):
+            item[0].close()
+            replies.append(item[1])
+        else:
+            replies.append(item.encode())
+    m.wait_for("served 2 clients", start, 20)
+    m.wait_for(PROMPT, start, 20)
+    time.sleep(0.3)
+    log = m.output()[start:]
+    check("sockets: a TCP server in the OS serves two clients from the host at once (ctcpserve)",
+          b"hello from my_os" in replies[0] and b"FIRST CLIENT" in replies[0] and b"SECOND CLIENT" in replies[1]
+          and "served 2 clients" in log, "%r\n%s" % (replies, log))
+
+    # busybox httpd가 OS 안에서 웹 페이지를 내주고, Ctrl+C로 멈춰요.
+    start = len(m.output())
+    m.type("busybox httpd -f -p 80 -h /www\n")
+    m.wait_for(r"TCP 포트 80|port 80", start, 20)
+
+    def fetch():
+        import urllib.request
+        return urllib.request.urlopen("http://127.0.0.1:%d/" % FWD_HTTP, timeout=5).read().decode("utf-8", "replace")
+    page = retry(fetch)
+    m.screenshot("13-sockets-signals")
+    time.sleep(0.3)
+    m.monitor("sendkey ctrl-c")
+    stopped = m.wait_for(PROMPT, start, 20)
+    check("busybox httpd in the OS serves a page to the host", "Hello from my_os!" in page, page)
+    check("Ctrl+C stops a server that is waiting for connections", bool(stopped), m.output()[start:][-300:])
+    time.sleep(0.3)
+    out = m.run("echo shell still alive after the servers") or ""
+    check("the shell is fine after the network tests", "still alive" in out, out)
+
+    build = c_build_dir()
+    if build is None or sys.platform != "linux":
+        check("same cnettest result on Linux and on my_os (skipped: no Linux host or no C build)", True)
+        return
+    host = run_on_host(os.path.join(build, "cnettest"))
+    ours = m.run("cnettest", timeout=120)
+    check("same binary, same output on Linux and on my_os (cnettest)",
+          host is not None and ours is not None and host.strip() == ours.strip(),
+          "--- Linux:\n%s\n--- my_os:\n%s" % (host, ours))
 
 
 def main():
@@ -621,6 +805,9 @@ def main():
 
         # ---- (11단계) 리눅스용 C 프로그램 ------------------------------------------
         stage11_tests(m, check)
+
+        # ---- (12단계) 시그널과 소켓 ------------------------------------------------
+        stage12_tests(m, check)
         m.run("sync")
     finally:
         m.quit()

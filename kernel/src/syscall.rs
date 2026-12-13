@@ -126,9 +126,22 @@ pub enum SysError {
     TimedOut = 110,
     ConnRefused = 111,
     HostUnreachable = 113,
+    // 12단계: 시그널과 소켓
+    Interrupted = 4,
+    NotSock = 88,
+    DestAddrRequired = 89,
+    MsgSize = 90,
+    NoProtoOpt = 92,
+    ProtoNoSupport = 93,
+    OpNotSupp = 95,
+    AfNoSupport = 97,
+    AddrNotAvail = 99,
+    IsConn = 106,
+    Already = 114,
+    InProgress = 115,
 }
 
-type SysResult = Result<u64, SysError>;
+pub(crate) type SysResult = Result<u64, SysError>;
 
 /// 시스템 호출 입구에서 스택에 쌓은 레지스터들. 아래(낮은 주소)부터 순서대로예요.
 /// 끝의 다섯 칸은 CPU가 int 0x80 때 자동으로 쌓은 값이에요(InterruptStackFrame과 같아요).
@@ -232,6 +245,8 @@ extern "C" fn dispatch(regs: &mut Registers) {
         Ok(value) => value,
         Err(e) => (-(e as i64)) as u64,
     };
+    // (12단계) 막아 두었다 풀린 시그널 등이 있으면 여기서 처리해요(우리 프로그램은 처리 함수가 없어서 끝내기/무시뿐이에요).
+    crate::signal::deliver(regs, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -318,6 +333,11 @@ pub(crate) fn handle(fd: u64) -> Result<Handle, SysError> {
     file(fd).map(|f| f.handle.clone())
 }
 
+/// (12단계) 이 번호가 O_NONBLOCK으로 열려 있나요?
+pub(crate) fn nonblocking(fd: u64) -> bool {
+    file(fd).is_ok_and(|f| f.nonblocking())
+}
+
 pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
     let bytes = user_bytes(ptr, len)?;
     let open = file(fd)?;
@@ -339,6 +359,12 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
         Handle::PipeWrite(_) => {
             drop(open);
             pipe_write(fd, bytes)
+        }
+        // (12단계) 리눅스식 소켓
+        Handle::Socket(sock) => {
+            let nonblock = open.nonblocking();
+            drop(open);
+            crate::socket::send(&sock, bytes, 0, nonblock, None)
         }
         // (6단계) TCP: 보내기 버퍼에 다 넣을 때까지(필요하면 ACK를 기다리며) 이어서 넣어요.
         Handle::Tcp { id } => {
@@ -378,6 +404,11 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
         Handle::Console | Handle::PipeWrite(_) => Err(SysError::BadFd),
         Handle::Dir { .. } => Err(SysError::IsDir),
         Handle::Null => Ok(0),
+        Handle::Socket(sock) => {
+            let nonblock = open.nonblocking();
+            drop(open);
+            crate::socket::recv(&sock, buf, 0, nonblock).map(|r| r.0)
+        }
         // (6단계) TCP: 데이터가 올 때까지 기다려요. 상대가 끊으면 0(파일 끝처럼).
         Handle::Tcp { id } => net::wait_until(u64::MAX, |stack| tcp::recv(stack, id, buf)).map(|n| n as u64),
         // (6단계) UDP를 read로 읽으면 다음 데이터그램의 내용만 줘요(보낸 곳은 버려요).
@@ -413,6 +444,10 @@ pub(crate) fn keyboard_read(buf: &mut [u8]) -> SysResult {
                 return Ok(n as u64 + 1);
             }
             return Ok(n as u64);
+        }
+        // (12단계) 처리할 시그널이 왔으면 기다리기를 그만두고 EINTR로 돌아가요.
+        if scheduler::signal_pending() {
+            return Err(SysError::Interrupted);
         }
         scheduler::wait_for_key(keyboard::has_line);
     }
@@ -550,8 +585,8 @@ pub(crate) fn sys_kill(target: i64, sig: u64) -> SysResult {
     }
     if me {
         // 자기 자신(이나 자기 그룹)에게 보냈어요. 지금 끝내요.
-        let code = match sig { scheduler::SIGINT => scheduler::EXIT_INTERRUPTED, scheduler::SIGTERM => scheduler::EXIT_TERMINATED, _ => scheduler::EXIT_KILLED };
-        scheduler::exit_current(code);
+        // 종료 코드는 -시그널 번호예요(SIGINT -2, SIGKILL -9, SIGTERM -15).
+        scheduler::exit_current(-(sig as i64));
     }
     Ok(count as u64)
 }
@@ -604,6 +639,8 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         child.cloexec = parent.cloexec;
         child.sigactions = parent.sigactions;
         child.sigmask = parent.sigmask;
+        // (12단계) 기다리던 시그널과 alarm은 물려주지 않고, sigaltstack은 물려줘요(리눅스와 같아요).
+        child.altstack = parent.altstack;
         child.fpu = fpu;
         Some(child)
     });
@@ -755,6 +792,8 @@ pub(crate) fn pipe_read(fd: u64, buf: &mut [u8]) -> SysResult {
         };
         match progress {
             Progress::Done(n) => return Ok(n as u64),
+            _ if scheduler::signal_pending() => return Err(SysError::Interrupted),
+            _ if nonblocking(fd) => return Err(SysError::Again),
             _ => scheduler::wait_for_pipe(id),
         }
     }
@@ -771,15 +810,16 @@ pub(crate) fn pipe_write(fd: u64, bytes: &[u8]) -> SysResult {
         };
         match progress {
             Progress::Done(n) => done += n,
+            Progress::WouldBlock if scheduler::signal_pending() || nonblocking(fd) => {
+                return if done > 0 { Ok(done as u64) } else if nonblocking(fd) { Err(SysError::Again) } else { Err(SysError::Interrupted) };
+            }
             Progress::WouldBlock => scheduler::wait_for_pipe(id),
             Progress::Broken => {
-                // (11단계) 프로그램이 SIGPIPE를 무시하게 해 두었으면(리눅스 프로그램이 흔히 해요)
-                // 끝내지 않고 EPIPE 오류를 줘요.
-                if scheduler::with_current(|t| t.sigactions[13].handler == 1) {
-                    return if done > 0 { Ok(done as u64) } else { Err(SysError::Pipe) };
-                }
-                crate::serial_println!("[pipe] #{} 읽는 쪽이 없는 파이프에 씀: SIGPIPE로 끝냄", scheduler::current_id());
-                scheduler::exit_current(scheduler::EXIT_BROKEN_PIPE);
+                // (12단계) SIGPIPE를 보내요. 기본 동작이면 여기서 끝나고(돌아오지 않아요),
+                // 무시하거나 처리 함수가 있으면 EPIPE 오류를 받아요(처리 함수는 돌아갈 때 불려요).
+                crate::serial_println!("[pipe] #{} 읽는 쪽이 없는 파이프에 씀: SIGPIPE", scheduler::current_id());
+                scheduler::signal_self(scheduler::SIGPIPE);
+                return if done > 0 { Ok(done as u64) } else { Err(SysError::Pipe) };
             }
         }
     }
@@ -811,7 +851,7 @@ fn sys_fd_kind(fd: u64) -> SysResult {
         Ok(Handle::Console) => 2,
         Ok(Handle::File { .. } | Handle::Dir { .. } | Handle::Null) => 3,
         Ok(Handle::PipeRead(_) | Handle::PipeWrite(_)) => 4,
-        Ok(Handle::Udp { .. } | Handle::Tcp { .. }) => 5,
+        Ok(Handle::Udp { .. } | Handle::Tcp { .. } | Handle::Socket(_)) => 5,
     })
 }
 
@@ -850,6 +890,7 @@ fn sys_ps(out: u64, max: u64) -> SysResult {
             crate::task::State::WaitingForNet { .. } => 7,
             crate::task::State::WaitingForChild => 10,
             crate::task::State::WaitingForPipe { .. } => 9,
+            crate::task::State::WaitingForPoll { .. } => 7,
         };
         // (8단계) 8 = 좀비
         let state = if t.zombie { 8 } else { state };

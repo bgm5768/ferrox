@@ -60,6 +60,8 @@ mod port;
 mod process;
 mod random;
 mod scheduler;
+mod signal;
+mod socket;
 mod serial;
 mod syscall;
 mod task;
@@ -101,7 +103,7 @@ entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial::init();
-    serial_println!("[my_os] 11단계 커널 시작");
+    serial_println!("[my_os] 12단계 커널 시작");
 
     // --- 0. 화면 ------------------------------------------------------------
     // 부트로더가 넘겨준 프레임버퍼를 콘솔에 알려 줘요. 이게 끝나야 println!이 화면에 보여요.
@@ -297,7 +299,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
 
-    serial_println!("[my_os] 11단계 초기화 완료. 사용자 셸을 띄워요.");
+    serial_println!("[my_os] 12단계 초기화 완료. 사용자 셸을 띄워요.");
     println!();
 
     // --- 7. 사용자 셸 --------------------------------------------------------

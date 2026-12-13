@@ -15,6 +15,7 @@
 use crate::memory::{self, PAGE_SIZE, USER_END, USER_START};
 use crate::process::{self, USER_STACK_GUARD};
 use crate::scheduler;
+use crate::socket;
 use crate::syscall::{self, Registers, SysError};
 use crate::task::{Handle, OpenFile, SigAction};
 use crate::vfs::{self, FileId};
@@ -194,12 +195,43 @@ mod nr {
     pub const STATX: u64 = 332;
     pub const RSEQ: u64 = 334;
     pub const FACCESSAT2: u64 = 439;
+    // 12단계: 시그널
+    pub const RT_SIGRETURN: u64 = 15;
+    pub const GETITIMER: u64 = 36;
+    pub const SETITIMER: u64 = 38;
+    pub const RT_SIGPENDING: u64 = 127;
+    pub const RT_SIGTIMEDWAIT: u64 = 128;
+    pub const RT_SIGQUEUEINFO: u64 = 129;
+    pub const RT_SIGSUSPEND: u64 = 130;
+    // 12단계: 소켓과 기다리기
+    pub const SELECT: u64 = 23;
+    pub const SOCKET: u64 = 41;
+    pub const CONNECT: u64 = 42;
+    pub const ACCEPT: u64 = 43;
+    pub const SENDTO: u64 = 44;
+    pub const RECVFROM: u64 = 45;
+    pub const SENDMSG: u64 = 46;
+    pub const RECVMSG: u64 = 47;
+    pub const SHUTDOWN: u64 = 48;
+    pub const BIND: u64 = 49;
+    pub const LISTEN: u64 = 50;
+    pub const GETSOCKNAME: u64 = 51;
+    pub const GETPEERNAME: u64 = 52;
+    pub const SOCKETPAIR: u64 = 53;
+    pub const SETSOCKOPT: u64 = 54;
+    pub const GETSOCKOPT: u64 = 55;
+    pub const PSELECT6: u64 = 270;
+    pub const ACCEPT4: u64 = 288;
 }
 
 /// 번호를 보고 알맞은 함수를 불러요. 인자는 rdi, rsi, rdx, r10, r8, r9 (리눅스 규칙: rcx 대신 r10).
 extern "C" fn linux_dispatch(regs: &mut Registers) {
+    let number = regs.rax;
     let result = call(regs);
+    let interrupted = (result == Err(SysError::Interrupted)).then_some(number);
     set_result(regs, result);
+    // (12단계) 사용자 모드로 돌아가기 전에, 처리할 시그널이 있으면 처리 함수로 보내요.
+    crate::signal::deliver(regs, interrupted);
 }
 
 fn call(regs: &mut Registers) -> SysResult {
@@ -230,13 +262,17 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::MADVISE | nr::MSYNC => Ok(0),
         nr::RT_SIGACTION => sys_rt_sigaction(a, b, c),
         nr::RT_SIGPROCMASK => sys_rt_sigprocmask(a, b, c),
-        nr::SIGALTSTACK => {
-            if c_out(b, 24).is_ok() {
-                write_user(b, &[0u8; 24])?;
-                write_user(b + 8, &2u32.to_le_bytes())?; // SS_DISABLE
-            }
-            Ok(0)
+        nr::SIGALTSTACK => sys_sigaltstack(a, b, regs.rsp),
+        nr::RT_SIGRETURN => crate::signal::sigreturn(regs),
+        nr::RT_SIGPENDING => {
+            let p = scheduler::with_current(|t| t.pending);
+            write_user(a, &p.to_le_bytes()).map(|_| 0)
         }
+        nr::RT_SIGSUSPEND => sys_rt_sigsuspend(a),
+        nr::RT_SIGTIMEDWAIT => sys_rt_sigtimedwait(a, b, c),
+        nr::RT_SIGQUEUEINFO => sys_kill(a as i32 as i64, b),
+        nr::GETITIMER => sys_getitimer(a, b),
+        nr::SETITIMER => sys_setitimer(a, b, c),
         nr::IOCTL => sys_ioctl(a, b, c),
         nr::ACCESS => path_at(AT_FDCWD, a).and_then(|p| access(&p)),
         nr::FACCESSAT | nr::FACCESSAT2 => path_at(a as i64, b).and_then(|p| access(&p)),
@@ -288,8 +324,28 @@ fn call(regs: &mut Registers) -> SysResult {
             Handle::File { file: FileId::Disk(_), .. } => statfs("/disk", b),
             _ => statfs("/", b),
         },
-        nr::POLL => sys_poll(a, b),
-        nr::PPOLL => sys_poll(a, b),
+        nr::POLL => sys_poll(a, b, c),
+        nr::PPOLL => sys_ppoll(a, b, c, d),
+        nr::SELECT => sys_select(a, b, c, d, e),
+        nr::PSELECT6 => sys_pselect6(a, b, c, d, e, f),
+
+        // (12단계) 소켓
+        nr::SOCKET => socket::sys_socket(a, b, c),
+        nr::BIND => socket::sys_bind(a, b, c),
+        nr::LISTEN => socket::sys_listen(a, b),
+        nr::ACCEPT => socket::sys_accept(a, b, c, 0),
+        nr::ACCEPT4 => socket::sys_accept(a, b, c, d),
+        nr::CONNECT => socket::sys_connect(a, b, c),
+        nr::SENDTO => socket::sys_sendto(a, b, c, d, e, f),
+        nr::RECVFROM => socket::sys_recvfrom(a, b, c, d, e, f),
+        nr::SENDMSG => socket::sys_sendmsg(a, b, c),
+        nr::RECVMSG => socket::sys_recvmsg(a, b, c),
+        nr::SHUTDOWN => socket::sys_shutdown(a, b),
+        nr::GETSOCKNAME => socket::sys_getsockname(a, b, c),
+        nr::GETPEERNAME => socket::sys_getpeername(a, b, c),
+        nr::SETSOCKOPT => socket::sys_setsockopt(a, b, c, d, e),
+        nr::GETSOCKOPT => socket::sys_getsockopt(a, b, c, d, e),
+        nr::SOCKETPAIR => Err(SysError::OpNotSupp), // AF_UNIX가 아직 없어요.
 
         // 프로세스
         nr::GETPID | nr::GETTID => Ok(scheduler::current_id()),
@@ -337,12 +393,15 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::FUTEX => sys_futex(a, b, c),
         nr::GETRANDOM => sys_getrandom(a, b),
         nr::PAUSE => {
-            // 깨울 시그널 처리 함수가 없으니, 끝날 때(kill)까지 자요.
+            // (12단계) 처리할 시그널이 올 때까지 자요. 처리 함수가 끝나면 EINTR(-1)을 돌려줘요.
             loop {
-                scheduler::sleep(1000);
+                if scheduler::signal_pending() {
+                    return Err(SysError::Interrupted);
+                }
+                scheduler::wait_for_signal();
             }
         }
-        nr::ALARM => Ok(0),
+        nr::ALARM => Ok(sys_alarm(a)),
 
         // 시간
         nr::TIME => {
@@ -404,13 +463,13 @@ fn c_out(ptr: u64, len: u64) -> Result<(), SysError> {
     syscall::check_user(ptr, len, true)
 }
 
-fn write_user(ptr: u64, bytes: &[u8]) -> Result<(), SysError> {
+pub(crate) fn write_user(ptr: u64, bytes: &[u8]) -> Result<(), SysError> {
     let dst = syscall::user_bytes_mut(ptr, bytes.len() as u64)?;
     dst.copy_from_slice(bytes);
     Ok(())
 }
 
-fn read_u64(ptr: u64) -> Result<u64, SysError> {
+pub(crate) fn read_u64(ptr: u64) -> Result<u64, SysError> {
     let b = syscall::user_bytes(ptr, 8)?;
     Ok(u64::from_le_bytes(b.try_into().unwrap()))
 }
@@ -587,7 +646,7 @@ const O_APPEND: u64 = 0x400;
 const O_DIRECTORY: u64 = 0x1_0000;
 const O_CLOEXEC: u64 = 0x8_0000;
 
-fn set_cloexec(fd: u64, on: bool) {
+pub(crate) fn set_cloexec(fd: u64, on: bool) {
     if fd >= 64 {
         return;
     }
@@ -808,8 +867,17 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
             Handle::File { .. } | Handle::Dir { .. } | Handle::Keyboard | Handle::PipeRead(_) => 0,
             Handle::Console | Handle::PipeWrite(_) => O_WRONLY,
             _ => O_RDWR,
-        }),
-        F_SETFL => Ok(0),
+        } | (open.flags.load(core::sync::atomic::Ordering::Relaxed) & crate::task::O_NONBLOCK) as u64),
+        // (12단계) O_NONBLOCK만 바꿀 수 있어요: 읽을 게 없으면 기다리지 않고 바로 EAGAIN.
+        F_SETFL => {
+            let nb = crate::task::O_NONBLOCK;
+            if arg & nb as u64 != 0 {
+                open.flags.fetch_or(nb, core::sync::atomic::Ordering::Relaxed);
+            } else {
+                open.flags.fetch_and(!nb, core::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(0)
+        }
         // 잠금: 프로세스끼리 같은 파일을 잠그며 쓰는 일이 아직 없어서 "잘 잠갔다"고만 해요.
         F_SETLK | F_SETLKW => Ok(0),
         F_GETLK => {
@@ -917,7 +985,7 @@ fn stat_handle(handle: &Handle, out: u64) -> SysResult {
         Handle::Keyboard | Handle::Console => write_stat(out, 3, 1, S_IFCHR | 0o620, 0, 4 << 8 | 1),
         Handle::Null => write_stat(out, 3, 3, S_IFCHR | 0o666, 0, 1 << 8 | 3),
         Handle::PipeRead(p) | Handle::PipeWrite(p) => write_stat(out, 4, p.id, S_IFIFO | 0o600, 0, 0),
-        Handle::Udp { .. } | Handle::Tcp { .. } => write_stat(out, 5, 1, S_IFSOCK | 0o777, 0, 0),
+        Handle::Udp { .. } | Handle::Tcp { .. } | Handle::Socket(_) => write_stat(out, 5, 1, S_IFSOCK | 0o777, 0, 0),
     }
 }
 
@@ -983,6 +1051,7 @@ const TIOCGPGRP: u64 = 0x540f;
 const TIOCSPGRP: u64 = 0x5410;
 const TIOCGWINSZ: u64 = 0x5413;
 const FIONREAD: u64 = 0x541b;
+const FIONBIO: u64 = 0x5421;
 
 fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
     let h = syscall::handle(fd)?;
@@ -1021,36 +1090,230 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
             scheduler::set_foreground(pgid as u64);
             Ok(0)
         }
+        // (12단계) 지금 바로 읽을 수 있는 바이트 수
         FIONREAD => {
-            write_user(arg, &0u32.to_le_bytes())?;
+            let n = match &h {
+                Handle::Socket(sock) => crate::socket::pending(sock),
+                Handle::PipeRead(p) => p.len(),
+                _ => 0,
+            };
+            write_user(arg, &(n as u32).to_le_bytes())?;
+            Ok(0)
+        }
+        // (12단계) FIONBIO: fcntl(O_NONBLOCK)와 같아요.
+        FIONBIO => {
+            let on = u32::from_le_bytes(syscall::user_bytes(arg, 4)?.try_into().unwrap()) != 0;
+            let open = syscall::file(fd)?;
+            let nb = crate::task::O_NONBLOCK;
+            if on {
+                open.flags.fetch_or(nb, core::sync::atomic::Ordering::Relaxed);
+            } else {
+                open.flags.fetch_and(!nb, core::sync::atomic::Ordering::Relaxed);
+            }
             Ok(0)
         }
         _ => Err(SysError::NotTty),
     }
 }
 
-/// poll: 기다리지 않고 "지금 쓸 수 있다"고 답해요(열린 번호는 읽기와 쓰기 모두 준비됨).
-/// 키보드처럼 정말로 기다려야 하는 경우는 아직 제대로 못 해요(README).
-fn sys_poll(fds: u64, count: u64) -> SysResult {
-    let mut ready = 0;
-    for i in 0..count.min(256) {
-        let at = fds + i * 8;
-        let b = syscall::user_bytes(at, 8)?;
-        let fd = i32::from_le_bytes(b[0..4].try_into().unwrap());
-        let events = u16::from_le_bytes(b[4..6].try_into().unwrap());
-        let revents: u16 = if fd < 0 {
-            0
-        } else if syscall::file(fd as u64).is_err() {
-            0x20 // POLLNVAL
-        } else {
-            events & (0x1 | 0x4) // POLLIN | POLLOUT
-        };
-        if revents != 0 {
-            ready += 1;
+/// (12단계) 번호 하나가 지금 무엇을 할 수 있는지(poll의 revents 비트). events에 없는 것은 빼되,
+/// 오류(ERR), 끊김(HUP), 잘못된 번호(NVAL)는 리눅스처럼 늘 알려 줘요.
+fn fd_revents(fd: u64, events: u16) -> u16 {
+    use crate::socket::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, POLLWRNORM};
+    let Ok(open) = syscall::file(fd) else { return POLLNVAL };
+    let mut bits = match &open.handle {
+        Handle::Keyboard | Handle::Console => {
+            // 키보드는 한 줄이 다 들어와야 읽을 수 있어요. 뒤에서 도는 작업은 바로 "파일 끝"이라 읽을 수 있는 셈이에요.
+            let fg = scheduler::foreground();
+            let background = fg != 0 && scheduler::with_current(|t| t.pgid) != fg;
+            POLLOUT | if crate::keyboard::has_line() || background { POLLIN } else { 0 }
         }
-        write_user(at + 6, &revents.to_le_bytes())?;
+        Handle::File { .. } | Handle::Dir { .. } | Handle::Null => POLLIN | POLLOUT,
+        Handle::PipeRead(p) => {
+            let (data, _, _, writer_closed) = p.poll_state();
+            (if data || writer_closed { POLLIN } else { 0 }) | if writer_closed { POLLHUP } else { 0 }
+        }
+        Handle::PipeWrite(p) => {
+            let (_, room, reader_closed, _) = p.poll_state();
+            if reader_closed { POLLOUT | POLLERR } else if room { POLLOUT } else { 0 }
+        }
+        Handle::Socket(sock) => crate::socket::poll_bits(sock),
+        Handle::Udp { id } => {
+            let id = *id;
+            POLLOUT | if crate::net::with_stack(|s| crate::net::udp::peek_len(s, id)).flatten().is_some() { POLLIN } else { 0 }
+        }
+        Handle::Tcp { id } => {
+            let id = *id;
+            let (r, w, e) = crate::net::with_stack(|s| crate::net::tcp::readiness(s, id)).unwrap_or((true, true, true));
+            (if r { POLLIN } else { 0 }) | (if w { POLLOUT } else { 0 }) | if e { POLLERR } else { 0 }
+        }
+    };
+    if bits & POLLIN != 0 {
+        bits |= POLLRDNORM;
     }
-    Ok(ready)
+    if bits & POLLOUT != 0 {
+        bits |= POLLWRNORM;
+    }
+    bits & (events | POLLERR | POLLHUP | POLLNVAL)
+}
+
+/// 마감 시각(틱). u64::MAX는 끝없이.
+fn deadline_after_ticks(ticks: Option<u64>) -> u64 {
+    match ticks {
+        None => u64::MAX,
+        Some(t) => now_tick().saturating_add(t),
+    }
+}
+
+fn timespec_ticks(ptr: u64) -> Result<Option<u64>, SysError> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let b = syscall::user_bytes(ptr, 16)?;
+    let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let nsec = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    if (sec as i64) < 0 || nsec >= 1_000_000_000 {
+        return Err(SysError::Invalid);
+    }
+    Ok(Some(sec.saturating_mul(1_000_000_000).saturating_add(nsec).div_ceil(TICK_NS)))
+}
+
+/// ppoll/pselect6의 "기다리는 동안만 쓸 시그널 마스크". 돌아갈 때 signal::deliver가 되돌려요.
+fn swap_mask_for_wait(set: u64) -> Result<(), SysError> {
+    if set == 0 {
+        return Ok(());
+    }
+    let mask = read_u64(set)? & !scheduler::UNBLOCKABLE_BITS;
+    scheduler::with_current(|t| {
+        if t.saved_mask.is_none() {
+            t.saved_mask = Some(t.sigmask);
+        }
+        t.sigmask = mask;
+    });
+    Ok(())
+}
+
+/// poll(번호 목록, 개수, 시간 제한 ms): 목록 중 하나라도 준비될 때까지(또는 시간이 될 때까지) 기다려요.
+/// struct pollfd: i32 fd | i16 events | i16 revents (8바이트)
+/// 아무것도 준비되지 않았으면 잠들고, 파이프·키보드·네트워크에 일이 생길 때마다 깨어나 다시 봐요.
+fn do_poll(fds: u64, count: u64, deadline: u64) -> SysResult {
+    if count > 1024 {
+        return Err(SysError::Invalid);
+    }
+    syscall::check_user(fds, count * 8, true)?;
+    loop {
+        let mut ready = 0;
+        for i in 0..count {
+            let at = fds + i * 8;
+            let b = syscall::user_bytes(at, 8)?;
+            let fd = i32::from_le_bytes(b[0..4].try_into().unwrap());
+            let events = u16::from_le_bytes(b[4..6].try_into().unwrap());
+            let revents = if fd < 0 { 0 } else { fd_revents(fd as u64, events) };
+            if revents != 0 {
+                ready += 1;
+            }
+            write_user(at + 6, &revents.to_le_bytes())?;
+        }
+        if ready > 0 || now_tick() >= deadline {
+            return Ok(ready);
+        }
+        if scheduler::signal_pending() {
+            return Err(SysError::Interrupted);
+        }
+        scheduler::wait_for_poll(deadline);
+    }
+}
+
+fn sys_poll(fds: u64, count: u64, timeout_ms: u64) -> SysResult {
+    let ms = timeout_ms as i32;
+    let ticks = if ms < 0 { None } else { Some((ms as u64 * pic::TIMER_HZ as u64).div_ceil(1000)) };
+    do_poll(fds, count, deadline_after_ticks(ticks))
+}
+
+fn sys_ppoll(fds: u64, count: u64, timeout: u64, sigmask: u64) -> SysResult {
+    let deadline = deadline_after_ticks(timespec_ticks(timeout)?);
+    swap_mask_for_wait(sigmask)?;
+    do_poll(fds, count, deadline)
+}
+
+/// select(번호 수, 읽기 집합, 쓰기 집합, 예외 집합, 시간): poll과 같은데 번호를 비트 집합(fd_set)으로 줘요.
+fn do_select(nfds: u64, sets: [u64; 3], deadline: u64) -> SysResult {
+    use crate::socket::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI};
+    if nfds > 1024 {
+        return Err(SysError::Invalid);
+    }
+    let words = nfds.div_ceil(64) as usize;
+    let mut want = [[0u64; 16]; 3];
+    for (k, &ptr) in sets.iter().enumerate() {
+        if ptr != 0 {
+            for w in 0..words {
+                want[k][w] = read_u64(ptr + w as u64 * 8)?;
+            }
+        }
+    }
+    loop {
+        let mut got = [[0u64; 16]; 3];
+        let mut count = 0;
+        for fd in 0..nfds as usize {
+            let (w, bit) = (fd / 64, 1u64 << (fd % 64));
+            let asked = [want[0][w] & bit != 0, want[1][w] & bit != 0, want[2][w] & bit != 0];
+            if !asked.iter().any(|&a| a) {
+                continue;
+            }
+            let r = fd_revents(fd as u64, POLLIN | POLLOUT | POLLPRI);
+            if r & POLLNVAL != 0 {
+                return Err(SysError::BadFd);
+            }
+            let hits = [r & (POLLIN | POLLHUP | POLLERR) != 0, r & (POLLOUT | POLLERR) != 0, r & POLLPRI != 0];
+            for k in 0..3 {
+                if asked[k] && hits[k] {
+                    got[k][w] |= bit;
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 || now_tick() >= deadline {
+            for (k, &ptr) in sets.iter().enumerate() {
+                if ptr != 0 {
+                    for w in 0..words {
+                        write_user(ptr + w as u64 * 8, &got[k][w].to_le_bytes())?;
+                    }
+                }
+            }
+            return Ok(count);
+        }
+        if scheduler::signal_pending() {
+            return Err(SysError::Interrupted);
+        }
+        scheduler::wait_for_poll(deadline);
+    }
+}
+
+fn sys_select(nfds: u64, r: u64, w: u64, e: u64, timeout: u64) -> SysResult {
+    let ticks = if timeout == 0 {
+        None
+    } else {
+        let b = syscall::user_bytes(timeout, 16)?;
+        if (i64::from_le_bytes(b[0..8].try_into().unwrap())) < 0 {
+            return Err(SysError::Invalid);
+        }
+        Some(read_timeval_ticks(b))
+    };
+    let result = do_select(nfds, [r, w, e], deadline_after_ticks(ticks));
+    if timeout != 0 && result == Ok(0) {
+        write_user(timeout, &[0u8; 16])?; // 리눅스처럼 남은 시간(0)을 적어요.
+    }
+    result
+}
+
+fn sys_pselect6(nfds: u64, r: u64, w: u64, e: u64, timeout: u64, sig: u64) -> SysResult {
+    let deadline = deadline_after_ticks(timespec_ticks(timeout)?);
+    if sig != 0 {
+        // 여섯째 인자는 { 마스크 주소, 마스크 크기 } 묶음이에요.
+        let set = read_u64(sig)?;
+        swap_mask_for_wait(set)?;
+    }
+    do_select(nfds, [r, w, e], deadline)
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,7 +1462,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
 }
 
 // ---------------------------------------------------------------------------
-// 시그널 (설정만 적어 둬요)
+// (12단계) 시그널
 // ---------------------------------------------------------------------------
 
 fn sys_rt_sigaction(sig: u64, act: u64, old: u64) -> SysResult {
@@ -1218,11 +1481,15 @@ fn sys_rt_sigaction(sig: u64, act: u64, old: u64) -> SysResult {
     if act != 0 {
         let b = syscall::user_bytes(act, 32)?;
         let word = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
-        let new = SigAction { handler: word(0), flags: word(1), restorer: word(2), mask: word(3) };
+        let new = SigAction { handler: word(0), flags: word(1), restorer: word(2), mask: word(3) & !scheduler::UNBLOCKABLE_BITS };
         scheduler::with_current(|t| {
             t.sigactions[sig as usize] = new;
             if sig == scheduler::SIGINT {
                 t.ignore_sigint = new.handler == 1;
+            }
+            // 무시로 바꾸면 이미 와서 기다리던 그 시그널도 버려요(POSIX).
+            if scheduler::disposition(t, sig) == scheduler::Disposition::Ignore {
+                t.pending &= !scheduler::sig_bit(sig);
             }
         });
     }
@@ -1242,11 +1509,175 @@ fn sys_rt_sigprocmask(how: u64, set: u64, old: u64) -> SysResult {
             2 => s,            // SIG_SETMASK
             _ => return Err(SysError::Invalid),
         };
-        scheduler::with_current(|t| t.sigmask = new);
+        // SIGKILL, SIGSTOP은 막을 수 없어요. 막기를 풀어 준 시그널이 와 있었다면 돌아갈 때 처리해요(deliver).
+        scheduler::with_current(|t| t.sigmask = new & !scheduler::UNBLOCKABLE_BITS);
     }
     Ok(0)
 }
 
+/// rt_sigsuspend(마스크): 마스크를 잠깐 바꾸고 처리할 시그널이 올 때까지 자요.
+/// 처리 함수가 끝나면 원래 마스크로 돌아오고 EINTR을 돌려줘요.
+fn sys_rt_sigsuspend(set: u64) -> SysResult {
+    let mask = read_u64(set)? & !scheduler::UNBLOCKABLE_BITS;
+    scheduler::with_current(|t| {
+        if t.saved_mask.is_none() {
+            t.saved_mask = Some(t.sigmask);
+        }
+        t.sigmask = mask;
+    });
+    loop {
+        if scheduler::signal_pending() {
+            return Err(SysError::Interrupted);
+        }
+        scheduler::wait_for_signal();
+    }
+}
+
+/// rt_sigtimedwait(집합, siginfo, 시간 제한): 집합 안의 시그널이 올 때까지 기다렸다가 받아 가요(처리 함수 없이).
+fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64) -> SysResult {
+    let set = read_u64(set)? & !scheduler::UNBLOCKABLE_BITS;
+    let deadline = if timeout != 0 {
+        let b = syscall::user_bytes(timeout, 16)?;
+        let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
+        let nsec = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let tick = 1_000_000_000 / pic::TIMER_HZ as u64;
+        crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + (sec * 1_000_000_000 + nsec).div_ceil(tick)
+    } else {
+        u64::MAX
+    };
+    loop {
+        let got = scheduler::with_current(|t| {
+            let ready = t.pending & set;
+            if ready == 0 {
+                t.sigwait = set;
+                return None;
+            }
+            let sig = ready.trailing_zeros() as u64 + 1;
+            t.pending &= !scheduler::sig_bit(sig);
+            t.sigwait = 0;
+            Some((sig, t.siginfo[sig as usize]))
+        });
+        if let Some((sig, si)) = got {
+            if info != 0 {
+                let mut b = [0u8; 128];
+                b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+                b[8..12].copy_from_slice(&si.code.to_le_bytes());
+                b[16..20].copy_from_slice(&si.pid.to_le_bytes());
+                write_user(info, &b)?;
+            }
+            return Ok(sig);
+        }
+        let now = crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        let stop = if now >= deadline {
+            Some(SysError::Again)
+        } else if scheduler::signal_pending() {
+            Some(SysError::Interrupted)
+        } else {
+            None
+        };
+        if let Some(e) = stop {
+            scheduler::with_current(|t| t.sigwait = 0);
+            return Err(e);
+        }
+        if deadline == u64::MAX { scheduler::wait_for_signal() } else { scheduler::sleep(deadline - now) }
+    }
+}
+
+/// sigaltstack(새 스택, 옛 스택). stack_t = { ss_sp, ss_flags(int), ss_size }
+fn sys_sigaltstack(new: u64, old: u64, rsp: u64) -> SysResult {
+    let alt = scheduler::with_current(|t| t.altstack);
+    let on = crate::signal::altstack_flags(&alt, rsp) == crate::signal::SS_ONSTACK;
+    if old != 0 {
+        let mut b = [0u8; 24];
+        b[0..8].copy_from_slice(&alt.sp.to_le_bytes());
+        b[8..12].copy_from_slice(&crate::signal::altstack_flags(&alt, rsp).to_le_bytes());
+        b[16..24].copy_from_slice(&alt.size.to_le_bytes());
+        write_user(old, &b)?;
+    }
+    if new != 0 {
+        let b = syscall::user_bytes(new, 24)?;
+        let sp = u64::from_le_bytes(b[0..8].try_into().unwrap());
+        let flags = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        let size = u64::from_le_bytes(b[16..24].try_into().unwrap());
+        if on {
+            return Err(SysError::Perm); // 그 스택 위에서 처리 함수가 도는 중에는 못 바꿔요.
+        }
+        let disabled = flags & crate::signal::SS_DISABLE != 0;
+        if flags & !(crate::signal::SS_DISABLE | crate::signal::SS_ONSTACK | 0x8000_0000) != 0 {
+            return Err(SysError::Invalid);
+        }
+        if !disabled && size < crate::signal::MINSIGSTKSZ {
+            return Err(SysError::NoMemory);
+        }
+        let alt = crate::task::AltStack { sp, size, disabled };
+        scheduler::with_current(|t| t.altstack = alt);
+    }
+    Ok(0)
+}
+
+const TICK_NS: u64 = 1_000_000_000 / pic::TIMER_HZ as u64;
+
+fn now_tick() -> u64 {
+    crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// alarm(초): 그만큼 뒤에 SIGALRM. 0이면 취소. 앞서 걸어 둔 알람의 남은 초를 돌려줘요.
+fn sys_alarm(secs: u64) -> u64 {
+    let now = now_tick();
+    let hz = pic::TIMER_HZ as u64;
+    scheduler::with_current(|t| {
+        let left = if t.alarm_at > now { (t.alarm_at - now).div_ceil(hz) } else { 0 };
+        t.alarm_at = if secs == 0 { 0 } else { now + secs.min(1 << 32) * hz };
+        t.alarm_interval = 0;
+        left
+    })
+}
+
+fn itimerval(interval_ticks: u64, value_ticks: u64) -> [u8; 32] {
+    let mut b = [0u8; 32];
+    b[0..16].copy_from_slice(&timeval(interval_ticks * TICK_NS));
+    b[16..32].copy_from_slice(&timeval(value_ticks * TICK_NS));
+    b
+}
+
+fn read_timeval_ticks(b: &[u8]) -> u64 {
+    let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let usec = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    (sec.saturating_mul(1_000_000_000) + usec * 1000).div_ceil(TICK_NS)
+}
+
+/// getitimer/setitimer: ITIMER_REAL(0)만 돼요(벽시계 시간으로 SIGALRM).
+fn sys_getitimer(which: u64, out: u64) -> SysResult {
+    if which != 0 {
+        return Err(SysError::Invalid);
+    }
+    let now = now_tick();
+    let (interval, at) = scheduler::with_current(|t| (t.alarm_interval, t.alarm_at));
+    write_user(out, &itimerval(interval, at.saturating_sub(now)))?;
+    Ok(0)
+}
+
+fn sys_setitimer(which: u64, new: u64, old: u64) -> SysResult {
+    if which != 0 {
+        return Err(SysError::Invalid);
+    }
+    if old != 0 {
+        sys_getitimer(0, old)?;
+    }
+    if new != 0 {
+        let b = syscall::user_bytes(new, 32)?;
+        let interval = read_timeval_ticks(&b[0..16]);
+        let value = read_timeval_ticks(&b[16..32]);
+        let now = now_tick();
+        scheduler::with_current(|t| {
+            t.alarm_at = if value == 0 { 0 } else { now + value };
+            t.alarm_interval = interval;
+        });
+    }
+    Ok(0)
+}
+
+/// kill(pid, sig): pid > 0 그 프로세스, 0 내 그룹, -n 그룹 n.
 fn sys_kill(pid: i64, sig: u64) -> SysResult {
     if sig > 64 {
         return Err(SysError::Invalid);
@@ -1256,10 +1687,12 @@ fn sys_kill(pid: i64, sig: u64) -> SysResult {
         -1 => return Err(SysError::Perm),
         p => p,
     };
-    if sig == 0 {
-        return scheduler::signal(target, 0).map(|_| 0);
+    let r = scheduler::signal_ex(target, sig, 0)?;
+    if r.current_terminated {
+        // 자기 자신에게 보냈고 기본 동작이 끝내기예요(abort()의 SIGABRT 등). 지금 끝내요.
+        scheduler::exit_current(-(sig as i64));
     }
-    syscall::sys_kill(target, sig).map(|_| 0)
+    Ok(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,7 +1739,7 @@ fn sys_execve(regs: &mut Registers, path: u64, argv: u64, envp: u64) -> SysResul
 ///   시그널로 끝남: 시그널 번호                WIFSIGNALED, WTERMSIG
 /// 우리 OS는 시그널로 끝난 것을 음수 코드(-9, -11 ...)로 적어요.
 fn wait_status(code: i64) -> u32 {
-    if (-31..=-1).contains(&code) {
+    if (-64..=-1).contains(&code) {
         (-code) as u32
     } else {
         ((code as u64 & 0xff) << 8) as u32
@@ -1402,7 +1835,7 @@ fn getrlimit(resource: u64, out: u64) -> SysResult {
 
 fn sys_uname(out: u64) -> SysResult {
     let mut b = [0u8; 65 * 6];
-    let fields = ["my_os", "my_os", "11.0", "my_os stage 11 (hobby OS in Rust)", "x86_64", "(none)"];
+    let fields = ["my_os", "my_os", "12.0", "my_os stage 12 (hobby OS in Rust)", "x86_64", "(none)"];
     for (i, f) in fields.iter().enumerate() {
         b[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
     }
@@ -1487,8 +1920,16 @@ fn sys_nanosleep(req: u64, flags: u64, clock: u64) -> SysResult {
     }
     let tick = 1_000_000_000 / pic::TIMER_HZ as u64;
     let ticks = ns.div_ceil(tick);
-    if ticks > 0 {
-        scheduler::sleep(ticks);
+    // (12단계) 자는 동안 처리할 시그널이 오면 깨어나서 EINTR을 돌려줘요.
+    let until = crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + ticks;
+    loop {
+        let now = crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        if now >= until {
+            return Ok(0);
+        }
+        if scheduler::signal_pending() {
+            return Err(SysError::Interrupted);
+        }
+        scheduler::sleep(until - now);
     }
-    Ok(0)
 }

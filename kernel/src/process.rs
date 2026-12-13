@@ -199,6 +199,9 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         if t.sigactions[scheduler::SIGINT as usize].handler == 1 {
             t.ignore_sigint = true;
         }
+        // (12단계) 옛 프로그램의 시그널 전용 스택은 이제 없는 메모리예요.
+        t.altstack = crate::task::AltStack { sp: 0, size: 0, disabled: true };
+        t.saved_mask = None;
         // (11단계) FD_CLOEXEC 번호들을 닫아요(락 밖에서 버려요).
         let mut closed = Vec::new();
         for fd in 0..t.files.len().min(64) {

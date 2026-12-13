@@ -34,18 +34,28 @@ const PANELS: usize = console::PANEL_COUNT;
 /// 좀비를 최대 몇 개까지 기억할지. 넘치면 가장 오래된 것부터 잊어요(부모가 안 가져가는 경우 대비).
 const KEEP_EXIT_CODES: usize = 64;
 
-/// 종료 코드 약속: 0은 정상, 음수는 커널이 끝낸 경우예요.
+/// 종료 코드 약속: 0은 정상, 음수는 커널이 끝낸 경우예요. (12단계) 시그널로 끝나면 -시그널 번호예요.
+#[allow(dead_code)]
 pub const EXIT_KILLED: i64 = -9; // kill 명령
 pub const EXIT_FAULT: i64 = -11; // 잘못된 메모리 접근이나 금지된 명령
+#[allow(dead_code)]
 pub const EXIT_INTERRUPTED: i64 = -2; // Ctrl+C
+#[allow(dead_code)]
 pub const EXIT_TERMINATED: i64 = -15; // (8단계) kill -15 (SIGTERM)
+#[allow(dead_code)]
 pub const EXIT_BROKEN_PIPE: i64 = -13; // (8단계) 읽는 쪽이 없는 파이프에 썼어요 (SIGPIPE)
 
 /// (8단계) 시그널 번호. 유닉스와 같은 번호를 써요. 우리 OS의 시그널은 "기본 동작"만 있어요:
 /// 받으면 끝나요(SIGINT는 무시하도록 정할 수 있어요). 사용자 처리 함수는 아직 없어요(README 참고).
 pub const SIGINT: u64 = 2;
 pub const SIGKILL: u64 = 9;
+#[allow(dead_code)]
 pub const SIGTERM: u64 = 15;
+pub const SIGPIPE: u64 = 13;
+pub const SIGALRM: u64 = 14;
+pub const SIGCHLD: u64 = 17;
+/// sigaction의 sa_flags 중 하나: 자식이 끝나도 좀비를 남기지 말아요
+pub const SA_NOCLDWAIT: u64 = 2;
 
 /// (8단계) 끝났지만 부모가 아직 종료 코드를 가져가지 않은 프로세스 = 좀비.
 /// 메모리와 커널 스택은 이미 돌려받았고, 이 작은 기록만 남아요.
@@ -241,84 +251,245 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
     if s.exited.len() >= KEEP_EXIT_CODES {
         s.exited.remove(0);
     }
-    s.exited.push(Zombie { pid: id, parent, code, name });
+    // (12단계) 부모가 SIGCHLD를 무시(SIG_IGN)하거나 SA_NOCLDWAIT로 정해 두었으면 좀비를 남기지 않아요(리눅스와 같아요).
+    let (no_zombie, parent_is_user) = s
+        .tasks
+        .iter()
+        .find(|t| t.id == parent && t.state != State::Finished)
+        .map_or((false, false), |p| {
+            let a = p.sigactions[SIGCHLD as usize];
+            (p.is_user() && (a.handler == 1 || a.flags & SA_NOCLDWAIT != 0), p.is_user())
+        });
+    if !no_zombie {
+        s.exited.push(Zombie { pid: id, parent, code, name });
+    }
     for t in s.tasks.iter_mut() {
         // 이 번호를 콕 집어 기다리던 태스크, 그리고 "자식 아무나"를 기다리던 부모를 깨워요.
         if t.state == (State::WaitingForExit { pid: id }) || (t.state == State::WaitingForChild && t.id == parent) {
             t.state = State::Ready;
         }
     }
+    // (12단계) 부모에게 SIGCHLD를 보내요. si_code: 1 = 스스로 끝남(CLD_EXITED), 2 = 시그널로 끝남(CLD_KILLED)
+    if parent_is_user {
+        let killed = (-64..=-1).contains(&code);
+        let info = crate::task::SigInfo {
+            code: if killed { 2 } else { 1 },
+            pid: id as u32,
+            status: if killed { (-code) as i32 } else { (code & 0xff) as i32 },
+        };
+        post(s, parent, SIGCHLD, info);
+    }
+}
+
+/// (12단계) 시그널 하나를 받았을 때 할 일.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    /// 버려요(SIG_IGN, 또는 기본 동작이 무시인 SIGCHLD 같은 것)
+    Ignore,
+    /// 프로세스를 끝내요(기본 동작)
+    Terminate,
+    /// 프로그램의 시그널 처리 함수를 불러요
+    Handler,
+}
+
+/// 기본 동작(SIG_DFL)이 무엇인지. 멈추기(SIGSTOP, SIGTSTP 등)는 아직 없어서 무시로 봐요.
+pub fn default_action(sig: u64) -> Disposition {
+    match sig {
+        17 | 18 | 23 | 28 => Disposition::Ignore,          // SIGCHLD, SIGCONT, SIGURG, SIGWINCH
+        19 | 20 | 21 | 22 => Disposition::Ignore,          // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU (멈추기 대신 무시)
+        _ => Disposition::Terminate,
+    }
+}
+
+/// 이 태스크가 sig를 받으면 무엇을 하나요?
+pub fn disposition(t: &Task, sig: u64) -> Disposition {
+    if sig == SIGKILL {
+        return Disposition::Terminate;
+    }
+    if sig == SIGINT && t.ignore_sigint {
+        return Disposition::Ignore;
+    }
+    match t.sigactions[sig as usize].handler {
+        0 => default_action(sig),
+        1 => Disposition::Ignore,
+        _ => Disposition::Handler,
+    }
+}
+
+/// 이 태스크가 잠들어 있다면 시그널 때문에 깨워도 되는 상태인가요?
+/// 깨어난 시스템 호출은 "기다릴 시그널이 왔나"를 보고 EINTR로 돌아가요.
+fn interruptible(state: State) -> bool {
+    matches!(
+        state,
+        State::Sleeping { .. } | State::WaitingForKey | State::WaitingForExit { .. } | State::WaitingForNet { .. }
+            | State::WaitingForChild | State::WaitingForPipe { .. } | State::WaitingForPoll { .. }
+    )
+}
+
+/// (12단계) 시그널 하나를 태스크 id에게 보내요(스케줄러 락을 잡은 채로).
+/// 결과: None = 그런 태스크 없음, Some(true) = 그 태스크가 끝났음, Some(false) = 끝나지 않았음
+fn post(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) -> Option<bool> {
+    let t = s.tasks.iter_mut().find(|t| t.id == id && t.state != State::Finished && t.is_user())?;
+    if sig == 0 {
+        return Some(false);
+    }
+    let bit = sig_bit(sig);
+    let blocked = bit & t.sigmask & !UNBLOCKABLE_BITS != 0;
+    let disp = disposition(t, sig);
+    if t.sigwait & bit != 0 {
+        // rt_sigtimedwait가 이 시그널을 기다리는 중: 막혀 있어도 넣어 두고 깨워요.
+        t.pending |= bit;
+        t.siginfo[sig as usize] = info;
+        if interruptible(t.state) {
+            t.state = State::Ready;
+        }
+        return Some(false);
+    }
+    if disp == Disposition::Ignore && (t.sigactions[sig as usize].handler == 1 || !blocked) {
+        return Some(false);
+    }
+    if blocked {
+        // 막아 둔 시그널은 기다리게 해요. 막기를 풀면(sigprocmask) 그때 처리해요.
+        t.pending |= bit;
+        t.siginfo[sig as usize] = info;
+        return Some(false);
+    }
+    match disp {
+        Disposition::Ignore => Some(false),
+        Disposition::Handler => {
+            t.pending |= bit;
+            t.siginfo[sig as usize] = info;
+            if interruptible(t.state) {
+                t.state = State::Ready;
+            }
+            Some(false)
+        }
+        Disposition::Terminate => {
+            finish(s, id, -(sig as i64));
+            Some(true)
+        }
+    }
+}
+
+/// 1..=64번 시그널의 비트. 리눅스의 sigset_t처럼 n번은 비트 n-1이에요.
+pub const fn sig_bit(sig: u64) -> u64 {
+    1u64 << (sig - 1)
+}
+
+/// 막을 수 없는 시그널(SIGKILL, SIGSTOP)의 비트
+pub const UNBLOCKABLE_BITS: u64 = sig_bit(SIGKILL) | sig_bit(19);
+
+/// (12단계) 시그널을 보낸 결과
+pub struct SignalResult {
+    /// 받은 프로세스 수
+    pub matched: usize,
+    /// 기본 동작으로 끝난 프로세스들 (번호, 이름)
+    pub terminated: Vec<(u64, String)>,
+    /// 그중에 지금 실행 중인 태스크가 있었나요? 그러면 부른 쪽이 바로 exit_current나 reschedule을 해야 해요.
+    pub current_terminated: bool,
 }
 
 /// (8단계) 시그널 보내기. target > 0이면 그 프로세스 하나, target < 0이면 그룹 -target 전체.
-/// 우리 OS의 시그널은 "끝내기"뿐이라(SIGINT는 무시할 수 있음) 실제로 하는 일은 finish예요.
-/// (끝낸 수, 끝낸 것 중에 지금 실행 중인 태스크가 있었는지)를 돌려줘요.
-/// 지금 태스크가 끝났으면 부른 쪽이 바로 exit_current나 reschedule을 해야 해요.
-pub fn signal(target: i64, sig: u64) -> Result<(usize, bool), SysError> {
-    let code = match sig {
-        SIGINT => EXIT_INTERRUPTED,
-        SIGKILL => EXIT_KILLED,
-        SIGTERM => EXIT_TERMINATED,
-        0 => 0, // 0번은 "있는지만 확인"
-        // (11단계) 기본 동작이 "무시"이거나 "멈추기"인 시그널(SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN,
-        // SIGTTOU, SIGURG, SIGWINCH): 우리 OS에는 멈추기가 없어서 아무 일도 안 일어나요.
-        17..=23 | 28 => 0,
-        // (11단계) 나머지 1~31번(SIGHUP, SIGQUIT, SIGABRT, SIGUSR1, SIGALRM ...)은 "끝내기"로 처리해요.
-        // 종료 코드는 -시그널 번호예요(SIGINT -2, SIGTERM -15와 같은 규칙).
-        1..=31 => -(sig as i64),
-        _ => return Err(SysError::Invalid),
-    };
-    let ignorable = !matches!(sig, 17..=23 | 28);
+/// (12단계) 받는 쪽이 정해 둔 대로 해요: 처리 함수가 있으면 기다리는 시그널로 넣고(돌아갈 때 불러 줘요),
+/// 무시면 버리고, 기본 동작이 끝내기면 끝내요.
+pub fn signal_ex(target: i64, sig: u64, code: i32) -> Result<SignalResult, SysError> {
+    if sig > 64 {
+        return Err(SysError::Invalid);
+    }
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
-    let victims: Vec<u64> = s
+    let sender = s.current;
+    let targets: Vec<(u64, String)> = s
         .tasks
         .iter()
         .filter(|t| t.state != State::Finished && t.is_user())
         .filter(|t| if target > 0 { t.id == target as u64 } else { t.pgid == target.unsigned_abs() })
-        .filter(|t| !(sig == SIGINT && t.ignore_sigint))
-        // (11단계) 프로그램이 rt_sigaction으로 "무시(SIG_IGN)"로 정해 둔 시그널은 건너뛰어요(SIGKILL은 못 막아요).
-        .filter(|t| sig == SIGKILL || t.sigactions[sig as usize].handler != 1)
-        .filter(|_| ignorable)
-        .map(|t| t.id)
+        .map(|t| (t.id, t.name.clone()))
         .collect();
-    let exists = s.tasks.iter().any(|t| {
-        t.state != State::Finished && t.is_user() && if target > 0 { t.id == target as u64 } else { t.pgid == target.unsigned_abs() }
-    });
-    if !exists {
+    if targets.is_empty() {
         // 커널 태스크(0번, idle, net)는 사용자가 끝낼 수 없어요.
         return Err(if s.tasks.iter().any(|t| t.id == target as u64 && t.state != State::Finished) { SysError::Invalid } else { SysError::NoProcess });
     }
+    let mut result = SignalResult { matched: targets.len(), terminated: Vec::new(), current_terminated: false };
     if sig == 0 {
-        return Ok((0, false));
+        return Ok(result);
     }
-    let current = s.current;
-    for &id in &victims {
-        finish(s, id, code);
+    let info = crate::task::SigInfo { code, pid: sender as u32, status: 0 };
+    for (id, name) in targets {
+        if post(s, id, sig, info) == Some(true) {
+            if id == s.current {
+                result.current_terminated = true;
+            }
+            result.terminated.push((id, name));
+        }
     }
-    Ok((victims.len(), victims.contains(&current)))
+    Ok(result)
+}
+
+/// 예전 모양: (받은 수, 지금 태스크가 끝났는지)
+pub fn signal(target: i64, sig: u64) -> Result<(usize, bool), SysError> {
+    signal_ex(target, sig, 0).map(|r| (r.matched, r.current_terminated))
+}
+
+/// (12단계) 커널이 지금 태스크에게 시그널을 보내요(SIGPIPE 등). 기본 동작이 끝내기면 돌아오지 않아요.
+pub fn signal_self(sig: u64) {
+    let terminated = {
+        let mut guard = SCHED.lock();
+        let s = guard.as_mut().unwrap();
+        let id = s.current;
+        post(s, id, sig, crate::task::SigInfo { code: 0x80, pid: 0, status: 0 }) == Some(true)
+    };
+    if terminated {
+        exit_current(-(sig as i64));
+    }
+}
+
+/// (12단계) 지금 태스크에 "처리할" 시그널이 와 있나요? (막지 않았고, 무시가 아닌 것)
+/// 잠들어 있던 시스템 호출이 깨어나서 이걸 보고 EINTR로 돌아가요.
+pub fn signal_pending() -> bool {
+    let guard = SCHED.lock();
+    let Some(s) = guard.as_ref() else { return false };
+    s.tasks.iter().find(|t| t.id == s.current).is_some_and(has_signal)
+}
+
+/// 이 태스크에 처리할 시그널이 와 있나요?
+fn has_signal(t: &Task) -> bool {
+    let mut ready = t.pending & !(t.sigmask & !UNBLOCKABLE_BITS);
+    while ready != 0 {
+        let sig = ready.trailing_zeros() as u64 + 1;
+        ready &= ready - 1;
+        if disposition(t, sig) != Disposition::Ignore {
+            return true;
+        }
+    }
+    false
+}
+
+/// (12단계) 시그널이 올 때까지 자요(pause, sigsuspend). 시그널이 깨워 줘요.
+pub fn wait_for_signal() {
+    block_current(State::Sleeping { until: u64::MAX });
 }
 
 /// Ctrl+C: 앞쪽(foreground) 그룹 전체에 SIGINT를 보내요. 키보드 인터럽트 처리 함수가 불러요.
-/// 끝난 프로세스들의 (번호, 이름)과, 그중 지금 실행 중이던 게 있었는지를 돌려줘요.
-/// SIGINT를 무시하는 셸은 끝나지 않아요. 아무도 안 끝났으면 빈 목록이에요.
-pub fn interrupt_foreground() -> (Vec<(u64, String)>, bool) {
+/// (끝난 프로세스들, 그중 지금 실행 중이던 게 있었는지, 끝나지 않고 시그널을 받은 프로세스가 있었는지)
+/// SIGINT를 무시하는 셸은 받은 것으로 치지 않아요.
+pub fn interrupt_foreground() -> (Vec<(u64, String)>, bool, bool) {
     let pgid = foreground();
     if pgid == 0 {
-        return (Vec::new(), false);
+        return (Vec::new(), false, false);
     }
-    let names: Vec<(u64, String)> = {
+    let catchers = {
         let guard = SCHED.lock();
-        let Some(s) = guard.as_ref() else { return (Vec::new(), false) };
+        let Some(s) = guard.as_ref() else { return (Vec::new(), false, false) };
         s.tasks
             .iter()
-            .filter(|t| t.state != State::Finished && t.is_user() && t.pgid == pgid && !t.ignore_sigint)
-            .map(|t| (t.id, t.name.clone()))
-            .collect()
+            .filter(|t| t.state != State::Finished && t.is_user() && t.pgid == pgid)
+            .filter(|t| disposition(t, SIGINT) == Disposition::Handler || t.sigmask & sig_bit(SIGINT) != 0)
+            .count()
     };
-    match signal(-(pgid as i64), SIGINT) {
-        Ok((_, current)) => (names, current),
-        Err(_) => (Vec::new(), false),
+    match signal_ex(-(pgid as i64), SIGINT, 0x80) {
+        Ok(r) => (r.terminated, r.current_terminated, catchers > 0),
+        Err(_) => (Vec::new(), false, false),
     }
 }
 
@@ -327,7 +498,7 @@ pub fn wake_pipe_waiters(id: u64) {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
         for t in s.tasks.iter_mut() {
-            if t.state == (State::WaitingForPipe { id }) {
+            if t.state == (State::WaitingForPipe { id }) || matches!(t.state, State::WaitingForPoll { .. }) {
                 t.state = State::Ready;
             }
         }
@@ -371,7 +542,7 @@ pub fn wait_for_key(ready: fn() -> bool) {
 pub fn wake_key_waiters() {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
-        for t in s.tasks.iter_mut().filter(|t| t.state == State::WaitingForKey) {
+        for t in s.tasks.iter_mut().filter(|t| t.state == State::WaitingForKey || matches!(t.state, State::WaitingForPoll { .. })) {
             t.state = State::Ready;
         }
     }
@@ -423,11 +594,16 @@ pub fn wake_net_waiters() {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
         for t in s.tasks.iter_mut() {
-            if matches!(t.state, State::WaitingForNet { .. }) {
+            if matches!(t.state, State::WaitingForNet { .. } | State::WaitingForPoll { .. }) {
                 t.state = State::Ready;
             }
         }
     }
+}
+
+/// (12단계) poll/select가 잠들어요. 부르는 쪽이 인터럽트를 끈 채로 "준비된 것이 없다"를 확인한 뒤 불러요.
+pub fn wait_for_poll(until: u64) {
+    block_current(State::WaitingForPoll { until });
 }
 
 /// 이 번호의 태스크가 아직 살아 있나요? (주인 없는 소켓을 치울 때 봐요)
@@ -478,6 +654,10 @@ pub fn waitpid(pid: i64, nohang: bool) -> Result<Option<(u64, i64)>, SysError> {
             }
             if nohang {
                 return Ok(None);
+            }
+            // (12단계) 기다리는 동안 처리할 시그널이 오면 EINTR(처리 함수가 끝나면 SA_RESTART로 다시 기다려요).
+            if s.tasks.iter().find(|t| t.id == me).is_some_and(has_signal) {
+                return Err(SysError::Interrupted);
             }
             let state = if pid == -1 { State::WaitingForChild } else { State::WaitingForExit { pid: pid as u64 } };
             s.tasks.iter_mut().find(|t| t.id == me).unwrap().state = state;
@@ -536,11 +716,24 @@ pub fn on_timer_tick(now: u64) {
     let switch = {
         let mut guard = SCHED.lock();
         let Some(s) = guard.as_mut() else { return };
+        let mut alarms = Vec::new();
         for t in s.tasks.iter_mut() {
             match t.state {
                 State::Sleeping { until } | State::WaitingForNic { until } if now >= until => t.state = State::Ready,
                 State::WaitingForNet { until } if until != 0 && now >= until => t.state = State::Ready,
+                State::WaitingForPoll { until } if now >= until => t.state = State::Ready,
                 _ => {}
+            }
+            // (12단계) alarm/setitimer 시각이 됐어요: SIGALRM. 반복 간격이 있으면 다음 시각을 정해요.
+            if t.alarm_at != 0 && now >= t.alarm_at && t.state != State::Finished {
+                t.alarm_at = if t.alarm_interval != 0 { now + t.alarm_interval } else { 0 };
+                alarms.push(t.id);
+            }
+        }
+        let mut current_died = false;
+        for id in alarms {
+            if post(s, id, SIGALRM, crate::task::SigInfo { code: 0x80, pid: 0, status: 0 }) == Some(true) && id == s.current {
+                current_died = true;
             }
         }
         let id = s.current;
@@ -548,7 +741,7 @@ pub fn on_timer_tick(now: u64) {
             t.cpu_ticks += 1;
         }
         s.slice_used += 1;
-        s.slice_used >= TIME_SLICE_TICKS || id == IDLE
+        current_died || s.slice_used >= TIME_SLICE_TICKS || id == IDLE
     };
     if switch {
         schedule();
