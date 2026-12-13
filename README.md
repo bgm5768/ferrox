@@ -30,7 +30,7 @@ Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 부트로더가 �
 | 14 | [`11608ce`](https://github.com/bgm5768/ferrox/tree/11608ce52ff121c38f792fd460e8de0c71e6ca95) | SMP, epoll, 서비스 관리자 svd, W^X·ASLR·SMEP·UMIP |
 | 15 | [`f45ea6b`](https://github.com/bgm5768/ferrox/tree/f45ea6b2d68c94a5e8460051ba19fb20a4fd06df) | 큰 커널 잠금(BKL) 쪼개기, 락 순서 검사기와 lockstat |
 | 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | CPU별 실행 대기열과 작업 훔치기 |
-| 17 | (다음 커밋에서 링크) | TCP 연결별 네트워크 락과 소켓별 깨우기 |
+| 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | TCP 연결별 네트워크 락과 소켓별 깨우기 |
 
 ## 라이선스
 
