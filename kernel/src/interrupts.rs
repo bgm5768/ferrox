@@ -259,6 +259,14 @@ fn read_cr2() -> u64 {
 extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u64) {
     let address = read_cr2();
     let action = if code & 16 != 0 { "execute" } else if code & 2 != 0 { "write" } else { "read" };
+    // (8단계) 사용자 페이지에 "쓰기"를 하다가 권한 위반(비트 0과 1)이 났고, 그 페이지가 fork 뒤
+    // 나눠 쓰는(copy-on-write) 페이지라면 잘못이 아니에요. 지금 복사해 주고 그냥 돌아가면,
+    // CPU가 같은 명령을 다시 실행하고 이번에는 잘 써져요.
+    if from_user(&frame) && code & 3 == 3 && (memory::USER_START..memory::USER_END).contains(&address)
+        && memory::break_cow(memory::current_l4(), address)
+    {
+        return;
+    }
     if from_user(&frame) {
         use core::fmt::Write;
         let mut text = console::PanelText::new();
@@ -345,18 +353,21 @@ extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
         KeyEvent::None => {}
         // 한 줄이 완성됐어요. 입력을 기다리며 자던 프로세스(보통 셸)를 깨워요.
         KeyEvent::Line => scheduler::wake_key_waiters(),
-        // Ctrl+C: 셸이 기다리고 있는 앞쪽 프로그램을 끝내요. 없으면 셸의 입력 줄만 비워요.
+        // Ctrl+C: (8단계) 앞쪽(foreground) 프로세스 그룹 전체에 SIGINT를 보내요.
+        // `counter | grep 1`이면 counter와 grep이 같이 끝나요. 셸은 SIGINT를 무시해서 살아남아요.
+        // 아무도 안 끝났으면(셸이 프롬프트에서 기다리는 중) 셸의 입력 줄만 비워요.
         KeyEvent::Interrupt => {
-            if let Some((pid, name, was_current)) = scheduler::interrupt_foreground() {
+            let (killed, was_current) = scheduler::interrupt_foreground();
+            for (pid, name) in &killed {
                 console::kernel_message(format_args!("process #{} {} interrupted (Ctrl+C)", pid, name));
-                if was_current {
-                    // 끝낸 게 하필 지금 돌던 프로세스라면 바로 다른 태스크로 넘겨요.
-                    // 끝난 프로세스로는 다시 돌아오지 않아요.
-                    scheduler::reschedule();
-                }
-            } else {
+            }
+            if killed.is_empty() {
                 keyboard::finish_empty_line();
                 scheduler::wake_key_waiters();
+            } else if was_current {
+                // 끝낸 것 중에 하필 지금 돌던 프로세스가 있으면 바로 다른 태스크로 넘겨요.
+                // 끝난 프로세스로는 다시 돌아오지 않아요.
+                scheduler::reschedule();
             }
         }
     }

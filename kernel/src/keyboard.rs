@@ -22,6 +22,7 @@ const RIGHT_SHIFT: u8 = 0x36;
 const CAPS_LOCK: u8 = 0x3a;
 const CONTROL: u8 = 0x1d; // 왼쪽 Ctrl. 오른쪽 Ctrl은 0xE0 다음에 같은 값이 와요.
 const KEY_C: u8 = 0x2e;
+const KEY_D: u8 = 0x20;
 const RELEASED: u8 = 0x80;
 const EXTENDED_PREFIX: u8 = 0xe0;
 
@@ -43,11 +44,17 @@ pub enum KeyEvent {
 pub struct Line {
     bytes: [u8; MAX_LINE],
     len: usize,
+    /// (8단계) 빈 줄에서 Ctrl+D를 눌렀어요 = "입력 끝"
+    eof: bool,
 }
 
 impl Line {
     const fn new() -> Line {
-        Line { bytes: [0; MAX_LINE], len: 0 }
+        Line { bytes: [0; MAX_LINE], len: 0, eof: false }
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof
     }
 
     pub fn as_str(&self) -> &str {
@@ -120,6 +127,15 @@ pub fn handle_scancode(code: u8) -> KeyEvent {
             state.editing = Line::new();
             print!("^C\n");
             return KeyEvent::Interrupt;
+        }
+        if key == KEY_D && state.editing.len == 0 {
+            // (8단계) 빈 줄에서 Ctrl+D: 읽던 프로그램이 "파일 끝"(read가 0)을 받아요.
+            // 키보드로 `wc`나 `sort`에 입력을 주다가 끝낼 때 써요(유닉스 터미널과 같아요).
+            print!("^D\n");
+            let mut line = Line::new();
+            line.eof = true;
+            state.finished = Some(line);
+            return KeyEvent::Line;
         }
         return KeyEvent::None; // 다른 Ctrl 조합은 무시해요.
     }

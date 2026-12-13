@@ -1,4 +1,4 @@
-//! my_os: 직접 만드는 OS 7단계.
+//! my_os: 직접 만드는 OS 8단계.
 //!
 //! 1단계: 부팅해서 화면에 글자 찍기.
 //! 2단계: 인터럽트(예외, 타이머, 키보드)와 페이징, 그리고 힙 메모리.
@@ -8,9 +8,12 @@
 //! 5단계: 디스크. ATA 디스크 드라이버, 디스크 위의 파일 시스템(MyFS)을 /disk에 마운트,
 //!        재부팅해도 남는 파일, df/sync/shutdown.
 //! 6단계: 네트워크. PCI, e1000 네트워크 카드 드라이버, 직접 만든 TCP/IP 스택.
-//! 7단계(지금): UEFI 부팅. bootloader 0.11로 바꿔서 UEFI(와 BIOS) 둘 다로 부팅해요.
+//! 7단계: UEFI 부팅. bootloader 0.11로 바꿔서 UEFI(와 BIOS) 둘 다로 부팅해요.
 //!              부트로더가 넘겨주는 선형 프레임버퍼에 글자를 직접 그리는 콘솔(console.rs),
 //!              부트로더가 메모리에 올려 주는 램디스크(initrd), 새 메모리 지도 형식.
+//! 8단계(지금): 유닉스식 프로세스. fork(copy-on-write), exec, waitpid와 좀비, 공유되는 파일 디스크립터와
+//!              dup/dup2, 파이프(pipe.rs), 프로세스 그룹과 Ctrl+C(SIGINT). 셸이 이걸로 `ls | grep e`,
+//!              `> 파일`, `&`를 만들어요.
 //!
 //! 초기화 순서
 //!   시리얼 -> 프레임버퍼 콘솔 -> GDT/TSS -> IDT -> PIC + 인터럽트 켜기 -> 물리 메모리와 페이징 -> 힙
@@ -43,6 +46,7 @@ mod memory;
 mod net;
 mod pci;
 mod pic;
+mod pipe;
 mod port;
 mod process;
 mod scheduler;
@@ -86,7 +90,7 @@ entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial::init();
-    serial_println!("[my_os] 7단계 커널 시작");
+    serial_println!("[my_os] 8단계 커널 시작");
 
     // --- 0. 화면 ------------------------------------------------------------
     // 부트로더가 넘겨준 프레임버퍼를 콘솔에 알려 줘요. 이게 끝나야 println!이 화면에 보여요.
@@ -126,7 +130,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         writer.clear_screen();
     }
     console::draw_status(0);
-    println!("Hello from my_os! Stage 7: booted by {} through bootloader 0.11, drawing text on a framebuffer.", firmware);
+    println!("Hello from my_os! Stage 8: booted by {} through bootloader 0.11, now with fork, exec and pipes.", firmware);
     match fb_info {
         Some(fb) => {
             let (cols, rows) = console::size();
@@ -272,7 +276,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
 
-    serial_println!("[my_os] 7단계 초기화 완료. 사용자 셸을 띄워요.");
+    serial_println!("[my_os] 8단계 초기화 완료. 사용자 셸을 띄워요.");
     println!();
 
     // --- 7. 사용자 셸 --------------------------------------------------------

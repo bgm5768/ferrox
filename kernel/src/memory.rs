@@ -35,6 +35,11 @@ pub const NO_EXECUTE: u64 = 1 << 63; // 이 페이지의 바이트를 명령으�
 /// PWT = 바로 쓰기(write-through), PCD = 캐시 끄기(cache disable).
 pub const WRITE_THROUGH: u64 = 1 << 3;
 pub const NO_CACHE: u64 = 1 << 4;
+/// (8단계) 페이지 칸의 9번 비트는 CPU가 쓰지 않고 OS가 마음대로 쓰라고 비워 둔 비트예요.
+/// 여기에 "copy-on-write로 나눠 쓰는 중"이라고 표시해요. 이 비트가 켜진 칸은 WRITABLE이 꺼져 있어서
+/// 쓰려고 하면 페이지 폴트가 나고, 폴트 처리 함수가 이 비트를 보고 "진짜 잘못"이 아니라
+/// "이제 복사할 때"라는 걸 알아요.
+pub const COPY_ON_WRITE: u64 = 1 << 9;
 /// 칸에서 다음 테이블(또는 프레임)의 물리 주소가 들어 있는 비트(12~51번).
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
@@ -298,8 +303,11 @@ pub fn free_address_space(l4: u64) -> usize {
             if level > 1 {
                 freed += free_table(next, level - 1); // 아래 단계 테이블
             } else {
-                free_frame(next); // L1 칸이 가리키는 건 진짜 데이터 프레임
-                freed += 1;
+                // L1 칸이 가리키는 건 진짜 데이터 프레임. (8단계) fork로 나눠 쓰는 프레임일 수
+                // 있으니 바로 반납하지 않고 "내 몫"만 내려놔요. 마지막 사용자일 때만 반납돼요.
+                if release_frame(next) {
+                    freed += 1;
+                }
             }
         }
         free_frame(table_phys);
@@ -312,6 +320,162 @@ pub fn free_address_space(l4: u64) -> usize {
     }
     free_frame(l4);
     freed + 1
+}
+
+// ---------------------------------------------------------------------------
+// (8단계) fork와 copy-on-write
+// ---------------------------------------------------------------------------
+//
+// fork는 "지금 프로세스와 똑같은 프로세스"를 하나 더 만들어요. 가장 단순한 방법은 사용자 페이지를
+// 전부 복사하는 거예요. 셸은 사용자 페이지가 30개쯤이라 120 KiB를 복사하게 되는데, 대부분은
+// 자식이 곧바로 exec해서 버려질 복사예요. 그래서 진짜 OS들은 copy-on-write를 써요.
+//
+//   fork 직후                                부모가 페이지 P에 쓰면
+//   부모 L1 ─┐                               부모 L1 ──▶ 새 프레임 B (A를 복사한 것, 쓰기 가능)
+//            ├──▶ 프레임 A (읽기 전용, 나눔)   자식 L1 ──▶ 프레임 A (이제 혼자라 다음 쓰기 때 그냥 쓰기 가능으로)
+//   자식 L1 ─┘
+//
+//   1. fork: 자식 주소 공간에 부모의 프레임을 "그대로" 연결해요. 쓰기 가능했던 페이지는 양쪽 모두
+//      WRITABLE을 끄고 COPY_ON_WRITE 표시를 켜요. 프레임마다 "몇 명이 나눠 쓰는지"를 세어요.
+//   2. 누군가 그런 페이지에 쓰면 페이지 폴트가 나요. 폴트 처리 함수(break_cow)가
+//        - 나눠 쓰는 사람이 더 있으면: 새 프레임에 복사해서 자기 것으로 바꾸고 수를 하나 줄여요.
+//        - 자기 혼자 남았으면: 복사 없이 쓰기 가능으로 바꾸기만 해요.
+//      그리고 그 명령을 다시 실행하면 이번엔 잘 써져요. 프로그램은 아무 일도 몰라요.
+//   3. 프로세스가 끝날 때(free_address_space) 나눠 쓰는 프레임은 수만 줄이고, 마지막 사람일 때만 반납해요.
+//
+// "몇 명이 나눠 쓰는지"는 나눠 쓰는 프레임만 표(BTreeMap)에 적어요. 표에 없으면 주인이 하나예요.
+// 프레임 전체에 대한 배열을 만들면 메모리 크기에 비례하는 표가 필요하지만, 이 방법은 나눠 쓰는
+// 프레임 수만큼만 써요.
+
+use alloc::collections::BTreeMap;
+
+/// 나눠 쓰는 프레임 -> 나눠 쓰는 주소 공간 수(2 이상)
+static SHARED: IrqLock<BTreeMap<u64, u32>> = IrqLock::new(BTreeMap::new());
+/// 통계: copy-on-write 때문에 실제로 복사한 페이지 수, 복사 없이 다시 쓰기 가능으로 바꾼 수
+pub static COW_COPIES: AtomicU64 = AtomicU64::new(0);
+pub static COW_REUSES: AtomicU64 = AtomicU64::new(0);
+
+/// 나눠 쓰는 사람을 한 명 늘려요.
+fn share_frame(frame: u64) {
+    *SHARED.lock().entry(frame).or_insert(1) += 1;
+}
+
+/// 한 주소 공간이 이 프레임을 더 이상 안 써요. 마지막 사용자였으면 반납하고 true.
+fn release_frame(frame: u64) -> bool {
+    {
+        let mut shared = SHARED.lock();
+        if let Some(count) = shared.get_mut(&frame) {
+            *count -= 1;
+            if *count == 1 {
+                shared.remove(&frame);
+            }
+            return false;
+        }
+    }
+    free_frame(frame);
+    true
+}
+
+/// 지금 나눠 쓰고 있는 프레임 수 (mem 명령에 보여요)
+pub fn shared_frames() -> usize {
+    SHARED.lock().len()
+}
+
+/// 주소 공간 l4에서 페이지 page의 L1 칸을 찾아요(중간 테이블이 없으면 None).
+fn l1_entry(l4: u64, page: u64) -> Option<&'static mut u64> {
+    let mut table = table_at(l4);
+    for level in (2..=4).rev() {
+        let entry = table.entries[table_index(page, level)];
+        if entry & PRESENT == 0 || entry & HUGE_PAGE != 0 {
+            return None;
+        }
+        table = table_at(entry & ADDRESS_MASK);
+    }
+    Some(&mut table.entries[table_index(page, 1)])
+}
+
+/// fork: 부모 주소 공간(parent_l4)을 copy-on-write로 복제한 새 주소 공간을 만들어요.
+/// 반드시 부모의 주소 공간이 지금 CR3에 있을 때 불러요(부모 쪽 TLB를 비워야 하니까요).
+/// (새 L4 테이블 주소, 나눠 쓰게 된 사용자 페이지 수)를 돌려줘요.
+pub fn fork_address_space(parent_l4: u64) -> Option<(u64, usize)> {
+    let child_l4 = new_address_space()?;
+    let mut pages = 0;
+    let mut failed = false;
+
+    // 사용자 칸(L4 1번) 아래를 L3 -> L2 -> L1 순으로 훑어요. 칸 번호로 가상 주소를 다시 만들어요.
+    let user_entry = table_at(parent_l4).entries[USER_SLOT];
+    if user_entry & PRESENT != 0 {
+        let l3 = table_at(user_entry & ADDRESS_MASK);
+        'outer: for i3 in 0..512 {
+            let e3 = l3.entries[i3];
+            if e3 & PRESENT == 0 {
+                continue;
+            }
+            let l2 = table_at(e3 & ADDRESS_MASK);
+            for i2 in 0..512 {
+                let e2 = l2.entries[i2];
+                if e2 & PRESENT == 0 {
+                    continue;
+                }
+                let l1 = table_at(e2 & ADDRESS_MASK);
+                for i1 in 0..512 {
+                    let entry = &mut l1.entries[i1];
+                    if *entry & PRESENT == 0 {
+                        continue;
+                    }
+                    let page = USER_START | ((i3 as u64) << 30) | ((i2 as u64) << 21) | ((i1 as u64) << 12);
+                    // 쓰기 가능하던 페이지: 부모 쪽도 읽기 전용 + COW 표시로 바꿔요.
+                    // 읽기 전용(코드, 상수) 페이지는 원래 아무도 못 쓰니 그냥 나눠 써요.
+                    if *entry & WRITABLE != 0 {
+                        *entry = (*entry & !WRITABLE) | COPY_ON_WRITE;
+                    }
+                    let frame = *entry & ADDRESS_MASK;
+                    let flags = *entry & !ADDRESS_MASK & !PRESENT;
+                    if map(child_l4, page, frame, flags).is_err() {
+                        failed = true; // 페이지 테이블용 프레임이 모자라요.
+                        break 'outer;
+                    }
+                    share_frame(frame);
+                    pages += 1;
+                }
+            }
+        }
+    }
+    // 부모 쪽 칸들을 읽기 전용으로 바꿨으니 CPU의 주소 변환 캐시(TLB)에 남은 "쓰기 가능" 기억을
+    // 지워야 해요. CR3를 다시 쓰면 전부 비워져요.
+    unsafe { switch_l4(current_l4()) };
+    if failed {
+        free_address_space(child_l4); // 이미 나눈 것은 수를 줄이며 돌려놔요.
+        return None;
+    }
+    Some((child_l4, pages))
+}
+
+/// 페이지 폴트(또는 커널이 사용자 메모리에 쓰기 전)에 불러요: page가 copy-on-write 페이지면
+/// 자기만의 쓰기 가능한 페이지로 만들고 true. COW 페이지가 아니면 false(진짜 잘못된 접근).
+pub fn break_cow(l4: u64, address: u64) -> bool {
+    let page = address & !(PAGE_SIZE - 1);
+    let Some(entry) = l1_entry(l4, page) else { return false };
+    if *entry & PRESENT == 0 || *entry & COPY_ON_WRITE == 0 {
+        return false;
+    }
+    let old = *entry & ADDRESS_MASK;
+    let flags = (*entry & !ADDRESS_MASK & !COPY_ON_WRITE) | WRITABLE;
+    let still_shared = SHARED.lock().contains_key(&old);
+    if still_shared {
+        // 다른 프로세스도 쓰고 있어요: 복사본을 만들어 갈아타요.
+        let Some(new) = alloc_frame() else { return false };
+        unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(old) as *const u8, phys_to_virt(new) as *mut u8, PAGE_SIZE as usize) };
+        release_frame(old); // 나눠 쓰는 수를 하나 줄여요(아직 누가 쓰니 반납은 안 돼요).
+        *entry = new | flags;
+        COW_COPIES.fetch_add(1, Ordering::Relaxed);
+    } else {
+        // 다른 쪽은 이미 복사해 갔거나 끝났어요. 이제 혼자 쓰니 복사할 필요가 없어요.
+        *entry = old | flags;
+        COW_REUSES.fetch_add(1, Ordering::Relaxed);
+    }
+    flush(page);
+    true
 }
 
 // ---------------------------------------------------------------------------

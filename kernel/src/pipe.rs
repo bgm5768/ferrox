@@ -1,0 +1,112 @@
+//! (8단계) 파이프: 한 프로세스가 쓴 바이트를 다른 프로세스가 읽는 통로.
+//!
+//! `ls /bin | grep e`에서 셸은 파이프를 하나 만들고, ls의 표준 출력(1번)을 파이프의 쓰는 쪽에,
+//! grep의 표준 입력(0번)을 읽는 쪽에 이어요. ls는 그냥 화면에 쓰듯 write(1)을 하고,
+//! grep은 그냥 키보드에서 읽듯 read(0)을 해요. 두 프로그램은 서로의 존재를 몰라요.
+//!
+//!   ls ──write(1)──▶ [ 파이프 버퍼 4 KiB (원형 큐) ] ──read(0)──▶ grep
+//!
+//! 규칙 (유닉스와 같아요)
+//!   - 읽기: 버퍼에 바이트가 있으면 있는 만큼(최대 요청한 만큼) 바로 돌려줘요.
+//!           비어 있으면 잠들어요. 단, 쓰는 쪽이 모두 닫혔으면 0을 돌려줘요 = 파일 끝(EOF).
+//!   - 쓰기: 자리가 있는 만큼 넣고, 다 못 넣었으면 자리가 날 때까지 잠들었다가 이어서 넣어요.
+//!           읽는 쪽이 모두 닫혔으면 아무도 읽지 않을 데이터라 쓴 프로세스를 끝내요(SIGPIPE).
+//!           그래서 `counter | head`처럼 끝없이 쓰는 프로그램도 head가 끝나면 같이 끝나요.
+//!
+//! "닫혔다"는 건 그 끝을 가리키는 파일 디스크립터가 어느 프로세스에도 남지 않았다는 뜻이에요.
+//! fork로 번호가 복제되면 모두 닫혀야 해요. 그래서 셸은 자식에게 넘긴 파이프 끝을 꼭 닫아요.
+//! (안 닫으면 grep이 영원히 EOF를 못 받아요. README의 "자주 하는 실수" 참고)
+//! 실제로 닫는 일은 task.rs의 OpenFile::drop이 해요(마지막 Arc가 사라질 때).
+//!
+//! 잠들고 깨우기: 기다리는 태스크는 State::WaitingForPipe { id }로 자요. 버퍼 상태가 바뀌면
+//! (읽음, 씀, 한쪽이 닫힘) 그 파이프를 기다리는 태스크를 모두 깨우고, 깨어난 쪽이 조건을 다시 봐요.
+//! 시스템 호출은 인터럽트가 꺼진 채로 돌아서, "확인하고 잠들기" 사이에 깨우기를 놓치지 않아요.
+
+use crate::lock::IrqLock;
+use crate::scheduler;
+use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// 파이프 버퍼 크기. 리눅스는 64 KiB지만 작게 해도 잘 돌아요(작으면 잠들고 깨는 게 더 자주 보여요).
+pub const PIPE_SIZE: usize = 4096;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub struct Pipe {
+    /// 기다리기/깨우기에 쓰는 번호
+    pub id: u64,
+    inner: IrqLock<Inner>,
+}
+
+struct Inner {
+    buffer: VecDeque<u8>,
+    reader_open: bool,
+    writer_open: bool,
+}
+
+/// 읽기나 쓰기를 한 번 해 본 결과
+pub enum Progress {
+    /// n바이트 옮겼어요 (읽기에서 0이면 파일 끝)
+    Done(usize),
+    /// 지금은 할 수 없어요. 잠들었다가 다시 해 보세요.
+    WouldBlock,
+    /// 읽는 쪽이 없어요(쓰기에서만)
+    Broken,
+}
+
+impl Pipe {
+    pub fn new() -> Pipe {
+        Pipe {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            inner: IrqLock::new(Inner { buffer: VecDeque::with_capacity(PIPE_SIZE), reader_open: true, writer_open: true }),
+        }
+    }
+
+    /// 버퍼에서 꺼내 buf에 담아요.
+    pub fn try_read(&self, buf: &mut [u8]) -> Progress {
+        let n = {
+            let mut p = self.inner.lock();
+            if p.buffer.is_empty() {
+                return if p.writer_open { Progress::WouldBlock } else { Progress::Done(0) };
+            }
+            let n = buf.len().min(p.buffer.len());
+            for (dst, src) in buf.iter_mut().zip(p.buffer.drain(..n)) {
+                *dst = src;
+            }
+            n
+        };
+        // 자리가 생겼으니 쓰려고 기다리던 쪽을 깨워요.
+        scheduler::wake_pipe_waiters(self.id);
+        Progress::Done(n)
+    }
+
+    /// bytes를 버퍼에 넣을 수 있는 만큼 넣어요.
+    pub fn try_write(&self, bytes: &[u8]) -> Progress {
+        let n = {
+            let mut p = self.inner.lock();
+            if !p.reader_open {
+                return Progress::Broken;
+            }
+            let room = PIPE_SIZE - p.buffer.len();
+            if room == 0 {
+                return Progress::WouldBlock;
+            }
+            let n = room.min(bytes.len());
+            p.buffer.extend(&bytes[..n]);
+            n
+        };
+        // 데이터가 생겼으니 읽으려고 기다리던 쪽을 깨워요.
+        scheduler::wake_pipe_waiters(self.id);
+        Progress::Done(n)
+    }
+
+    pub fn close_reader(&self) {
+        self.inner.lock().reader_open = false;
+        scheduler::wake_pipe_waiters(self.id);
+    }
+
+    pub fn close_writer(&self) {
+        self.inner.lock().writer_open = false;
+        scheduler::wake_pipe_waiters(self.id);
+    }
+}

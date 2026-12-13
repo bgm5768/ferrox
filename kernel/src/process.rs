@@ -66,6 +66,56 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
     }
 }
 
+/// (8단계) exec가 끝난 뒤 사용자 모드로 돌아갈 곳
+pub struct NewImage {
+    pub entry: u64,
+    pub stack_pointer: u64,
+    pub arg_ptr: u64,
+    pub arg_len: u64,
+}
+
+/// (8단계) exec: 지금 프로세스의 프로그램을 path로 "갈아 끼워요". 새 프로세스를 만들지 않아요.
+///
+///   바뀌는 것: 주소 공간 전체(코드, 데이터, 스택), 이름, SIGINT 무시 설정
+///   그대로인 것: pid, 부모, 프로세스 그룹, 지금 디렉터리, 그리고 파일 디스크립터 표 전부
+///
+/// 파일 디스크립터 표가 그대로라는 게 핵심이에요. 셸은 fork한 자식에서 0번, 1번을 파이프나
+/// 파일로 바꿔 놓고 exec해요. 새 프로그램(grep 등)은 아무것도 모른 채 read(0), write(1)을 하는데
+/// 그게 파이프로 가요. 이게 유닉스가 리다이렉션과 파이프를 만드는 방법이에요.
+///
+/// 새 주소 공간을 다 만든 다음에야 옛것을 버려요. 그래서 파일이 없거나 ELF가 잘못돼서 실패하면
+/// 옛 프로그램이 멀쩡히 남아 오류를 받아요(셸 자식이 "command not found"를 찍을 수 있어요).
+pub fn exec(cwd: &str, path: &str, args: &str) -> Result<NewImage, SysError> {
+    let path = fs::resolve(cwd, path);
+    let name = path.rsplit('/').next().unwrap_or("?");
+
+    let l4 = memory::new_address_space().ok_or(SysError::NoMemory)?;
+    let loaded = vfs::read_all(&path)
+        .and_then(|elf| load_elf(l4, &elf))
+        .and_then(|(entry, pages)| setup_stack(l4, args.as_bytes()).map(|(sp, arg)| (entry, pages, sp, arg)));
+    let (entry, pages, stack_pointer, arg_ptr) = match loaded {
+        Ok(v) => v,
+        Err(e) => {
+            memory::free_address_space(l4);
+            return Err(e);
+        }
+    };
+
+    // 여기부터는 실패하지 않아요. 새 주소 공간으로 갈아타고 옛것을 버려요.
+    let old_l4 = scheduler::with_current(|t| {
+        let user = t.user.as_mut().expect("exec on a kernel task");
+        let old = user.l4;
+        *user = UserInfo { l4, entry, stack_pointer, arg_ptr, arg_len: args.len() as u64, pages: pages + USER_STACK_PAGES as usize };
+        t.name = alloc::string::String::from(name);
+        t.ignore_sigint = false;
+        old
+    });
+    unsafe { memory::switch_l4(l4) };
+    let freed = memory::free_address_space(old_l4);
+    crate::serial_println!("[proc] #{} exec {}: 진입점 {:#x}, 옛 주소 공간 프레임 {}개 반납", scheduler::current_id(), path, entry, freed);
+    Ok(NewImage { entry, stack_pointer, arg_ptr, arg_len: args.len() as u64 })
+}
+
 // ---------------------------------------------------------------------------
 // ELF 읽기
 // ---------------------------------------------------------------------------

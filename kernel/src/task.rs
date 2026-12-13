@@ -15,6 +15,9 @@ use crate::kstack::KernelStack;
 use crate::memory;
 use alloc::string::String;
 use alloc::vec::Vec;
+use alloc::sync::Arc;
+use core::sync::atomic::AtomicUsize;
+use crate::pipe::Pipe;
 use core::arch::global_asm;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,6 +36,10 @@ pub enum State {
     WaitingForNic { until: u64 },
     /// (6단계) 네트워크 일을 기다리는 중 (ping 응답, UDP 데이터그램, TCP 데이터 등). until이 0이면 시간 제한 없음
     WaitingForNet { until: u64 },
+    /// (8단계) 자식 프로세스 아무나 끝나기를 기다리는 중 (waitpid(-1))
+    WaitingForChild,
+    /// (8단계) 파이프에 데이터가 들어오거나(읽는 쪽), 자리가 나기를(쓰는 쪽) 기다리는 중
+    WaitingForPipe { id: u64 },
     /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
     Finished,
 }
@@ -55,25 +62,74 @@ pub struct UserInfo {
     pub pages: usize,
 }
 
-/// 파일 디스크립터 하나가 가리키는 것.
-#[derive(Clone, Copy)]
+/// 열린 파일 하나가 가리키는 것.
+#[derive(Clone)]
 pub enum Handle {
     /// 0번(표준 입력): 키보드에서 한 줄씩
     Keyboard,
     /// 1, 2번(표준 출력, 표준 오류): 화면
     Console,
-    /// 파일. file은 어느 파일 시스템(램디스크/디스크)의 몇 번 아이노드인지, offset은 다음에 읽고 쓸 위치.
-    File { file: crate::vfs::FileId, offset: usize, writable: bool },
+    /// 파일. file은 어느 파일 시스템(램디스크/디스크)의 몇 번 아이노드인지.
+    /// (8단계) 읽고 쓸 위치(offset)는 OpenFile로 옮겼어요. dup이나 fork로 나눠 가진 번호들이
+    /// 위치도 같이 쓰게 하려고요(유닉스와 같아요).
+    File { file: crate::vfs::FileId, writable: bool },
     /// (6단계) UDP 소켓. id는 네트워크 스택 안의 소켓 번호예요.
     Udp { id: u32 },
     /// (6단계) TCP 연결. read/write로 바이트를 주고받아요.
     Tcp { id: u32 },
+    /// (8단계) 파이프의 읽는 쪽과 쓰는 쪽
+    PipeRead(Arc<Pipe>),
+    PipeWrite(Arc<Pipe>),
 }
 
-impl Handle {
+/// (8단계) "열린 파일" 하나. 파일 디스크립터 표의 칸은 이걸 가리키는 Arc예요.
+///
+/// 유닉스처럼 세 층으로 나눠요.
+///   프로세스의 파일 디스크립터 표 (번호 0, 1, 2, ...)  ──Arc──▶  열린 파일(OpenFile)  ──▶  실제 대상
+/// dup, dup2, fork는 "번호"만 늘리고 같은 열린 파일을 가리켜요(Arc를 복제). 그래서
+///   - 파일 위치(offset)를 같이 써요.
+///   - 마지막 번호가 닫힐 때(Arc가 마지막으로 사라질 때) 비로소 진짜로 닫혀요(Drop).
+///     파이프의 쓰는 쪽이 진짜로 닫혀야 읽는 쪽이 "파일 끝(EOF)"을 받을 수 있어서 이게 중요해요.
+pub struct OpenFile {
+    pub handle: Handle,
+    /// 파일이면 다음에 읽고 쓸 위치
+    pub offset: AtomicUsize,
+}
+
+pub type Fd = Arc<OpenFile>;
+
+impl OpenFile {
+    pub fn new(handle: Handle) -> Fd {
+        Arc::new(OpenFile { handle, offset: AtomicUsize::new(0) })
+    }
+
+    pub fn with_offset(handle: Handle, offset: usize) -> Fd {
+        Arc::new(OpenFile { handle, offset: AtomicUsize::new(offset) })
+    }
+
     /// 디스크(/disk) 위의 파일을 가리키나요? (format이 확인해요)
     pub fn is_disk_file(&self) -> bool {
-        matches!(self, Handle::File { file: crate::vfs::FileId::Disk(_), .. })
+        matches!(self.handle, Handle::File { file: crate::vfs::FileId::Disk(_), .. })
+    }
+}
+
+/// 마지막 Arc가 사라질 때 = 이 열린 파일을 가리키는 번호가 어느 프로세스에도 남지 않았을 때.
+/// 주의: 여기서 스케줄러 락이나 네트워크 락을 잡아요. 그래서 열린 파일은 절대 스케줄러 락을
+/// 잡은 채로 버리면 안 돼요. 파일 표에서 꺼낸 뒤 락을 놓고 버려요(scheduler.rs의 reap, exit_current).
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        match &self.handle {
+            // (6단계) 소켓이면 네트워크 스택에도 알려요(UDP는 포트를 놓고, TCP는 FIN으로 끊어요).
+            Handle::Udp { id } => {
+                crate::net::with_stack(|stack| crate::net::udp::close(stack, *id));
+            }
+            Handle::Tcp { id } => {
+                crate::net::with_stack(|stack| crate::net::tcp::close(stack, *id));
+            }
+            Handle::PipeRead(pipe) => pipe.close_reader(),
+            Handle::PipeWrite(pipe) => pipe.close_writer(),
+            _ => {}
+        }
     }
 }
 
@@ -92,8 +148,13 @@ pub struct Task {
     pub kstack: Option<KernelStack>,
     /// 사용자 프로세스면 Some
     pub user: Option<UserInfo>,
-    /// 파일 디스크립터 표: 번호가 곧 이 Vec의 위치예요.
-    pub files: Vec<Option<Handle>>,
+    /// 파일 디스크립터 표: 번호가 곧 이 Vec의 위치예요. (8단계) 칸마다 열린 파일을 가리키는 Arc.
+    pub files: Vec<Option<Fd>>,
+    /// (8단계) 프로세스 그룹 번호. 셸은 파이프라인 하나(`ls | grep e`)를 한 그룹으로 묶어요.
+    /// Ctrl+C는 "앞쪽(foreground) 그룹" 전체에 SIGINT를 보내요.
+    pub pgid: u64,
+    /// (8단계) SIGINT(Ctrl+C)를 무시하나요? 셸이 자기 자신을 지키려고 켜요. exec하면 꺼져요.
+    pub ignore_sigint: bool,
     /// 지금 디렉터리(상대 경로를 풀 때 써요). 새 프로세스는 부모의 것을 물려받아요.
     pub cwd: String,
     /// 화면 위쪽 칸 번호(panel 시스템 호출을 처음 부를 때 받아요)
@@ -118,6 +179,8 @@ impl Task {
             kstack,
             user: None,
             files: Vec::new(),
+            pgid: 0,
+            ignore_sigint: false,
             cwd: String::from("/"),
             panel: None,
             cpu_ticks: 0,
@@ -140,7 +203,11 @@ impl Task {
         task.user = Some(user);
         task.cwd = cwd;
         // 0, 1, 2번은 키보드와 화면으로 미리 열어 둬요(유닉스의 표준 입출력과 같아요).
-        task.files = alloc::vec![Some(Handle::Keyboard), Some(Handle::Console), Some(Handle::Console)];
+        task.files = alloc::vec![
+            Some(OpenFile::new(Handle::Keyboard)),
+            Some(OpenFile::new(Handle::Console)),
+            Some(OpenFile::new(Handle::Console)),
+        ];
         Some(task)
     }
 
@@ -155,7 +222,7 @@ impl Task {
 
     /// 이 태스크가 그 파일을 열어 두고 있나요? (디스크 파일을 지우기 전에 확인해요)
     pub fn has_open(&self, id: crate::vfs::FileId) -> bool {
-        self.files.iter().flatten().any(|h| matches!(h, Handle::File { file, .. } if *file == id))
+        self.files.iter().flatten().any(|f| matches!(f.handle, Handle::File { file, .. } if file == id))
     }
 }
 

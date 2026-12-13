@@ -3,7 +3,7 @@
 # 커널은 그 빌드 스크립트가 이 폴더에서 cargo를 한 번 더 실행해서 빌드해요.
 [package]
 name = "my_os_kernel"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 
 [[bin]]

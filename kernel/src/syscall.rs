@@ -22,7 +22,9 @@
 use crate::{fs, vfs};
 use crate::net::{self, tcp, udp, wire};
 use crate::memory::{self, PAGE_SIZE, USER_END, USER_START};
-use crate::task::{Handle, MAX_FILES};
+use crate::task::{Fd, Handle, OpenFile, MAX_FILES};
+use crate::pipe::{Pipe, Progress};
+use alloc::sync::Arc;
 use crate::{allocator, interrupts, keyboard, pic, port, process, scheduler, console};
 use core::arch::global_asm;
 use core::sync::atomic::Ordering;
@@ -64,6 +66,17 @@ pub mod nr {
     pub const TCP_CONNECT: u64 = 30;
     pub const LSPCI: u64 = 31;
     pub const NETSTAT: u64 = 32;
+    // 8단계: fork, exec, 파이프
+    pub const FORK: u64 = 33;
+    pub const EXEC: u64 = 34;
+    pub const WAITPID: u64 = 35;
+    pub const DUP: u64 = 36;
+    pub const DUP2: u64 = 37;
+    pub const PIPE: u64 = 38;
+    pub const SETPGID: u64 = 39;
+    pub const SET_FOREGROUND: u64 = 40;
+    pub const FD_KIND: u64 = 41;
+    pub const IGNORE_SIGINT: u64 = 42;
 }
 
 /// open의 flags 비트
@@ -77,6 +90,7 @@ const O_APPEND: u64 = 8;
 pub enum SysError {
     NotFound = 2,
     NoProcess = 3,
+    NoChild = 10,
     Io = 5,
     BadExec = 8,
     BadFd = 9,
@@ -107,6 +121,7 @@ type SysResult = Result<u64, SysError>;
 /// 시스템 호출 입구에서 스택에 쌓은 레지스터들. 아래(낮은 주소)부터 순서대로예요.
 /// 끝의 다섯 칸은 CPU가 int 0x80 때 자동으로 쌓은 값이에요(InterruptStackFrame과 같아요).
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Registers {
     r15: u64, r14: u64, r13: u64, r12: u64, r11: u64, r10: u64, r9: u64, r8: u64,
     rbp: u64, rdi: u64, rsi: u64, rdx: u64, rcx: u64, rbx: u64, rax: u64,
@@ -147,7 +162,11 @@ extern "C" fn dispatch(regs: &mut Registers) {
         nr::CLOSE => sys_close(a),
         nr::LIST => sys_list(a, b, c, d),
         nr::SPAWN => sys_spawn(a, b, c, d),
-        nr::WAIT => scheduler::wait(a).map(|code| code as u64).ok_or(SysError::NoProcess),
+        // 7단계까지의 wait(pid): 종료 코드만 돌려줘요. 이제 waitpid(pid)와 같은 일을 해요.
+        // (종료 코드 -3과 "그런 프로세스 없음"이 헷갈리지 않게 커널은 -3이라는 종료 코드를 쓰지 않아요.)
+        nr::WAIT => scheduler::waitpid(a as i64, false)
+            .map(|r| r.map_or(0, |(_, code)| code as u64))
+            .map_err(|_| SysError::NoProcess),
         nr::GETPID => Ok(scheduler::current_id()),
         nr::SLEEP => {
             // 밀리초 -> 타이머 틱(10 ms). 0이 되지 않게 올림해요.
@@ -156,7 +175,7 @@ extern "C" fn dispatch(regs: &mut Registers) {
             Ok(0)
         }
         nr::PS => sys_ps(a, b),
-        nr::KILL => sys_kill(a),
+        nr::KILL => sys_kill(a as i64, b),
         nr::MKDIR => user_path(a, b).and_then(|path| vfs::mkdir(&path)).map(|_| 0),
         nr::REMOVE => user_path(a, b).and_then(|path| vfs::remove(&path)).map(|_| 0),
         nr::CHDIR => sys_chdir(a, b),
@@ -178,6 +197,22 @@ extern "C" fn dispatch(regs: &mut Registers) {
         nr::TCP_CONNECT => sys_tcp_connect(a, b, c),
         nr::LSPCI => sys_lspci(a, b),
         nr::NETSTAT => sys_netstat(a, b),
+        nr::FORK => sys_fork(regs),
+        nr::EXEC => sys_exec(regs, a, b, c, d),
+        nr::WAITPID => sys_waitpid(a as i64, b, c),
+        nr::DUP => sys_dup(a),
+        nr::DUP2 => sys_dup2(a, b),
+        nr::PIPE => sys_pipe(a),
+        nr::SETPGID => sys_setpgid(a, b),
+        nr::SET_FOREGROUND => {
+            scheduler::set_foreground(a);
+            Ok(0)
+        }
+        nr::FD_KIND => sys_fd_kind(a),
+        nr::IGNORE_SIGINT => {
+            scheduler::with_current(|t| t.ignore_sigint = a != 0);
+            Ok(0)
+        }
         _ => Err(SysError::NoSys),
     };
     regs.rax = match result {
@@ -208,6 +243,9 @@ fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), SysError> {
     while page < end {
         match memory::translate(l4, page) {
             Some(t) if t.user && (t.writable || !write) => {}
+            // (8단계) fork 뒤 나눠 쓰는(copy-on-write) 페이지예요. 커널이 대신 써 주기 전에 먼저
+            // 자기 것으로 복사해 둬요. 그냥 쓰면 다른 프로세스의 메모리까지 바뀌어 버려요.
+            Some(t) if t.user && write && memory::break_cow(l4, page) => {}
             _ => return Err(SysError::Fault),
         }
         page += PAGE_SIZE;
@@ -254,29 +292,38 @@ fn user_path(ptr: u64, len: u64) -> Result<alloc::string::String, SysError> {
 // 파일과 입출력
 // ---------------------------------------------------------------------------
 
-fn handle(fd: u64) -> Result<Handle, SysError> {
-    scheduler::with_current(|t| t.files.get(fd as usize).copied().flatten()).ok_or(SysError::BadFd)
+/// 파일 번호가 가리키는 열린 파일. 주의: 돌려받은 Arc를 쥔 채로 잠들지 않아요.
+/// 잠든 사이에 이 프로세스가 kill되면 커널 스택이 그냥 버려져서 Arc가 영영 줄지 않거든요.
+/// (그러면 파이프가 "아직 열려 있다"고 믿어서 상대가 EOF를 못 받아요.)
+fn file(fd: u64) -> Result<Fd, SysError> {
+    scheduler::with_current(|t| t.files.get(fd as usize).cloned().flatten()).ok_or(SysError::BadFd)
 }
 
-fn set_offset(fd: u64, new_offset: usize) {
-    scheduler::with_current(|t| {
-        if let Some(Some(Handle::File { offset, .. })) = t.files.get_mut(fd as usize) {
-            *offset = new_offset;
-        }
-    });
+fn handle(fd: u64) -> Result<Handle, SysError> {
+    file(fd).map(|f| f.handle.clone())
 }
 
 fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
     let bytes = user_bytes(ptr, len)?;
-    match handle(fd)? {
+    let open = file(fd)?;
+    match open.handle.clone() {
         Handle::Console => {
             console::console_write(bytes);
             Ok(len)
         }
-        Handle::File { file, offset, writable: true } => {
+        Handle::File { file, writable: true } => {
+            let offset = open.offset.load(Ordering::Relaxed);
+            drop(open); // 디스크 쓰기 중에 인터럽트가 잠깐 켜져요. Arc를 쥐고 있지 않아요.
             let n = vfs::write(file, offset, bytes)?;
-            set_offset(fd, offset + n);
+            if let Ok(open) = self::file(fd) {
+                open.offset.store(offset + n, Ordering::Relaxed);
+            }
             Ok(n as u64)
+        }
+        // (8단계) 파이프: 다 넣을 때까지 자리가 나기를 기다리며 넣어요.
+        Handle::PipeWrite(_) => {
+            drop(open);
+            pipe_write(fd, bytes)
         }
         // (6단계) TCP: 보내기 버퍼에 다 넣을 때까지(필요하면 ACK를 기다리며) 이어서 넣어요.
         Handle::Tcp { id } => {
@@ -292,28 +339,28 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
 
 fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
     let buf = user_bytes_mut(ptr, len)?;
-    match handle(fd)? {
-        Handle::Keyboard => loop {
-            // 한 줄이 완성될 때까지 잠들어요. 그동안 다른 프로세스가 CPU를 써요.
-            // 줄 편집(글자 찍기, 백스페이스)은 키보드 인터럽트가 커널 안에서 해 줘요.
-            if let Some(line) = keyboard::take_line() {
-                let text = line.as_str().as_bytes();
-                let n = text.len().min(buf.len());
-                buf[..n].copy_from_slice(&text[..n]);
-                if n < buf.len() {
-                    buf[n] = b'\n';
-                    return Ok(n as u64 + 1);
-                }
-                return Ok(n as u64);
-            }
-            scheduler::wait_for_key(keyboard::has_line);
-        },
-        Handle::File { file, offset, .. } => {
+    let open = file(fd)?;
+    let handle = open.handle.clone();
+    match handle {
+        Handle::Keyboard => {
+            drop(open);
+            keyboard_read(buf)
+        }
+        Handle::File { file, .. } => {
+            let offset = open.offset.load(Ordering::Relaxed);
+            drop(open);
             let n = vfs::read(file, offset, buf)?;
-            set_offset(fd, offset + n);
+            if let Ok(open) = self::file(fd) {
+                open.offset.store(offset + n, Ordering::Relaxed);
+            }
             Ok(n as u64)
         }
-        Handle::Console => Err(SysError::BadFd),
+        // (8단계) 파이프: 데이터가 올 때까지 기다려요. 쓰는 쪽이 모두 닫히면 0(파일 끝).
+        Handle::PipeRead(_) => {
+            drop(open);
+            pipe_read(fd, buf)
+        }
+        Handle::Console | Handle::PipeWrite(_) => Err(SysError::BadFd),
         // (6단계) TCP: 데이터가 올 때까지 기다려요. 상대가 끊으면 0(파일 끝처럼).
         Handle::Tcp { id } => net::wait_until(u64::MAX, |stack| tcp::recv(stack, id, buf)).map(|n| n as u64),
         // (6단계) UDP를 read로 읽으면 다음 데이터그램의 내용만 줘요(보낸 곳은 버려요).
@@ -322,6 +369,35 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             buf[..n].copy_from_slice(&d.data[..n]);
             n as u64
         }),
+    }
+}
+
+/// 키보드에서 한 줄 읽기. 한 줄이 완성될 때까지 잠들어요.
+fn keyboard_read(buf: &mut [u8]) -> SysResult {
+    loop {
+        // (8단계) 키보드는 앞쪽(foreground) 그룹만 읽을 수 있어요. 뒤에서 도는 작업이 읽으면
+        // 셸이 받을 줄을 가로채니까, 바로 "파일 끝"(0)을 줘요. (유닉스는 그 작업을 멈춰 세워요.)
+        let fg = scheduler::foreground();
+        if fg != 0 && scheduler::with_current(|t| t.pgid) != fg {
+            return Ok(0);
+        }
+        // 한 줄이 완성될 때까지 잠들어요. 그동안 다른 프로세스가 CPU를 써요.
+        // 줄 편집(글자 찍기, 백스페이스)은 키보드 인터럽트가 커널 안에서 해 줘요.
+        if let Some(line) = keyboard::take_line() {
+            // (8단계) 빈 줄에서 Ctrl+D = 입력 끝. `wc`처럼 끝까지 읽는 프로그램을 키보드로 끝낼 때 써요.
+            if line.is_eof() {
+                return Ok(0);
+            }
+            let text = line.as_str().as_bytes();
+            let n = text.len().min(buf.len());
+            buf[..n].copy_from_slice(&text[..n]);
+            if n < buf.len() {
+                buf[n] = b'\n';
+                return Ok(n as u64 + 1);
+            }
+            return Ok(n as u64);
+        }
+        scheduler::wait_for_key(keyboard::has_line);
     }
 }
 
@@ -337,12 +413,13 @@ fn sys_open(ptr: u64, len: u64, flags: u64) -> SysResult {
         vfs::truncate(file)?;
     }
     let offset = if flags & O_APPEND != 0 { vfs::size(file)? } else { 0 };
-    alloc_fd(Handle::File { file, offset, writable })
+    alloc_fd(OpenFile::with_offset(Handle::File { file, writable }, offset))
 }
 
-/// 비어 있는 가장 작은 파일 번호에 handle을 넣어요.
-fn alloc_fd(handle: Handle) -> SysResult {
-    scheduler::with_current(|t| {
+/// 비어 있는 가장 작은 파일 번호에 열린 파일을 넣어요.
+/// 실패하면 그 열린 파일은 스케줄러 락 "밖에서" 버려져요(OpenFile::drop이 락을 잡을 수 있어서요).
+fn alloc_fd(open: Fd) -> SysResult {
+    let result = scheduler::with_current(|t| {
         // 비어 있는 가장 작은 번호를 줘요.
         let fd = match t.files.iter().position(|f| f.is_none()) {
             Some(free) => free,
@@ -350,28 +427,25 @@ fn alloc_fd(handle: Handle) -> SysResult {
                 t.files.push(None);
                 t.files.len() - 1
             }
-            None => return Err(SysError::TooManyFiles),
+            None => return Err(open),
         };
-        t.files[fd] = Some(handle);
+        t.files[fd] = Some(open);
         Ok(fd as u64)
+    });
+    result.map_err(|open| {
+        drop(open);
+        SysError::TooManyFiles
     })
 }
 
+/// close: 번호를 비워요. 그 열린 파일을 가리키는 번호가 더 없으면 진짜로 닫혀요(OpenFile::drop).
+/// (소켓이면 네트워크 스택에 알리고, 파이프면 상대를 깨워요.)
 fn sys_close(fd: u64) -> SysResult {
     let closed = scheduler::with_current(|t| match t.files.get_mut(fd as usize) {
         Some(slot @ Some(_)) => Ok(slot.take().unwrap()),
         _ => Err(SysError::BadFd),
     })?;
-    // (6단계) 소켓이면 네트워크 스택에도 알려요(UDP는 포트를 놓고, TCP는 FIN으로 끊어요).
-    match closed {
-        Handle::Udp { id } => {
-            net::with_stack(|stack| udp::close(stack, id));
-        }
-        Handle::Tcp { id } => {
-            net::with_stack(|stack| tcp::close(stack, id));
-        }
-        _ => {}
-    }
+    drop(closed); // 스케줄러 락을 놓은 뒤에 버려요.
     Ok(0)
 }
 
@@ -431,15 +505,239 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysR
     process::spawn(&cwd, path, args)
 }
 
-fn sys_kill(pid: u64) -> SysResult {
-    match scheduler::kill(pid) {
-        Ok(name) => {
-            console::kernel_message(format_args!("process #{} {} was killed", pid, name));
-            Ok(0)
-        }
-        Err("no such process") | Err("already finished") => Err(SysError::NoProcess),
-        Err(_) => Err(SysError::Invalid),
+/// kill(대상, 시그널): 대상 > 0이면 그 프로세스, 대상 < 0이면 그 번호의 프로세스 그룹 전체.
+/// 시그널 0은 7단계 프로그램과 맞추려고 SIGKILL로 봐요(7단계의 kill은 인자가 하나였어요).
+fn sys_kill(target: i64, sig: u64) -> SysResult {
+    if target == 0 {
+        return Err(SysError::Invalid);
     }
+    let sig = if sig == 0 { scheduler::SIGKILL } else { sig };
+    let (count, me) = scheduler::signal(target, sig)?;
+    if sig == scheduler::SIGKILL && target > 0 && count > 0 {
+        console::kernel_message(format_args!("process #{} was killed", target));
+    }
+    if me {
+        // 자기 자신(이나 자기 그룹)에게 보냈어요. 지금 끝내요.
+        let code = match sig { scheduler::SIGINT => scheduler::EXIT_INTERRUPTED, scheduler::SIGTERM => scheduler::EXIT_TERMINATED, _ => scheduler::EXIT_KILLED };
+        scheduler::exit_current(code);
+    }
+    Ok(count as u64)
+}
+
+// ---------------------------------------------------------------------------
+// (8단계) fork, exec, waitpid
+// ---------------------------------------------------------------------------
+
+/// fork: 지금 프로세스를 통째로 복제해요. 부모에게는 자식 번호, 자식에게는 0을 돌려줘요.
+///
+/// "한 번 불렀는데 두 번 돌아오는" 함수예요. 어떻게?
+///   - 부모: 평소처럼 이 함수가 끝나면 dispatch가 rax에 자식 번호를 넣고 iretq로 돌아가요.
+///   - 자식: 새 커널 스택에서 fork_child_start가 돌아요. 부모가 int 0x80 할 때 쌓은 레지스터를
+///           그대로 복사해 두었다가(rax만 0으로 바꿔서) 꺼내고 iretq해요. 그러면 자식은
+///           부모와 똑같은 주소의 똑같은 명령 다음에서, 똑같은 레지스터로 "fork가 0을 돌려줬다"고 보고 이어서 돌아요.
+///
+/// 주소 공간은 copy-on-write로 복제해요(memory.rs). 파일 디스크립터 표는 Arc를 복제해서
+/// 부모와 자식이 같은 열린 파일을 가리켜요(파일 위치도 같이 써요).
+fn sys_fork(regs: &Registers) -> SysResult {
+    let parent_l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
+    let (child_l4, pages) = memory::fork_address_space(parent_l4).ok_or(SysError::NoMemory)?;
+
+    let mut child_regs = *regs;
+    child_regs.rax = 0; // 자식이 받는 fork의 결과
+    let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(child_regs)) as usize;
+
+    let pid = scheduler::add_child(|id, parent| {
+        let user = crate::task::UserInfo { l4: child_l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, pages: parent.user.as_ref()?.pages };
+        let mut child = crate::task::Task::new_kernel(id, &parent.name, parent.id, fork_child_start, boxed)?;
+        child.user = Some(user);
+        child.files = parent.files.clone(); // Arc 복제: 같은 열린 파일을 가리켜요.
+        child.cwd = parent.cwd.clone();
+        child.pgid = parent.pgid;
+        child.ignore_sigint = parent.ignore_sigint;
+        Some(child)
+    });
+    match pid {
+        Some(pid) => {
+            crate::serial_println!("[proc] fork: #{} -> #{}, 나눠 쓰는 사용자 페이지 {}개", scheduler::current_id(), pid, pages);
+            Ok(pid)
+        }
+        None => {
+            // 커널 스택이 모자랐어요. 만든 것을 되돌려요.
+            drop(unsafe { alloc::boxed::Box::from_raw(boxed as *mut Registers) });
+            memory::free_address_space(child_l4);
+            Err(SysError::NoMemory)
+        }
+    }
+}
+
+/// fork로 생긴 자식이 처음 실행하는 커널 함수. arg는 부모의 레지스터 복사본(Box)이에요.
+/// 그 값을 자기 커널 스택에 놓고, syscall_entry의 끝부분과 똑같이 꺼내서 iretq해요.
+fn fork_child_start(arg: usize) {
+    let regs: Registers = *unsafe { alloc::boxed::Box::from_raw(arg as *mut Registers) };
+    unsafe {
+        core::arch::asm!(
+            "cli",          // iretq까지 인터럽트가 끼어들면 안 돼요(rsp를 직접 옮기니까요).
+            "mov rsp, {}",  // 스택을 레지스터 복사본의 맨 앞(r15)으로 옮겨요.
+            "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+            "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+            "iretq",        // rip, cs, rflags, rsp, ss: 부모가 int 0x80을 부른 바로 다음으로
+            in(reg) &regs as *const Registers,
+            options(noreturn),
+        );
+    }
+}
+
+/// exec(경로, 경로 길이, 인자, 인자 길이): 지금 프로세스를 새 프로그램으로 바꿔요.
+/// 성공하면 돌아오지 않아요(정확히는, 새 프로그램의 시작 주소로 "돌아가요").
+fn sys_exec(regs: &mut Registers, path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
+    // 인자는 옛 주소 공간에 있어요. 주소 공간을 바꾸기 전에 커널로 복사해 둬요.
+    let path = alloc::string::String::from(user_str(path_ptr, path_len)?);
+    let args = alloc::string::String::from(user_str(args_ptr, args_len)?);
+    let cwd = scheduler::with_current(|t| t.cwd.clone());
+    let image = process::exec(&cwd, &path, &args)?;
+    // 시스템 호출에서 돌아갈 때 iretq가 꺼낼 값들을 새 프로그램의 시작점으로 바꿔요.
+    // 레지스터는 모두 0으로: 옛 프로그램의 값이 새 프로그램에 새어 들어가지 않게요.
+    *regs = Registers {
+        r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+        rbp: 0, rdi: image.arg_ptr, rsi: image.arg_len, rdx: 0, rcx: 0, rbx: 0, rax: 0,
+        rip: image.entry, cs: regs.cs, rflags: 0x202, rsp: image.stack_pointer, ss: regs.ss,
+    };
+    Ok(0)
+}
+
+/// waitpid(pid, 종료 코드를 적을 주소, 옵션): 끝난 자식의 번호를 돌려줘요.
+/// pid가 -1이면 자식 아무나. 옵션 1(WNOHANG)이면 기다리지 않고, 끝난 자식이 없으면 0.
+fn sys_waitpid(pid: i64, status_out: u64, options: u64) -> SysResult {
+    if status_out != 0 {
+        check_user(status_out, 8, true)?;
+    }
+    if pid == 0 || pid < -1 {
+        return Err(SysError::Invalid);
+    }
+    match scheduler::waitpid(pid, options & 1 != 0)? {
+        Some((pid, code)) => {
+            if status_out != 0 {
+                // 잠든 사이에 주소 공간이 바뀌진 않았지만(우리가 exec하지 않았으니), 한 번 더 확인해요.
+                check_user(status_out, 8, true)?;
+                unsafe { (status_out as *mut i64).write_unaligned(code) };
+            }
+            Ok(pid)
+        }
+        None => Ok(0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// (8단계) 파일 디스크립터 복제와 파이프
+// ---------------------------------------------------------------------------
+
+/// dup(fd): 같은 열린 파일을 가리키는 새 번호(비어 있는 가장 작은 번호)를 만들어요.
+fn sys_dup(fd: u64) -> SysResult {
+    alloc_fd(file(fd)?)
+}
+
+/// dup2(old, new): new 번호가 old와 같은 열린 파일을 가리키게 해요. new가 열려 있었으면 먼저 닫아요.
+/// 셸이 리다이렉션과 파이프에 써요: dup2(파이프의 쓰는 쪽, 1) 하면 표준 출력이 파이프로 가요.
+fn sys_dup2(old: u64, new: u64) -> SysResult {
+    if new as usize >= MAX_FILES {
+        return Err(SysError::BadFd);
+    }
+    let open = file(old)?;
+    if old == new {
+        return Ok(new);
+    }
+    let replaced = scheduler::with_current(|t| {
+        if t.files.len() <= new as usize {
+            t.files.resize(new as usize + 1, None);
+        }
+        t.files[new as usize].replace(open)
+    });
+    drop(replaced); // 원래 있던 것은 락 밖에서 닫아요.
+    Ok(new)
+}
+
+/// pipe(결과 주소): 파이프를 만들어 [읽는 쪽 번호, 쓰는 쪽 번호]를 u64 두 칸에 적어요.
+fn sys_pipe(out: u64) -> SysResult {
+    check_user(out, 16, true)?;
+    let pipe = Arc::new(Pipe::new());
+    let read_fd = alloc_fd(OpenFile::new(Handle::PipeRead(pipe.clone())))?;
+    let write_fd = match alloc_fd(OpenFile::new(Handle::PipeWrite(pipe))) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = sys_close(read_fd);
+            return Err(e);
+        }
+    };
+    unsafe { (out as *mut [u64; 2]).write_unaligned([read_fd, write_fd]) };
+    Ok(0)
+}
+
+/// 파이프에서 읽어요. 비어 있으면 잠들었다가 다시 봐요.
+/// 잠들 때는 파이프의 Arc를 쥐고 있지 않아요(file() 설명 참고). 깨어나면 번호로 다시 찾아요.
+fn pipe_read(fd: u64, buf: &mut [u8]) -> SysResult {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        let (progress, id) = match handle(fd)? {
+            Handle::PipeRead(pipe) => (pipe.try_read(buf), pipe.id),
+            _ => return Err(SysError::BadFd),
+        };
+        match progress {
+            Progress::Done(n) => return Ok(n as u64),
+            _ => scheduler::wait_for_pipe(id),
+        }
+    }
+}
+
+/// 파이프에 써요. 다 넣을 때까지 자리가 나기를 기다려요.
+/// 읽는 쪽이 없으면 이 프로세스를 끝내요(유닉스의 SIGPIPE와 같은 기본 동작).
+fn pipe_write(fd: u64, bytes: &[u8]) -> SysResult {
+    let mut done = 0;
+    while done < bytes.len() {
+        let (progress, id) = match handle(fd)? {
+            Handle::PipeWrite(pipe) => (pipe.try_write(&bytes[done..]), pipe.id),
+            _ => return Err(SysError::BadFd),
+        };
+        match progress {
+            Progress::Done(n) => done += n,
+            Progress::WouldBlock => scheduler::wait_for_pipe(id),
+            Progress::Broken => {
+                crate::serial_println!("[pipe] #{} 읽는 쪽이 없는 파이프에 씀: SIGPIPE로 끝냄", scheduler::current_id());
+                scheduler::exit_current(scheduler::EXIT_BROKEN_PIPE);
+            }
+        }
+    }
+    Ok(done as u64)
+}
+
+/// setpgid(pid, pgid): 프로세스를 그룹에 넣어요. pid 0은 자기 자신, pgid 0은 "pid와 같은 번호".
+/// 자기 자신이나 자기 자식만 바꿀 수 있어요.
+fn sys_setpgid(pid: u64, pgid: u64) -> SysResult {
+    let me = scheduler::current_id();
+    let pid = if pid == 0 { me } else { pid };
+    let pgid = if pgid == 0 { pid } else { pgid };
+    let mut found = false;
+    scheduler::with_each(|t| {
+        if t.id == pid && t.is_user() && (t.id == me || t.parent == me) {
+            t.pgid = pgid;
+            found = true;
+        }
+    });
+    if found { Ok(0) } else { Err(SysError::NoProcess) }
+}
+
+/// fd_kind(fd): 번호가 무엇을 가리키는지. 0 없음, 1 키보드, 2 화면, 3 파일, 4 파이프, 5 소켓.
+/// 프로그램이 "화면에 쓰는 중인지, 파이프로 가는 중인지"를 알고 싶을 때 써요(색깔을 뺄지 등).
+fn sys_fd_kind(fd: u64) -> SysResult {
+    Ok(match handle(fd) {
+        Err(_) => 0,
+        Ok(Handle::Keyboard) => 1,
+        Ok(Handle::Console) => 2,
+        Ok(Handle::File { .. }) => 3,
+        Ok(Handle::PipeRead(_) | Handle::PipeWrite(_)) => 4,
+        Ok(Handle::Udp { .. } | Handle::Tcp { .. }) => 5,
+    })
 }
 
 /// ps 한 칸(사용자 라이브러리의 ProcInfo와 모양이 같아요). 56바이트.
@@ -475,7 +773,11 @@ fn sys_ps(out: u64, max: u64) -> SysResult {
             crate::task::State::Finished => 5,
             crate::task::State::WaitingForNic { .. } => 6,
             crate::task::State::WaitingForNet { .. } => 7,
+            crate::task::State::WaitingForChild => 10,
+            crate::task::State::WaitingForPipe { .. } => 9,
         };
+        // (8단계) 8 = 좀비
+        let state = if t.zombie { 8 } else { state };
         let info = ProcInfo {
             pid: t.id,
             parent: t.parent,
@@ -512,6 +814,10 @@ struct SysInfo {
     memory_bytes: u64,
     tasks: u64,
     switches: u64,
+    // (8단계) copy-on-write 통계
+    shared_frames: u64,
+    cow_copies: u64,
+    cow_reuses: u64,
 }
 
 fn sys_sysinfo(out: u64) -> SysResult {
@@ -526,6 +832,9 @@ fn sys_sysinfo(out: u64) -> SysResult {
         memory_bytes,
         tasks: scheduler::TASK_COUNT.load(Ordering::Relaxed) as u64,
         switches: scheduler::SWITCHES.load(Ordering::Relaxed),
+        shared_frames: memory::shared_frames() as u64,
+        cow_copies: memory::COW_COPIES.load(Ordering::Relaxed),
+        cow_reuses: memory::COW_REUSES.load(Ordering::Relaxed),
     };
     unsafe { (buf.as_mut_ptr() as *mut SysInfo).write_unaligned(info) };
     Ok(0)
@@ -756,9 +1065,7 @@ fn sys_udp_bind(port: u64) -> SysResult {
     }
     let owner = scheduler::current_id();
     let id = net::with_stack(|s| udp::bind(s, port as u16, owner)).ok_or(SysError::NoDevice)??;
-    alloc_fd(Handle::Udp { id }).inspect_err(|_| {
-        net::with_stack(|s| udp::close(s, id));
-    })
+    alloc_fd(OpenFile::new(Handle::Udp { id })) // 실패하면 OpenFile::drop이 소켓을 닫아요.
 }
 
 fn udp_id(fd: u64) -> Result<u32, SysError> {
@@ -813,9 +1120,7 @@ fn sys_tcp_connect(ip: u64, port: u64, timeout_ms: u64) -> SysResult {
         net::with_stack(|s| tcp::close(s, id));
         return Err(e);
     }
-    alloc_fd(Handle::Tcp { id }).inspect_err(|_| {
-        net::with_stack(|s| tcp::close(s, id));
-    })
+    alloc_fd(OpenFile::new(Handle::Tcp { id })) // 실패하면 OpenFile::drop이 연결을 닫아요.
 }
 
 /// lspci 한 칸. 16바이트.

@@ -52,6 +52,17 @@ pub mod nr {
     pub const TCP_CONNECT: u64 = 30;
     pub const LSPCI: u64 = 31;
     pub const NETSTAT: u64 = 32;
+    // 8단계: fork, exec, 파이프
+    pub const FORK: u64 = 33;
+    pub const EXEC: u64 = 34;
+    pub const WAITPID: u64 = 35;
+    pub const DUP: u64 = 36;
+    pub const DUP2: u64 = 37;
+    pub const PIPE: u64 = 38;
+    pub const SETPGID: u64 = 39;
+    pub const SET_FOREGROUND: u64 = 40;
+    pub const FD_KIND: u64 = 41;
+    pub const IGNORE_SIGINT: u64 = 42;
 }
 
 /// 시스템 호출 하나. rax = 번호, rdi, rsi, rdx, r10 = 인자, 돌아오면 rax = 결과.
@@ -99,6 +110,7 @@ pub struct Error(pub i64);
 impl Error {
     pub const NOT_FOUND: Error = Error(2);
     pub const NO_PROCESS: Error = Error(3);
+    pub const NO_CHILD: Error = Error(10);
     pub const TIMED_OUT: Error = Error(110);
 
     pub fn message(&self) -> &'static str {
@@ -108,6 +120,7 @@ impl Error {
             5 => "disk I/O error",
             8 => "not a program (bad ELF)",
             9 => "bad file descriptor",
+            10 => "no child processes",
             12 => "out of memory",
             14 => "bad address (the kernel refused the pointer)",
             16 => "busy (in use)",
@@ -250,6 +263,9 @@ impl ProcInfo {
             5 => "finished",
             6 => "wait-nic",
             7 => "wait-net",
+            8 => "zombie",
+            9 => "wait-pipe",
+            10 => "wait-child",
             _ => "?",
         }
     }
@@ -259,8 +275,172 @@ pub fn ps(out: &mut [ProcInfo]) -> usize {
     syscall(nr::PS, out.as_mut_ptr() as u64, out.len() as u64, 0, 0).max(0) as usize
 }
 
-pub fn kill(pid: u64) -> Result<()> {
-    check(syscall(nr::KILL, pid, 0, 0, 0)).map(|_| ())
+/// 시그널 번호 (유닉스와 같아요). 우리 OS에서는 받으면 끝나는 것뿐이에요(SIGINT는 무시할 수 있어요).
+pub const SIGINT: u64 = 2;
+pub const SIGKILL: u64 = 9;
+pub const SIGTERM: u64 = 15;
+
+/// kill(대상, 시그널): 대상이 양수면 그 프로세스, 음수면 그 번호의 프로세스 그룹 전체.
+pub fn kill(target: i64, sig: u64) -> Result<u64> {
+    check(syscall(nr::KILL, target as u64, sig, 0, 0))
+}
+
+// ---------------------------------------------------------------------------
+// 8단계: fork, exec, waitpid, 파일 디스크립터, 파이프
+// ---------------------------------------------------------------------------
+
+/// 지금 프로세스를 복제해요. 부모에게는 Ok(자식 번호), 자식에게는 Ok(0)이 돌아와요.
+/// 출력 버퍼를 먼저 비워요. 안 그러면 버퍼에 남은 글자가 부모와 자식에서 두 번 찍혀요.
+pub fn fork() -> Result<u64> {
+    flush();
+    check(syscall(nr::FORK, 0, 0, 0, 0))
+}
+
+/// 지금 프로세스를 path 프로그램으로 바꿔요. 성공하면 돌아오지 않아요. 돌아왔다면 실패한 거예요.
+/// 파일 디스크립터(0, 1, 2와 열어 둔 파일, 파이프)는 그대로 새 프로그램에게 넘어가요.
+pub fn exec(path: &str, args: &str) -> Error {
+    flush();
+    let ret = syscall(nr::EXEC, path.as_ptr() as u64, path.len() as u64, args.as_ptr() as u64, args.len() as u64);
+    Error(-ret)
+}
+
+pub const WNOHANG: u64 = 1;
+
+/// 자식이 끝나기를 기다려요. pid가 -1이면 자식 아무나.
+/// Ok(Some((끝난 자식 번호, 종료 코드))), nohang인데 아직 끝난 자식이 없으면 Ok(None),
+/// 기다릴 자식이 없으면 Err(NO_CHILD).
+pub fn waitpid(pid: i64, nohang: bool) -> Result<Option<(u64, i64)>> {
+    let mut code: i64 = 0;
+    let ret = syscall(nr::WAITPID, pid as u64, &mut code as *mut i64 as u64, if nohang { WNOHANG } else { 0 }, 0);
+    check(ret).map(|p| if p == 0 { None } else { Some((p, code)) })
+}
+
+/// 같은 열린 파일을 가리키는 새 번호를 만들어요.
+pub fn dup(fd: u64) -> Result<u64> {
+    check(syscall(nr::DUP, fd, 0, 0, 0))
+}
+
+/// new 번호가 old와 같은 것을 가리키게 해요(new가 열려 있었으면 닫혀요).
+pub fn dup2(old: u64, new: u64) -> Result<u64> {
+    if new == 1 {
+        flush(); // 표준 출력이 바뀌기 전에, 모아 둔 글자는 원래 가던 곳으로 보내요.
+    }
+    let r = check(syscall(nr::DUP2, old, new, 0, 0));
+    unsafe { STDOUT_KIND = -1 }; // 표준 출력이 화면인지 다시 알아봐요.
+    r
+}
+
+/// 파이프를 만들어요. (읽는 쪽 번호, 쓰는 쪽 번호)
+pub fn pipe() -> Result<(u64, u64)> {
+    let mut fds = [0u64; 2];
+    check(syscall(nr::PIPE, fds.as_mut_ptr() as u64, 0, 0, 0)).map(|_| (fds[0], fds[1]))
+}
+
+/// 프로세스를 그룹에 넣어요. pid 0은 자기 자신, pgid 0은 pid와 같은 번호(새 그룹).
+pub fn setpgid(pid: u64, pgid: u64) -> Result<()> {
+    check(syscall(nr::SETPGID, pid, pgid, 0, 0)).map(|_| ())
+}
+
+/// 키보드 입력과 Ctrl+C를 받을 앞쪽(foreground) 그룹을 정해요(셸이 써요).
+pub fn set_foreground(pgid: u64) {
+    syscall(nr::SET_FOREGROUND, pgid, 0, 0, 0);
+}
+
+/// Ctrl+C(SIGINT)를 무시할지 정해요. 셸이 자기를 지키려고 켜요. exec하면 다시 꺼져요.
+pub fn ignore_sigint(ignore: bool) {
+    syscall(nr::IGNORE_SIGINT, ignore as u64, 0, 0, 0);
+}
+
+/// 파일 번호가 가리키는 것의 종류
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FdKind {
+    Closed,
+    Keyboard,
+    Console,
+    File,
+    Pipe,
+    Socket,
+}
+
+pub fn fd_kind(fd: u64) -> FdKind {
+    match syscall(nr::FD_KIND, fd, 0, 0, 0) {
+        1 => FdKind::Keyboard,
+        2 => FdKind::Console,
+        3 => FdKind::File,
+        4 => FdKind::Pipe,
+        5 => FdKind::Socket,
+        _ => FdKind::Closed,
+    }
+}
+
+/// 표준 출력(1번)이 화면인가요? 아니면(파이프나 파일이면) 색깔 코드를 빼고 써요.
+/// 진짜 유닉스 프로그램들도 isatty()로 같은 일을 해요(ls가 파이프로 갈 때 한 줄에 하나씩 찍는 것처럼).
+pub fn stdout_is_terminal() -> bool {
+    unsafe {
+        if STDOUT_KIND < 0 {
+            STDOUT_KIND = (fd_kind(1) == FdKind::Console) as i64;
+        }
+        STDOUT_KIND == 1
+    }
+}
+
+/// -1 = 아직 모름, 0 = 화면 아님, 1 = 화면
+static mut STDOUT_KIND: i64 = -1;
+
+/// 표준 입력이나 파일에서 한 줄씩 읽는 도우미(grep, wc, head, sort가 써요).
+/// 힙이 없어서 고정 크기 버퍼를 써요. 한 줄이 LINE_MAX보다 길면 잘라서 여러 줄로 줘요.
+pub struct LineReader {
+    fd: u64,
+    buf: [u8; 512],
+    start: usize,
+    end: usize,
+    line: [u8; LINE_MAX],
+    eof: bool,
+}
+
+pub const LINE_MAX: usize = 256;
+
+impl LineReader {
+    pub fn new(fd: u64) -> LineReader {
+        LineReader { fd, buf: [0; 512], start: 0, end: 0, line: [0; LINE_MAX], eof: false }
+    }
+
+    /// 다음 줄(끝의 \n은 빼고). 더 없으면 None.
+    pub fn next_line(&mut self) -> Option<&str> {
+        let mut len = 0;
+        loop {
+            if self.start == self.end {
+                if self.eof {
+                    break;
+                }
+                match read(self.fd, &mut self.buf) {
+                    Ok(0) | Err(_) => {
+                        self.eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        self.start = 0;
+                        self.end = n;
+                    }
+                }
+            }
+            let b = self.buf[self.start];
+            self.start += 1;
+            if b == b'\n' {
+                return Some(core::str::from_utf8(&self.line[..len]).unwrap_or("?"));
+            }
+            self.line[len] = b;
+            len += 1;
+            if len == LINE_MAX {
+                break;
+            }
+        }
+        if len == 0 && self.eof {
+            None
+        } else {
+            Some(core::str::from_utf8(&self.line[..len]).unwrap_or("?"))
+        }
+    }
 }
 
 pub fn mkdir(path: &str) -> Result<()> {
@@ -301,6 +481,10 @@ pub struct SysInfo {
     pub memory_bytes: u64,
     pub tasks: u64,
     pub switches: u64,
+    /// (8단계) fork 뒤 나눠 쓰는 중인 프레임 수, copy-on-write로 복사한 수, 복사 없이 되찾은 수
+    pub shared_frames: u64,
+    pub cow_copies: u64,
+    pub cow_reuses: u64,
 }
 
 pub fn sysinfo() -> SysInfo {
@@ -361,16 +545,60 @@ const OUT_SIZE: usize = 256;
 static mut OUT: [u8; OUT_SIZE] = [0; OUT_SIZE];
 static mut OUT_LEN: usize = 0;
 
-/// 모아 둔 글자를 화면(표준 출력, 1번)으로 보내요.
+/// 모아 둔 글자를 표준 출력(1번)으로 보내요.
+/// (8단계) 표준 출력이 화면이 아니면(파이프, 파일) 색깔 코드(ESC [ ... m)를 빼고 보내요.
+/// 그래야 `ps | grep shell`이나 `ls > 파일`에 이상한 글자가 섞이지 않아요.
 pub fn flush() {
     unsafe {
         let len = OUT_LEN;
         if len > 0 {
-            let out = &*(&raw const OUT);
-            let _ = write(1, &out[..len]);
             OUT_LEN = 0;
+            let out = &mut *(&raw mut OUT);
+            let len = if stdout_is_terminal() { len } else { strip_colors(&mut out[..len]) };
+            let _ = write(1, &out[..len]);
         }
     }
+}
+
+/// 색깔 코드를 지우고 남은 길이를 돌려줘요(제자리에서 앞으로 당겨요).
+fn strip_colors(bytes: &mut [u8]) -> usize {
+    let (mut read, mut write) = (0, 0);
+    while read < bytes.len() {
+        if bytes[read] == 0x1b {
+            // ESC [ 숫자;숫자 m 까지 건너뛰어요.
+            while read < bytes.len() && bytes[read] != b'm' {
+                read += 1;
+            }
+            read += 1;
+            continue;
+        }
+        bytes[write] = bytes[read];
+        write += 1;
+        read += 1;
+    }
+    write
+}
+
+/// (8단계) 표준 오류(2번)로 바로 써요. 오류 메시지는 파이프로 흘러가지 않고 화면에 남아요.
+/// (`cat 없는파일 | wc`에서 오류가 wc에게 세어지지 않게요.)
+struct Stderr;
+
+impl fmt::Write for Stderr {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let _ = write(2, s.as_bytes());
+        Ok(())
+    }
+}
+
+#[doc(hidden)]
+pub fn _eprint(args: fmt::Arguments) {
+    flush();
+    let _ = fmt::Write::write_fmt(&mut Stderr, args);
+}
+
+#[macro_export]
+macro_rules! eprintln {
+    ($($arg:tt)*) => ($crate::_eprint(format_args!("{}\n", format_args!($($arg)*))));
 }
 
 struct Stdout;

@@ -8,6 +8,11 @@
 //!   3. 종료 코드와 기다리기: 프로세스가 끝나면 종료 코드를 남기고, 그걸 기다리던
 //!      태스크(보통 셸)를 깨워요. 끝난 프로세스의 주소 공간과 커널 스택은 다음 전환 때 회수해요.
 //!
+//! 8단계에서 더해진 것
+//!   4. fork로 만든 자식, 좀비(끝났지만 부모가 아직 종료 코드를 안 가져간 프로세스), waitpid
+//!   5. 프로세스 그룹과 시그널: Ctrl+C는 앞쪽(foreground) 그룹 전체에 SIGINT를 보내요.
+//!   6. 끝난 프로세스의 파일 디스크립터 정리: 파이프 끝이 진짜로 닫혀야 상대가 EOF를 받아요.
+//!
 //! 태스크 0번은 커널 자신(부팅 흐름)이에요. 사용자 셸을 띄우고, 셸이 끝나면 새로 띄워요.
 //! 태스크 1번 idle은 다른 태스크가 모두 자거나 기다릴 때만 실행돼요.
 //!
@@ -15,31 +20,61 @@
 
 use crate::interrupts::without_interrupts;
 use crate::lock::IrqLock;
-use crate::task::{switch_context, Entry, State, Task, UserInfo};
+use crate::task::{switch_context, Entry, Fd, State, Task, UserInfo};
 use crate::{gdt, memory, serial_println, console};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::syscall::SysError;
 
 /// 타이머가 몇 번 울릴 때마다 다음 태스크로 넘길지. 100 Hz라서 2면 20 ms예요.
 pub const TIME_SLICE_TICKS: u64 = 2;
 
 const PANELS: usize = console::PANEL_COUNT;
-/// 끝난 프로세스의 종료 코드를 기억해 두는 개수(아무도 기다리지 않는 백그라운드 프로세스 몫)
-const KEEP_EXIT_CODES: usize = 32;
+/// 좀비를 최대 몇 개까지 기억할지. 넘치면 가장 오래된 것부터 잊어요(부모가 안 가져가는 경우 대비).
+const KEEP_EXIT_CODES: usize = 64;
 
 /// 종료 코드 약속: 0은 정상, 음수는 커널이 끝낸 경우예요.
 pub const EXIT_KILLED: i64 = -9; // kill 명령
 pub const EXIT_FAULT: i64 = -11; // 잘못된 메모리 접근이나 금지된 명령
 pub const EXIT_INTERRUPTED: i64 = -2; // Ctrl+C
+pub const EXIT_TERMINATED: i64 = -15; // (8단계) kill -15 (SIGTERM)
+pub const EXIT_BROKEN_PIPE: i64 = -13; // (8단계) 읽는 쪽이 없는 파이프에 썼어요 (SIGPIPE)
+
+/// (8단계) 시그널 번호. 유닉스와 같은 번호를 써요. 우리 OS의 시그널은 "기본 동작"만 있어요:
+/// 받으면 끝나요(SIGINT는 무시하도록 정할 수 있어요). 사용자 처리 함수는 아직 없어요(README 참고).
+pub const SIGINT: u64 = 2;
+pub const SIGKILL: u64 = 9;
+pub const SIGTERM: u64 = 15;
+
+/// (8단계) 끝났지만 부모가 아직 종료 코드를 가져가지 않은 프로세스 = 좀비.
+/// 메모리와 커널 스택은 이미 돌려받았고, 이 작은 기록만 남아요.
+pub struct Zombie {
+    pub pid: u64,
+    pub parent: u64,
+    pub code: i64,
+    pub name: String,
+}
+
+/// (8단계) 앞쪽(foreground) 프로세스 그룹. 키보드 입력과 Ctrl+C는 이 그룹 몫이에요.
+/// 0이면 아직 아무도 정하지 않은 것: 누구나 키보드를 읽을 수 있어요(7단계까지와 같아요).
+static FOREGROUND: AtomicU64 = AtomicU64::new(0);
+
+pub fn foreground() -> u64 {
+    FOREGROUND.load(Ordering::Relaxed)
+}
+
+pub fn set_foreground(pgid: u64) {
+    FOREGROUND.store(pgid, Ordering::Relaxed);
+}
 
 struct Scheduler {
     tasks: Vec<Task>,
     current: u64,
     next_id: u64,
     slice_used: u64,
-    /// (pid, 종료 코드). wait가 가져가면 지워요.
-    exited: Vec<(u64, i64)>,
+    /// 좀비들. wait가 가져가면 지워요.
+    exited: Vec<Zombie>,
 }
 
 static SCHED: IrqLock<Option<Scheduler>> = IrqLock::new(None);
@@ -87,7 +122,23 @@ pub fn add_user(name: &str, user: UserInfo) -> Option<u64> {
     let parent = s.current;
     // 새 프로세스는 부모의 지금 디렉터리를 물려받아요.
     let cwd = s.tasks.iter().find(|t| t.id == parent).map_or_else(|| String::from("/"), |t| t.cwd.clone());
-    let task = Task::new_user(id, name, parent, cwd, user)?;
+    let mut task = Task::new_user(id, name, parent, cwd, user)?;
+    // (8단계) 커널이 띄운 프로세스(셸)는 자기만의 그룹, 프로세스가 띄운 것은 부모의 그룹에 들어가요.
+    task.pgid = s.tasks.iter().find(|t| t.id == parent && t.is_user()).map_or(id, |t| t.pgid);
+    s.next_id += 1;
+    s.tasks.push(task);
+    TASK_COUNT.store(s.tasks.len(), Ordering::Relaxed);
+    Some(id)
+}
+
+/// (8단계) fork: 지금 태스크를 보고 자식 태스크를 만들어 목록에 넣어요. make는 (새 번호, 부모)를 받아
+/// 자식 태스크를 만들어 와요. 커널 스택이 모자라면 None을 돌려주면 돼요.
+pub fn add_child(make: impl FnOnce(u64, &Task) -> Option<Task>) -> Option<u64> {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut().unwrap();
+    let id = s.next_id;
+    let parent = s.tasks.iter().find(|t| t.id == s.current)?;
+    let task = make(id, parent)?;
     s.next_id += 1;
     s.tasks.push(task);
     TASK_COUNT.store(s.tasks.len(), Ordering::Relaxed);
@@ -107,6 +158,14 @@ pub fn with_current<R>(f: impl FnOnce(&mut Task) -> R) -> R {
     f(s.tasks.iter_mut().find(|t| t.id == id).unwrap())
 }
 
+/// (8단계) 모든 태스크에 f를 해요(setpgid가 자식의 그룹을 바꿀 때 써요). f 안에서 다른 스케줄러 함수를 부르면 안 돼요.
+pub fn with_each(mut f: impl FnMut(&mut Task)) {
+    let mut guard = SCHED.lock();
+    for t in guard.as_mut().unwrap().tasks.iter_mut().filter(|t| t.state != State::Finished) {
+        f(t);
+    }
+}
+
 /// 살아 있는 태스크 중 하나라도 f를 만족하나요? (열린 파일 확인 같은 데 써요)
 pub fn any_task(f: impl Fn(&Task) -> bool) -> bool {
     let guard = SCHED.lock();
@@ -123,13 +182,17 @@ pub struct TaskInfo {
     pub is_user: bool,
     pub pages: usize,
     pub l4: u64,
+    /// (8단계) 좀비(끝났고 부모가 종료 코드를 가져가길 기다리는 중)
+    pub zombie: bool,
 }
 
 pub fn snapshot() -> Vec<TaskInfo> {
     let guard = SCHED.lock();
     let s = guard.as_ref().unwrap();
-    s.tasks
+    let mut list: Vec<TaskInfo> = s
+        .tasks
         .iter()
+        .filter(|t| t.state != State::Finished)
         .map(|t| TaskInfo {
             id: t.id,
             parent: t.parent,
@@ -139,68 +202,131 @@ pub fn snapshot() -> Vec<TaskInfo> {
             is_user: t.is_user(),
             pages: t.user.as_ref().map_or(0, |u| u.pages),
             l4: t.l4(),
+            zombie: false,
         })
-        .collect()
+        .collect();
+    // 부모가 커널이 아닌 좀비도 보여 줘요(커널 몫은 커널이 정리하는 기록이라 빼요).
+    for z in s.exited.iter().filter(|z| z.parent != KERNEL) {
+        list.push(TaskInfo {
+            id: z.pid,
+            parent: z.parent,
+            name: z.name.clone(),
+            state: State::Finished,
+            cpu_ticks: 0,
+            is_user: true,
+            pages: 0,
+            l4: 0,
+            zombie: true,
+        });
+    }
+    list
 }
 
-/// 태스크를 끝난 상태로 바꾸고, 종료 코드를 남기고, 기다리던 태스크를 깨워요.
+/// 태스크를 끝난 상태로 바꾸고, 종료 코드를 남기고(좀비), 기다리던 태스크를 깨워요.
 fn finish(s: &mut Scheduler, id: u64, code: i64) {
     let Some(task) = s.tasks.iter_mut().find(|t| t.id == id) else { return };
     if task.state == State::Finished {
         return;
     }
     task.state = State::Finished;
-    serial_println!("[sched] #{} {} 끝남, 종료 코드 {}", id, task.name, code);
+    let parent = task.parent;
+    let name = task.name.clone();
+    serial_println!("[sched] #{} {} 끝남, 종료 코드 {}", id, name, code);
+    // (8단계) 고아 처리: 이 프로세스의 아직 살아 있는 자식은 커널(0번)이 맡아요.
+    // 이 프로세스가 안 가져간 자식들의 좀비 기록은 이제 가져갈 부모가 없으니 지워요.
+    for t in s.tasks.iter_mut().filter(|t| t.parent == id) {
+        t.parent = KERNEL;
+    }
+    s.exited.retain(|z| z.parent != id);
     if s.exited.len() >= KEEP_EXIT_CODES {
         s.exited.remove(0);
     }
-    s.exited.push((id, code));
+    s.exited.push(Zombie { pid: id, parent, code, name });
     for t in s.tasks.iter_mut() {
-        if t.state == (State::WaitingForExit { pid: id }) {
+        // 이 번호를 콕 집어 기다리던 태스크, 그리고 "자식 아무나"를 기다리던 부모를 깨워요.
+        if t.state == (State::WaitingForExit { pid: id }) || (t.state == State::WaitingForChild && t.id == parent) {
             t.state = State::Ready;
         }
     }
 }
 
-/// kill: 다른 태스크를 끝내요. 실제 정리는 다음 전환 때 해요.
-/// 그 태스크는 지금 실행 중이 아니니(CPU가 하나고 지금은 우리가 실행 중) 어딘가의
-/// 전환 지점에서 멈춰 있어요. 다시 실행만 안 하면 돼요.
-pub fn kill(id: u64) -> Result<String, &'static str> {
+/// (8단계) 시그널 보내기. target > 0이면 그 프로세스 하나, target < 0이면 그룹 -target 전체.
+/// 우리 OS의 시그널은 "끝내기"뿐이라(SIGINT는 무시할 수 있음) 실제로 하는 일은 finish예요.
+/// (끝낸 수, 끝낸 것 중에 지금 실행 중인 태스크가 있었는지)를 돌려줘요.
+/// 지금 태스크가 끝났으면 부른 쪽이 바로 exit_current나 reschedule을 해야 해요.
+pub fn signal(target: i64, sig: u64) -> Result<(usize, bool), SysError> {
+    let code = match sig {
+        SIGINT => EXIT_INTERRUPTED,
+        SIGKILL => EXIT_KILLED,
+        SIGTERM => EXIT_TERMINATED,
+        0 => 0, // 0번은 "있는지만 확인"
+        _ => return Err(SysError::Invalid),
+    };
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
-    if id == KERNEL || id == IDLE {
-        return Err("the kernel task and idle cannot be killed");
+    let victims: Vec<u64> = s
+        .tasks
+        .iter()
+        .filter(|t| t.state != State::Finished && t.is_user())
+        .filter(|t| if target > 0 { t.id == target as u64 } else { t.pgid == target.unsigned_abs() })
+        .filter(|t| !(sig == SIGINT && t.ignore_sigint))
+        .map(|t| t.id)
+        .collect();
+    let exists = s.tasks.iter().any(|t| {
+        t.state != State::Finished && t.is_user() && if target > 0 { t.id == target as u64 } else { t.pgid == target.unsigned_abs() }
+    });
+    if !exists {
+        // 커널 태스크(0번, idle, net)는 사용자가 끝낼 수 없어요.
+        return Err(if s.tasks.iter().any(|t| t.id == target as u64 && t.state != State::Finished) { SysError::Invalid } else { SysError::NoProcess });
     }
-    if id == s.current {
-        return Err("use exit to end yourself");
+    if sig == 0 {
+        return Ok((0, false));
     }
-    let name = match s.tasks.iter().find(|t| t.id == id) {
-        None => return Err("no such process"),
-        Some(t) if t.state == State::Finished => return Err("already finished"),
-        Some(t) => t.name.clone(),
-    };
-    finish(s, id, EXIT_KILLED);
-    Ok(name)
+    let current = s.current;
+    for &id in &victims {
+        finish(s, id, code);
+    }
+    Ok((victims.len(), victims.contains(&current)))
 }
 
-/// Ctrl+C: 누군가(셸)가 기다리고 있는 "앞쪽(foreground)" 사용자 프로세스를 끝내요.
-/// 키보드 인터럽트 처리 함수가 불러요. (번호, 이름, 지금 실행 중이었는지)를 돌려줘요.
-/// 지금 실행 중이던 프로세스였다면 부른 쪽이 메시지를 찍고 reschedule()해야 해요.
-pub fn interrupt_foreground() -> Option<(u64, String, bool)> {
-    let result = {
-        let mut guard = SCHED.lock();
-        let s = guard.as_mut()?;
-        // 사용자 프로세스가 기다리고 있는 대상만 골라요. 커널 태스크 0번은 셸을 기다리는데,
-        // Ctrl+C로 셸이 꺼지면 안 되니까요.
-        let victim = s.tasks.iter().find_map(|t| match t.state {
-            State::WaitingForExit { pid } if t.is_user() => Some(pid),
-            _ => None,
-        })?;
-        let name = s.tasks.iter().find(|t| t.id == victim)?.name.clone();
-        finish(s, victim, EXIT_INTERRUPTED);
-        (victim, name, victim == s.current)
+/// Ctrl+C: 앞쪽(foreground) 그룹 전체에 SIGINT를 보내요. 키보드 인터럽트 처리 함수가 불러요.
+/// 끝난 프로세스들의 (번호, 이름)과, 그중 지금 실행 중이던 게 있었는지를 돌려줘요.
+/// SIGINT를 무시하는 셸은 끝나지 않아요. 아무도 안 끝났으면 빈 목록이에요.
+pub fn interrupt_foreground() -> (Vec<(u64, String)>, bool) {
+    let pgid = foreground();
+    if pgid == 0 {
+        return (Vec::new(), false);
+    }
+    let names: Vec<(u64, String)> = {
+        let guard = SCHED.lock();
+        let Some(s) = guard.as_ref() else { return (Vec::new(), false) };
+        s.tasks
+            .iter()
+            .filter(|t| t.state != State::Finished && t.is_user() && t.pgid == pgid && !t.ignore_sigint)
+            .map(|t| (t.id, t.name.clone()))
+            .collect()
     };
-    Some(result)
+    match signal(-(pgid as i64), SIGINT) {
+        Ok((_, current)) => (names, current),
+        Err(_) => (Vec::new(), false),
+    }
+}
+
+/// (8단계) 파이프 상태가 바뀌었어요: 그 파이프를 기다리던 태스크를 깨워요.
+pub fn wake_pipe_waiters(id: u64) {
+    let mut guard = SCHED.lock();
+    if let Some(s) = guard.as_mut() {
+        for t in s.tasks.iter_mut() {
+            if t.state == (State::WaitingForPipe { id }) {
+                t.state = State::Ready;
+            }
+        }
+    }
+}
+
+/// (8단계) 파이프를 기다리며 잠들어요. 부르는 쪽이 인터럽트를 끈 채로 조건을 확인한 뒤 불러요.
+pub fn wait_for_pipe(id: u64) {
+    block_current(State::WaitingForPipe { id });
 }
 
 /// 지금 바로 다음 태스크로 넘겨요. 인터럽트 처리 함수 안에서(인터럽트가 꺼진 채로) 불러요.
@@ -300,15 +426,15 @@ pub fn task_alive(id: u64) -> bool {
     guard.as_ref().map_or(false, |s| s.tasks.iter().any(|t| t.id == id && t.state != State::Finished))
 }
 
-/// pid가 끝날 때까지 기다리고 종료 코드를 돌려줘요. 그런 태스크가 없으면 None.
-/// 여기도 "확인하고 잠들기"라서 인터럽트를 끈 채로 해요.
+/// 커널 태스크 0번이 셸을 기다릴 때 써요: pid가 끝날 때까지 기다리고 종료 코드를 돌려줘요.
+/// 그런 태스크가 없으면 None. 여기도 "확인하고 잠들기"라서 인터럽트를 끈 채로 해요.
 pub fn wait(pid: u64) -> Option<i64> {
     without_interrupts(|| loop {
         {
             let mut guard = SCHED.lock();
             let s = guard.as_mut().unwrap();
-            if let Some(i) = s.exited.iter().position(|(p, _)| *p == pid) {
-                return Some(s.exited.remove(i).1);
+            if let Some(i) = s.exited.iter().position(|z| z.pid == pid) {
+                return Some(s.exited.remove(i).code);
             }
             if pid == s.current || !s.tasks.iter().any(|t| t.id == pid && t.state != State::Finished) {
                 return None;
@@ -321,11 +447,44 @@ pub fn wait(pid: u64) -> Option<i64> {
     })
 }
 
+/// (8단계) waitpid: 자식이 끝나기를 기다려 (pid, 종료 코드)를 돌려줘요. 좀비 기록은 이때 지워져요.
+///   pid > 0: 그 자식만,  pid == -1: 자식 아무나
+///   nohang: 끝난 자식이 아직 없으면 기다리지 않고 Ok(None) (셸이 백그라운드 작업을 치울 때 써요)
+/// 기다릴 자식이 하나도 없으면 Err(NoChild).
+pub fn waitpid(pid: i64, nohang: bool) -> Result<Option<(u64, i64)>, SysError> {
+    without_interrupts(|| loop {
+        {
+            let mut guard = SCHED.lock();
+            let s = guard.as_mut().unwrap();
+            let me = s.current;
+            let mine = |p: u64| pid == -1 || p == pid as u64;
+            if let Some(i) = s.exited.iter().position(|z| z.parent == me && mine(z.pid)) {
+                let z = s.exited.remove(i);
+                return Ok(Some((z.pid, z.code)));
+            }
+            let alive = s.tasks.iter().any(|t| t.parent == me && t.state != State::Finished && mine(t.id));
+            if !alive {
+                return Err(SysError::NoChild);
+            }
+            if nohang {
+                return Ok(None);
+            }
+            let state = if pid == -1 { State::WaitingForChild } else { State::WaitingForExit { pid: pid as u64 } };
+            s.tasks.iter_mut().find(|t| t.id == me).unwrap().state = state;
+        }
+        schedule();
+    })
+}
+
 /// 지금 태스크를 끝내요. 다시는 돌아오지 않아요.
 /// 자기 스택과 주소 공간은 자기가 지울 수 없어요(지금 그 위에서 실행 중이니까요).
 /// 다른 태스크로 넘어간 뒤 스케줄러가 대신 지워 줘요.
 pub fn exit_current(code: i64) -> ! {
     without_interrupts(|| {
+        // (8단계) 파일 디스크립터는 지금 바로 닫아요(스케줄러 락 밖에서).
+        // 파이프의 쓰는 쪽이면 이때 읽는 쪽이 EOF를 받아요.
+        let files = with_current(|t| core::mem::take(&mut t.files));
+        drop(files);
         {
             let mut guard = SCHED.lock();
             let s = guard.as_mut().unwrap();
@@ -388,13 +547,19 @@ pub fn on_timer_tick(now: u64) {
 
 /// 다음 태스크를 골라 전환해요. 반드시 인터럽트가 꺼진 상태에서 불러야 해요.
 fn schedule() {
+    // 1. 끝난 태스크를 치워요(지금 실행 중인 태스크는 빼고요).
+    //    (8단계) 그 태스크들이 쥐고 있던 열린 파일은 락을 놓은 뒤에 버려요. 파이프를 닫으면
+    //    기다리던 태스크를 깨우느라 스케줄러 락을 또 잡거든요.
+    let dead_files = {
+        let mut guard = SCHED.lock();
+        reap(guard.as_mut().unwrap())
+    };
+    drop(dead_files);
+
     let (old_rsp, new_rsp, new_l4) = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().unwrap();
         s.slice_used = 0;
-
-        // 1. 끝난 태스크를 치워요(지금 실행 중인 태스크는 빼고요).
-        reap(s);
 
         // 2. 지금 태스크가 계속 실행할 수 있는 상태였다면 줄 끝으로 돌려보내요.
         let cur = s.tasks.iter().position(|t| t.id == s.current).unwrap();
@@ -433,9 +598,13 @@ fn schedule() {
 }
 
 /// Finished 태스크를 목록에서 빼고 커널 스택, 주소 공간, 화면 칸을 돌려받아요.
-fn reap(s: &mut Scheduler) {
+fn reap(s: &mut Scheduler) -> Vec<Fd> {
     let current = s.current;
     let before = s.tasks.len();
+    let mut files = Vec::new();
+    for t in s.tasks.iter_mut().filter(|t| t.state == State::Finished && t.id != current) {
+        files.extend(core::mem::take(&mut t.files).into_iter().flatten());
+    }
     s.tasks.retain(|t| {
         let dead = t.state == State::Finished && t.id != current;
         if dead {
@@ -457,4 +626,5 @@ fn reap(s: &mut Scheduler) {
         REAPED.fetch_add(removed as u64, Ordering::Relaxed);
         TASK_COUNT.store(s.tasks.len(), Ordering::Relaxed);
     }
+    files
 }
