@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// 사용자 프로그램 이름. user/src/bin/<이름>.rs 가 /bin/<이름> 이 돼요.
-const PROGRAMS: &[&str] = &["shell", "ls", "cat", "cp", "hello", "counter", "bad"];
+const PROGRAMS: &[&str] = &["shell", "ls", "cat", "cp", "hello", "counter", "bad", "ping", "udpsend", "udpecho", "http", "nslookup"];
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

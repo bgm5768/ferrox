@@ -253,11 +253,13 @@ pub fn draw_status(ticks: u64) {
     let _ = fmt::write(
         &mut line,
         format_args!(
-            " my_os stage 5   uptime {}.{}s   tasks {}   switches {}   files on disk",
+            " my_os stage 6   uptime {}.{}s   tasks {}   switches {}   ip {}",
             ticks / hz,
             ticks % hz / 10,
             crate::scheduler::TASK_COUNT.load(Ordering::Relaxed),
-            crate::scheduler::SWITCHES.load(Ordering::Relaxed)
+            crate::scheduler::SWITCHES.load(Ordering::Relaxed),
+            // 인터럽트 안이라 네트워크 스택의 락은 잡지 않아요. net 태스크가 적어 둔 값을 읽기만 해요.
+            crate::net::wire::IpFmt(crate::net::STATUS_IP.load(Ordering::Relaxed).to_be_bytes())
         ),
     );
     for (col, &byte) in line.buf.iter().enumerate() {

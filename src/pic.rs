@@ -85,6 +85,18 @@ pub fn end_of_interrupt(vector: u8) {
     }
 }
 
+/// (6단계) IRQ 선 하나를 켜요. 보조 PIC(8~15)의 선이라면 주 PIC의 2번 선(연결선)도 켜야 해요.
+pub fn unmask(irq: u8) {
+    unsafe {
+        if irq < 8 {
+            outb(PIC1_DATA, inb(PIC1_DATA) & !(1 << irq));
+        } else {
+            outb(PIC2_DATA, inb(PIC2_DATA) & !(1 << (irq - 8)));
+            outb(PIC1_DATA, inb(PIC1_DATA) & !(1 << 2));
+        }
+    }
+}
+
 /// 디버깅용: 지금 켜져 있는 IRQ 마스크를 읽어요.
 #[allow(dead_code)]
 pub fn masks() -> (u8, u8) {

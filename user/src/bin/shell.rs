@@ -4,7 +4,8 @@
 //! 화면에 쓰기, 파일 열기, 프로그램 띄우기를 모두 시스템 호출로 커널에 부탁해요.
 //!
 //! 셸 안에서 바로 하는 명령(내장 명령): help, cd, pwd, echo, mkdir, rm, ps, kill, sleep,
-//! mem, clear, exit, run, 그리고 5단계에서 늘어난 df, sync, format, shutdown
+//! mem, clear, exit, run, 5단계에서 늘어난 df, sync, format, shutdown,
+//! 6단계에서 늘어난 ifconfig, dhcp, arp, lspci, netstat
 //! 그 밖의 단어는 프로그램 이름으로 보고 /bin/<이름>을 새 프로세스로 띄워요(ls, cat, hello ...).
 //! 줄 끝에 &를 붙이면 기다리지 않고 뒤에서 돌게 둬요.
 
@@ -12,7 +13,7 @@
 #![no_main]
 
 use core::fmt::Write;
-use ulib::{color, print, println, ProcInfo, StrBuf};
+use ulib::{color, print, println, Ipv4, MacFmt, ProcInfo, StrBuf};
 
 ulib::entry!(main);
 
@@ -85,6 +86,25 @@ fn run_line(text: &str) -> Option<i64> {
             Err(e) => println!("sync: {}", e),
         },
         "format" => format(rest),
+        "ifconfig" => ifconfig(rest),
+        "dhcp" => {
+            println!("asking the DHCP server for an address...");
+            match ulib::dhcp() {
+                Ok(ip) => println!("got {}", ip),
+                Err(e) => {
+                    println!("dhcp: {}", e);
+                    // 주소가 없던 상태면 커널이 대비용 고정 주소를 붙여 둬요. 무엇을 쓰는지 알려 줘요.
+                    if let Ok(info) = ulib::net_info() {
+                        if info.how == 3 {
+                            println!("using the fallback address {} (change it with ifconfig)", Ipv4::from_u32(info.ip));
+                        }
+                    }
+                }
+            }
+        }
+        "arp" => arp(),
+        "lspci" => lspci(),
+        "netstat" => netstat(),
         "shutdown" | "poweroff" => {
             println!("syncing the disk and powering off...");
             ulib::shutdown();
@@ -106,9 +126,11 @@ fn help() {
     println!("  echo TEXT > FILE   write a file     echo TEXT >> FILE   append");
     println!("{}disk:{} df   sync   shutdown   format yes (erases /disk)", color::WHITE, color::RESET);
     println!("  files under /disk are saved on the disk and survive a reboot. / and /tmp are RAM.");
+    println!("{}network:{} ifconfig [IP MASK GW]  dhcp  arp  lspci  netstat", color::WHITE, color::RESET);
+    println!("  ping IP [COUNT]   udpsend IP PORT TEXT   udpecho [PORT]   http IP PORT [PATH]   nslookup NAME [SERVER]");
     println!("{}programs in /bin:{} ls [DIR], cat FILE..., cp FROM TO, hello [ARGS], counter, bad [WHAT]", color::WHITE, color::RESET);
     println!("  add & at the end to run in the background, Ctrl+C stops the one you wait for");
-    println!("  try: echo hi > /disk/note.txt   then shutdown, boot again, cat /disk/note.txt");
+    println!("  try: ping 10.0.2.2   (10.0.2.2 is QEMU's gateway, i.e. the computer running QEMU)");
 }
 
 fn report(what: &str, path: &str, result: ulib::Result<()>) {
@@ -262,5 +284,167 @@ fn format(rest: &str) {
     match ulib::format_disk() {
         Ok(()) => println!("/disk formatted: it is empty now"),
         Err(e) => println!("format: {}", e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6단계: 네트워크 명령
+// ---------------------------------------------------------------------------
+
+/// ifconfig: 주소와 카드 상태 보기. ifconfig IP [MASK [GW]] 이면 고정 주소로 바꿔요.
+fn ifconfig(rest: &str) {
+    if !rest.is_empty() {
+        let mut words = rest.split_whitespace();
+        let ip = words.next().and_then(Ipv4::parse);
+        let mask = words.next().map_or(Some(Ipv4([255, 255, 255, 0])), Ipv4::parse);
+        let gateway = words.next().map_or(Some(Ipv4::ZERO), Ipv4::parse);
+        match (ip, mask, gateway) {
+            (Some(ip), Some(mask), Some(gateway)) => match ulib::set_static_ip(ip, mask, gateway) {
+                Ok(()) => println!("static address set. 'dhcp' goes back to DHCP."),
+                Err(e) => println!("ifconfig: {}", e),
+            },
+            _ => {
+                println!("usage: ifconfig [IP [MASK [GATEWAY]]]   e.g. ifconfig 10.0.2.20 255.255.255.0 10.0.2.2");
+                return;
+            }
+        }
+    }
+    let info = match ulib::net_info() {
+        Ok(i) => i,
+        Err(e) => {
+            println!("ifconfig: {}", e);
+            return;
+        }
+    };
+    let how = match info.how {
+        1 => "dhcp",
+        2 => "static",
+        3 => "fallback (no DHCP answer)",
+        _ => "none",
+    };
+    let dhcp = match info.dhcp_state {
+        1 => "waiting for an offer",
+        2 => "waiting for an ack",
+        3 => "bound",
+        4 => "failed",
+        _ => "off",
+    };
+    println!(
+        "{}eth0{}  e1000  MAC {}  link {}  {}",
+        color::WHITE,
+        color::RESET,
+        MacFmt(info.mac),
+        if info.link_up != 0 { "up" } else { "DOWN" },
+        if info.irq == 255 { StrBuf::<16>::from_str("polling") } else { irq_text(info.irq) }.as_str()
+    );
+    println!(
+        "      inet {}  mask {}  gateway {}  dns {}",
+        Ipv4::from_u32(info.ip),
+        Ipv4::from_u32(info.mask),
+        Ipv4::from_u32(info.gateway),
+        Ipv4::from_u32(info.dns)
+    );
+    if info.how == 1 {
+        println!("      address from {} (DHCP {}, lease {} s)", how, dhcp, info.lease_secs);
+    } else {
+        println!("      address from {} (DHCP {})", how, dhcp);
+    }
+    println!("      RX {} packets {} bytes   TX {} packets {} bytes   TX dropped {}", info.rx_packets, info.rx_bytes, info.tx_packets, info.tx_bytes, info.tx_dropped);
+    println!(
+        "      interrupts {}   in: arp {} icmp {} udp {} tcp {}   dropped {}",
+        info.interrupts, info.arp_in, info.icmp_in, info.udp_in, info.tcp_in, info.dropped
+    );
+}
+
+fn irq_text(irq: u8) -> StrBuf<16> {
+    let mut s = StrBuf::<16>::new();
+    let _ = write!(s, "IRQ {}", irq);
+    s
+}
+
+fn arp() {
+    let mut list = [ulib::ArpEntry::EMPTY; 32];
+    match ulib::arp_list(&mut list) {
+        Ok(n) => {
+            println!("{}IP ADDRESS       MAC ADDRESS        AGE{}", color::WHITE, color::RESET);
+            for e in &list[..n.min(list.len())] {
+                println!("{:<16} {}  {} s", Ipv4::from_u32(e.ip), MacFmt(e.mac), e.age_secs);
+            }
+            if n == 0 {
+                println!("(empty: nobody has talked to us yet. try ping 10.0.2.2)");
+            }
+        }
+        Err(e) => println!("arp: {}", e),
+    }
+}
+
+fn lspci() {
+    let mut list = [ulib::PciEntry::EMPTY; 32];
+    let n = match ulib::lspci(&mut list) {
+        Ok(n) => n.min(list.len()),
+        Err(e) => {
+            println!("lspci: {}", e);
+            return;
+        }
+    };
+    for d in &list[..n] {
+        let class = match (d.class, d.subclass) {
+            (0x01, 0x01) => "IDE controller",
+            (0x01, _) => "storage controller",
+            (0x02, 0x00) => "Ethernet controller",
+            (0x02, _) => "network controller",
+            (0x03, _) => "VGA display",
+            (0x06, 0x00) => "host bridge",
+            (0x06, 0x01) => "ISA bridge",
+            (0x06, 0x80) => "bridge",
+            (0x06, _) => "bridge",
+            _ => "device",
+        };
+        let name = match (d.vendor, d.device) {
+            (0x8086, 0x100e) => " (Intel 82540EM e1000)",
+            (0x8086, 0x1237) => " (Intel 440FX)",
+            (0x8086, 0x7000) => " (Intel PIIX3)",
+            (0x8086, 0x7010) => " (Intel PIIX3 IDE)",
+            (0x8086, 0x7113) => " (Intel PIIX4 ACPI)",
+            (0x1234, 0x1111) => " (QEMU VGA)",
+            _ => "",
+        };
+        print!("{:02x}:{:02x}.{}  {:04x}:{:04x}  {}{}", d.bus, d.slot, d.function, d.vendor, d.device, class, name);
+        if d.irq != 0 && d.irq != 255 {
+            print!("  IRQ {}", d.irq);
+        }
+        println!();
+    }
+}
+
+fn netstat() {
+    let mut list = [ulib::SocketEntry::EMPTY; 32];
+    let n = match ulib::netstat(&mut list) {
+        Ok(n) => n.min(list.len()),
+        Err(e) => {
+            println!("netstat: {}", e);
+            return;
+        }
+    };
+    println!("{}PROTO  LOCAL   REMOTE                 STATE        QUEUED  PID{}", color::WHITE, color::RESET);
+    for s in &list[..n] {
+        let mut remote = StrBuf::<24>::new();
+        if s.kind == 2 {
+            let _ = write!(remote, "{}:{}", Ipv4::from_u32(s.remote_ip), s.remote_port);
+        } else {
+            let _ = remote.write_str("*");
+        }
+        println!(
+            "{:6} {:<7} {:<22} {:<12} {:>6}  {}",
+            if s.kind == 1 { "udp" } else { "tcp" },
+            s.local_port,
+            remote.as_str(),
+            s.state_name(),
+            s.queued,
+            s.owner
+        );
+    }
+    if n == 0 {
+        println!("(no open sockets)");
     }
 }

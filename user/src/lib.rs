@@ -41,6 +41,17 @@ pub mod nr {
     pub const STATFS: u64 = 20;
     pub const FORMAT: u64 = 21;
     pub const SHUTDOWN: u64 = 22;
+    // 6단계: 네트워크
+    pub const NET_INFO: u64 = 23;
+    pub const NET_CONFIG: u64 = 24;
+    pub const ARP_LIST: u64 = 25;
+    pub const PING: u64 = 26;
+    pub const UDP_BIND: u64 = 27;
+    pub const UDP_SEND: u64 = 28;
+    pub const UDP_RECV: u64 = 29;
+    pub const TCP_CONNECT: u64 = 30;
+    pub const LSPCI: u64 = 31;
+    pub const NETSTAT: u64 = 32;
 }
 
 /// 시스템 호출 하나. rax = 번호, rdi, rsi, rdx, r10 = 인자, 돌아오면 rax = 결과.
@@ -62,6 +73,25 @@ pub fn syscall(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     ret
 }
 
+/// 인자가 다섯 개인 시스템 호출(6단계의 udp_recv가 써요). 다섯 번째는 r8이에요.
+#[inline(always)]
+pub fn syscall5(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "int 0x80",
+            inlateout("rax") number as i64 => ret,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            in("r8") e,
+            options(nostack),
+        );
+    }
+    ret
+}
+
 /// 커널이 돌려주는 오류. 숫자는 커널의 SysError와 같아요.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error(pub i64);
@@ -69,6 +99,7 @@ pub struct Error(pub i64);
 impl Error {
     pub const NOT_FOUND: Error = Error(2);
     pub const NO_PROCESS: Error = Error(3);
+    pub const TIMED_OUT: Error = Error(110);
 
     pub fn message(&self) -> &'static str {
         match self.0 {
@@ -88,6 +119,14 @@ impl Error {
             28 => "no space left",
             38 => "unknown system call",
             39 => "directory not empty",
+            19 => "no network card",
+            98 => "address (port) already in use",
+            101 => "network unreachable (no IP address yet?)",
+            104 => "connection reset by peer",
+            107 => "not connected",
+            110 => "timed out",
+            111 => "connection refused",
+            113 => "no route to host (nobody answered ARP)",
             _ => "unknown error",
         }
     }
@@ -208,7 +247,10 @@ impl ProcInfo {
             2 => "sleeping",
             3 => "wait-key",
             4 => "wait-exit",
-            _ => "finished",
+            5 => "finished",
+            6 => "wait-nic",
+            7 => "wait-net",
+            _ => "?",
         }
     }
 }
@@ -383,6 +425,11 @@ impl<const N: usize> StrBuf<N> {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+    pub fn from_str(text: &str) -> Self {
+        let mut s = Self::new();
+        let _ = fmt::Write::write_str(&mut s, text);
+        s
+    }
 }
 
 impl<const N: usize> fmt::Write for StrBuf<N> {
@@ -404,6 +451,261 @@ pub mod color {
     pub const CYAN: &str = "\x1b[36m";
     pub const WHITE: &str = "\x1b[37m";
     pub const GRAY: &str = "\x1b[90m";
+}
+
+// ---------------------------------------------------------------------------
+// 6단계: 네트워크
+// ---------------------------------------------------------------------------
+
+/// IPv4 주소. [10, 0, 2, 15] 처럼 사람이 읽는 순서 그대로예요.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ipv4(pub [u8; 4]);
+
+impl Ipv4 {
+    pub const ZERO: Ipv4 = Ipv4([0; 4]);
+    /// 커널과 주고받는 u32 모양(앞자리가 큰 자리)
+    pub fn to_u32(self) -> u32 {
+        u32::from_be_bytes(self.0)
+    }
+    pub fn from_u32(v: u32) -> Ipv4 {
+        Ipv4(v.to_be_bytes())
+    }
+    /// "10.0.2.2" -> Ipv4. 숫자 네 개가 아니면 None.
+    pub fn parse(s: &str) -> Option<Ipv4> {
+        let mut out = [0u8; 4];
+        let mut parts = s.trim().split('.');
+        for b in out.iter_mut() {
+            let p = parts.next()?;
+            if p.is_empty() || p.len() > 3 || !p.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            *b = p.parse::<u16>().ok().filter(|&n| n <= 255)? as u8;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Ipv4(out))
+    }
+}
+
+impl fmt::Display for Ipv4 {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let [a, b, c, d] = self.0;
+        // {:<15} 같은 폭 지정이 먹게 한 번에 써요.
+        let mut s = StrBuf::<16>::new();
+        let _ = fmt::Write::write_fmt(&mut s, format_args!("{}.{}.{}.{}", a, b, c, d));
+        f.pad(s.as_str())
+    }
+}
+
+pub struct MacFmt(pub [u8; 6]);
+
+impl fmt::Display for MacFmt {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let m = self.0;
+        write!(f, "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
+    }
+}
+
+/// ifconfig가 보는 정보(커널의 NetInfo와 모양이 같아야 해요)
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NetInfo {
+    pub mac: [u8; 6],
+    /// 0 없음, 1 DHCP, 2 고정
+    pub how: u8,
+    pub link_up: u8,
+    pub ip: u32,
+    pub mask: u32,
+    pub gateway: u32,
+    pub dns: u32,
+    /// 255면 폴링
+    pub irq: u8,
+    pub dhcp_state: u8,
+    _pad: [u8; 2],
+    pub lease_secs: u32,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub tx_dropped: u64,
+    pub interrupts: u64,
+    pub arp_in: u64,
+    pub icmp_in: u64,
+    pub udp_in: u64,
+    pub tcp_in: u64,
+    pub dropped: u64,
+}
+
+pub fn net_info() -> Result<NetInfo> {
+    let mut info = NetInfo::default();
+    check(syscall(nr::NET_INFO, &mut info as *mut NetInfo as u64, 0, 0, 0))?;
+    Ok(info)
+}
+
+/// DHCP로 주소를 다시 받아요(최대 10초). 받은 주소를 돌려줘요.
+pub fn dhcp() -> Result<Ipv4> {
+    check(syscall(nr::NET_CONFIG, 0, 0, 0, 0)).map(|v| Ipv4::from_u32(v as u32))
+}
+
+pub fn set_static_ip(ip: Ipv4, mask: Ipv4, gateway: Ipv4) -> Result<()> {
+    check(syscall(nr::NET_CONFIG, 1, ip.to_u32() as u64, mask.to_u32() as u64, gateway.to_u32() as u64)).map(|_| ())
+}
+
+pub fn set_dns(ip: Ipv4) -> Result<()> {
+    check(syscall(nr::NET_CONFIG, 2, ip.to_u32() as u64, 0, 0)).map(|_| ())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ArpEntry {
+    pub ip: u32,
+    pub mac: [u8; 6],
+    _pad: [u8; 2],
+    pub age_secs: u32,
+}
+
+impl ArpEntry {
+    pub const EMPTY: ArpEntry = ArpEntry { ip: 0, mac: [0; 6], _pad: [0; 2], age_secs: 0 };
+}
+
+/// ARP 표를 out에 채우고 전체 칸 수를 돌려줘요.
+pub fn arp_list(out: &mut [ArpEntry]) -> Result<usize> {
+    check(syscall(nr::ARP_LIST, out.as_mut_ptr() as u64, out.len() as u64, 0, 0)).map(|n| n as usize)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PingReply {
+    pub rtt_us: u64,
+    pub ttl: u32,
+    pub bytes: u32,
+}
+
+/// 에코 요청 하나를 보내고 timeout_ms까지 답을 기다려요.
+pub fn ping(ip: Ipv4, seq: u16, timeout_ms: u64) -> Result<PingReply> {
+    let mut reply = PingReply::default();
+    check(syscall(nr::PING, ip.to_u32() as u64, seq as u64, timeout_ms, &mut reply as *mut PingReply as u64))?;
+    Ok(reply)
+}
+
+fn pack(ip: Ipv4, port: u16) -> u64 {
+    ((ip.to_u32() as u64) << 16) | port as u64
+}
+
+/// UDP 소켓. 버리면(drop) 저절로 닫혀요.
+pub struct UdpSocket {
+    fd: u64,
+}
+
+impl UdpSocket {
+    /// port에 묶인 소켓을 열어요. 0이면 커널이 빈 포트를 골라요.
+    pub fn bind(port: u16) -> Result<UdpSocket> {
+        check(syscall(nr::UDP_BIND, port as u64, 0, 0, 0)).map(|fd| UdpSocket { fd })
+    }
+    pub fn send_to(&self, data: &[u8], ip: Ipv4, port: u16) -> Result<usize> {
+        check(syscall(nr::UDP_SEND, self.fd, data.as_ptr() as u64, data.len() as u64, pack(ip, port))).map(|n| n as usize)
+    }
+    /// 데이터그램 하나를 받아요. timeout_ms가 0이면 끝없이 기다려요. (바이트 수, 보낸 주소, 보낸 포트)
+    pub fn recv_from(&self, buf: &mut [u8], timeout_ms: u64) -> Result<(usize, Ipv4, u16)> {
+        let mut from: u64 = 0;
+        let n = check(syscall5(nr::UDP_RECV, self.fd, buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ms, &mut from as *mut u64 as u64))?;
+        Ok((n as usize, Ipv4::from_u32((from >> 16) as u32), from as u16))
+    }
+}
+
+impl Drop for UdpSocket {
+    fn drop(&mut self) {
+        let _ = close(self.fd);
+    }
+}
+
+/// TCP 연결. read/write는 보통 파일처럼 하면 돼요. 버리면 FIN으로 끊어요.
+pub struct TcpStream {
+    fd: u64,
+}
+
+impl TcpStream {
+    pub fn connect(ip: Ipv4, port: u16, timeout_ms: u64) -> Result<TcpStream> {
+        check(syscall(nr::TCP_CONNECT, ip.to_u32() as u64, port as u64, timeout_ms, 0)).map(|fd| TcpStream { fd })
+    }
+    pub fn write_all(&self, bytes: &[u8]) -> Result<()> {
+        write(self.fd, bytes).map(|_| ())
+    }
+    /// 0이면 상대가 연결을 끝냈어요.
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
+        read(self.fd, buf)
+    }
+}
+
+impl Drop for TcpStream {
+    fn drop(&mut self) {
+        let _ = close(self.fd);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PciEntry {
+    pub vendor: u16,
+    pub device: u16,
+    pub bus: u8,
+    pub slot: u8,
+    pub function: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub irq: u8,
+    _pad: [u8; 6],
+}
+
+impl PciEntry {
+    pub const EMPTY: PciEntry = PciEntry { vendor: 0, device: 0, bus: 0, slot: 0, function: 0, class: 0, subclass: 0, irq: 0, _pad: [0; 6] };
+}
+
+pub fn lspci(out: &mut [PciEntry]) -> Result<usize> {
+    check(syscall(nr::LSPCI, out.as_mut_ptr() as u64, out.len() as u64, 0, 0)).map(|n| n as usize)
+}
+
+/// netstat 한 줄(소켓 하나)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SocketEntry {
+    /// 1 UDP, 2 TCP
+    pub kind: u8,
+    pub state: u8,
+    _pad: u16,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub remote_ip: u32,
+    pub queued: u32,
+    pub owner: u64,
+}
+
+impl SocketEntry {
+    pub const EMPTY: SocketEntry = SocketEntry { kind: 0, state: 0, _pad: 0, local_port: 0, remote_port: 0, remote_ip: 0, queued: 0, owner: 0 };
+    pub fn state_name(&self) -> &'static str {
+        if self.kind == 1 {
+            return "-";
+        }
+        match self.state {
+            0 => "SYN_SENT",
+            1 => "ESTABLISHED",
+            2 => "FIN_WAIT_1",
+            3 => "FIN_WAIT_2",
+            4 => "CLOSE_WAIT",
+            5 => "LAST_ACK",
+            _ => "CLOSED",
+        }
+    }
+}
+
+pub fn netstat(out: &mut [SocketEntry]) -> Result<usize> {
+    check(syscall(nr::NETSTAT, out.as_mut_ptr() as u64, out.len() as u64, 0, 0)).map(|n| n as usize)
+}
+
+/// 숫자 파싱 도우미("5" -> Some(5))
+pub fn parse_u64(s: &str) -> Option<u64> {
+    s.trim().parse().ok()
 }
 
 // ---------------------------------------------------------------------------

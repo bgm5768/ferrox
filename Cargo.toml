@@ -1,6 +1,6 @@
 [package]
 name = "my_os"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 # 커널보다 먼저 build.rs가 돌아서 사용자 프로그램(user/)을 빌드하고 램디스크 이미지를 만들어요.
 # 5단계부터는 데이터 디스크 이미지(disk.img)가 없으면 빈 것을 하나 만들어 두기도 해요.
@@ -25,7 +25,9 @@ kernel-stack-address = "0x0000700000000000"   # 부팅 스택(커널 태스크 0
 #   -drive ...: 두 번째 디스크로 disk.img를 붙여요. index=1은 주 IDE 버스의 슬레이브 자리예요
 #               (index=0 마스터는 bootimage가 붙이는 부팅 디스크). format=raw는 "가공 없는 섹터 덩어리"라는 뜻.
 #               경로가 상대 경로라서 `cargo run`은 이 폴더(Cargo.toml이 있는 곳)에서 해야 해요.
-run-args = ["-serial", "stdio", "-drive", "file=disk.img,format=raw,index=1,media=disk"]
+run-args = ["-serial", "stdio", "-drive", "file=disk.img,format=raw,index=1,media=disk",
+    "-netdev", "user,id=net0,hostfwd=udp::5555-:7",
+    "-device", "e1000,netdev=net0"]
 
 [profile.dev]
 panic = "abort"

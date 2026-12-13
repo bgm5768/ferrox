@@ -31,6 +31,10 @@ pub const WRITABLE: u64 = 1 << 1; // 쓰기 가능
 pub const USER: u64 = 1 << 2; // 사용자 모드(링 3)에서도 접근 가능
 const HUGE_PAGE: u64 = 1 << 7; // L3/L2에서 켜져 있으면 1 GiB/2 MiB짜리 큰 페이지
 pub const NO_EXECUTE: u64 = 1 << 63; // 이 페이지의 바이트를 명령으로 실행하면 안 됨
+/// (6단계) 장치 레지스터(MMIO)용: 캐시를 거치지 않고 매번 진짜로 읽고 써요.
+/// PWT = 바로 쓰기(write-through), PCD = 캐시 끄기(cache disable).
+pub const WRITE_THROUGH: u64 = 1 << 3;
+pub const NO_CACHE: u64 = 1 << 4;
 /// 칸에서 다음 테이블(또는 프레임)의 물리 주소가 들어 있는 비트(12~51번).
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
@@ -230,6 +234,32 @@ pub fn used_kernel_slots() -> impl Iterator<Item = usize> {
 
 pub fn user_slot_is_free() -> bool {
     table_at(kernel_l4()).entries[USER_SLOT] & PRESENT == 0
+}
+
+// ---------------------------------------------------------------------------
+// (6단계) 장치 레지스터(MMIO) 매핑
+// ---------------------------------------------------------------------------
+
+/// 장치 레지스터를 매핑하는 영역(L4 칸 176번). 힙(160번)과 커널 스택(192번) 사이의 빈 칸이에요.
+const MMIO_START: u64 = 0x0000_5800_0000_0000;
+static MMIO_NEXT: AtomicU64 = AtomicU64::new(MMIO_START);
+
+/// 물리 주소 [physical, physical+size)에 있는 장치 레지스터를 커널 주소 공간에 매핑하고
+/// 그 가상 주소를 돌려줘요.
+///
+/// 왜 따로 매핑하나요? 부트로더가 물리 메모리 전체를 매핑해 주긴 했지만, 보통 메모리처럼
+/// "캐시를 쓰는" 매핑이에요. 장치 레지스터를 캐시에 담아 두면 CPU가 옛 값을 읽거나,
+/// 쓴 값이 장치에 늦게 닿을 수 있어요. 그래서 캐시를 끈(NO_CACHE) 매핑을 따로 만들어요.
+/// 레지스터에는 명령을 둘 일이 없으니 실행도 금지해요.
+pub fn map_mmio(physical: u64, size: u64) -> Result<u64, &'static str> {
+    prepare_kernel_slot(MMIO_START)?;
+    let pages = size.div_ceil(PAGE_SIZE);
+    let virt = MMIO_NEXT.fetch_add(pages * PAGE_SIZE, Ordering::Relaxed);
+    let base = physical & !(PAGE_SIZE - 1);
+    for i in 0..pages {
+        map(kernel_l4(), virt + i * PAGE_SIZE, base + i * PAGE_SIZE, WRITABLE | NO_CACHE | WRITE_THROUGH | NO_EXECUTE)?;
+    }
+    Ok(virt + (physical - base))
 }
 
 // ---------------------------------------------------------------------------

@@ -29,3 +29,15 @@ pub unsafe fn inw(port: u16) -> u16 {
     unsafe { asm!("in ax, dx", out("ax") value, in("dx") port, options(nomem, nostack, preserves_flags)) };
     value
 }
+
+/// 포트에 4바이트(더블워드)를 써요. PCI 설정 공간은 32비트씩 주고받아요.
+pub unsafe fn outl(port: u16, value: u32) {
+    unsafe { asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags)) };
+}
+
+/// 포트에서 4바이트(더블워드)를 읽어요.
+pub unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    unsafe { asm!("in eax, dx", out("eax") value, in("dx") port, options(nomem, nostack, preserves_flags)) };
+    value
+}

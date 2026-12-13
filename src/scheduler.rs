@@ -208,6 +208,14 @@ pub fn reschedule() {
     schedule();
 }
 
+/// (6단계) 지금 idle이 돌고 있다면 바로 다른 태스크로 넘겨요(인터럽트 처리 함수 안에서 불러요).
+pub fn preempt_idle() {
+    let idle = SCHED.lock().as_ref().is_some_and(|s| s.current == IDLE);
+    if idle {
+        schedule();
+    }
+}
+
 /// 지금 태스크를 ticks만큼 재워요.
 pub fn sleep(ticks: u64) {
     let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
@@ -231,6 +239,65 @@ pub fn wake_key_waiters() {
             t.state = State::Ready;
         }
     }
+}
+
+// ---- (6단계) 네트워크용 기다리기 ------------------------------------------------
+
+/// net 커널 태스크 번호(0이면 아직 없음)
+static NET_TASK: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_net_task(id: u64) {
+    NET_TASK.store(id, Ordering::Relaxed);
+}
+
+/// net 태스크가 잠드는 곳: ready()가 거짓이면 패킷이 오거나(인터럽트가 깨워 줌) until이 될 때까지 자요.
+/// 확인과 잠들기 사이에 인터럽트가 끼면 깨우기를 놓치니 인터럽트를 끈 채로 해요.
+pub fn wait_for_nic(until: u64, ready: impl Fn() -> bool) {
+    without_interrupts(|| {
+        if !ready() {
+            block_current(State::WaitingForNic { until });
+        }
+    });
+}
+
+/// 네트워크 카드 인터럽트가 불러요: 자고 있는 net 태스크를 깨워요.
+pub fn wake_net_task() {
+    let id = NET_TASK.load(Ordering::Relaxed);
+    if id == 0 {
+        return;
+    }
+    let mut guard = SCHED.lock();
+    if let Some(s) = guard.as_mut() {
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.id == id) {
+            if matches!(t.state, State::WaitingForNic { .. }) {
+                t.state = State::Ready;
+            }
+        }
+    }
+}
+
+/// 시스템 호출이 네트워크 일을 기다리며 잠들어요. 부르는 쪽이 인터럽트를 끈 채로 조건을 확인한 뒤 불러요.
+/// until이 0이면 누가 깨울 때까지 자요.
+pub fn wait_for_net(until: u64) {
+    block_current(State::WaitingForNet { until });
+}
+
+/// 네트워크에 무슨 일이 생겼어요: 기다리던 태스크를 모두 깨워 각자 조건을 다시 보게 해요.
+pub fn wake_net_waiters() {
+    let mut guard = SCHED.lock();
+    if let Some(s) = guard.as_mut() {
+        for t in s.tasks.iter_mut() {
+            if matches!(t.state, State::WaitingForNet { .. }) {
+                t.state = State::Ready;
+            }
+        }
+    }
+}
+
+/// 이 번호의 태스크가 아직 살아 있나요? (주인 없는 소켓을 치울 때 봐요)
+pub fn task_alive(id: u64) -> bool {
+    let guard = SCHED.lock();
+    guard.as_ref().map_or(false, |s| s.tasks.iter().any(|t| t.id == id && t.state != State::Finished))
 }
 
 /// pid가 끝날 때까지 기다리고 종료 코드를 돌려줘요. 그런 태스크가 없으면 None.
@@ -301,10 +368,10 @@ pub fn on_timer_tick(now: u64) {
         let mut guard = SCHED.lock();
         let Some(s) = guard.as_mut() else { return };
         for t in s.tasks.iter_mut() {
-            if let State::Sleeping { until } = t.state {
-                if now >= until {
-                    t.state = State::Ready;
-                }
+            match t.state {
+                State::Sleeping { until } | State::WaitingForNic { until } if now >= until => t.state = State::Ready,
+                State::WaitingForNet { until } if until != 0 && now >= until => t.state = State::Ready,
+                _ => {}
             }
         }
         let id = s.current;

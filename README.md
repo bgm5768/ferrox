@@ -1,17 +1,347 @@
-# my_os: 직접 만드는 OS 5단계
+# my_os: 직접 만드는 OS 6단계
 
-4단계까지는 파일이 모두 메모리(램디스크)에만 있어서, 전원을 끄면 쓴 내용이 다 사라졌어요. 5단계에서는 **디스크 드라이버**와 **디스크 위의 파일 시스템**을 붙여서, `/disk` 아래에 쓴 파일이 **재부팅해도 남아요.**
+5단계까지의 OS는 컴퓨터 안에서만 놀았어요. 6단계에서는 **네트워크 카드 드라이버**와 **직접 만든 TCP/IP 스택**을 붙여서, OS가 주소를 받고 다른 컴퓨터와 패킷을 주고받아요.
 
-- QEMU에 두 번째 하드디스크(`disk.img`)를 붙이고, 커널이 **ATA PIO** 방식으로 그 디스크의 섹터를 직접 읽고 써요.
-- 그 위에 직접 설계한 파일 시스템 **MyFS**를 올렸어요. 슈퍼블록, 블록 비트맵, 아이노드 표, 디렉터리로 이루어져 있어요.
-- 빈 디스크를 처음 만나면 **자동으로 포맷**하고, `/disk`에 붙여(마운트) 써요. `/`와 `/tmp`는 4단계처럼 램디스크예요.
-- 원래 있던 파일 명령(`ls`, `cat`, `echo > 파일`, `mkdir`, `rm`, `cd`)이 `/disk`에서도 그대로 돼요. `/disk`에 둔 프로그램도 실행돼요.
-- 새 명령: `df`(용량 보기), `sync`, `shutdown`(깔끔하게 끄기), `format yes`, 그리고 새 프로그램 `cp`.
-- 깔끔하게 끄지 않고 꺼졌으면 다음 부팅 때 알려 줘요.
+- PCI 버스를 훑어서 장치를 찾고(`lspci`), QEMU의 인텔 **e1000** 네트워크 카드를 찾아 켜요.
+- e1000 드라이버는 **DMA 링**(받기 32칸, 보내기 16칸)으로 패킷을 주고받고, 패킷이 오면 **인터럽트**(IRQ 11)로 깨어나요.
+- 그 위에 층을 하나씩 쌓았어요: **Ethernet → ARP(캐시 포함) → IPv4 → ICMP / UDP / TCP**, 그리고 주소를 받는 **DHCP**.
+- DHCP 서버가 답하지 않으면 **대비용 고정 주소**(10.0.2.15/24)를 써요. `ifconfig IP MASK GW`로 직접 정할 수도 있어요.
+- `ping`을 보내고, 남이 보낸 ping에도 답해요. UDP 소켓으로 에코 서버(`udpecho`)를 돌리면 **내 컴퓨터에서 OS로** 패킷을 보내고 답을 받을 수 있어요.
+- 덤으로 **작은 TCP 클라이언트**(웹 페이지를 받아 오는 `http`)와 **DNS 조회**(`nslookup`)도 만들었어요.
+- 사용자 프로그램은 새 시스템 호출 10개(23~32번)로 네트워크를 써요. 셸에는 `ifconfig`, `dhcp`, `arp`, `lspci`, `netstat`가 늘었어요.
 
-![재부팅한 뒤에도 파일이 남아 있는 화면](screenshots/03-after-reboot.png)
+외부 크레이트는 여전히 커널 쪽의 `bootloader` 하나뿐이에요. 드라이버와 네트워크 스택도 처음부터 직접 썼어요(약 2,500줄, 설명은 한국어 주석).
 
-## 5단계에서 새로 생긴 것
+![ifconfig, 게이트웨이로 ping, 내 컴퓨터가 보낸 UDP를 udpecho가 받아 돌려주는 화면](screenshots/01-ifconfig-ping-udp.png)
+
+## 6단계에서 새로 생긴 것
+
+| 기능 | 파일 | 확인하는 방법 |
+|---|---|---|
+| PCI 장치 찾기 (설정 공간 읽기, BAR, 버스 마스터 켜기) | `src/pci.rs` | `lspci` |
+| e1000 네트워크 카드 드라이버 (MMIO, DMA 링, 인터럽트) | `src/e1000.rs` | 부팅 때 `[ok] e1000 NIC: MAC 52:54:00:12:34:56, IRQ 11, 32 RX + 16 TX ...` |
+| 네트워크 태스크와 공통 부분 (받은 패킷 나누기, 타이머, 기다리기) | `src/net/mod.rs` | `ps`에 `net`이 `wait-nic` 상태로 보여요 |
+| 바이트 다루기 도우미, Ethernet 머리, 체크섬 | `src/net/wire.rs` | 모든 패킷 |
+| ARP (주소 묻기, 답하기, 캐시, 기다리는 패킷 줄) | `src/net/arp.rs` | `arp` |
+| ICMP 에코 (ping 답하기, 보내기, "도달할 수 없음" 받기) | `src/net/icmp.rs` | `ping 10.0.2.2` |
+| UDP 소켓 (bind, 보내기, 받기, 받는 줄) | `src/net/udp.rs` | `udpecho`, `udpsend` |
+| DHCP 클라이언트 (DISCOVER, OFFER, REQUEST, ACK, 대비용 주소) | `src/net/dhcp.rs` | 부팅 때 `[ok] DHCP: 10.0.2.15/255.255.255.0 ...` |
+| 작은 TCP 클라이언트 (연결, 재전송, 창 크기, 끊기) | `src/net/tcp.rs` | `http 10.0.2.2 8000 /` |
+| 시스템 호출 10개 추가 (23~32번) | `src/syscall.rs`, `user/src/lib.rs` | 아래 "시스템 호출" 표 |
+| 기다리는 상태 2개 (`wait-nic`, `wait-net`), 다섯 번째 인자(r8) | `src/task.rs`, `src/scheduler.rs` | `ps` |
+| 원하는 IRQ에 처리 함수 걸기, PIC 마스크 풀기 | `src/interrupts.rs`, `src/pic.rs` | 부팅 줄의 `(interrupts)` |
+| 셸 명령 `ifconfig`, `dhcp`, `arp`, `lspci`, `netstat` | `user/src/bin/shell.rs` | 아래 "써 볼 명령" |
+| 새 프로그램 `ping`, `udpsend`, `udpecho`, `http`, `nslookup` | `user/src/bin/` | 아래 "이렇게 해 보세요" |
+| 화면 맨 위 상태 줄에 내 IP | `src/vga.rs` | 오른쪽 위 `ip 10.0.2.15` |
+| QEMU에 e1000을 붙이고 UDP 포트 전달 | `Cargo.toml` (`run-args`) | `cargo run`만 하면 돼요 |
+| 시험용 가짜 DNS 서버 | `tools/fake_dns.py` | `nslookup myos.test 10.0.2.2 5353` |
+
+## 빌드하고 실행하기
+
+준비물(Rust, bootimage, QEMU)은 앞 단계와 같아요. 처음이라면 맨 아래 "준비물"을 먼저 보세요. **이 폴더(Cargo.toml이 있는 곳) 안에서** 실행하세요.
+
+```
+cargo run
+```
+
+`Cargo.toml`의 `run-args`가 QEMU에 아래를 붙여 줘서 따로 할 일은 없어요.
+
+```
+-netdev user,id=net0,hostfwd=udp::5555-:7   # QEMU 사용자 네트워크 + 내 컴퓨터 UDP 5555 -> OS의 UDP 7
+-device e1000,netdev=net0                    # 그 네트워크에 e1000 카드를 꽂아요
+```
+
+QEMU의 사용자 네트워크(slirp)는 OS가 보기에 이렇게 생긴 작은 가짜 네트워크예요.
+
+```
+   my_os (10.0.2.15) ──── 10.0.2.2  게이트웨이 = 내 컴퓨터의 127.0.0.1
+                     ├─── 10.0.2.3  DNS (내 컴퓨터의 DNS 설정으로 넘겨줘요 = 바깥 인터넷)
+                     └─── DHCP 서버 (QEMU 안에 들어 있어서 늘 10.0.2.15를 줘요)
+```
+
+부팅하면 이런 줄들이 보여요. `(interrupts)`는 카드가 인터럽트로 깨워 준다는 뜻이에요.
+
+```
+[ok] e1000 NIC: MAC 52:54:00:12:34:56, IRQ 11, 32 RX + 16 TX DMA descriptors
+[ok] DHCP: 10.0.2.15/255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3 (interrupts)
+```
+
+![부팅: PCI 장치, e1000, DHCP](screenshots/02-boot-dhcp.png)
+
+5단계의 디스크(`disk.img`)도 그대로 붙어요. 이미 5단계에서 쓰던 `disk.img`를 이 폴더에 복사해 오면 그 파일들이 보여요. 없으면 처음 빌드할 때 빈 디스크가 생겨요.
+
+패킷을 파일로 떠 보고 싶으면 QEMU를 직접 켜면서 `filter-dump`를 붙이면 돼요. 만들어진 `.pcap`은 Wireshark로 열어요.
+
+```
+cargo bootimage
+qemu-system-x86_64 -drive format=raw,file=target/x86_64-my_os/debug/bootimage-my_os.bin \
+  -drive file=disk.img,format=raw,index=1,media=disk -serial stdio \
+  -netdev user,id=net0,hostfwd=udp::5555-:7 -device e1000,netdev=net0 \
+  -object filter-dump,id=dump0,netdev=net0,file=capture.pcap
+```
+
+`screenshots/sample-capture.pcap`은 이렇게 떠 둔 예예요(DHCP, ARP, ping, UDP 에코, TCP 400 KB 받기, 602개 프레임). Wireshark로 체크섬을 검사해도 틀린 게 없어요.
+
+### 써 볼 명령
+
+셸 안에 들어 있는 명령 (굵은 것이 6단계에서 새로 생긴 것):
+
+| 명령 | 하는 일 |
+|---|---|
+| **`ifconfig`** | 카드, MAC, IP, 마스크, 게이트웨이, DNS, 주소를 어떻게 얻었는지, 보내고 받은 패킷 수 |
+| **`ifconfig IP [MASK [GW]]`** | 고정 주소로 바꿔요. 예: `ifconfig 10.0.2.20 255.255.255.0 10.0.2.2` |
+| **`dhcp`** | DHCP로 주소를 다시 받아요(최대 10초) |
+| **`arp`** | ARP 캐시(IP와 MAC 짝, 몇 초 전에 알았는지) |
+| **`lspci`** | PCI 장치 목록(버스:장치.기능, 제조사, 종류) |
+| **`netstat`** | 열려 있는 UDP, TCP 소켓과 TCP 상태 |
+| `ls`, `cat`, `echo > 파일`, `cd`, `mkdir`, `rm`, `df`, `sync`, `shutdown`, `format yes`, `ps`, `kill`, `sleep`, `mem`, `clear`, `exit` | 5단계와 같아요 |
+
+`/bin`의 새 프로그램:
+
+| 프로그램 | 하는 일 |
+|---|---|
+| **`ping IP [횟수]`** | ICMP 에코를 1초마다 보내고(기본 4번) 왕복 시간과 통계를 보여요 |
+| **`udpecho [포트]`** | 그 포트(기본 7)로 온 UDP를 그대로 돌려보내요. Ctrl+C로 멈춰요 |
+| **`udpsend IP 포트 글`** | UDP 하나를 보내고 2초 동안 답을 기다려요 |
+| **`http IP 포트 [경로]`** | TCP로 연결해서 HTTP/1.0 GET을 보내고 답을 보여요(앞 3 KiB, 나머지는 바이트 수만) |
+| **`nslookup 이름 [서버 [포트]]`** | DNS로 이름의 IPv4 주소(A 레코드)를 찾아요 |
+| `cp`, `hello`, `counter`, `bad` | 5단계와 같아요 |
+
+### 이렇게 해 보세요
+
+1. **주소 보기와 ping.**
+   ```
+   ifconfig
+   ping 10.0.2.2
+   arp
+   ```
+   `64 bytes from 10.0.2.2: icmp_seq=1 ttl=255 time=0.6 ms`처럼 답이 오고, `arp`에 10.0.2.2의 MAC(`52:55:0a:00:02:02`)이 보여요. 처음 한 번은 ARP로 MAC을 묻느라 조금 더 걸려요. 자기 주소(`ping 10.0.2.15`)도 돼요. 없는 주소(`ping 10.0.2.77`)는 `request timeout`이 나고, ARP 답이 끝내 없으면 `no route to host (nobody answered ARP)`가 나요.
+
+2. **내 컴퓨터에서 OS로 UDP 보내기.** OS 안에서 `udpecho &`를 쳐서 뒤에서 돌려 두고, 내 컴퓨터의 다른 터미널에서 보내 보세요. QEMU가 내 컴퓨터의 UDP 5555를 OS의 UDP 7로 넘겨줘요.
+   ```
+   # macOS/Linux
+   echo "hello my_os" | nc -u -w1 127.0.0.1 5555
+   # 어디서나 (파이썬)
+   python3 -c "import socket;s=socket.socket(2,2);s.settimeout(2);s.sendto(b'hello my_os',('127.0.0.1',5555));print(s.recv(100))"
+   ```
+   OS 화면에 `#1 10.0.2.2:포트 11 bytes: hello my_os`가 찍히고, 내 컴퓨터에는 보낸 글자가 그대로 돌아와요. (맨 위 그림)
+
+3. **웹 페이지 받아 오기 (TCP).** 내 컴퓨터에서 작은 웹 서버를 켜요. `--bind 127.0.0.1`을 붙이면 내 컴퓨터 밖에서는 못 들어와요.
+   ```
+   python3 -m http.server 8000 --bind 127.0.0.1
+   ```
+   OS에서 `http 10.0.2.2 8000 /`를 치면 디렉터리 목록 HTML이 와요. 큰 파일도 받아져요(시험할 때 400 KB 파일이 3초쯤에 한 바이트도 안 틀리고 왔어요). 아무도 안 듣는 포트(`http 10.0.2.2 8001 /`)는 `connection refused`예요. 받는 도중에 다른 줄에서 `netstat`을 보면 `ESTABLISHED`가 보여요.
+
+4. **이름 찾기 (DNS).** 기본 DNS 10.0.2.3은 내 컴퓨터의 DNS를 거쳐 **바깥 인터넷**에 물어요. 바깥에 닿지 않고 해 보려면 들어 있는 가짜 DNS 서버를 쓰세요.
+   ```
+   python3 tools/fake_dns.py            # 내 컴퓨터에서
+   nslookup myos.test 10.0.2.2 5353     # OS에서 -> 10.0.2.2
+   nslookup nope.test 10.0.2.2 5353     # -> no such name (NXDOMAIN)
+   ```
+   `nslookup example.com`처럼 서버를 안 주면 진짜 DNS에 물어요(인터넷이 되는 컴퓨터라면 답이 와요).
+
+   ![http, nslookup, netstat, lspci](screenshots/03-http-dns-lspci.png)
+
+5. **주소 바꾸기.** `ifconfig 10.0.2.20 255.255.255.0 10.0.2.2`로 바꾸고 `ping 10.0.2.2`를 해 보세요. 상태 줄의 IP도 바뀌어요. `dhcp`를 치면 다시 10.0.2.15를 받아요.
+
+6. **DHCP 서버가 없을 때.** 아래 7번처럼 `socket` 네트워크로 켜면 DHCP 서버가 없어요. 2초 간격으로 네 번 물어보고(약 8초) 답이 없으면 대비용 주소 10.0.2.15/24(게이트웨이 10.0.2.2)를 써요. `ifconfig`에 `address from fallback`이라고 나와요.
+
+   ![DHCP가 답하지 않아서 대비용 주소를 쓴 화면](screenshots/07-dhcp-fallback.png)
+
+7. **OS 두 대끼리 ping.** QEMU의 사용자 네트워크에서는 내 컴퓨터가 OS로 ping을 보낼 수 없어요. 대신 QEMU 두 개를 가상 케이블(`-netdev socket`)로 이으면 서로 ping을 주고받을 수 있어요. 두 터미널에서 각각(디스크 이미지와 부트 이미지는 따로 복사해서 써야 해요, 같은 파일을 두 QEMU가 열 수 없어서요):
+   ```
+   cargo bootimage
+   cp target/x86_64-my_os/debug/bootimage-my_os.bin a.bin; cp a.bin b.bin
+   cp disk.img a.img; cp disk.img b.img
+   # 터미널 A
+   qemu-system-x86_64 -drive format=raw,file=a.bin -drive file=a.img,format=raw,index=1,media=disk \
+     -netdev socket,id=n0,listen=:12345 -device e1000,netdev=n0,mac=52:54:00:00:00:0a
+   # 터미널 B
+   qemu-system-x86_64 -drive format=raw,file=b.bin -drive file=b.img,format=raw,index=1,media=disk \
+     -netdev socket,id=n0,connect=127.0.0.1:12345 -device e1000,netdev=n0,mac=52:54:00:00:00:0b
+   ```
+   DHCP가 없으니 각자 주소를 정해요. A에서 `ifconfig 192.168.50.1 255.255.255.0 192.168.50.1`, `udpecho &`. B에서 `ifconfig 192.168.50.2 255.255.255.0 192.168.50.1`, `ping 192.168.50.1`, `udpsend 192.168.50.1 7 hi`. 답의 `ttl=64`가 **우리 OS가 보낸 답**이라는 표시예요(QEMU 게이트웨이는 255로 답해요). MAC은 꼭 서로 다르게 줘야 해요.
+
+   ![B: A로 ping과 UDP](screenshots/04-two-machines-B.png)
+   ![A: B가 보낸 UDP를 돌려주는 화면](screenshots/05-two-machines-A.png)
+
+## 왜 e1000인가
+
+QEMU가 흉내 내는 카드 중에 RTL8139, e1000, virtio-net을 놓고 골랐어요.
+
+- **e1000을 고른 이유:** QEMU의 x86 기본 카드라서 옵션 없이도 늘 있어요. 그리고 요즘 카드들(인텔 igb, ixgbe, 그리고 virtio도)과 같은 **설명서 링 + DMA** 방식이에요. 여기서 익힌 구조가 그대로 이어져요. 인텔 8254x 매뉴얼이 공개돼 있어서 레지스터 하나하나를 확인하며 쓸 수 있어요.
+- **RTL8139가 아닌 이유:** 구조는 더 단순하지만, 받기 버퍼가 **8 KiB가 넘는 연속된 물리 메모리 한 덩어리**여야 하고, 보내기 칸이 4개뿐이고, 패킷이 그 버퍼 안에 줄줄이 붙어 와서 감싸 도는 처리를 직접 해야 해요. 오래된 방식이라 다른 카드로 옮겨 갈 때 쓸모가 적어요.
+- **virtio-net이 아닌 이유:** 빠르지만 "가상 장치" 전용 규약(virtqueue, 기능 협상)을 먼저 익혀야 해요. 진짜 하드웨어를 흉내 낸 카드부터 해 보는 게 공부에 낫다고 봤어요. 다음 단계 아이디어로 남겨 뒀어요.
+
+## 네트워크는 이렇게 층층이 쌓여 있어요
+
+```
+ 사용자 프로그램   ping   udpecho/udpsend   http        nslookup        셸: ifconfig arp netstat
+ (링 3)             │          │              │             │
+ ─────────────────┼──────────┼──────────────┼─────────────┼───── int 0x80 (시스템 호출 23~32)
+ 커널              │       UDP 소켓        TCP 연결        (UDP 소켓)
+                   │          │              │
+                 ICMP        UDP            TCP           DHCP(UDP 67/68 위)
+                   └──────────┴──────┬───────┘
+                                   IPv4  (체크섬, 내 주소인지, 게이트웨이로 보낼지)
+                                     │
+                                    ARP  (IP -> MAC, 캐시, 답 올 때까지 패킷 붙잡아 두기)
+                                     │
+                                  Ethernet (목적지 MAC, 보낸 MAC, 종류 0x0800/0x0806)
+                                     │
+                  net 태스크 ◄── 깨움 ── NIC 인터럽트 처리 (IRQ 11)
+                                     │
+                                e1000 드라이버  ── MMIO 레지스터 (BAR0)
+                                     │
+                       ┌─────────────┴─────────────┐
+                    받기 링 32칸                  보내기 링 16칸   (메모리, 카드가 DMA로 읽고 써요)
+                       └─────────── e1000 카드 ────┘
+```
+
+### PCI: 카드 찾기 (`src/pci.rs`)
+
+PCI 장치마다 256바이트짜리 "설정 공간"이 있어요. I/O 포트 `0xCF8`에 "버스, 장치, 기능, 몇 번째 칸"을 쓰고 `0xCFC`에서 읽으면 그 칸이 나와요. 버스 0~255, 장치 0~31, 기능 0~7을 훑으며 제조사 번호가 `0xFFFF`(없음)가 아닌 것을 모아요. QEMU에서는 6개(호스트 브리지, ISA 브리지, IDE, ACPI, VGA, 이더넷)가 나와요.
+
+카드를 찾으면 두 가지를 더 봐요. **BAR0**(레지스터가 보이는 물리 주소)와 **인터럽트 줄**(설정 공간 0x3C, QEMU에서는 11). 그리고 명령 레지스터의 **메모리 접근**과 **버스 마스터**(카드가 스스로 메모리를 읽고 쓰는 것, 즉 DMA) 비트를 켜요.
+
+### e1000 드라이버 (`src/e1000.rs`)
+
+1. **레지스터 연결.** BAR0의 물리 주소(128 KiB)를 커널 가상 주소 `0x5800_0000_0000`에 **캐시 끄고** 매핑해요. 캐시를 켜면 레지스터를 읽을 때 옛값이 나올 수 있어요. 레지스터는 늘 `read_volatile`/`write_volatile`로만 만져요.
+2. **리셋과 MAC.** CTRL에 리셋 비트를 쓰고 기다린 뒤, 인터럽트를 모두 막고, MAC 주소를 EEPROM에서 읽어요(못 읽으면 리셋 뒤 RAL/RAH 레지스터에 있는 값을 써요). 링크를 올리고(SLU), 멀티캐스트 표를 비워요.
+3. **링 만들기.** 받기 링 32칸, 보내기 링 16칸의 설명서(칸마다 16바이트: 버퍼 물리 주소, 길이, 상태)와 칸마다 2 KiB 버퍼를 만들어요. 링의 물리 주소와 길이를 RDBAL/RDLEN, TDBAL/TDLEN에 알려 주고, 받기 꼬리(RDT)를 끝 칸으로 둬서 "다 비어 있어요"라고 알려요.
+4. **받기.** 카드는 패킷을 받으면 빈 칸의 버퍼에 DMA로 쓰고 그 칸의 상태에 DD(다 됐음)를 켜요. 드라이버는 다음 칸부터 DD가 켜진 칸을 꺼내 복사하고, 상태를 지우고, RDT를 그 칸으로 옮겨요.
+5. **보내기.** 꼬리(TDT) 칸의 버퍼에 패킷을 복사하고, 명령에 EOP(패킷 끝), IFCS(체크섬 붙이기), RS(다 보내면 표시해 줘)를 켜고, TDT를 한 칸 밀어요. 쓰려는 칸이 아직 DD가 아니면(카드가 16칸을 다 못 보냈으면) 그 패킷은 버리고 `TX dropped`를 세요.
+6. **인터럽트.** "받았음(RXT0)", "링크 바뀜", "받기 칸이 모자람" 원인만 켜요. 처리 함수는 ICR을 읽어(읽으면 지워져요) 원인을 지우고, EOI를 보내고, net 태스크를 깨우는 것만 해요. 인터럽트 안에서 오래 일하지 않기 위해서예요.
+
+카드가 DMA로 쓰는 메모리는 **물리 주소가 연속**이어야 해서, 링과 버퍼는 프레임 할당기에서 한 페이지씩(4 KiB = 버퍼 2개) 받아 써요.
+
+### net 태스크와 기다리기 (`src/net/mod.rs`)
+
+네트워크 일은 커널 태스크 `net` 하나가 다 해요. 이 태스크는 이렇게 돌아요.
+
+```
+loop {
+    받기 링에서 패킷을 모두 꺼내 Ethernet 종류별로 나눠 처리
+    타이머 일: ARP 다시 묻기, DHCP 다시 보내기, TCP 재전송, 버려진 소켓 정리
+    무언가 바뀌었으면 기다리는 사용자 프로세스들 깨우기
+    다음 패킷이나 다음 타이머까지 잠자기 (wait-nic)
+}
+```
+
+사용자 프로그램이 `ping`이나 `recv`를 부르면 그 프로세스는 `wait-net` 상태로 잠들어요. net 태스크가 답을 넣고 깨워 주거나, 시간이 다 되면 타이머가 깨워요. "조건 확인"과 "잠들기"는 인터럽트를 끈 채 한 번에 해서, 그 틈에 답이 와서 깨움을 놓치는 일이 없어요. 패킷이 오면 IRQ 처리 함수가 net 태스크를 바로 깨우고 다음 차례로 넘겨서, ping의 왕복 시간이 1 ms 아래로 나와요.
+
+스택 전체(`Stack`: 설정, ARP 캐시, 소켓들)는 잠금 하나로 지켜요. CPU가 하나이고 시스템 호출은 인터럽트를 끈 채 돌아서, 이렇게 단순하게 해도 충분해요.
+
+### 각 층이 하는 일
+
+- **Ethernet** (`wire.rs`, `mod.rs`): 앞 14바이트 = 받는 MAC 6, 보낸 MAC 6, 종류 2(`0x0800` IPv4, `0x0806` ARP). 내 MAC이나 모두에게(`ff:ff:ff:ff:ff:ff`)가 아니면 버려요.
+- **ARP** (`arp.rs`): "10.0.2.2는 누구예요?"를 모두에게 묻고 답에서 MAC을 배워 캐시에 넣어요(10분간 유효). 답을 기다리는 동안 보내려던 패킷은 줄에 붙잡아 두었다가 답이 오면 보내요. 1초마다 다시 묻고 세 번째도 답이 없으면 포기해요. 남이 나를 물으면 답해 주고, 묻는 쪽의 주소도 배워 둬요.
+- **IPv4** (`mod.rs`): 머리 20바이트. 체크섬, 버전, 길이를 확인하고, 받는 주소가 나(또는 모두에게)인 것만 받아요. 보낼 때는 받는 주소가 같은 네트워크(마스크로 비교)면 그 주소로, 아니면 **게이트웨이**로 ARP를 해요. 내 주소로 보내는 건 카드로 안 보내고 바로 받은 것으로 처리해요(루프백).
+- **ICMP** (`icmp.rs`): 에코 요청(종류 8)이 오면 같은 내용으로 에코 응답(종류 0)을 보내요. `ping`이 보낸 요청의 응답은 id(=프로세스 번호)와 순번으로 짝을 맞춰 왕복 시간을 재요. 시간은 CPU의 TSC로 마이크로초까지 재요. "목적지에 갈 수 없음"(종류 3)도 받아서 알려 줘요.
+- **UDP** (`udp.rs`): 머리 8바이트(포트 2개, 길이, 체크섬). 체크섬은 가짜 머리(보낸/받는 IP 포함)까지 넣어 계산해요. 소켓마다 받은 데이터그램 줄(최대 16개, 넘치면 버려요)이 있어요. 아무도 안 쓰는 포트로 오면 ICMP "포트에 갈 수 없음"으로 답해요.
+- **DHCP** (`dhcp.rs`): UDP 68→67로 DISCOVER, OFFER, REQUEST, ACK 네 번 주고받아 주소, 마스크, 게이트웨이, DNS를 받아요. 2초마다 다시 보내고 네 번째에도 답이 없으면 포기하고, 주소가 없으면 대비용 고정 주소를 써요.
+- **TCP** (`tcp.rs`): 클라이언트만 돼요. SYN → SYN+ACK → ACK로 연결하고(MSS 옵션을 주고받아요), 보낸 바이트는 확인(ACK)받을 때까지 보내기 버퍼(16 KiB)에 들고 있다가 1초 안에 확인이 없으면 다시 보내요(기다리는 시간을 매번 두 배로, 여섯 번까지). 상대가 알려 준 창(window) 크기를 넘게 보내지 않아요. 받은 데이터는 순서대로 온 것만 받기 버퍼(32 KiB)에 쌓고, 버퍼에 남은 자리를 내 창 크기로 알려서 상대가 너무 빨리 보내지 않게 해요. 끊을 때는 FIN을 주고받고, RST를 받으면 `connection reset`, 연결할 때 RST가 오면 `connection refused`예요.
+- **DNS** (`user/src/bin/nslookup.rs`): 커널이 아니라 사용자 프로그램이 UDP 소켓으로 해요. 질문 패킷을 만들어 53번(또는 준 포트)으로 보내고, 답의 압축된 이름을 건너뛰며 A 레코드를 찾아요. 1초씩 세 번 기다려요.
+
+### 사용자 프로그램 쪽: 시스템 호출과 소켓
+
+UDP와 TCP 소켓은 **파일 번호(fd)** 로 돌아와요. 그래서 `read`, `write`, `close`가 소켓에도 돼요(TCP는 `write`가 다 보낼 때까지 기다리고, `read`는 받은 만큼 돌려주고 끝이면 0). 프로그램이 소켓을 안 닫고 끝나도 커널이 정리해요(TCP는 RST를 보내요). 사용자 라이브러리(`user/src/lib.rs`)에는 `UdpSocket`, `TcpStream`, `ping`, `net_info` 같은 감싼 함수가 있어요. 주소는 `Ipv4::parse("10.0.2.2")`로 만들어요.
+
+## 시스템 호출 (6단계에서 늘어난 것)
+
+인자는 `rdi, rsi, rdx, r10, r8` 순서예요(r8은 이번에 늘어난 다섯 번째 인자). IP 주소는 32비트 숫자(10.0.2.2 = `0x0a000202`)로 넘겨요.
+
+| 번호 | 이름 | 인자 | 돌려주는 것 |
+|---|---|---|---|
+| 23 | `net_info` | 구조체 주소 | 카드, 주소, 통계를 120바이트 구조체에 채워요 |
+| 24 | `net_config` | 0=DHCP / 1=고정(ip, mask, gw) / 2=DNS(ip) | DHCP면 받은 IP, 아니면 0 |
+| 25 | `arp_list` | 배열 주소, 최대 개수 | 채운 개수 (한 칸 16바이트) |
+| 26 | `ping` | ip, 순번, 제한 시간(ms), 결과 주소 | 0 (결과: 왕복 마이크로초, TTL, 바이트) |
+| 27 | `udp_bind` | 포트(0이면 아무거나) | fd |
+| 28 | `udp_send` | fd, 버퍼, 길이, `ip<<16 \| port` | 보낸 바이트 (최대 1472) |
+| 29 | `udp_recv` | fd, 버퍼, 길이, 제한 시간(ms, 0=무한), 보낸 이 주소를 적을 곳 | 받은 바이트 |
+| 30 | `tcp_connect` | ip, 포트, 제한 시간(ms) | fd |
+| 31 | `lspci` | 배열 주소, 최대 개수 | 채운 개수 (한 칸 16바이트) |
+| 32 | `netstat` | 배열 주소, 최대 개수 | 채운 개수 (한 칸 24바이트) |
+
+새 오류 번호(리눅스와 같은 번호): `no device`(19), `address in use`(98), `network unreachable`(101), `connection reset`(104), `not connected`(107), `timed out`(110), `connection refused`(111), `host unreachable`(113).
+
+## 파일 설명
+
+| 파일 | 하는 일 |
+|---|---|
+| `src/main.rs` | 초기화 순서(PCI 훑기, e1000 켜기, 네트워크 스택과 DHCP 추가), 셸 띄우기, 패닉 핸들러 |
+| `src/pci.rs` | **PCI 설정 공간 읽기, 장치 목록, BAR, 버스 마스터** (6단계 새 파일) |
+| `src/e1000.rs` | **e1000 드라이버: 리셋, MAC, DMA 링, 보내기, 받기, 인터럽트** (새 파일) |
+| `src/net/mod.rs` | **스택 상태, net 태스크, Ethernet/IPv4 처리, 보내기 경로, 기다리기, 시간** (새 파일) |
+| `src/net/wire.rs` | **빅 엔디언 읽고 쓰기, 주소 타입, 인터넷 체크섬** (새 파일) |
+| `src/net/arp.rs`, `icmp.rs`, `udp.rs`, `dhcp.rs`, `tcp.rs` | **층마다 한 파일** (새 파일) |
+| `src/syscall.rs` | 시스템 호출. 네트워크 호출 10개, 다섯 번째 인자, 소켓을 fd로 다루기가 늘었어요 |
+| `src/task.rs`, `src/scheduler.rs` | `wait-nic`/`wait-net` 상태, net 태스크 깨우기, 소켓 핸들이 늘었어요 |
+| `src/interrupts.rs`, `src/pic.rs` | 카드의 IRQ에 처리 함수를 걸고 그 줄의 마스크를 풀어요 |
+| `src/memory.rs` | 카드 레지스터를 캐시 없이 매핑하는 `map_mmio` |
+| `src/vga.rs` | 상태 줄에 내 IP |
+| `src/ata.rs`, `src/diskfs.rs`, `src/vfs.rs` | 5단계의 디스크 드라이버와 MyFS (그대로) |
+| `src/process.rs`, `src/fs.rs`, `src/kstack.rs`, `src/gdt.rs`, `src/keyboard.rs`, `src/allocator.rs`, `src/lock.rs`, `src/serial.rs`, `src/port.rs` | 5단계와 거의 같아요 |
+| `build.rs` | 사용자 프로그램 빌드, 램디스크 이미지 만들기, 빈 `disk.img` 만들기 |
+| `Cargo.toml` | QEMU에 디스크와 e1000 카드를 붙이는 `run-args` |
+| `user/src/lib.rs` | 사용자 라이브러리 `ulib`. `Ipv4`, `UdpSocket`, `TcpStream`, `ping`, `net_info` 등이 늘었어요 |
+| `user/src/bin/*.rs` | shell, ls, cat, cp, hello, counter, bad, **ping, udpecho, udpsend, http, nslookup** |
+| `tools/myfs_inspect.py` | 내 컴퓨터에서 `disk.img`를 읽어 보는 도구 |
+| `tools/fake_dns.py` | **바깥 인터넷 없이 nslookup을 시험하는 가짜 DNS 서버** |
+| `screenshots/` | 이 README의 화면들, `sample-capture.pcap`(패킷 캡처 예), 5단계 화면은 `stage5/` |
+
+## 지금의 한계
+
+네트워크:
+
+- **IPv4만, 카드는 한 장만 돼요.** IPv6, 여러 카드, 라우팅 표(같은 네트워크가 아니면 모두 게이트웨이로)가 없어요. 멀티캐스트도 받지 않아요.
+- **IP 조각(fragment)을 다루지 않아요.** 조각난 패킷은 버리고, 보낼 때도 한 패킷(1500바이트)에 맞는 것만 보내요. UDP는 한 번에 1472바이트까지예요.
+- **TCP는 클라이언트만, 그리고 아주 작아요.** 서버(`listen`/`accept`)가 없어요. 순서가 어긋나 온 조각은 버리고 다시 받아요. 재전송은 확인 안 된 것을 처음부터 다시 보내는 방식(go-back-N)이라 손실이 많은 망에서는 느려요. 혼잡 제어(느린 시작 등)와 TIME_WAIT가 없어요. 같은 네트워크 안이라서 이걸로 충분했어요.
+- **DHCP 주소를 갱신(renew)하지 않아요.** 받은 주소를 계속 써요. QEMU에서는 하루짜리라 문제없지만 진짜 네트워크라면 시간이 지나면 다시 `dhcp`를 쳐야 해요. 대비용 주소는 QEMU 기본값으로 정해져 있어요.
+- **처음 가는 주소는 ARP를 먼저 해요.** 답이 없는 주소로 ping하면 1초씩 세 번 묻는 동안 `request timeout`이 먼저 나오고, 그 뒤에 `no route to host`가 나와요.
+- **QEMU 사용자 네트워크의 성질:** 내 컴퓨터에서 OS로 ping을 보낼 수 없고(ICMP를 넘겨주지 않아요), 들어오는 연결은 `hostfwd`로 정한 포트만 돼요. OS끼리 ping은 "OS 두 대끼리 ping"처럼 하면 돼요.
+- **DNS는 A 레코드만, 커널이 아니라 `nslookup`이 직접 해요.** 다른 프로그램이 이름을 쓰려면 먼저 `nslookup`으로 주소를 찾아야 해요. 기본 DNS(10.0.2.3)는 바깥 인터넷에 묻는다는 점도 기억하세요.
+- **소켓도 파일 번호를 써서, 프로그램 하나가 파일과 소켓을 합쳐 16개까지 열 수 있어요.** 넘으면 `too many open files`예요. UDP 소켓의 받는 줄은 16개라서, 꺼내 가지 않으면 그 뒤로 온 것은 버려요.
+- **진짜 하드웨어에서는 시험하지 않았어요.** QEMU 8.2.2의 e1000에서만 확인했어요.
+
+이어진 한계 (5단계에서): 디스크 저널링과 캐시가 없고, 디스크는 PIO와 폴링이고, 파일 하나는 268 KiB까지예요. 사용자 프로그램에 힙이 없고, `fork`/`exec`와 파이프가 없고, CPU 한 개만 쓰고, 화면은 영어만 돼요.
+
+## 다음 단계 아이디어 (7단계)
+
+- **TCP 서버:** `listen`/`accept`를 넣고 `hostfwd=tcp::8080-:80`으로 내 컴퓨터의 브라우저에서 OS 안의 작은 웹 서버에 들어가 보기.
+- **virtio-net:** e1000 대신 가상 장치 전용 카드로 바꿔서 virtqueue를 익히고 속도를 비교해 보기.
+- **TCP 다듬기:** 순서가 어긋난 조각 모아 두기, 혼잡 제어, 측정한 왕복 시간으로 재전송 시간 정하기.
+- **커널 안의 DNS와 `/etc/hosts`:** 모든 프로그램이 이름을 쓸 수 있게 하기.
+- **블록 캐시와 저널, 사용자 힙과 파이프:** 앞 단계에서 남겨 둔 아이디어들이에요.
+
+## 준비물 (1단계와 같아요)
+
+1. **Rust:** [rustup](https://rustup.rs)으로 설치해요. 이 폴더의 `rust-toolchain.toml` 덕분에 알맞은 nightly 버전과 구성 요소는 처음 빌드할 때 자동으로 설치돼요.
+2. **bootimage:** `cargo install bootimage`
+3. **QEMU:**
+   - **macOS:** `brew install qemu`
+   - **Linux (Ubuntu/Debian):** `sudo apt install qemu-system-x86`
+   - **Linux (Fedora):** `sudo dnf install qemu-system-x86`
+   - **Windows:** [qemu.org](https://www.qemu.org/download/#windows)에서 설치하고 설치 폴더를 PATH에 추가해요. WSL2라면 Linux 방법을 따라도 돼요.
+4. (선택) `tools/` 안의 도구, UDP 보내기, 웹 서버에는 Python 3. 패킷을 보려면 Wireshark.
+
+## 문제가 생기면
+
+- **`[!!] no network card`가 뜨거나 `lspci`에 Ethernet이 없으면:** QEMU에 카드가 안 붙은 거예요. `Cargo.toml`의 `run-args`에 `-device e1000,netdev=net0`이 있는지 확인해요. 다른 카드(`rtl8139`, `virtio-net`)로는 동작하지 않아요.
+- **`no DHCP answer yet`이 뜨면:** `-netdev user`가 빠졌거나 `socket` 네트워크로 켠 거예요. 8초쯤 지나면 대비용 주소가 붙고, 직접 정하려면 `ifconfig IP MASK GW`를 쳐요.
+- **내 컴퓨터에서 보낸 UDP가 안 오면:** OS 안에서 `udpecho`가 돌고 있는지(`ps`), 보낸 곳이 `127.0.0.1:5555`인지 확인해요. 다른 프로그램이 내 컴퓨터의 UDP 5555를 이미 쓰고 있으면 QEMU가 켜질 때 `Could not set up host forwarding rule`로 멈춰요. 그때는 `run-args`의 5555를 다른 번호로 바꿔요.
+- **`http 10.0.2.2 8000 /`이 `connection refused`면:** 내 컴퓨터에서 웹 서버가 8000번으로 켜져 있는지 확인해요.
+- **QEMU가 `Could not open 'disk.img'`나 `Failed to get "write" lock`으로 멈추면:** 이 폴더에서 `cargo run`을 했는지, 다른 QEMU가 같은 `disk.img`를 쓰고 있지 않은지 확인해요. 없으면 `truncate -s 4M disk.img`(Windows는 `fsutil file createnew disk.img 4194304`)로 만들어요.
+- **빌드가 낯선 오류로 실패하면:** `rust-toolchain.toml`의 nightly 날짜를 바꾸지 않았는지 확인해요. 고정된 날짜(nightly-2026-12-11)로 2026년 12월 11일에 QEMU 8.2.2에서 동작을 확인했어요.
+- **키를 쳐도 아무것도 안 나오면:** QEMU 창을 한 번 클릭해요. 한국어 자판이면 영문 입력 상태로 쳐 보세요.
+- **직접 고친 커널이 `PAGE FAULT at 0x6000...`로 멈추면:** 커널 스택(16 KiB)이 넘친 거예요. 함수 안에서 큰 배열(패킷 버퍼 등)을 지역 변수로 만들지 않았는지 확인해요. 네트워크 코드는 패킷을 `Vec`으로 힙에 둬요.
+
+## 5단계 기능: 디스크와 MyFS
+
+5단계에서 만든 디스크 기능은 6단계에서도 그대로 돼요. 아래는 5단계 README의 설명이에요.
+
+### 5단계에서 새로 생긴 것
 
 | 기능 | 파일 | 확인하는 방법 |
 |---|---|---|
@@ -26,64 +356,7 @@
 | QEMU 전원 끄기 | `src/syscall.rs` | `shutdown`을 치면 QEMU 창이 닫혀요 |
 | 내 컴퓨터에서 디스크 이미지 들여다보기 | `tools/myfs_inspect.py` | `python3 tools/myfs_inspect.py disk.img` |
 
-## 빌드하고 실행하기
-
-준비물(Rust, bootimage, QEMU)은 1~4단계와 같아요. 처음이라면 맨 아래 "준비물"을 먼저 보세요. **이 폴더(Cargo.toml이 있는 곳) 안에서** 실행하세요.
-
-```
-cargo run
-```
-
-처음 실행하면 `build.rs`가 이 폴더에 **`disk.img`** 라는 4 MiB짜리 빈 파일을 만들어요(`warning: created an empty data disk: ...`라는 줄이 보여요). 이게 OS가 쓰는 하드디스크예요. `Cargo.toml`의 `run-args`가 QEMU에 이 파일을 두 번째 디스크로 붙이도록 정해 둬서, 따로 할 일은 없어요.
-
-- `disk.img`는 **이미 있으면 절대 덮어쓰지 않아요.** 그래서 다시 빌드해도 저장한 파일이 남아요.
-- 다른 디스크 파일을 쓰려면: `cargo bootimage` 후 `qemu-system-x86_64 -drive format=raw,file=target/x86_64-my_os/debug/bootimage-my_os.bin -drive file=내디스크.img,format=raw,index=1,media=disk -serial stdio`
-
-### 디스크 이미지 다시 만들기
-
-디스크를 처음부터 다시 쓰고 싶으면 OS 안에서 `format yes`를 치는 게 가장 쉬워요.
-
-`disk.img`를 지웠다면 직접 다시 만들어 주세요. Cargo는 소스가 바뀌지 않으면 `build.rs`를 다시 돌리지 않아서, 지운 파일이 자동으로 다시 생기지 않을 수 있어요(그러면 QEMU가 `disk.img`를 못 찾는다며 멈춰요). QEMU를 끈 상태에서 이 폴더에서:
-
-- macOS/Linux: `truncate -s 4M disk.img` (또는 `qemu-img create -f raw disk.img 4M`)
-- Windows(명령 프롬프트): `fsutil file createnew disk.img 4194304`
-
-크기는 64 KiB에서 1 GiB 사이면 되고, 크기에 맞춰 포맷돼요. 빈 파일이니 다음 부팅 때 자동으로 포맷돼요.
-
-`disk.img`는 `.gitignore`에 들어 있어요. 내 파일이 담긴 디스크라서 소스와 같이 올리지 않는 게 좋아요.
-
-QEMU 창을 한 번 클릭해서 키보드 입력이 QEMU로 가게 한 다음 명령을 쳐 보세요. 마우스를 빼내려면 보통 Ctrl+Alt+G(macOS는 Ctrl+Option+G)예요.
-
-![처음 부팅: 빈 디스크를 찾아서 포맷하고 /disk에 붙여요](screenshots/01-first-boot.png)
-
-### 써 볼 명령
-
-셸 안에 들어 있는 명령 (굵은 것이 5단계에서 새로 생긴 것):
-
-| 명령 | 하는 일 |
-|---|---|
-| `help` | 명령 목록 |
-| `echo 글 > 파일` | 파일을 새로 써요. `>>`이면 끝에 덧붙여요 |
-| `cd 디렉터리`, `pwd` | 현재 디렉터리 바꾸기, 보기 |
-| `mkdir 이름`, `rm 이름` | 디렉터리 만들기, 파일이나 빈 디렉터리 지우기 (`/disk`에서도 돼요) |
-| **`df`** | 램디스크와 디스크의 크기, 사용량, 파일 수, 저장되는지(SAVED) |
-| **`sync`** | 지금까지 쓴 것이 디스크에 다 갔는지 확인하고 디스크의 쓰기 캐시를 비워요 |
-| **`shutdown`** (또는 `poweroff`) | 디스크를 "깔끔하게 내렸음"으로 표시하고 QEMU 전원을 꺼요 |
-| **`format yes`** | `/disk`의 모든 파일을 지우고 새로 포맷해요. `format`만 치면 확인 문구만 보여요 |
-| `ps`, `kill 번호`, `sleep 초`, `mem`, `clear`, `exit [코드]` | 4단계와 같아요 |
-
-`/bin`의 프로그램:
-
-| 프로그램 | 하는 일 |
-|---|---|
-| `ls [디렉터리]` | 파일 목록 |
-| `cat 파일...` | 파일 내용 보기 |
-| **`cp 원본 대상`** | 파일 복사. 램디스크와 디스크 사이에서도 돼요 |
-| `hello [인자]`, `counter`, `bad 종류` | 4단계와 같아요 |
-
-명령 끝에 `&`를 붙이면 뒤에서 돌려요. 앞에서 도는 프로그램은 Ctrl+C로 멈춰요. 경로에 `/`가 들어간 이름(예: `/disk/hello`)을 치면 `/bin` 대신 그 파일을 실행해요.
-
-### 이렇게 해 보세요: 재부팅해도 남는지 확인하기
+### 재부팅해도 남는지 확인하기
 
 1. **디스크에 쓰기.** 아래를 차례로 쳐 보세요.
    ```
@@ -96,7 +369,7 @@ QEMU 창을 한 번 클릭해서 키보드 입력이 QEMU로 가게 한 다음 �
    ```
    `df`에서 MyFS 줄의 SAVED가 `yes`예요. 램디스크(`/`)는 `no`예요.
 
-   ![디스크에 쓰고 df로 보기](screenshots/02-write-df.png)
+   ![디스크에 쓰고 df로 보기](screenshots/stage5/02-write-df.png)
 
 2. **끄기.** `shutdown`을 치면 `disk synced and marked clean. powering off...`가 뜨고 QEMU 창이 닫혀요.
 
@@ -106,23 +379,25 @@ QEMU 창을 한 번 클릭해서 키보드 입력이 QEMU로 가게 한 다음 �
    ls /disk/projects
    /disk/projects/hello
    ```
-   두 줄이 그대로 나오고, 디스크에서 읽어 온 `hello`도 실행돼요. (맨 위 그림)
+   두 줄이 그대로 나오고, 디스크에서 읽어 온 `hello`도 실행돼요.
+
+   ![재부팅한 뒤에도 파일이 남아 있는 화면](screenshots/stage5/03-after-reboot.png)
 
 4. **지우고 용량 보기.** `rm /disk/projects`는 `directory not empty`로 거절돼요. 안의 파일부터 지우고 디렉터리를 지운 뒤 `df`를 보면 USED가 줄어 있어요. 빈 디스크라도 34 KiB는 늘 쓰여 있는데, 슈퍼블록, 비트맵, 아이노드 표 자리예요.
 
-   ![rm과 df](screenshots/04-rm-df.png)
+   ![rm과 df](screenshots/stage5/04-rm-df.png)
 
 5. **그냥 꺼 보기.** 파일을 하나 쓰고 `shutdown` 대신 QEMU 창을 닫아 보세요. 다시 켜면 노란 경고가 떠요. 그래도 파일은 남아 있어요. MyFS는 쓰는 즉시 디스크에 쓰기 때문이에요(아래 "지금의 한계"의 주의도 읽어 보세요).
 
-   ![깔끔하게 안 꺼졌을 때의 경고](screenshots/05-unclean.png)
+   ![깔끔하게 안 꺼졌을 때의 경고](screenshots/stage5/05-unclean.png)
 
 6. **디스크를 꽉 채워 보기.** 작은 디스크(`truncate -s 128K small.img`)로 켜고 `cp /bin/shell /disk/s1`을 s4까지 해 보면, 네 번째에서 `no space left`가 나요.
 
-   ![꽉 찬 디스크](screenshots/06-disk-full.png)
+   ![꽉 찬 디스크](screenshots/stage5/06-disk-full.png)
 
 7. **포맷하기.** `format yes`를 치면 `/disk`가 비어요. `rm /disk`는 `busy (in use)`로 거절돼요(마운트 지점이라서). 27자보다 긴 이름은 `invalid argument`예요.
 
-   ![format과 예외 상황](screenshots/07-format.png)
+   ![format과 예외 상황](screenshots/stage5/07-format.png)
 
 OS를 켜지 않고 디스크 안을 보고 싶으면 내 컴퓨터에서:
 
@@ -131,7 +406,6 @@ python3 tools/myfs_inspect.py disk.img              # 슈퍼블록, 사용량, �
 python3 tools/myfs_inspect.py disk.img /note.txt    # 파일 하나의 내용 (/disk를 뗀 경로)
 ```
 
-이 도구는 커널 코드와 따로, 아래 디스크 배치 설명만 보고 파이썬으로 다시 읽어요. 그래서 커널이 정말 설명대로 썼는지 확인하는 데도 써요. 디스크에 쓰지는 않아요.
 
 ## 디스크 드라이버는 디스크와 이렇게 이야기해요
 
@@ -386,68 +660,3 @@ x86_64의 가상 주소는 4단계 페이지 테이블로 번역돼요. 맨 위 
 
 Ctrl+C는 키보드 처리 함수가 알아채요. 셸이 앞에서 기다리고 있는 프로그램이 있으면 그 프로그램을 -2로 끝내고, 없으면 빈 줄을 셸에 넘겨 프롬프트를 다시 그려요.
 
-
-## 파일 설명
-
-| 파일 | 하는 일 |
-|---|---|
-| `src/main.rs` | 초기화 순서(4-2단계에서 디스크 찾고 마운트), 가드 페이지 시험, 셸 띄우기, 패닉 핸들러 |
-| `src/ata.rs` | **ATA PIO 디스크 드라이버** (5단계 새 파일) |
-| `src/diskfs.rs` | **MyFS: 포맷, 마운트, 비트맵, 아이노드, 디렉터리, 파일 읽고 쓰기** (새 파일) |
-| `src/vfs.rs` | **램디스크와 MyFS를 한 경로 트리로 묶기, df/sync/format/shutdown 처리** (새 파일) |
-| `src/syscall.rs` | 시스템 호출. 파일 호출이 vfs를 거치고, sync/statfs/format/shutdown이 늘었어요 |
-| `src/process.rs` | ELF 로더. 디스크에 있는 프로그램도 읽어요 |
-| `src/fs.rs` | 메모리 파일 시스템(램디스크). 사용량 함수가 늘었어요 |
-| `src/task.rs`, `src/scheduler.rs` | 열린 파일이 램디스크 것인지 디스크 것인지 기억하고, "이 파일을 누가 열고 있나"를 물어볼 수 있게 됐어요 |
-| `src/port.rs` | 16비트 포트 읽기/쓰기(`inw`, `outw`)가 늘었어요 |
-| `src/kstack.rs`, `src/interrupts.rs`, `src/memory.rs`, `src/gdt.rs`, `src/vga.rs`, `src/keyboard.rs`, `src/allocator.rs`, `src/lock.rs`, `src/pic.rs`, `src/serial.rs` | 4단계와 거의 같아요 |
-| `build.rs` | 사용자 프로그램 빌드, 램디스크 이미지 만들기, **빈 `disk.img` 만들기** |
-| `Cargo.toml` | QEMU에 `disk.img`를 붙이는 `run-args`, 디버그 빌드 `opt-level = 1` |
-| `rootfs/` | 램디스크에 들어갈 파일. `docs/fs.txt`에 램디스크와 MyFS 설명이 영어로 있어요 |
-| `user/src/lib.rs` | 사용자 프로그램 라이브러리 `ulib`. `sync`, `statfs`, `format_disk`, `shutdown`이 늘었어요 |
-| `user/src/bin/*.rs` | shell, ls, cat, **cp**, hello, counter, bad |
-| `tools/myfs_inspect.py` | 내 컴퓨터에서 `disk.img`를 읽어 보는 도구 (파이썬 3, 추가 설치 없음) |
-| `screenshots/` | 이 README의 화면들 |
-
-외부 크레이트는 여전히 커널 쪽의 `bootloader` 하나뿐이에요. 디스크 드라이버와 파일 시스템도 처음부터 직접 썼어요.
-
-## 지금의 한계
-
-- **저널링이 없어요.** 파일을 쓰는 도중(여러 블록을 쓰는 사이)에 전원이 나가면 그 파일이나 비트맵이 어긋날 수 있어요. 깔끔하게 안 꺼졌을 때 경고는 띄우지만, 디스크를 검사하고 고치는 `fsck` 같은 도구는 아직 없어요. 걱정되면 `format yes`로 새로 시작하세요.
-- **캐시가 없어요.** 읽을 때마다 디스크에서 읽고, 쓸 때마다 바로 써요. 안전하고 단순하지만, 같은 블록(비트맵, 아이노드 표)을 여러 번 쓰게 돼서 느려요. 큰 디스크나 큰 파일에서는 티가 나요.
-- **PIO와 폴링이라 CPU를 잡아먹어요.** 디스크를 기다리는 동안 CPU가 상태만 계속 물어봐요. 인터럽트는 4 KiB마다 잠깐 받아 주지만, 그 사이에는 다른 프로세스가 못 돌아요. DMA와 디스크 인터럽트를 쓰면 기다리는 동안 다른 일을 할 수 있어요.
-- **파일 하나는 268 KiB까지, 이름은 27바이트까지예요.** 간접 블록이 한 단계뿐이라서예요. 4 MiB 디스크에는 파일과 디렉터리를 합쳐 510개까지 만들 수 있어요.
-- **디스크는 한 대, 정해진 자리에만 붙여요.** 1번 IDE 버스 slave나 2번 버스 master만 찾아요. 28비트 LBA라 128 GiB를 넘는 디스크는 못 써요. SATA(AHCI), virtio, NVMe 디스크는 못 읽어요.
-- **`cp`가 공간이 모자라 실패하면 앞부분만 쓴 파일이 남아요.** 지우고 다시 하세요.
-- **이름 바꾸기(`mv`)가 없어요.** 시간 정보(만든 날짜)도 없어요.
-- **파일을 연 채로 지우면 거절해요.** 유닉스처럼 "닫을 때까지 살려 두기"는 하지 않아요.
-- **`/disk` 말고 다른 곳에 마운트하거나, 실행 중에 디스크를 떼고 붙일 수는 없어요.**
-- 4단계에서 이어진 한계: 사용자 프로그램에 힙이 없고, `fork`/`exec`와 파이프가 없고, CPU 한 개만 쓰고, 화면은 영어만 되고, 뒤에서 도는 프로그램의 글과 미리 친 글자가 섞여 보일 수 있어요(명령은 제대로 들어가요).
-
-## 다음 단계 아이디어 (6단계)
-
-- **블록 캐시:** 최근에 쓴 블록을 메모리에 들고 있다가 `sync` 때 모아서 쓰기. 속도와 "언제 디스크에 가는가"의 균형을 직접 느껴 볼 수 있어요.
-- **간단한 저널:** 바꿀 블록들을 먼저 디스크의 저널 구역에 적고 "완료" 표시를 한 뒤 제자리에 쓰기. 중간에 꺼져도 부팅 때 저널을 다시 적용하면 돼요.
-- **PCI와 DMA:** PCI 버스를 훑어 IDE 컨트롤러를 찾고, 버스 마스터 DMA와 디스크 인터럽트(IRQ 14)로 바꾸기. 그다음엔 virtio-blk에 도전해 볼 수 있어요.
-- **`fsck`:** 부팅 때 비트맵과 아이노드가 서로 맞는지 검사해서, 이름 없는 아이노드나 새는 블록을 찾아 고치기.
-- **사용자 힙과 파이프, `syscall`/`sysret`, 그래픽 모드:** 4단계에서 남겨 둔 아이디어들이에요.
-
-## 준비물 (1단계와 같아요)
-
-1. **Rust:** [rustup](https://rustup.rs)으로 설치해요. 이 폴더의 `rust-toolchain.toml` 덕분에 알맞은 nightly 버전과 구성 요소는 처음 빌드할 때 자동으로 설치돼요.
-2. **bootimage:** `cargo install bootimage`
-3. **QEMU:**
-   - **macOS:** `brew install qemu`
-   - **Linux (Ubuntu/Debian):** `sudo apt install qemu-system-x86`
-   - **Linux (Fedora):** `sudo dnf install qemu-system-x86`
-   - **Windows:** [qemu.org](https://www.qemu.org/download/#windows)에서 설치하고 설치 폴더를 PATH에 추가해요. WSL2라면 Linux 방법을 따라도 돼요.
-4. (선택) `tools/myfs_inspect.py`를 쓰려면 Python 3.
-
-## 문제가 생기면
-
-- **QEMU가 `Could not open 'disk.img'`로 멈추면:** 이 폴더(Cargo.toml이 있는 곳)에서 `cargo run`을 했는지 확인하고, 없으면 위 "디스크 이미지 다시 만들기"대로 만들어 주세요.
-- **노란 `[!!] no data disk`가 뜨면:** QEMU에 디스크가 안 붙은 거예요. `Cargo.toml`의 `run-args`를 지우거나 바꾸지 않았는지 확인해요.
-- **`disk I/O error`가 나오면:** 디스크 이미지 파일이 다른 프로그램(다른 QEMU 등)에 열려 있지 않은지 확인해요. QEMU 두 개가 같은 `disk.img`를 쓰면 안 돼요.
-- **빌드가 낯선 오류로 실패하면:** `rust-toolchain.toml`의 nightly 날짜를 바꾸지 않았는지 확인해요. 고정된 날짜(nightly-2026-12-11)로 2026년 12월 11일에 QEMU 8.2에서 동작을 확인했어요.
-- **키를 쳐도 아무것도 안 나오면:** QEMU 창을 한 번 클릭해요. 한국어 자판이면 영문 입력 상태로 쳐 보세요.
-- **직접 고친 커널이 `PAGE FAULT at 0x6000...`로 멈추면:** 커널 스택이 넘친 거예요. 함수 안에서 큰 배열을 지역 변수로 만들지 않았는지 확인해 보세요. MyFS는 1 KiB 블록 버퍼를 한 함수에 한두 개씩만 스택에 둬요. 커널 스택이 16 KiB라서, 블록 버퍼를 여러 개 겹쳐 잡거나 재귀로 디렉터리를 돌면 금방 넘쳐요.

@@ -306,6 +306,32 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
     scheduler::on_timer_tick(ticks);
 }
 
+/// (6단계) 네트워크 카드 인터럽트가 들어오는 번호. set_nic_irq가 정해요.
+static NIC_VECTOR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// (6단계) 네트워크 카드의 IRQ 선에 처리 함수를 걸고 PIC에서 그 선을 켜요.
+/// PCI 장치는 IRQ 번호가 고정돼 있지 않아서(QEMU에서는 보통 11번) 부팅 때 정해요.
+pub fn set_nic_irq(irq: u8) {
+    let vector = pic::PIC1_OFFSET + irq;
+    NIC_VECTOR.store(vector, Ordering::Relaxed);
+    without_interrupts(|| unsafe {
+        let idt = &mut *(&raw mut IDT);
+        idt[vector as usize] = IdtEntry::new(nic_handler as *const () as u64, 0);
+    });
+    pic::unmask(irq);
+}
+
+/// (6단계) 네트워크 카드: 패킷이 왔거나, 보내기가 끝났거나, 링크 상태가 바뀌었어요.
+/// 여기서는 원인 레지스터를 읽어 카드를 진정시키고, net 태스크를 깨우기만 해요.
+/// 패킷 처리는 시간이 걸리니 인터럽트 안에서 하지 않고 net 태스크가 해요.
+extern "x86-interrupt" fn nic_handler(_frame: InterruptStackFrame) {
+    crate::net::on_interrupt();
+    pic::end_of_interrupt(NIC_VECTOR.load(Ordering::Relaxed));
+    scheduler::wake_net_task();
+    // 아무도 할 일이 없어서 idle이 hlt 중이었다면 다음 타이머(최대 10 ms)까지 기다리지 말고 바로 넘겨요.
+    scheduler::preempt_idle();
+}
+
 /// 33번: 키보드. 키를 누르거나 뗄 때마다 와요.
 /// 0x60번 포트에서 "스캔 코드"(어느 키가 눌렸는지를 나타내는 숫자)를 꼭 읽어야
 /// 키보드가 다음 키를 보내 줘요.

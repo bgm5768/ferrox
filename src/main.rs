@@ -1,16 +1,20 @@
-//! my_os: 직접 만드는 OS 5단계.
+//! my_os: 직접 만드는 OS 6단계.
 //!
 //! 1단계: 부팅해서 화면에 글자 찍기.
 //! 2단계: 인터럽트(예외, 타이머, 키보드)와 페이징, 그리고 힙 메모리.
 //! 3단계: 멀티태스킹. 태스크, 문맥 전환, 타이머로 도는 선점형 스케줄러.
 //! 4단계: 사용자 공간. 링 3에서 도는 프로그램, 프로세스마다 따로 있는 주소 공간,
 //!        시스템 호출, 메모리 위의 파일 시스템, 사용자 공간 셸.
-//! 5단계(지금): 디스크. ATA 디스크 드라이버, 디스크 위의 파일 시스템(MyFS)을 /disk에 마운트,
-//!              재부팅해도 남는 파일, df/sync/shutdown.
+//! 5단계: 디스크. ATA 디스크 드라이버, 디스크 위의 파일 시스템(MyFS)을 /disk에 마운트,
+//!        재부팅해도 남는 파일, df/sync/shutdown.
+//! 6단계(지금): 네트워크. PCI 장치 찾기, e1000 네트워크 카드 드라이버(DMA 링 + 인터럽트),
+//!              직접 만든 네트워크 스택(Ethernet, ARP, IPv4, ICMP, UDP, DHCP, 작은 TCP 클라이언트),
+//!              소켓 시스템 호출과 ifconfig/ping/arp 같은 명령.
 //!
 //! 초기화 순서
 //!   GDT/TSS -> IDT -> PIC + 인터럽트 켜기 -> 물리 메모리와 페이징 -> 힙 -> 커널 스택 영역
-//!   -> 파일 시스템(initrd 풀기) -> 데이터 디스크 찾아서 /disk에 마운트 -> 스케줄러 -> 커널 스택 보호 페이지 시험 -> 사용자 셸 띄우기
+//!   -> 파일 시스템(initrd 풀기) -> 데이터 디스크 찾아서 /disk에 마운트 -> PCI 훑기와 네트워크 카드 켜기
+//!   -> 스케줄러 -> 커널 스택 보호 페이지 시험 -> 네트워크 스택과 net 태스크, DHCP -> 사용자 셸 띄우기
 //!
 //! 4단계부터 이 파일에는 셸이 없어요. 셸은 user/src/bin/shell.rs에 있는 보통 프로그램이고,
 //! 링 3에서 돌며 시스템 호출로만 커널에 부탁해요. 커널(태스크 0번)은 셸을 띄우고,
@@ -25,6 +29,7 @@ extern crate alloc; // 힙이 있으니 Box, Vec, String을 쓸 수 있어요.
 mod allocator;
 mod ata;
 mod diskfs;
+mod e1000;
 mod fs;
 mod gdt;
 mod interrupts;
@@ -32,6 +37,8 @@ mod keyboard;
 mod kstack;
 mod lock;
 mod memory;
+mod net;
+mod pci;
 mod pic;
 mod port;
 mod process;
@@ -59,7 +66,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     serial::init();
     WRITER.lock().clear_screen();
     vga::draw_status(0);
-    println!("Hello from my_os! Stage 5: a disk driver and files that survive a reboot.");
+    println!("Hello from my_os! Stage 6: a network card driver and our own TCP/IP stack.");
 
     // --- 1. 인터럽트 준비 ---------------------------------------------------
     gdt::init();
@@ -122,6 +129,25 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         }
     }
 
+    // --- 4-3. PCI와 네트워크 카드 (6단계) -------------------------------------
+    // PCI 버스를 훑어 장치 목록을 만들고, 그중 e1000 네트워크 카드를 켜요.
+    // 카드가 없어도 커널은 계속 돌아요. 네트워크 명령만 "장치 없음"이라고 답해요.
+    let devices = pci::scan();
+    ok_fmt(format_args!("PCI: {} devices found", devices.len()));
+    let nic_result = e1000::init(&devices);
+    *pci::DEVICES.lock() = devices;
+    match nic_result {
+        Ok(()) => {
+            let (mac, irq) = e1000::NIC.lock().as_ref().map(|n| (n.mac, n.irq)).unwrap();
+            ok_fmt(format_args!("e1000 NIC: MAC {}, IRQ {}, 32 RX + 16 TX DMA descriptors", net::wire::MacFmt(mac), irq));
+        }
+        Err(e) => {
+            WRITER.lock().set_color(Color::Yellow, Color::Black);
+            println!("[!!] no network card ({:?}). networking is off. see README.", e);
+            WRITER.lock().set_color(Color::LightGray, Color::Black);
+        }
+    }
+
     // --- 5. 멀티태스킹 -------------------------------------------------------
     scheduler::init();
     ok_fmt(format_args!("scheduler on: round robin, {} ms time slice",
@@ -136,7 +162,34 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         other => println!("[!!] kernel stack test ended strangely: {:?}", other),
     }
 
-    serial_println!("[my_os] 5단계 초기화 완료. 사용자 셸을 띄워요.");
+    // --- 6-2. 네트워크 스택 (6단계) ------------------------------------------
+    // 스택을 만들고 net 태스크를 띄워 DHCP를 시작해요. 주소를 받을 때까지 5초쯤 기다려 보고,
+    // 못 받아도 셸은 띄워요(나중에 dhcp나 ifconfig 명령으로 다시 할 수 있어요).
+    if e1000::NIC.lock().is_some() {
+        match net::init() {
+            Ok(()) => {
+                for _ in 0..50 {
+                    if net::with_stack(|s| s.config.configured()).unwrap_or(false) {
+                        break;
+                    }
+                    scheduler::sleep(10);
+                }
+                let config = net::with_stack(|s| s.config).unwrap();
+                if config.configured() {
+                    ok_fmt(format_args!("DHCP: {}/{} gateway {} dns {} ({})",
+                        net::wire::IpFmt(config.ip), net::wire::IpFmt(config.mask), net::wire::IpFmt(config.gateway),
+                        net::wire::IpFmt(config.dns), if net::uses_irq() { "interrupts" } else { "polling" }));
+                } else {
+                    WRITER.lock().set_color(Color::Yellow, Color::Black);
+                    println!("[!!] no DHCP answer yet. if none comes, 10.0.2.15/24 is used. see 'ifconfig'.");
+                    WRITER.lock().set_color(Color::LightGray, Color::Black);
+                }
+            }
+            Err(e) => println!("[!!] network stack did not start: {}", e),
+        }
+    }
+
+    serial_println!("[my_os] 6단계 초기화 완료. 사용자 셸을 띄워요.");
     println!();
 
     // --- 7. 사용자 셸 --------------------------------------------------------

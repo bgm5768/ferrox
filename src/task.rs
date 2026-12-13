@@ -29,6 +29,10 @@ pub enum State {
     WaitingForKey,
     /// 다른 태스크가 끝나기를 기다리는 중 (셸이 프로그램을 실행하고 기다릴 때)
     WaitingForExit { pid: u64 },
+    /// (6단계) net 태스크 전용: 네트워크 카드에서 패킷이 오거나 until이 될 때까지 기다리는 중
+    WaitingForNic { until: u64 },
+    /// (6단계) 네트워크 일을 기다리는 중 (ping 응답, UDP 데이터그램, TCP 데이터 등). until이 0이면 시간 제한 없음
+    WaitingForNet { until: u64 },
     /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
     Finished,
 }
@@ -60,6 +64,10 @@ pub enum Handle {
     Console,
     /// 파일. file은 어느 파일 시스템(램디스크/디스크)의 몇 번 아이노드인지, offset은 다음에 읽고 쓸 위치.
     File { file: crate::vfs::FileId, offset: usize, writable: bool },
+    /// (6단계) UDP 소켓. id는 네트워크 스택 안의 소켓 번호예요.
+    Udp { id: u32 },
+    /// (6단계) TCP 연결. read/write로 바이트를 주고받아요.
+    Tcp { id: u32 },
 }
 
 impl Handle {

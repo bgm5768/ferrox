@@ -1,12 +1,16 @@
 System calls (int 0x80)
 -----------------------
-rax = number, rdi rsi rdx r10 = arguments, rax = result (<0 = error)
+rax = number, rdi rsi rdx r10 r8 = arguments, rax = result (<0 = error)
 
  0 exit     1 write    2 read     3 open     4 close
  5 list     6 spawn    7 wait     8 getpid   9 sleep
 10 ps      11 kill    12 mkdir   13 remove  14 chdir
 15 getcwd  16 panel   17 uptime  18 sysinfo 19 sync
 20 statfs  21 format  22 shutdown
+23 net_info 24 net_config 25 arp_list 26 ping  27 udp_bind
+28 udp_send 29 udp_recv 30 tcp_connect 31 lspci 32 netstat
+(r8, the 5th argument, is new in stage 6)
 
 Errors: -2 no such file, -5 disk I/O error, -14 bad address,
-        -16 busy (in use), -28 no space left, ...
+        -16 busy (in use), -28 no space left, -110 timed out,
+        -111 connection refused, -113 no route to host, ...
