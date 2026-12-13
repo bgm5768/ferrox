@@ -1,4 +1,4 @@
-Welcome to my_os stage 9!
+Welcome to my_os stage 10!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -26,6 +26,15 @@ host (python3 tools/pkgtool.py serve repo) and are installed to /disk:
   pkg remove motd            remove it (refused while another needs it)
   pkg upgrade                install newer versions
   pkg help                   all commands
+
+New in stage 10: package signatures. pkg only accepts a package list
+(INDEX + INDEX.sig) and package files (FILE.mpk + FILE.mpk.sig) that are
+signed with an Ed25519 key this OS trusts. Trusted public keys are built
+into the image (/etc/pkg/keys) or added by you (/disk/var/pkg/keys):
+  pkg key list               the keys this OS trusts
+  pkg key add FILE.pub       trust one more key (compare the id first!)
+  pkg key remove ID          stop trusting a key you added
+On the host: python3 tools/pkgtool.py keygen NAME makes a key pair.
 
 Network things to try:
   ifconfig                   address, gateway, packet counters

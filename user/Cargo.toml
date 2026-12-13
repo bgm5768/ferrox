@@ -12,6 +12,9 @@ name = "ulib"
 path = "src/lib.rs"
 
 [dependencies]
+# 10단계: 패키지 서명 확인(Ed25519). 많이 쓰이고 의존성이 없는 작은 구현이에요. pkg만 써요.
+# default-features = false: std, 난수(getrandom) 없이 확인과 계산만 써요(우리 OS에는 std가 없어요).
+ed25519-compact = { version = "2.6", default-features = false, features = ["opt_size"] }
 
 # 이 폴더는 커널과 다른 독립된 프로젝트라고 cargo에게 알려요.
 [workspace]

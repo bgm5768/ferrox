@@ -1,4 +1,4 @@
-//! pkg: my_os의 패키지 관리자 (9단계).
+//! pkg: my_os의 패키지 관리자 (9단계, 10단계에서 서명 확인 추가).
 //!
 //! 저장소(내 컴퓨터에서 띄운 작은 HTTP 서버, 기본 10.0.2.2:8080)에서 패키지를 받아 /disk에 풀어요.
 //! 우리 OS의 TCP(6단계)로 받고, 데이터 디스크(5단계)에 쓰니까 재부팅해도 남아요.
@@ -11,10 +11,20 @@
 //!   pkg list              설치된 패키지
 //!   pkg upgrade           색인에 더 새 버전이 있는 설치된 패키지를 모두 올리기
 //!   pkg repo [IP [PORT]]  저장소 주소 보기/바꾸기
+//!   pkg key list          믿는 서명 키 보기 (10단계)
+//!   pkg key add FILE.pub  서명 키를 믿기로 하기 (지문을 보여 주고 y/N을 물어요)
+//!   pkg key remove ID     pkg key add로 더한 키 빼기
+//!
+//! 10단계: 색인(INDEX)은 서명(INDEX.sig)이 믿는 키로 맞아야만 받아요. 색인의 일련번호(serial)가
+//! 이미 받은 것보다 작으면(옛 색인을 다시 내밀면) 거절해요. 패키지 파일에서 설치할 때는 옆에
+//! FILE.mpk.sig가 있어야 해요. 자세한 건 sign.rs와 README의 "패키지 서명"을 보세요.
 //!
 //! 디스크 위의 자리
 //!   /disk/bin, /disk/share ...      패키지가 깐 파일 (셸이 /bin 다음에 /disk/bin에서 프로그램을 찾아요)
 //!   /disk/var/pkg/index             마지막으로 받은 색인
+//!   /disk/var/pkg/index.sig         그 색인의 서명 (읽을 때마다 다시 확인해요)
+//!   /disk/var/pkg/keys/<id>.pub     pkg key add로 믿기로 한 공개 키
+//!   /etc/pkg/keys/<이름>.pub        OS 이미지에 구운 공개 키 (램디스크, 빌드할 때 정해져요)
 //!   /disk/var/pkg/repo              저장소 주소 ("10.0.2.2 8080")
 //!   /disk/var/pkg/installed/<이름>  설치 기록: 매니페스트 + 깐 파일 목록
 
@@ -25,11 +35,12 @@ extern crate alloc;
 
 mod format;
 mod sha256;
+mod sign;
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use format::{IndexEntry, Manifest, Version};
+use format::{Index, IndexEntry, Manifest, Version};
 use ulib::files::{exists, list_names, mkdir_all, read_file, write_file};
 use ulib::{color, print, println, Ipv4};
 
@@ -39,6 +50,7 @@ const ROOT: &str = "/disk";
 const VAR: &str = "/disk/var/pkg";
 const DB: &str = "/disk/var/pkg/installed";
 const INDEX: &str = "/disk/var/pkg/index";
+const INDEX_SIG: &str = "/disk/var/pkg/index.sig";
 const REPO: &str = "/disk/var/pkg/repo";
 const DEFAULT_REPO: (Ipv4, u16) = (Ipv4([10, 0, 2, 2]), 8080);
 /// 패키지 하나의 최대 크기(내려받기 기준)
@@ -65,6 +77,7 @@ fn main(args: &str) -> i64 {
         "remove" => remove(rest),
         "upgrade" => upgrade(),
         "repo" => repo(rest),
+        "key" | "keys" => key(rest),
         _ => {
             usage();
             return 2;
@@ -90,6 +103,9 @@ fn usage() {
     println!("  list              show installed packages");
     println!("  upgrade           install newer versions of installed packages");
     println!("  repo [IP [PORT]]  show or set the repository (default 10.0.2.2 8080)");
+    println!("  key list          show the signing keys this OS trusts");
+    println!("  key add FILE.pub  trust one more signing key");
+    println!("  key remove ID     stop trusting a key added with key add");
 }
 
 // ---------------------------------------------------------------------------
@@ -118,6 +134,10 @@ fn repo(args: &str) -> Res<()> {
     let port: u16 = if port.is_empty() { 8080 } else { port.trim().parse().map_err(|_| "bad port")? };
     mkdir_all(VAR).map_err(|e| format!("{}: {}", VAR, e))?;
     write_file(REPO, format!("{} {}\n", ip, port).as_bytes()).map_err(|e| format!("{}: {}", REPO, e))?;
+    // 다른 저장소의 색인은 일련번호가 따로 가요. 옛 저장소의 색인을 지워서 새 저장소와 섞이지 않게 해요.
+    let _ = ulib::remove(INDEX);
+    let _ = ulib::remove(INDEX_SIG);
+    let _ = ulib::sync();
     println!("repository set to http://{}:{}/  (run pkg update)", ip, port);
     Ok(())
 }
@@ -145,25 +165,55 @@ fn update() -> Res<()> {
     print!("fetching http://{}:{}/INDEX ... ", ip, port);
     ulib::flush();
     let bytes = download("/INDEX", false)?;
+    let sig = match download("/INDEX.sig", false) {
+        Ok(sig) => sig,
+        Err(e) if e.contains("(404)") => {
+            println!();
+            return Err("the repository has no INDEX.sig: its package list is not signed. refused\n  (sign it on your computer: python3 tools/pkgtool.py index repo)".into());
+        }
+        Err(e) => return Err(e),
+    };
+    println!();
+    // 1) 서명 확인. 서버가 준 내용을 하나라도 믿기 전에 먼저 해요.
+    let keys = sign::trusted_keys();
+    let signer = sign::check("INDEX", &bytes, sign::CONTEXT_INDEX, &sig, &keys)?;
+    // 2) 저장하기 전에 읽을 수 있는지 확인해요. 망가진 색인으로 옛것을 덮지 않게요.
     let text = core::str::from_utf8(&bytes).map_err(|_| "INDEX is not text")?;
-    // 저장하기 전에 읽을 수 있는지 먼저 확인해요. 망가진 색인으로 옛것을 덮지 않게요.
-    let entries = format::parse_index(text)?;
+    let index = format::parse_index(text)?;
+    // 3) 되돌리기 막기: 이미 받은(그리고 서명이 맞는) 색인보다 번호가 작으면 거절해요.
+    if let Ok((old, _)) = load_index_with(&keys) {
+        if index.serial < old.serial {
+            return Err(format!(
+                "this INDEX (serial {}) is OLDER than the one you already have (serial {}). refused\n  someone may be replaying an old package list to make you install old versions.\n  (if you really want to go back: rm {} and pkg update)",
+                index.serial, old.serial, INDEX
+            ));
+        }
+    }
     mkdir_all(VAR).map_err(|e| format!("{}: {}", VAR, e))?;
     write_file(INDEX, &bytes).map_err(|e| format!("{}: {}", INDEX, e))?;
+    write_file(INDEX_SIG, &sig).map_err(|e| format!("{}: {}", INDEX_SIG, e))?;
     let _ = ulib::sync();
-    println!("{}{} packages available{}", color::GREEN, entries.len(), color::RESET);
+    println!("signature ok: signed by {} ({})", signer.name, signer.id);
+    println!("{}{} packages available{} (index serial {})", color::GREEN, index.entries.len(), color::RESET, index.serial);
     let installed = load_installed()?;
-    let newer = installed.iter().filter(|m| entries.iter().any(|e| e.name == m.name && e.version > m.version)).count();
+    let newer = installed.iter().filter(|m| index.entries.iter().any(|e| e.name == m.name && e.version > m.version)).count();
     if newer > 0 {
         println!("{} installed package(s) can be upgraded (pkg upgrade)", newer);
     }
     Ok(())
 }
 
-fn load_index() -> Res<Vec<IndexEntry>> {
+/// 저장해 둔 색인을 읽어요. 디스크에 있는 것도 다시 서명을 확인해요(디스크의 파일을 누가 바꿨을 수도 있으니까).
+fn load_index_with(keys: &[sign::Key]) -> Res<(Index, sign::Key)> {
     let bytes = read_file(INDEX).map_err(|_| String::from("no package list yet. run: pkg update"))?;
+    let sig = read_file(INDEX_SIG).map_err(|_| String::from("the saved package list has no signature (from stage 9?). run: pkg update"))?;
+    let signer = sign::check("the saved INDEX", &bytes, sign::CONTEXT_INDEX, &sig, keys).map_err(|e| format!("{}\n  run: pkg update", e))?;
     let text = core::str::from_utf8(&bytes).map_err(|_| "saved INDEX is not text")?;
-    format::parse_index(text)
+    Ok((format::parse_index(text)?, signer.clone()))
+}
+
+fn load_index() -> Res<Vec<IndexEntry>> {
+    Ok(load_index_with(&sign::trusted_keys())?.0.entries)
 }
 
 // ---------------------------------------------------------------------------
@@ -231,9 +281,9 @@ fn info(name: &str) -> Res<()> {
     if name.is_empty() {
         return Err("usage: pkg info NAME".into());
     }
-    let index = load_index().unwrap_or_default();
+    let loaded = load_index_with(&sign::trusted_keys()).ok();
     let installed = load_installed()?;
-    let e = index.iter().find(|e| e.name == name);
+    let e = loaded.as_ref().and_then(|(i, _)| i.entries.iter().find(|e| e.name == name));
     let m = find(&installed, name);
     if e.is_none() && m.is_none() {
         return Err(format!("no package named '{}' (try pkg search)", name));
@@ -244,6 +294,9 @@ fn info(name: &str) -> Res<()> {
         println!("  repository : version {}, {} bytes, file {}", e.version, e.size, e.file);
         println!("  depends on : {}", if e.depends.is_empty() { "nothing".into() } else { format::deps_to_string(&e.depends) });
         println!("  sha256     : {}", e.sha256);
+        if let Some((index, key)) = &loaded {
+            println!("  checked by : index serial {}, signed by {} ({})", index.serial, key.name, key.id);
+        }
     }
     let needed_by: Vec<&str> = installed.iter().filter(|o| o.depends.iter().any(|d| d.name == name)).map(|o| o.name.as_str()).collect();
     match m {
@@ -387,10 +440,14 @@ fn run_plan(todo: &[IndexEntry]) -> Res<()> {
     Ok(())
 }
 
-/// 내 디스크에 있는 .mpk 파일에서 설치해요. 색인이 없으니 SHA-256 대신 파일 안의 CRC-32만 믿어요.
+/// 내 디스크에 있는 .mpk 파일에서 설치해요. 색인이 없으니 옆의 FILE.mpk.sig로 패키지 자체의 서명을 확인해요(10단계).
 /// 의존성은 이미 설치돼 있거나 색인에서 받을 수 있어야 해요.
 fn install_file(path: &str) -> Res<()> {
     let bytes = read_file(path).map_err(|e| format!("{}: {}", path, e))?;
+    let sig_path = format!("{}.sig", path);
+    let sig = read_file(&sig_path).map_err(|_| format!("{}: no signature file {}. refused\n  (copy the .sig next to it: pkgtool.py makes NAME.mpk.sig beside every package)", path, sig_path))?;
+    let keys = sign::trusted_keys();
+    let signer = sign::check(path, &bytes, sign::CONTEXT_PACKAGE, &sig, &keys)?;
     let pkg = format::unpack(&bytes).map_err(|e| format!("{}: {}. refused", path, e))?;
     let installed = load_installed()?;
     let missing: Vec<&str> = pkg
@@ -405,7 +462,7 @@ fn install_file(path: &str) -> Res<()> {
         let todo = plan(&index, &installed, &missing)?;
         run_plan(&todo)?;
     }
-    println!("{} {} from {}: crc ok", pkg.manifest.name, pkg.manifest.version, path);
+    println!("{} {} from {}: signed by {} ({}), crc ok", pkg.manifest.name, pkg.manifest.version, path, signer.name, signer.id);
     let m = install_bytes(&bytes, None)?;
     let _ = ulib::sync();
     println!("{}installed{} ({})", color::GREEN, color::RESET, plural(m.files.len(), "file"));
@@ -536,4 +593,93 @@ fn upgrade() -> Res<()> {
 /// 1 file, 2 files
 fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("1 {}", word) } else { format!("{} {}s", n, word) }
+}
+
+// ---------------------------------------------------------------------------
+// key: 믿는 서명 키 (10단계)
+// ---------------------------------------------------------------------------
+
+fn key(args: &str) -> Res<()> {
+    let (sub, rest) = ulib::split_first_word(args);
+    match sub {
+        "" | "list" => key_list(),
+        "add" => key_add(rest.trim()),
+        "remove" | "rm" => key_remove(rest.trim()),
+        _ => Err("usage: pkg key list | pkg key add FILE.pub | pkg key remove ID".into()),
+    }
+}
+
+fn key_list() -> Res<()> {
+    let keys = sign::trusted_keys();
+    if keys.is_empty() {
+        println!("{}no trusted signing keys.{} pkg will refuse every package list and package file.", color::YELLOW, color::RESET);
+        println!("  on your computer: python3 tools/pkgtool.py keygen NAME, then cargo build again");
+        println!("  or here: pkg key add FILE.pub");
+        return Ok(());
+    }
+    println!("{:<20} {:<16}  where", "NAME", "ID");
+    for k in &keys {
+        let place = if k.builtin { "built into the OS image" } else { "added with pkg key add" };
+        println!("{}{:<20}{} {:<16}  {} ({})", color::CYAN, k.name, color::RESET, k.id, place, k.path);
+    }
+    Ok(())
+}
+
+/// 키 파일을 읽어 지문을 보여 주고, y라고 답하면 /disk/var/pkg/keys/<id>.pub로 복사해요.
+/// 묻는 이유: 이 파일을 어디서 받았든(같은 저장소에서 받았을 수도 있어요) 진짜 내 키인지는 사람만
+/// 알 수 있어요. 내 컴퓨터에서 pkgtool.py keygen이나 keys가 보여 준 id와 같은지 눈으로 비교하세요.
+fn key_add(path: &str) -> Res<()> {
+    if path.is_empty() {
+        return Err("usage: pkg key add FILE.pub".into());
+    }
+    let bytes = read_file(path).map_err(|e| format!("{}: {}", path, e))?;
+    let text = core::str::from_utf8(&bytes).map_err(|_| format!("{}: not text", path))?;
+    let new = sign::parse_public_key(text, false, path).map_err(|e| format!("{}: {}", path, e))?;
+    if let Some(k) = sign::trusted_keys().iter().find(|k| k.id == new.id) {
+        println!("key {} ({}) is already trusted ({})", k.name, k.id, k.path);
+        return Ok(());
+    }
+    println!("key name: {}", new.name);
+    println!("key id  : {}{}{}", color::WHITE, new.id, color::RESET);
+    let hex: String = new.key.iter().map(|b| format!("{:02x}", b)).collect();
+    println!("key     : {}", hex);
+    println!("anyone holding the secret half of this key can make packages this OS installs.");
+    println!("compare the id with what pkgtool.py printed on YOUR computer (pkgtool.py keys).");
+    print!("trust this key? [y/N] ");
+    ulib::flush();
+    let mut reader = ulib::LineReader::new(0);
+    let answer = reader.next_line().unwrap_or("").trim().to_ascii_lowercase();
+    if answer != "y" && answer != "yes" {
+        println!("not added.");
+        return Ok(());
+    }
+    mkdir_all(sign::DISK_DIR).map_err(|e| format!("{}: {}", sign::DISK_DIR, e))?;
+    let dest = format!("{}/{}.pub", sign::DISK_DIR, new.id);
+    write_file(&dest, &bytes).map_err(|e| format!("{}: {}", dest, e))?;
+    let _ = ulib::sync();
+    println!("{}trusted{} {} ({}) -> {}", color::GREEN, color::RESET, new.name, new.id, dest);
+    Ok(())
+}
+
+fn key_remove(which: &str) -> Res<()> {
+    if which.is_empty() {
+        return Err("usage: pkg key remove ID (or NAME)".into());
+    }
+    let keys = sign::trusted_keys();
+    let found: Vec<&sign::Key> = keys.iter().filter(|k| k.id == which || k.name == which).collect();
+    let k = match found.as_slice() {
+        [] => return Err(format!("no trusted key '{}' (see pkg key list)", which)),
+        [k] => *k,
+        _ => return Err(format!("several keys are named '{}'. use the id", which)),
+    };
+    if k.builtin {
+        return Err(format!(
+            "{} ({}) is built into the OS image. to drop it, delete keys/{}.pub on your computer and run cargo build",
+            k.name, k.id, k.name
+        ));
+    }
+    ulib::remove(&k.path).map_err(|e| format!("{}: {}", k.path, e))?;
+    let _ = ulib::sync();
+    println!("removed key {} ({}). packages signed only by it are refused from now on", k.name, k.id);
+    Ok(())
 }

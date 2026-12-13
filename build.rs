@@ -3,6 +3,8 @@
 //!
 //!   1. user/ 폴더의 사용자 프로그램들(shell, ls, cat, ...)을 빌드해요.
 //!   2. rootfs/ 폴더의 파일과 사용자 프로그램을 묶어 초기 램디스크 이미지(initrd.img)를 만들어요.
+//!      (10단계) keys/ 폴더의 공개 키(*.pub)도 /etc/pkg/keys/에 넣어요. pkg가 패키지 서명을 확인할 때
+//!      믿는 키예요. 폴더는 환경 변수 MYOS_PKG_KEYS로 바꿀 수 있어요(자동 테스트가 그렇게 해요).
 //!   3. kernel/ 폴더의 커널을 빌드해요.
 //!   4. bootloader 크레이트(0.11)로 부팅 디스크 이미지 두 개를 만들어요.
 //!        my_os-uefi.img: GPT 디스크. 그 안의 FAT "EFI 시스템 파티션"에
@@ -46,6 +48,9 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", path);
     }
+    let keys_dir = env::var("MYOS_PKG_KEYS").map(PathBuf::from).unwrap_or_else(|_| root.join("keys"));
+    println!("cargo:rerun-if-env-changed=MYOS_PKG_KEYS");
+    println!("cargo:rerun-if-changed={}", keys_dir.display());
 
     // --- 1. 사용자 프로그램 ----------------------------------------------------
     // 사용자 프로그램은 크기가 작은 게 좋아서 언제나 release로 빌드해요.
@@ -58,6 +63,29 @@ fn main() {
     for name in PROGRAMS {
         let data = fs::read(bin_dir.join(name)).unwrap_or_else(|e| panic!("missing user program {}: {}", name, e));
         files.push((format!("/bin/{}", name), data));
+    }
+    // (10단계) 패키지 서명을 확인할 공개 키. 공개 키(.pub)만 넣어요. 비밀 키(.secret)는 절대 넣지 않아요.
+    let mut keys = 0;
+    if let Ok(entries) = fs::read_dir(&keys_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".secret") {
+                println!("cargo:warning={} is a SECRET key inside {}. it is NOT put into the OS image, but move it out (pkgtool.py keeps secret keys in ~/.config/my_os/keys)", name, keys_dir.display());
+                continue;
+            }
+            if !name.ends_with(".pub") || name.len() > 30 {
+                continue;
+            }
+            let data = fs::read(entry.path()).unwrap();
+            if !data.starts_with(b"my_os public key 1") {
+                panic!("{} is not a my_os public key file", entry.path().display());
+            }
+            files.push((format!("/etc/pkg/keys/{}", name), data));
+            keys += 1;
+        }
+    }
+    if keys == 0 {
+        println!("cargo:warning=no package signing keys in {}: pkg will refuse every repository. make one: python3 tools/pkgtool.py keygen NAME", keys_dir.display());
     }
     files.sort();
     let mut image = Vec::new();

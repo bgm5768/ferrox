@@ -3,3 +3,4 @@ disk.img
 *.img
 repo/
 __pycache__/
+*.secret

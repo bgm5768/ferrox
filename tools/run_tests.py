@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""9단계 자동 부팅 테스트 (8단계까지의 21개 + 패키지 관리자).
+"""10단계 자동 부팅 테스트 (8단계까지의 21개 + 9단계 패키지 관리자 + 10단계 패키지 서명).
 
 QEMU를 화면 없이 띄우고, QEMU 모니터의 sendkey로 셸에 명령을 "타이핑"한 뒤,
 시리얼 포트(커널이 화면 글자를 시리얼로도 보내요)에 찍힌 결과를 확인해요.
@@ -16,6 +16,16 @@ QEMU를 화면 없이 띄우고, QEMU 모니터의 sendkey로 셸에 명령을 "
   target/test-repo2     sayings, fortune을 1.1.0으로 올린 저장소 + 일부러 잘못 만든 패키지(순환, 없는 의존성)
   target/test-repobad   games 패키지의 한 바이트를 뒤집은 저장소 (색인은 그대로라 SHA-256이 안 맞아요)
 OS 안에서는 10.0.2.2:포트로 불러요. 바깥 인터넷은 쓰지 않아요.
+
+(10단계) 시험용 서명 키 세 개를 target/test-keys에 새로 만들어요(내 진짜 키는 건드리지 않아요).
+  test-main   OS 이미지에 구워 넣는 키 (빌드할 때 MYOS_PKG_KEYS=target/test-keys/public)
+  test-other  처음엔 믿지 않다가 pkg key add로 믿게 되는 키 (키 바꾸기 시험)
+  test-evil   끝까지 믿지 않는 키 (남의 키로 서명한 저장소 시험)
+저장소도 몇 개 더 만들어요.
+  target/test-repoforged    games를 바꾸고 색인의 지문도 고쳐 썼지만, 서명은 예전 것 그대로
+  target/test-repounsigned  INDEX.sig가 없는 저장소
+  target/test-repoevil      test-evil 키로 서명한 저장소
+  target/test-reponew       test-other 키로만 서명한 저장소 (+ test-other.pub 파일)
 """
 
 import os
@@ -156,17 +166,42 @@ def free_port():
     return port
 
 
+KEYS_DIR = os.path.join(ROOT, "target", "test-keys")
+TOOL = [sys.executable, os.path.join(ROOT, "tools", "pkgtool.py")]
+
+
+def tool(*args, env=None):
+    subprocess.run(TOOL + list(args), cwd=ROOT, check=True, stdout=subprocess.DEVNULL, env=env)
+
+
+def make_test_keys():
+    """(10단계) 시험용 키 세 개. 이미지에 구울 공개 키(test-main)만 public/에 둬요."""
+    shutil.rmtree(KEYS_DIR, ignore_errors=True)
+    every = os.path.join(KEYS_DIR, "every-public")
+    env = dict(os.environ, MYOS_PKG_KEYS=every)
+    for name in ("test-main", "test-other", "test-evil"):
+        tool("keygen", name, env=env)
+    os.makedirs(os.path.join(KEYS_DIR, "public"))
+    shutil.copy(os.path.join(every, "test-main.pub"), os.path.join(KEYS_DIR, "public"))
+    ids = {}
+    for name in ("test-main", "test-other", "test-evil"):
+        for line in open(os.path.join(every, name + ".pub")):
+            if line.startswith("id:"):
+                ids[name] = line.split(":", 1)[1].strip()
+    return ids
+
+
 def make_test_repos():
-    """(9단계) 시험용 저장소 세 개를 만들어요. 돌려주는 값: {이름: 폴더}"""
-    tool = [sys.executable, os.path.join(ROOT, "tools", "pkgtool.py")]
-    quiet = dict(cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
-    repos = {k: os.path.join(ROOT, "target", "test-" + k) for k in ("repo", "repo2", "repobad")}
+    """(9단계, 10단계) 시험용 저장소들을 만들어요. 돌려주는 값: {이름: 폴더}"""
+    names = ("repo", "repo2", "repobad", "repoforged", "repounsigned", "repoevil", "reponew")
+    repos = {k: os.path.join(ROOT, "target", "test-" + k) for k in names}
     for d in repos.values():
         shutil.rmtree(d, ignore_errors=True)
-    subprocess.run(tool + ["all", "--out", repos["repo"]], **quiet)
-    # repo2: 1.1.0으로 올린 sayings, fortune + 잘못 만든 패키지들
+    main_key = ["--key", "test-main"]
+    tool("all", "--out", repos["repo"], "--serial", "1000", *main_key)
+    # repo2: 1.1.0으로 올린 sayings, fortune + 잘못 만든 패키지들. 색인은 test-main과 test-other 두 키로 서명해요.
     shutil.copytree(repos["repo"], repos["repo2"])
-    subprocess.run(tool + ["build", "packages/sayings", "packages/fortune", "--version", "1.1.0", "--out", repos["repo2"]], **quiet)
+    tool("build", "packages/sayings", "packages/fortune", "--version", "1.1.0", "--out", repos["repo2"], *main_key)
     recipes = os.path.join(ROOT, "target", "test-recipes")
     shutil.rmtree(recipes, ignore_errors=True)
     for name, deps in (("loop-a", "loop-b"), ("loop-b", "loop-a"), ("lonely", "ghost")):
@@ -175,15 +210,38 @@ def make_test_repos():
             f.write("test file of %s\n" % name)
         with open(os.path.join(recipes, name, "package.txt"), "w") as f:
             f.write("name: %s\nversion: 1.0\ndescription: broken on purpose\ndepends: %s\nfile: share/%s.txt <- note.txt\n" % (name, deps, name))
-        subprocess.run(tool + ["build", os.path.join(recipes, name), "--out", repos["repo2"]], **quiet)
-    subprocess.run(tool + ["index", repos["repo2"]], **quiet)
-    # repobad: games 패키지 한가운데 한 바이트를 뒤집어요. 색인(INDEX)은 원래 파일의 지문 그대로예요.
+        tool("build", os.path.join(recipes, name), "--out", repos["repo2"], *main_key)
+    tool("index", repos["repo2"], "--serial", "2000", "--key", "test-main", "--key", "test-other")
+    # repobad: games 패키지 한가운데 한 바이트를 뒤집어요. 색인(INDEX)과 서명은 원래 파일 그대로예요.
     shutil.copytree(repos["repo"], repos["repobad"])
     bad = os.path.join(repos["repobad"], "games-1.0.0.mpk")
     data = bytearray(open(bad, "rb").read())
     data[len(data) // 2] ^= 0x01
     open(bad, "wb").write(data)
+    # broken.mpk: 같은 망가진 파일에 "제대로" 서명해 둬요. 서명은 맞지만 CRC-32가 틀린 파일이에요
+    # (서명하기 전에 망가진 경우). 서명 검사를 지나도 CRC 검사가 잡는지 봐요.
     shutil.copy(bad, os.path.join(repos["repobad"], "broken.mpk"))
+    tool("sign", os.path.join(repos["repobad"], "broken.mpk"), *main_key)
+    # repoforged: 공격자가 games를 바꾸고, 색인의 크기와 SHA-256도 새 파일에 맞게 고쳐 썼어요.
+    # 비밀 키는 없으니 INDEX.sig는 예전 것 그대로예요.
+    shutil.copytree(repos["repo"], repos["repoforged"])
+    fake = os.path.join(recipes, "fake-games")
+    os.makedirs(fake)
+    with open(os.path.join(fake, "evil.txt"), "w") as f:
+        f.write("not the real guess program\n")
+    with open(os.path.join(fake, "package.txt"), "w") as f:
+        f.write("name: games\nversion: 1.0.0\ndescription: guess, a number guessing game\ndepends: banner\nfile: bin/guess <- evil.txt\n")
+    tool("build", fake, "--out", repos["repoforged"], "--unsigned")
+    sig = open(os.path.join(repos["repoforged"], "INDEX.sig")).read()
+    tool("index", repos["repoforged"], "--serial", "1001", "--unsigned")
+    open(os.path.join(repos["repoforged"], "INDEX.sig"), "w").write(sig)
+    # repounsigned: 서명이 하나도 없는 저장소
+    tool("all", "--out", repos["repounsigned"], "--serial", "1000", "--unsigned")
+    # repoevil: 믿지 않는 키로 서명한 저장소
+    tool("all", "--out", repos["repoevil"], "--serial", "5000", "--key", "test-evil")
+    # reponew: 새 키(test-other)로만 서명한 저장소. 공개 키 파일도 함께 올려 둬요(pkg key add 시험용).
+    tool("all", "--out", repos["reponew"], "--serial", "3000", "--key", "test-other")
+    shutil.copy(os.path.join(KEYS_DIR, "every-public", "test-other.pub"), repos["reponew"])
     return repos
 
 
@@ -216,6 +274,12 @@ def main():
         del argv[i:i + 2]
     mode = argv[0] if argv else "bios"
 
+    # (10단계) 시험용 키. 빌드와 pkgtool이 내 진짜 키 대신 이 폴더를 쓰게 해요.
+    os.environ["MYOS_PKG_KEYS"] = os.path.join(KEYS_DIR, "public")
+    os.environ["MYOS_SECRET_DIR"] = os.path.join(KEYS_DIR, "secret")
+    os.environ.pop("MYOS_PKG_KEY", None)
+    key_ids = make_test_keys()
+
     print("building...")
     subprocess.run(["cargo", "build", "-q"], cwd=ROOT, check=True)
     disk = os.path.join(ROOT, "target", "test-disk.img")
@@ -229,6 +293,18 @@ def main():
     def check(name, ok, detail=""):
         results.append(ok)
         print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + detail.replace("\n", "\n        ")))
+
+    def run_answer(machine, command, question, answer, timeout=30):
+        """질문(y/N)하는 명령: 명령을 치고, 질문이 나오면 answer를 쳐요. 출력 전체를 돌려줘요."""
+        start = len(machine.output())
+        machine.type(command + "\n")
+        if not machine.wait_for(re.escape(question), start, timeout):
+            return machine.output()[start:]
+        time.sleep(0.3)
+        machine.type(answer + "\n")
+        machine.wait_for(r"my_os:[^\n]*\$ ", start, timeout)
+        time.sleep(0.2)
+        return machine.output()[start:].replace("\r", "")
 
     m = Machine(mode, disk, shots)
     try:
@@ -306,8 +382,13 @@ def main():
 
         # ---- 9단계: 패키지 관리자 ----
         m.run("pkg repo 10.0.2.2 %d" % ports["repo"])
+        out = m.run("pkg key list") or ""
+        check("pkg key list: the test key is built into the OS image",
+              "test-main" in out and key_ids["test-main"] in out and "built into the OS image" in out, out)
         out = m.run("pkg update") or ""
         check("pkg update: fetches the index (7 packages)", "7 packages available" in out, out)
+        check("pkg update: INDEX signature checked (signed by test-main)",
+              "signature ok: signed by test-main (%s)" % key_ids["test-main"] in out and "serial 1000" in out, out)
         out = m.run("pkg search game") or ""
         check("pkg search game: finds only games", "games" in out and "calc" not in out, out)
         out = m.run("pkg install motd", timeout=90) or ""
@@ -340,7 +421,48 @@ def main():
         out = m.run("http 10.0.2.2 %d /broken.mpk -o /disk/broken.mpk" % ports["repobad"]) or ""
         check("http -o saves a file", "saved" in out, out)
         out = m.run("pkg install /disk/broken.mpk") or ""
+        check("local package file without a .sig refused", "no signature file /disk/broken.mpk.sig" in out and "refused" in out, out)
+        m.run("http 10.0.2.2 %d /broken.mpk.sig -o /disk/broken.mpk.sig" % ports["repobad"])
+        out = m.run("pkg install /disk/broken.mpk") or ""
         check("corrupted local package file refused (CRC-32 mismatch)", "CRC-32 mismatch" in out, out)
+        # 바꾼 패키지 + 원래 서명: 서명이 맞지 않아요.
+        m.run("http 10.0.2.2 %d /games-1.0.0.mpk -o /disk/g.mpk" % ports["repobad"])
+        m.run("http 10.0.2.2 %d /games-1.0.0.mpk.sig -o /disk/g.mpk.sig" % ports["repobad"])
+        out = m.run("pkg install /disk/g.mpk") or ""
+        check("tampered local package refused (signature does not match)",
+              "signature by key test-main (%s) does NOT match" % key_ids["test-main"] in out, out)
+
+        # ---- 10단계: 서명 ----
+        # 위조한 색인: 지문은 바꿨지만 서명은 옛것 그대로
+        m.run("pkg repo 10.0.2.2 %d" % ports["repoforged"])
+        out = m.run("pkg update") or ""
+        check("forged INDEX refused (signature does not match)", "INDEX: the signature by key test-main" in out and "does NOT match" in out, out)
+        out = m.run("pkg install games") or ""
+        check("nothing usable was saved from the forged INDEX", "no package list yet" in out, out)
+        m.screenshot("07-forged-index")
+        # 서명 없는 저장소
+        m.run("pkg repo 10.0.2.2 %d" % ports["repounsigned"])
+        out = m.run("pkg update") or ""
+        check("unsigned repository refused", "no INDEX.sig" in out and "refused" in out, out)
+        # 남의 키로 서명한 저장소
+        m.run("pkg repo 10.0.2.2 %d" % ports["repoevil"])
+        out = m.run("pkg update") or ""
+        check("repository signed by an untrusted key refused",
+              ("signed only by key(s) this OS does not trust: %s" % key_ids["test-evil"]) in out, out)
+        m.run("http 10.0.2.2 %d /games-1.0.0.mpk -o /disk/e.mpk" % ports["repoevil"])
+        m.run("http 10.0.2.2 %d /games-1.0.0.mpk.sig -o /disk/e.mpk.sig" % ports["repoevil"])
+        out = m.run("pkg install /disk/e.mpk") or ""
+        check("local package signed by an untrusted key refused", "does not trust: %s" % key_ids["test-evil"] in out, out)
+        out = m.run("ls /disk/bin") or ""
+        check("guess still not installed after all that", "guess" not in out, out)
+        # 제대로 서명된 패키지 파일은 설치돼요.
+        m.run("http 10.0.2.2 %d /games-1.0.0.mpk -o /disk/games-1.0.0.mpk" % ports["repo"])
+        m.run("http 10.0.2.2 %d /games-1.0.0.mpk.sig -o /disk/games-1.0.0.mpk.sig" % ports["repo"])
+        out = m.run("pkg install /disk/games-1.0.0.mpk") or ""
+        check("signed local package file installs", "signed by test-main" in out and "installed" in out, out)
+        out = m.run("pkg list") or ""
+        check("games is now installed", bool(re.search(r"games\s+1\.0\.0", out)), out)
+        m.screenshot("08-signatures")
 
         # 내 파일은 덮어쓰지 않아요.
         m.run("pkg repo 10.0.2.2 %d" % ports["repo"])
@@ -364,11 +486,38 @@ def main():
               bool(order) and order.group(1).split() == ["sayings", "1.1.0", "fortune", "1.1.0"] and "done." in out, out)
         out = m.run("pkg upgrade") or ""
         check("second pkg upgrade: up to date", "up to date" in out, out)
+        # 되돌리기 공격: 같은 저장소가 옛 색인(serial 1000, 서명은 진짜)을 다시 내밀어요.
+        r2 = repos["repo2"]
+        for f in ("INDEX", "INDEX.sig"):
+            shutil.copy(os.path.join(r2, f), os.path.join(r2, f + ".new"))
+            shutil.copy(os.path.join(repos["repo"], f), os.path.join(r2, f))
+        out = m.run("pkg update") or ""
+        check("rollback refused: older INDEX (serial 1000 < 2000)", "serial 1000) is OLDER than the one you already have (serial 2000)" in out, out)
+        for f in ("INDEX", "INDEX.sig"):
+            os.replace(os.path.join(r2, f + ".new"), os.path.join(r2, f))
+        out = m.run("pkg update") or ""
+        check("same index again is fine (serial 2000)", "serial 2000" in out and "signature ok" in out, out)
         out = m.run("pkg install loop-a") or ""
         check("dependency cycle refused", "dependency cycle: loop-a -> loop-b -> loop-a" in out, out)
         out = m.run("pkg install lonely") or ""
         check("missing dependency refused", "needs 'ghost', which is not in the repository" in out, out)
-        m.screenshot("07-upgrade")
+        m.screenshot("09-upgrade")
+
+        # 키 바꾸기: 새 키(test-other)로만 서명한 저장소. 처음엔 거절, pkg key add 뒤에는 받아요.
+        m.run("pkg repo 10.0.2.2 %d" % ports["reponew"])
+        out = m.run("pkg update") or ""
+        check("repository with a new, not yet trusted key refused", "does not trust: %s" % key_ids["test-other"] in out, out)
+        m.run("http 10.0.2.2 %d /test-other.pub -o /disk/other.pub" % ports["reponew"])
+        out = run_answer(m, "pkg key add /disk/other.pub", "trust this key? [y/N]", "n")
+        check("pkg key add shows the key id and asks; 'n' adds nothing",
+              key_ids["test-other"] in out and "not added." in out, out)
+        out = run_answer(m, "pkg key add /disk/other.pub", "trust this key? [y/N]", "y")
+        check("pkg key add with 'y' trusts the key", "trusted test-other (%s)" % key_ids["test-other"] in out, out)
+        out = m.run("pkg update") or ""
+        check("after pkg key add the new repository is accepted", "signed by test-other" in out and "serial 3000" in out, out)
+        out = m.run("pkg key remove test-main") or ""
+        check("a built-in key cannot be removed at run time", "built into the OS image" in out, out)
+        m.screenshot("10-key-add")
         m.run("sync")
     finally:
         m.quit()
@@ -389,8 +538,17 @@ def main():
         out = m.run("motd") or ""
         check("removed program is gone", "command not found" in out, out)
         out = m.run("pkg info banner") or ""
-        check("dependencies stay installed after removing motd", "installed  : version 1.0.0" in out and "needed by" not in out, out)
-        m.screenshot("08-after-reboot")
+        check("dependencies stay installed after removing motd", "installed  : version 1.0.0" in out
+              and not re.search(r"needed by.*motd", out), out)  # (10단계부터 games가 banner를 써서 needed by: games는 나와요)
+        check("pkg info tells who signed the index", "signed by test-other" in out, out)
+        out = m.run("pkg key list") or ""
+        check("an added key survives a reboot", "test-other" in out and "added with pkg key add" in out, out)
+        out = m.run("pkg key remove %s" % key_ids["test-other"]) or ""
+        check("pkg key remove", "removed key test-other" in out, out)
+        out = m.run("pkg search") or ""
+        check("after removing the key, the saved index is no longer trusted",
+              "does not trust: %s" % key_ids["test-other"] in out, out)
+        m.screenshot("11-after-reboot")
     finally:
         m.quit()
         for p in servers:

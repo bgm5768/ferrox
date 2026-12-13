@@ -312,8 +312,12 @@ pub fn unpack(bytes: &[u8]) -> Result<Package, String> {
 // ---------------------------------------------------------------------------
 //
 //   # 주석
+//   serial: 1797059950                      <- 10단계: 색인의 일련번호(새 색인일수록 커요)
 //   이름|버전|파일 이름|크기|sha256|의존성|설명
 //   fortune|1.0.0|fortune-1.0.0.mpk|17331|3a7f...|sayings>=1.0|prints a random saying
+//
+// 색인은 INDEX.sig로 서명돼요(sign.rs). 서명이 serial 줄까지 덮으니까, 누가 옛 색인을 다시 내밀면
+// 번호가 작아서 알아챌 수 있어요.
 
 #[derive(Clone)]
 pub struct IndexEntry {
@@ -326,15 +330,28 @@ pub struct IndexEntry {
     pub description: String,
 }
 
-pub fn parse_index(text: &str) -> Result<Vec<IndexEntry>, String> {
+pub struct Index {
+    pub serial: u64,
+    pub entries: Vec<IndexEntry>,
+}
+
+pub fn parse_index(text: &str) -> Result<Index, String> {
     let mut out: Vec<IndexEntry> = Vec::new();
+    let mut serial: Option<u64> = None;
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.splitn(7, '|').collect();
         let bad = || alloc::format!("INDEX line {} is malformed", n + 1);
+        if let Some(value) = line.strip_prefix("serial:") {
+            if serial.is_some() {
+                return Err(alloc::format!("INDEX line {}: a second serial line", n + 1));
+            }
+            serial = Some(value.trim().parse().map_err(|_| bad())?);
+            continue;
+        }
+        let f: Vec<&str> = line.splitn(7, '|').collect();
         if f.len() != 7 {
             return Err(bad());
         }
@@ -359,5 +376,6 @@ pub fn parse_index(text: &str) -> Result<Vec<IndexEntry>, String> {
             None => out.push(entry),
         }
     }
-    Ok(out)
+    let serial = serial.ok_or("INDEX has no serial line (made by the stage 9 pkgtool? rebuild it with tools/pkgtool.py)")?;
+    Ok(Index { serial, entries: out })
 }
