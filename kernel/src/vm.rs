@@ -108,9 +108,14 @@ pub fn set_flags(regions: &mut Vec<Region>, start: u64, end: u64, flags: u64) {
 }
 
 /// [MMAP_BASE, MMAP_END)에서 len바이트가 들어가는 첫 빈자리. 구역 사이에 가드로 한 페이지씩 띄워요.
-pub fn find_gap(regions: &[Region], len: u64) -> Option<u64> {
-    let mut candidate = MMAP_BASE;
-    for r in regions.iter().filter(|r| r.end > MMAP_BASE && r.start < MMAP_END) {
+/// (14단계) base부터 찾아요(ASLR로 프로그램마다 달라요). 거기서 못 찾으면 MMAP_BASE부터 다시 찾아요.
+pub fn find_gap(regions: &[Region], len: u64, base: u64) -> Option<u64> {
+    find_gap_from(regions, len, base.clamp(MMAP_BASE, MMAP_END)).or_else(|| find_gap_from(regions, len, MMAP_BASE))
+}
+
+fn find_gap_from(regions: &[Region], len: u64, base: u64) -> Option<u64> {
+    let mut candidate = base;
+    for r in regions.iter().filter(|r| r.end > base && r.start < MMAP_END) {
         if r.start >= candidate + len + PAGE_SIZE {
             break;
         }

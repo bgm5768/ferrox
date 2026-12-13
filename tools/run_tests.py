@@ -301,7 +301,7 @@ def stage11_tests(m, check):
 
     out = m.run("cinfo") or ""
     check("C: uname says my_os, environment comes from /etc/environment",
-          "uname: my_os 13.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+          "uname: my_os 14.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -374,6 +374,8 @@ def stage11_tests(m, check):
 # QEMU가 이 컴퓨터의 포트를 OS 안으로 이어 줘요(src/main.rs의 hostfwd).
 #   127.0.0.1:5555/udp -> OS 7번,  127.0.0.1:5577/tcp -> OS 7777번,  127.0.0.1:5580/tcp -> OS 80번
 FWD_UDP, FWD_TCP, FWD_HTTP = 5555, 5577, 5580
+# (14단계) 서비스: 127.0.0.1:5581 -> OS 8080 (web), 127.0.0.1:5582 -> OS 8081 (www)
+FWD_WEB, FWD_WWW = 5581, 5582
 PROMPT = r"my_os:[^\n]*\$ "
 
 
@@ -600,6 +602,83 @@ def stage13_tests(m, check):
     check("threads: every thread is cleaned up, no memory leaks (frames %d -> %d)" % (frames(before), frames(after)),
           tasks(after) == tasks(before) and 0 <= frames(after) - frames(before) <= 4, before + after)
 
+    # (14단계) CPU 여러 개: 스레드가 정말 여러 CPU에서 동시에 도는지, 그래도 안 망가지는지
+    out = m.run("csmp", timeout=180) or ""
+    cpus = re.search(r"csmp: (\d+) CPU\(s\) online", out)
+    cpus = int(cpus.group(1)) if cpus else 0
+    check("SMP: threads on %d CPU(s): atomics, mutex, TLB shootdown, mprotect, mmap and fork storms (csmp)" % cpus,
+          bool(re.search(r"csmp: all \d+ checks passed", out)), out)
+    m.run("seq 1 1000000 > /tmp/big.txt", timeout=60)
+    def real(text):
+        found = re.search(r"real ([\d.]+) s", text or "")
+        return float(found.group(1)) if found else -1.0
+    one = real(m.run("ctime pigz -9 -n -p 1 -k -f /tmp/big.txt", timeout=180))
+    four = real(m.run("ctime pigz -9 -n -p 4 -k -f /tmp/big.txt", timeout=180))
+    m.run("rm /tmp/big.txt.gz")
+    m.run("rm /tmp/big.txt")
+    speedup = one / four if four > 0 else 0
+    if cpus >= 2:
+        check("SMP: pigz -9 on 6.9 MB, 4 threads vs 1 thread: %.2f s vs %.2f s (%.1fx faster)" % (four, one, speedup),
+              one > 0 and speedup >= 1.5, "1 thread %.2f s, 4 threads %.2f s" % (one, four))
+    else:
+        check("SMP: one CPU, pigz -9 still works (%.2f s vs %.2f s)" % (four, one), one > 0 and four > 0)
+    # (14단계) epoll
+    out = m.run("cepoll", timeout=120) or ""
+    check("epoll: create/ctl/wait, level and edge triggered, oneshot, HUP, EINTR, TCP, nested (cepoll)",
+          bool(re.search(r"cepoll: all \d+ checks passed", out)), out)
+
+    # (14단계) 보안 장치: W^X, NX, UMIP, ASLR
+    out = m.run("csecure", timeout=60) or ""
+    check("hardening: W^X refuses write+execute, NX stops stack/heap code, UMIP hides sgdt, ASLR moves stack/brk/mmap (csecure)",
+          bool(re.search(r"csecure: all \d+ checks passed", out)), out)
+
+    # (14단계) 서비스 관리자: 부팅 때 svd가 /etc/services의 서버 둘을 띄워 둬요.
+    out = m.run("svc") or ""
+    web_pid = re.search(r"^web\s+running\s+(\d+)", out, re.M)
+    check("services: svd started web (epoll HTTP server) and www (busybox httpd) at boot",
+          bool(web_pid) and re.search(r"^www\s+running", out, re.M) is not None, out)
+    def get(port):
+        import urllib.request
+        return urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=5).read().decode("utf-8", "replace")
+    page_web, page_www = retry(lambda: get(FWD_WEB)), retry(lambda: get(FWD_WWW))
+    check("services: the host reaches both services (ports 5581 and 5582)",
+          "hello from my_os epoll server" in page_web and "Hello from my_os!" in page_www, page_web + page_www)
+    load = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "loadtest.py"), "http://127.0.0.1:%d/" % FWD_WEB,
+                           "--clients", "8", "--seconds", "5", "--expect", "hello from my_os"],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()
+    done = re.search(r"(\d+) ok \((\d+) requests/s\), (\d+) failed", load)
+    check("services: 8 host clients for 5 s against the epoll server, no failures (%s)" % (
+          "%s requests, %s/s" % (done.group(1), done.group(2)) if done else "?"),
+          bool(done) and int(done.group(1)) > 100 and done.group(3) == "0", load)
+    load = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "loadtest.py"), "http://127.0.0.1:%d/" % FWD_WWW,
+                           "--clients", "8", "--seconds", "5", "--expect", "Hello from my_os"],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()
+    done = re.search(r"(\d+) ok \((\d+) requests/s\), (\d+) failed", load)
+    check("services: 8 host clients for 5 s against busybox httpd (a fork per request), no failures (%s)" % (
+          "%s requests, %s/s" % (done.group(1), done.group(2)) if done else "?"),
+          bool(done) and int(done.group(1)) > 20 and done.group(3) == "0", load)
+    if web_pid:
+        m.run("kill %s" % web_pid.group(1))
+        time.sleep(2.5)
+        out = m.run("svc") or ""
+        again = re.search(r"^web\s+running\s+(\d+)\s+\S+\s+1\s", out, re.M)
+        page = retry(lambda: get(FWD_WEB))
+        log = m.run("cat /var/log/svd.log") or ""
+        check("services: when the web server is killed, svd starts it again and logs it",
+              bool(again) and again.group(1) != web_pid.group(1) and "hello from my_os" in page
+              and "web: exited with code" in log, out + log)
+    out = m.run("svc stop www") or ""
+    time.sleep(1)
+    out += m.run("svc") or ""
+    stopped = re.search(r"^www\s+stopped", out, re.M) is not None
+    out += m.run("svc start www") or ""
+    time.sleep(1.5)
+    out += m.run("svc") or ""
+    check("services: svc stop / svc start", stopped and re.search(r"^www\s+running", out.split("ok: starting www")[-1], re.M) is not None, out)
+    out = m.run("svc log web") or ""
+    check("services: svc log shows a service's own output", "serving HTTP on port 8080" in out, out)
+
+
 
 def main():
     argv = sys.argv[1:]
@@ -644,7 +723,8 @@ def main():
 
     m = Machine(mode, disk, shots)
     try:
-        if not m.wait_for(r"my_os:[^\n]*\$ $", 0, 90):
+        # (14단계) 부팅 때 svd가 서비스를 띄우며 남기는 커널 메시지가 프롬프트 뒤에 붙을 수 있어요.
+        if not m.wait_for(PROMPT, 0, 90) or not m.wait_for(r"TCP 포트 8081", 0, 30):
             print("the shell prompt never appeared. serial output:\n" + m.output()[-2000:])
             sys.exit(1)
         print("booted (%s). running commands:" % mode)

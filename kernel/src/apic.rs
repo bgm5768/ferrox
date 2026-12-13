@@ -1,0 +1,215 @@
+//! (14단계) 로컬 APIC과 ACPI MADT
+//!
+//! CPU마다 "로컬 APIC"이라는 인터럽트 장치가 붙어 있어요. 메모리 주소(보통 0xFEE00000)에
+//! 레지스터가 보이고, 이것으로
+//!   - 다른 CPU에게 인터럽트를 보내고(IPI),
+//!   - CPU마다 따로 도는 타이머를 켜요.
+//! 키보드, 디스크, 네트워크 같은 장치 인터럽트는 지금처럼 0번 CPU의 옛 PIC으로 받아요
+//! (I/O APIC으로 여러 CPU에 나눠 주는 것은 로드맵에 있어요).
+//!
+//! 어떤 CPU들이 있는지는 펌웨어가 만든 ACPI 표 중 MADT("APIC")에 적혀 있어요.
+
+use crate::memory;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+const REG_ID: u64 = 0x20;
+const REG_TPR: u64 = 0x80;
+const REG_EOI: u64 = 0xb0;
+const REG_SVR: u64 = 0xf0;
+const REG_ESR: u64 = 0x280;
+const REG_ICR_LOW: u64 = 0x300;
+const REG_ICR_HIGH: u64 = 0x310;
+const REG_LVT_TIMER: u64 = 0x320;
+const REG_LVT_LINT0: u64 = 0x350;
+const REG_LVT_LINT1: u64 = 0x360;
+const REG_LVT_ERROR: u64 = 0x370;
+const REG_TIMER_INIT: u64 = 0x380;
+const REG_TIMER_CURRENT: u64 = 0x390;
+const REG_TIMER_DIVIDE: u64 = 0x3e0;
+
+const MASKED: u32 = 1 << 16;
+
+static BASE: AtomicU64 = AtomicU64::new(0);
+/// 타이머 한 틱(10 ms)에 로컬 APIC 타이머가 세는 수(16분주)
+static COUNT_PER_TICK: AtomicU32 = AtomicU32::new(0);
+
+fn read(reg: u64) -> u32 {
+    unsafe { ((BASE.load(Ordering::Relaxed) + reg) as *const u32).read_volatile() }
+}
+
+fn write(reg: u64, value: u32) {
+    unsafe { ((BASE.load(Ordering::Relaxed) + reg) as *mut u32).write_volatile(value) };
+}
+
+fn rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe { core::arch::asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nostack, preserves_flags)) };
+    ((hi as u64) << 32) | lo as u64
+}
+
+pub fn present() -> bool {
+    BASE.load(Ordering::Relaxed) != 0
+}
+
+/// 0번 CPU: 로컬 APIC 레지스터를 매핑하고 켜요.
+pub fn init_bsp() -> Result<u64, &'static str> {
+    let physical = rdmsr(0x1b) & 0xf_ffff_f000;
+    let virt = memory::map_mmio(physical, 0x1000)?;
+    BASE.store(virt, Ordering::Relaxed);
+    enable_local(true);
+    Ok(physical)
+}
+
+/// 이 CPU의 로컬 APIC을 켜요. 0번 CPU는 옛 PIC 인터럽트가 계속 들어오게 LINT0을 ExtINT로 둬요.
+pub fn enable_local(bsp: bool) {
+    write(REG_TPR, 0);
+    write(REG_SVR, 0x100 | crate::smp::VECTOR_SPURIOUS as u32);
+    write(REG_LVT_TIMER, MASKED);
+    write(REG_LVT_ERROR, MASKED);
+    if bsp {
+        write(REG_LVT_LINT0, 0x700); // ExtINT: PIC이 보내는 인터럽트를 그대로 받아요
+        write(REG_LVT_LINT1, 0x400); // NMI
+    } else {
+        write(REG_LVT_LINT0, MASKED);
+        write(REG_LVT_LINT1, 0x400);
+    }
+    write(REG_ESR, 0);
+    write(REG_ESR, 0);
+    eoi();
+}
+
+pub fn id() -> u32 {
+    if !present() {
+        return 0;
+    }
+    read(REG_ID) >> 24
+}
+
+pub fn eoi() {
+    write(REG_EOI, 0);
+}
+
+fn send(apic_id: u32, low: u32) {
+    write(REG_ICR_HIGH, apic_id << 24);
+    write(REG_ICR_LOW, low);
+    while read(REG_ICR_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn send_ipi(apic_id: u32, vector: u8) {
+    send(apic_id, vector as u32);
+}
+
+pub fn send_init(apic_id: u32) {
+    send(apic_id, 0x4500); // INIT, level assert
+}
+
+pub fn send_sipi(apic_id: u32, page: u8) {
+    send(apic_id, 0x4600 | page as u32); // Start-up: CPU가 page * 4096에서 리얼 모드로 시작해요
+}
+
+pub fn send_nmi_all_but_self() {
+    if present() {
+        write(REG_ICR_HIGH, 0);
+        write(REG_ICR_LOW, 0xc_0400); // 나를 뺀 모두, NMI
+    }
+}
+
+/// 0번 CPU의 PIT 타이머(10 ms 틱)로 로컬 APIC 타이머의 빠르기를 재요.
+pub fn calibrate() {
+    let ticks = || crate::interrupts::TICKS.load(Ordering::Relaxed);
+    let wait = |t: u64| {
+        while ticks() < t {
+            unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+        }
+    };
+    write(REG_TIMER_DIVIDE, 0x3); // 16으로 나눠요
+    write(REG_LVT_TIMER, MASKED);
+    let start = ticks() + 1;
+    wait(start);
+    write(REG_TIMER_INIT, u32::MAX);
+    wait(start + 5);
+    let used = u32::MAX - read(REG_TIMER_CURRENT);
+    write(REG_TIMER_INIT, 0);
+    COUNT_PER_TICK.store((used / 5).max(1000), Ordering::Relaxed);
+}
+
+pub fn count_per_tick() -> u32 {
+    COUNT_PER_TICK.load(Ordering::Relaxed)
+}
+
+/// AP: 100 Hz로 주기적으로 울리는 타이머를 켜요(스케줄러가 시간 조각을 나눌 때 써요).
+pub fn start_timer() {
+    write(REG_TIMER_DIVIDE, 0x3);
+    write(REG_LVT_TIMER, (1 << 17) | crate::smp::VECTOR_LAPIC_TIMER as u32);
+    write(REG_TIMER_INIT, COUNT_PER_TICK.load(Ordering::Relaxed));
+}
+
+// ---------------------------------------------------------------------------
+// ACPI
+// ---------------------------------------------------------------------------
+
+fn phys<T: Copy>(address: u64) -> T {
+    unsafe { (memory::phys_to_virt(address) as *const T).read_unaligned() }
+}
+
+fn checksum_ok(address: u64, len: usize) -> bool {
+    let bytes = unsafe { core::slice::from_raw_parts(memory::phys_to_virt(address) as *const u8, len) };
+    bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0
+}
+
+/// MADT에서 켤 수 있는 CPU들의 로컬 APIC ID를 모아요.
+pub fn madt_cpus(rsdp: u64) -> Result<Vec<u32>, &'static str> {
+    let sig: [u8; 8] = phys(rsdp);
+    if &sig != b"RSD PTR " {
+        return Err("bad RSDP signature");
+    }
+    let revision: u8 = phys(rsdp + 15);
+    let (table, entry_size) = if revision >= 2 {
+        let xsdt: u64 = phys(rsdp + 24);
+        if xsdt != 0 { (xsdt, 8) } else { (phys::<u32>(rsdp + 16) as u64, 4) }
+    } else {
+        (phys::<u32>(rsdp + 16) as u64, 4)
+    };
+    let len: u32 = phys(table + 4);
+    if len < 36 || !checksum_ok(table, len as usize) {
+        return Err("bad RSDT/XSDT");
+    }
+    let count = (len as u64 - 36) / entry_size;
+    for i in 0..count {
+        let at = table + 36 + i * entry_size;
+        let sdt = if entry_size == 8 { phys::<u64>(at) } else { phys::<u32>(at) as u64 };
+        let sig: [u8; 4] = phys(sdt);
+        if &sig != b"APIC" {
+            continue;
+        }
+        let mlen: u32 = phys(sdt + 4);
+        let mut ids = Vec::new();
+        let mut p = sdt + 44;
+        while p + 2 <= sdt + mlen as u64 {
+            let kind: u8 = phys(p);
+            let elen: u8 = phys(p + 1);
+            if elen < 2 {
+                break;
+            }
+            if kind == 0 && elen >= 8 {
+                let apic_id: u8 = phys(p + 3);
+                let flags: u32 = phys(p + 4);
+                if flags & 0b11 != 0 {
+                    ids.push(apic_id as u32);
+                }
+            } else if kind == 9 && elen >= 16 {
+                let apic_id: u32 = phys(p + 4);
+                let flags: u32 = phys(p + 8);
+                if flags & 0b11 != 0 {
+                    ids.push(apic_id);
+                }
+            }
+            p += elen as u64;
+        }
+        return Ok(ids);
+    }
+    Err("no MADT")
+}

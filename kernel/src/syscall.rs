@@ -103,6 +103,8 @@ pub enum SysError {
     NotDir = 20,
     IsDir = 21,
     Invalid = 22,
+    /// (14단계) W^X: 쓰기와 실행을 한꺼번에 달라고 하면 거절(EACCES)
+    Access = 13,
     TooManyFiles = 24,
     NoSpace = 28,
     NoSys = 38,
@@ -178,6 +180,9 @@ unsafe extern "C" {
 /// 인터럽트 게이트로 들어와서 인터럽트는 꺼져 있어요. 그래서 시스템 호출 하나는 도중에
 /// 다른 태스크에게 빼앗기지 않아요(스스로 잠드는 경우만 빼고요).
 extern "C" fn dispatch(regs: &mut Registers) {
+    // (14단계) 큰 커널 잠금. 함수가 끝나면(사용자 모드로 돌아가기 직전) 저절로 풀려요.
+    let _bkl = crate::smp::bkl_enter();
+    scheduler::exit_if_dying();
     let (a, b, c, d, e) = (regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8);
     let result = match regs.rax {
         nr::EXIT => scheduler::exit_current(a as i64),
@@ -401,7 +406,7 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             drop(open);
             pipe_read(fd, buf)
         }
-        Handle::Console | Handle::PipeWrite(_) => Err(SysError::BadFd),
+        Handle::Console | Handle::PipeWrite(_) | Handle::Epoll(_) => Err(SysError::BadFd),
         Handle::Dir { .. } => Err(SysError::IsDir),
         Handle::Null => Ok(0),
         Handle::Socket(sock) => {
@@ -723,6 +728,9 @@ fn fork_child_start(arg: usize) {
     let regs: Registers = *unsafe { alloc::boxed::Box::from_raw(arg as *mut Registers) };
     // (13단계) 처음 돌기도 전에 프로세스가 끝나는 중이 됐으면(exit_group) 사용자 모드로 가지 않고 끝나요.
     scheduler::exit_if_dying();
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    // (14단계) 사용자 모드로 가니 큰 커널 잠금을 내놔요.
+    crate::smp::bkl_release_all();
     unsafe {
         core::arch::asm!(
             "cli",          // iretq까지 인터럽트가 끼어들면 안 돼요(rsp를 직접 옮기니까요).
@@ -915,6 +923,7 @@ fn sys_fd_kind(fd: u64) -> SysResult {
         Ok(Handle::File { .. } | Handle::Dir { .. } | Handle::Null) => 3,
         Ok(Handle::PipeRead(_) | Handle::PipeWrite(_)) => 4,
         Ok(Handle::Udp { .. } | Handle::Tcp { .. } | Handle::Socket(_)) => 5,
+        Ok(Handle::Epoll(_)) => 6,
     })
 }
 
@@ -998,6 +1007,11 @@ struct SysInfo {
     shared_frames: u64,
     cow_copies: u64,
     cow_reuses: u64,
+    // (14단계) CPU 여러 개
+    cpus: u64,
+    bkl_contended: u64,
+    shootdowns: u64,
+    ipis: u64,
 }
 
 fn sys_sysinfo(out: u64) -> SysResult {
@@ -1015,6 +1029,10 @@ fn sys_sysinfo(out: u64) -> SysResult {
         shared_frames: memory::shared_frames() as u64,
         cow_copies: memory::COW_COPIES.load(Ordering::Relaxed),
         cow_reuses: memory::COW_REUSES.load(Ordering::Relaxed),
+        cpus: crate::smp::online() as u64,
+        bkl_contended: crate::smp::BKL_CONTENDED.load(Ordering::Relaxed),
+        shootdowns: crate::smp::SHOOTDOWNS.load(Ordering::Relaxed),
+        ipis: crate::smp::IPIS.load(Ordering::Relaxed),
     };
     unsafe { (buf.as_mut_ptr() as *mut SysInfo).write_unaligned(info) };
     Ok(0)

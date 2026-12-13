@@ -250,8 +250,10 @@ impl Built {
         let mut user = UserInfo::new(l4, self.entry, self.stack_pointer, self.arg_ptr, self.arg_len, self.pages);
         {
             let mut mm = user.mm();
-            mm.brk_start = self.brk_start;
-            mm.brk_end = self.brk_start;
+            // (14단계) ASLR: brk 힙 시작을 0~32 MiB 무작위로 띄워요.
+            let brk = self.brk_start + crate::security::random_pages(8192);
+            mm.brk_start = brk;
+            mm.brk_end = brk;
             mm.regions.push(Region { start: USER_STACK_GUARD + PAGE_SIZE, end: USER_STACK_TOP, flags: USER | WRITABLE | NO_EXECUTE, kind: Kind::Stack });
         }
         user
@@ -412,6 +414,11 @@ fn load_elf(l4: u64, elf: &[u8], path: &str) -> Result<Elf, SysError> {
         highest = highest.max(end);
 
         // 페이지 권한: 항상 USER. 쓰기 가능한 구역만 WRITABLE, 실행할 구역이 아니면 NO_EXECUTE.
+        // (14단계) W^X: 쓰기와 실행이 함께 켜진 구역은 받지 않아요(코드를 고쳐 쓰는 공격을 막아요).
+        if flags & PF_W != 0 && flags & PF_X != 0 {
+            crate::serial_println!("[exec] W^X: 쓰기와 실행이 함께 켜진 구역이 있어서 실행을 거절해요 ({:#x})", vaddr);
+            return Err(SysError::BadExec);
+        }
         let mut page_flags = USER;
         if flags & PF_W != 0 {
             page_flags |= WRITABLE;
@@ -527,7 +534,8 @@ fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf) -> Result<(u64, u64,
     crate::random::fill(&mut random);
     let random_at = place(&random, false);
 
-    let strings_base = (USER_STACK_TOP - strings.len() as u64) & !0xf;
+    // (14단계) ASLR: 스택 꼭대기를 0~1 MiB 무작위로 내려요(16바이트 단위).
+    let strings_base = (USER_STACK_TOP - crate::security::random_stack_offset() - strings.len() as u64) & !0xf;
     let addr = |at: usize| strings_base + at as u64;
 
     let mut words: Vec<u64> = Vec::new();

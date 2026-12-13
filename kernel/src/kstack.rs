@@ -30,8 +30,17 @@ pub const STACK_PAGES: u64 = 8;
 /// 동시에 있을 수 있는 커널 스택(= 태스크) 수
 const MAX_STACKS: usize = 64;
 
-/// 칸마다 쓰고 있는지 표시해요.
-static SLOTS: IrqLock<[bool; MAX_STACKS]> = IrqLock::new([false; MAX_STACKS]);
+/// 칸마다 상태를 표시해요.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Free,
+    Used,
+    /// (14단계) 돌려받았지만 다른 CPU의 TLB에 옛 매핑이 남아 있을 수 있는 칸.
+    /// 끝난 태스크의 스택이라 아무도 그 주소를 쓰지 않아요. 빈 칸이 모자라면 모든 CPU의 TLB를
+    /// 한 번에 비우고 Free로 바꿔요. 태스크가 끝날 때마다 CPU들을 8번씩 부르던 것을 없앴어요.
+    Dirty,
+}
+static SLOTS: IrqLock<[Slot; MAX_STACKS]> = IrqLock::new([Slot::Free; MAX_STACKS]);
 
 /// 부팅 때 한 번: 이 영역의 L4 칸을 미리 만들어 둬요(memory::prepare_kernel_slot 설명 참고).
 pub fn init() -> Result<(), &'static str> {
@@ -47,8 +56,24 @@ impl KernelStack {
     pub fn new() -> Option<KernelStack> {
         let slot = {
             let mut slots = SLOTS.lock();
-            let slot = slots.iter().position(|used| !used)?;
-            slots[slot] = true;
+            let slot = match slots.iter().position(|s| *s == Slot::Free) {
+                Some(slot) => slot,
+                None => {
+                    if !slots.iter().any(|s| *s == Slot::Dirty) {
+                        return None;
+                    }
+                    // 모든 CPU의 TLB를 한 번 비우고 Dirty 칸을 모두 되살려요.
+                    crate::smp::shootdown(memory::kernel_l4(), None);
+                    memory::flush_all();
+                    for s in slots.iter_mut() {
+                        if *s == Slot::Dirty {
+                            *s = Slot::Free;
+                        }
+                    }
+                    slots.iter().position(|s| *s == Slot::Free)?
+                }
+            };
+            slots[slot] = Slot::Used;
             slot
         };
         let stack = KernelStack { slot };
@@ -88,11 +113,11 @@ impl Drop for KernelStack {
     /// 스택을 돌려줄 때: 매핑을 지우고 프레임을 반납하고 칸을 비워요.
     fn drop(&mut self) {
         for i in 0..STACK_PAGES {
-            if let Some(frame) = memory::unmap(memory::kernel_l4(), self.bottom() + i * PAGE_SIZE) {
+            if let Some(frame) = memory::unmap_local(memory::kernel_l4(), self.bottom() + i * PAGE_SIZE) {
                 memory::free_frame(frame);
             }
         }
-        SLOTS.lock()[self.slot] = false;
+        SLOTS.lock()[self.slot] = if crate::smp::online() > 1 { Slot::Dirty } else { Slot::Free };
     }
 }
 

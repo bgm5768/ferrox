@@ -69,6 +69,8 @@ pub struct Mm {
     /// (11단계) 리눅스 brk 시스템 호출의 힙: 프로그램 끝 바로 다음(brk_start)부터 brk_end까지
     pub brk_start: u64,
     pub brk_end: u64,
+    /// (14단계) ASLR: mmap이 빈자리를 찾기 시작하는 주소. 프로그램마다 무작위예요.
+    pub mmap_base: u64,
 }
 
 pub type SharedMm = Arc<SpinLock<Mm>>;
@@ -103,6 +105,7 @@ impl UserInfo {
                 regions: Vec::new(),
                 brk_start: 0,
                 brk_end: 0,
+                mmap_base: crate::security::random_mmap_base(),
             })),
             fs_base: 0,
         }
@@ -111,7 +114,7 @@ impl UserInfo {
     /// (8단계) fork한 자식의 사용자 정보: 주소 공간은 새것(장부도 복사본)이고 나머지는 부모와 같아요.
     pub fn forked(&self, l4: u64) -> UserInfo {
         let m = self.mm.lock();
-        let copy = Mm { pages: m.pages, heap_end: m.heap_end, regions: m.regions.clone(), brk_start: m.brk_start, brk_end: m.brk_end };
+        let copy = Mm { pages: m.pages, heap_end: m.heap_end, regions: m.regions.clone(), brk_start: m.brk_start, brk_end: m.brk_end, mmap_base: m.mmap_base };
         drop(m);
         UserInfo { l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, mm: Arc::new(SpinLock::new(copy)), fs_base: self.fs_base }
     }
@@ -242,6 +245,8 @@ pub enum Handle {
     Null,
     /// (12단계) 리눅스식 소켓(socket()으로 만든 것). TCP 연결, listen 소켓, UDP 소켓 모두 이거예요.
     Socket(Arc<crate::socket::Socket>),
+    /// (14단계) epoll 등록 목록
+    Epoll(Arc<crate::epoll::Epoll>),
 }
 
 /// (8단계) "열린 파일" 하나. 파일 디스크립터 표의 칸은 이걸 가리키는 Arc예요.
@@ -499,6 +504,9 @@ fn enter_user_mode(_: usize) {
         let u = t.user.as_ref().expect("enter_user_mode on a kernel task");
         (u.entry, u.stack_pointer, u.arg_ptr, u.arg_len)
     });
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    // (14단계) 사용자 모드로 가니 큰 커널 잠금을 내놔요.
+    crate::smp::bkl_release_all();
     unsafe {
         core::arch::asm!(
             "cli",                 // 쌓는 도중에 인터럽트가 끼어들지 않게 해요.
@@ -569,6 +577,8 @@ extern "C" fn task_start(entry: usize, arg: usize) -> ! {
     let entry: Entry = unsafe { core::mem::transmute(entry) };
     // 스케줄러는 인터럽트를 끈 채로 전환해요. 새 태스크는 돌아갈 인터럽트 처리 함수가
     // 없으니 여기서 직접 켜야 타이머가 다시 와요.
+    // (14단계) schedule()이 큰 커널 잠금을 쥔 채로 여기로 바꿔 줬어요. 새 태스크는 한 겹 쥔 셈이에요.
+    crate::smp::bkl_set_depth(1);
     unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
     entry(arg);
     // 커널 태스크 함수가 끝나면 태스크도 끝. (사용자 프로세스는 여기까지 오지 않아요.)

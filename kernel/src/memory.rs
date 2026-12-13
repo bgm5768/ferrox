@@ -97,6 +97,8 @@ pub fn current_l4() -> u64 {
 /// (커널 영역은 모든 주소 공간이 공유하니 괜찮아요.)
 pub unsafe fn switch_l4(l4: u64) {
     unsafe { asm!("mov cr3, {}", in(reg) l4, options(nostack, preserves_flags)) };
+    // (14단계) 이 CPU가 어떤 주소 공간을 쓰는지 적어 둬요(TLB 비우기 대상을 고를 때 봐요).
+    crate::smp::note_l4(l4);
 }
 
 /// 물리 주소에 있는 페이지 테이블을 가상 주소를 통해 빌려 와요.
@@ -173,6 +175,15 @@ pub fn map(l4: u64, page: u64, frame: u64, flags: u64) -> Result<(), &'static st
 
 /// 매핑을 지우고, 그 페이지가 쓰던 프레임 주소를 돌려줘요(프레임 반납은 부른 쪽이 해요).
 pub fn unmap(l4: u64, page: u64) -> Option<u64> {
+    let frame = unmap_local(l4, page)?;
+    crate::smp::shootdown(l4, Some(page));
+    Some(frame)
+}
+
+/// (14단계) 이 CPU의 TLB만 비우는 unmap. 다른 CPU에는 옛 기억이 남을 수 있어요.
+/// 아무도 다시 쓰지 않을 주소(끝난 태스크의 커널 스택)에만 써요. 그 주소를 다시 쓰기 전에
+/// 모든 CPU를 한 번에 비워요(kstack.rs). 리눅스의 vmalloc도 이렇게 몰아서 비워요.
+pub fn unmap_local(l4: u64, page: u64) -> Option<u64> {
     let mut table = table_at(l4);
     for level in (2..=4).rev() {
         let entry = table.entries[table_index(page, level)];
@@ -194,6 +205,15 @@ pub fn unmap(l4: u64, page: u64) -> Option<u64> {
 /// CPU의 주소 변환 캐시(TLB)에서 이 페이지에 대한 옛 기억을 지워요.
 fn flush(page: u64) {
     unsafe { asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags)) };
+}
+
+/// 이 CPU의 TLB를 모두 비워요(CR3를 다시 써요. 전역 페이지는 쓰지 않아서 모두 비워져요).
+pub fn flush_all() {
+    unsafe {
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
 }
 
 /// 주소 하나를 변환한 결과.
@@ -471,6 +491,9 @@ pub fn fork_address_space(parent_l4: u64) -> Option<(u64, usize)> {
     // 부모 쪽 칸들을 읽기 전용으로 바꿨으니 CPU의 주소 변환 캐시(TLB)에 남은 "쓰기 가능" 기억을
     // 지워야 해요. CR3를 다시 쓰면 전부 비워져요.
     unsafe { switch_l4(current_l4()) };
+    // (14단계) 같은 주소 공간을 쓰는 다른 CPU(같은 프로세스의 다른 스레드)도 TLB를 비워야
+    // 방금 읽기 전용(COW)으로 바꾼 페이지에 옛 "쓰기 가능" 정보로 쓰지 않아요.
+    crate::smp::shootdown(parent_l4, None);
     if failed {
         free_address_space(child_l4); // 이미 나눈 것은 수를 줄이며 돌려놔요.
         return None;
@@ -502,6 +525,7 @@ pub fn break_cow(l4: u64, address: u64) -> bool {
         COW_REUSES.fetch_add(1, Ordering::Relaxed);
     }
     flush(page);
+    crate::smp::shootdown(l4, Some(page));
     true
 }
 
@@ -551,7 +575,17 @@ pub fn protect_user(l4: u64, page: u64, flags: u64) -> bool {
     }
     *entry = new;
     flush(page);
+    crate::smp::shootdown(l4, Some(page));
     true
+}
+
+/// (14단계) 지금 페이지 테이블이 이 접근(읽기/쓰기/실행)을 허락하는지. 허락하는데 폴트가 났다면
+/// 다른 CPU가 막 고친 것을 이 CPU의 TLB가 아직 몰랐던 거예요.
+pub fn access_allowed(l4: u64, address: u64, write: bool, exec: bool) -> bool {
+    let page = address & !(PAGE_SIZE - 1);
+    let Some(entry) = l1_entry(l4, page) else { return false };
+    let e = *entry;
+    e & PRESENT != 0 && e & USER != 0 && (!write || e & WRITABLE != 0) && (!exec || e & NO_EXECUTE == 0)
 }
 
 // ---------------------------------------------------------------------------

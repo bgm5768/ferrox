@@ -1,4 +1,4 @@
-Welcome to my_os stage 12!
+Welcome to my_os stage 14!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -63,6 +63,12 @@ alarm), and use BSD sockets (TCP and UDP, listen/accept, poll, select).
   busybox httpd -f -p 80 -h /www   then open http://127.0.0.1:5580/ on the host
 Not there yet: dynamic linking (.so files), threads, job control (Ctrl+Z),
 a raw terminal, file permissions, shared memory, AF_UNIX, IPv6, epoll.
+
+New in stage 14: several CPUs (SMP), epoll and a service manager. Threads
+now run on 4 CPUs at once (csmp, csmp bench). At boot, svd starts the
+servers listed in /etc/services and starts them again if they die; their
+output goes to /var/log/NAME.log. Try: svc, svc log web, mem. Hardening:
+W^X, ASLR, SMEP and UMIP (csecure).
 
 Network things to try:
   ifconfig                   address, gateway, packet counters

@@ -38,10 +38,12 @@
 extern crate alloc; // 힙이 있으니 Box, Vec, String을 쓸 수 있어요.
 
 mod allocator;
+mod apic;
 mod ata;
 mod console;
 mod diskfs;
 mod e1000;
+mod epoll;
 mod font;
 mod fs;
 mod gdt;
@@ -60,7 +62,9 @@ mod port;
 mod process;
 mod random;
 mod scheduler;
+mod security;
 mod signal;
+mod smp;
 mod socket;
 mod serial;
 mod syscall;
@@ -103,7 +107,7 @@ entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial::init();
-    serial_println!("[my_os] 12단계 커널 시작");
+    serial_println!("[my_os] 14단계 커널 시작");
 
     // --- 0. 화면 ------------------------------------------------------------
     // 부트로더가 넘겨준 프레임버퍼를 콘솔에 알려 줘요. 이게 끝나야 println!이 화면에 보여요.
@@ -143,7 +147,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         writer.clear_screen();
     }
     console::draw_status(0);
-    println!("Hello from my_os! Stage 11: booted by {} through bootloader 0.11, now running Linux C programs too.", firmware);
+    println!("Hello from my_os! Stage 14: booted by {} through bootloader 0.11, now on many CPUs (SMP) and ready to serve.", firmware);
     match fb_info {
         Some(fb) => {
             let (cols, rows) = console::size();
@@ -155,7 +159,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // --- 1. 인터럽트 준비 ---------------------------------------------------
     gdt::init();
-    ok("GDT with user segments (ring 3) + TSS loaded");
+    ok("GDT with user segments (ring 3) + TSS loaded (one per CPU)");
+    security::enable_cpu_features();
     task::enable_sse();
     linux::init();
     ok("syscall instruction open for Linux programs (SSE on)");
@@ -299,8 +304,30 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
 
-    serial_println!("[my_os] 12단계 초기화 완료. 사용자 셸을 띄워요.");
+    // (14단계) 나머지 CPU 깨우기
+    let rsdp = boot_info.rsdp_addr.into_option();
+    match apic::init_bsp() {
+        Ok(physical) => {
+            net::calibrate_tsc();
+            apic::calibrate();
+            let cpus = smp::start_aps(&boot_info.memory_regions, rsdp, smp::MAX_CPUS);
+            ok_fmt(format_args!("SMP: {} CPU(s) online (local APIC at {:#x}, AP timer {} counts per 10 ms tick)",
+                cpus, physical, apic::count_per_tick()));
+        }
+        Err(e) => println!("[!!] no local APIC ({}), running on one CPU", e),
+    }
+    ok_fmt(format_args!("hardening: {}", security::summary()));
+
+    serial_println!("[my_os] 14단계 초기화 완료. 사용자 셸을 띄워요.");
     println!();
+
+    // (14단계) 서비스 관리자: /etc/services에 적힌 서버들을 띄우고 지켜봐요(죽으면 다시 띄움).
+    if vfs::lookup("/bin/svd").is_ok() && vfs::lookup("/etc/services").is_ok() {
+        match process::spawn("/", "/bin/svd", "") {
+            Ok(pid) => ok_fmt(format_args!("service manager svd started (pid {}); svc shows the services", pid)),
+            Err(e) => println!("[!!] cannot start /bin/svd: {:?}", e),
+        }
+    }
 
     // --- 7. 사용자 셸 --------------------------------------------------------
     // 이제부터 커널 태스크 0번은 셸을 띄우고 기다리기만 해요.
@@ -344,6 +371,9 @@ fn ok_fmt(args: core::fmt::Arguments) {
     serial_println!("[ok] {}", args);
 }
 
+/// (14단계) 패닉 중인지. NMI를 받은 다른 CPU가 이것을 보고 멈춰요.
+pub static PANICKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn halt_forever() -> ! {
     loop {
         unsafe { asm!("hlt", options(nomem, nostack)) };
@@ -356,6 +386,11 @@ fn halt_forever() -> ! {
 fn panic(info: &PanicInfo) -> ! {
     // 더 이상 인터럽트를 받지 않아요. 타이머가 다른 태스크로 바꾸지도 못해요.
     unsafe { asm!("cli", options(nomem, nostack)) };
+    // (14단계) 다른 CPU도 모두 멈춰요(NMI). 두 CPU가 동시에 패닉이면 먼저 온 쪽만 찍어요.
+    if PANICKING.swap(true, core::sync::atomic::Ordering::SeqCst) {
+        halt_forever();
+    }
+    smp::halt_others();
     // 누가 화면/시리얼 락을 잡은 채로 여기 왔을 수 있으니 억지로 풀어요.
     unsafe {
         WRITER.force_unlock();

@@ -104,8 +104,18 @@ fn main() {
             cmd.args(net.split_whitespace());
         }
         Err(_) => {
-            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7,hostfwd=tcp::5577-:7777,hostfwd=tcp::5580-:80", "-device", "e1000,netdev=net0"]);
+            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7,hostfwd=tcp::5577-:7777,hostfwd=tcp::5580-:80,hostfwd=tcp::5581-:8080,hostfwd=tcp::5582-:8081", "-device", "e1000,netdev=net0"]);
         }
+    }
+    // (14단계) CPU 수: MYOS_SMP(기본 4). 인자에 -smp가 있으면 그것을 따라요.
+    if !args.iter().any(|a| a == "-smp") {
+        let cpus = env::var("MYOS_SMP").unwrap_or_else(|_| "4".into());
+        cmd.args(["-smp", &cpus]);
+    }
+    // (14단계) CPU 종류: SMEP, UMIP 같은 보안 기능이 있는 모델. MYOS_CPU로 바꿀 수 있어요.
+    if !args.iter().any(|a| a == "-cpu") {
+        let cpu = env::var("MYOS_CPU").unwrap_or_else(|_| "qemu64,+smep,+umip".into());
+        cmd.args(["-cpu", &cpu]);
     }
     // 나머지 인자는 QEMU에 그대로 넘겨요.
     cmd.args(&args);

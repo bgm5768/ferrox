@@ -42,53 +42,69 @@ struct TaskStateSegment {
     io_map_base: u16,
 }
 
-static mut TSS: TaskStateSegment = TaskStateSegment {
-    _reserved1: 0,
-    privilege_stacks: [0; 3],
-    _reserved2: 0,
-    ist: [0; 7],
-    _reserved3: 0,
-    _reserved4: 0,
-    // I/O 권한 비트맵이 없다는 뜻으로 TSS 크기 이상의 값을 넣어요.
-    io_map_base: size_of::<TaskStateSegment>() as u16,
-};
+impl TaskStateSegment {
+    const EMPTY: TaskStateSegment = TaskStateSegment {
+        _reserved1: 0,
+        privilege_stacks: [0; 3],
+        _reserved2: 0,
+        ist: [0; 7],
+        _reserved3: 0,
+        _reserved4: 0,
+        io_map_base: size_of::<TaskStateSegment>() as u16,
+    };
+}
 
-/// 더블 폴트 전용 비상 스택(20 KiB). 스택은 높은 주소에서 낮은 주소로 자라요.
+use crate::smp::MAX_CPUS;
+
+/// (14단계) CPU마다 TSS가 하나씩 있어요. 커널 스택(rsp0)과 비상 스택이 CPU마다 달라야 하니까요.
+static mut TSS: [TaskStateSegment; MAX_CPUS] = [TaskStateSegment::EMPTY; MAX_CPUS];
+
+/// 더블 폴트 때 쓸 비상 스택 크기(CPU마다 하나)
 const EMERGENCY_STACK_SIZE: usize = 20 * 1024;
 
 #[repr(align(16))]
 #[allow(dead_code)] // 직접 읽지는 않고 주소만 써요.
 struct Stack([u8; EMERGENCY_STACK_SIZE]);
 
-static mut EMERGENCY_STACK: Stack = Stack([0; EMERGENCY_STACK_SIZE]);
+static mut EMERGENCY_STACKS: [Stack; MAX_CPUS] = [const { Stack([0; EMERGENCY_STACK_SIZE]) }; MAX_CPUS];
 
-/// GDT 항목 7칸: 빈 칸, 커널 코드, 커널 데이터, 사용자 데이터, 사용자 코드,
-/// TSS(TSS 디스크립터는 16바이트라 2칸을 써요).
-/// 사용자 데이터가 사용자 코드보다 앞에 있는 건 syscall/sysret 명령이 요구하는 순서라서예요.
-/// 지금은 int 0x80을 쓰지만, 나중에 syscall로 바꾸기 쉽게 이 순서로 뒀어요.
 const GDT_ENTRIES: usize = 7;
-static mut GDT: [u64; GDT_ENTRIES] = [
+const GDT_TEMPLATE: [u64; GDT_ENTRIES] = [
     0,
-    // 커널 코드 세그먼트: 존재함(P), 권한 0, 코드, 64비트(L 비트).
-    0x00af_9a00_0000_ffff,
-    // 커널 데이터 세그먼트: 존재함, 권한 0, 읽기/쓰기.
-    0x00cf_9200_0000_ffff,
-    // 사용자 데이터 세그먼트: 커널 데이터와 같고 권한(DPL)만 3. (0x92 -> 0xf2)
-    0x00cf_f200_0000_ffff,
-    // 사용자 코드 세그먼트: 커널 코드와 같고 권한(DPL)만 3. (0x9a -> 0xfa)
-    0x00af_fa00_0000_ffff,
+    0x00af_9a00_0000_ffff, // 0x08 커널 코드: 64비트, 링 0
+    0x00cf_9200_0000_ffff, // 0x10 커널 데이터
+    0x00cf_f200_0000_ffff, // 0x18 사용자 데이터: 링 3
+    0x00af_fa00_0000_ffff, // 0x20 사용자 코드: 64비트, 링 3
     0, // TSS 아랫부분 (init에서 채워요)
     0, // TSS 윗부분
 ];
 
-/// lgdt, lidt 명령에 넘기는 "테이블 크기 + 시작 주소" 묶음.
+/// (14단계) CPU마다 GDT가 하나씩. TSS 칸이 CPU마다 다르고, GDT 주소로 "지금 몇 번 CPU인지"도 알아내요.
+#[repr(C, align(64))]
+struct CpuGdt([u64; GDT_ENTRIES], [u64; 1]); // 64바이트 크기로 맞춰요
+
+static mut GDTS: [CpuGdt; MAX_CPUS] = [const { CpuGdt(GDT_TEMPLATE, [0]) }; MAX_CPUS];
+
+/// (14단계) syscall 명령 입구가 쓰는 CPU별 칸. KERNEL_GS_BASE MSR이 여기를 가리키고,
+/// 입구에서 swapgs로 잠깐 GS를 바꿔 [gs:8], [gs:16]으로 읽고 써요.
+#[repr(C, align(64))]
+pub struct CpuLocal {
+    pub self_ptr: u64,       // gs:0
+    pub user_rsp: u64,       // gs:8  사용자 rsp를 잠깐 적어 두는 칸
+    pub kernel_stack: u64,   // gs:16 이 CPU에서 도는 태스크의 커널 스택 꼭대기
+    pub index: u64,          // gs:24
+}
+
+pub static mut CPU_LOCAL: [CpuLocal; MAX_CPUS] = [const { CpuLocal { self_ptr: 0, user_rsp: 0, kernel_stack: 0, index: 0 } }; MAX_CPUS];
+
+/// lgdt/lidt 명령이 읽는 "테이블 주소 + 크기" 구조
 #[repr(C, packed)]
 pub struct TablePointer {
     pub limit: u16,
     pub base: u64,
 }
 
-/// TSS의 주소와 크기로 16바이트짜리 TSS 디스크립터를 만들어요.
+/// TSS 디스크립터 만들기. 64비트 TSS 디스크립터는 16바이트라 GDT 칸 두 개를 차지해요.
 fn tss_descriptor(base: u64, limit: u64) -> (u64, u64) {
     let mut low = limit & 0xffff; // 크기 0~15비트
     low |= (base & 0xff_ffff) << 16; // 주소 0~23비트
@@ -100,30 +116,35 @@ fn tss_descriptor(base: u64, limit: u64) -> (u64, u64) {
     (low, high)
 }
 
-/// GDT와 TSS를 만들고 CPU에 등록해요. 인터럽트를 켜기 전에 한 번만 불러요.
+/// 0번 CPU(부팅한 CPU)의 GDT와 TSS를 올려요.
 pub fn init() {
-    unsafe {
-        // 1. TSS의 IST 1번 칸에 비상 스택의 "끝" 주소를 적어요.
-        let stack_start = (&raw const EMERGENCY_STACK) as u64;
-        let stack_end = stack_start + EMERGENCY_STACK_SIZE as u64;
-        (*(&raw mut TSS)).ist[(DOUBLE_FAULT_IST - 1) as usize] = stack_end;
+    init_cpu(0);
+}
 
-        // 2. TSS 디스크립터를 GDT에 채워 넣어요.
-        let tss_addr = (&raw const TSS) as u64;
-        let (low, high) = tss_descriptor(tss_addr, size_of::<TaskStateSegment>() as u64 - 1);
-        let gdt = &mut *(&raw mut GDT);
+/// `cpu`번 CPU의 GDT와 TSS를 올리고, 세그먼트 레지스터를 새로 채워요.
+pub fn init_cpu(cpu: usize) {
+    unsafe {
+        let stack_start = (&raw const EMERGENCY_STACKS[cpu]) as u64;
+        let stack_end = stack_start + EMERGENCY_STACK_SIZE as u64;
+        let tss = &raw mut TSS[cpu];
+        (*tss).ist[(DOUBLE_FAULT_IST - 1) as usize] = stack_end;
+
+        let (low, high) = tss_descriptor(tss as u64, size_of::<TaskStateSegment>() as u64 - 1);
+        let gdt = &mut (*(&raw mut GDTS[cpu])).0;
         gdt[5] = low;
         gdt[6] = high;
 
-        // 3. lgdt로 새 GDT를 CPU에 알려요.
+        let local = &raw mut CPU_LOCAL[cpu];
+        (*local).self_ptr = local as u64;
+        (*local).index = cpu as u64;
+
         let pointer = TablePointer {
             limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
             base: gdt.as_ptr() as u64,
         };
         asm!("lgdt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
 
-        // 4. CS는 mov로 바꿀 수 없어서, 스택에 (새 CS, 돌아갈 주소)를 쌓고
-        //    "먼 곳으로 돌아가기"(retfq)로 바꿔요.
+        // cs는 mov로 못 바꿔서, "먼 복귀"(retfq)로 선택자와 주소를 함께 바꿔요.
         asm!(
             "push {sel}",
             "lea {tmp}, [rip + 2f]",
@@ -135,8 +156,6 @@ pub fn init() {
             options(preserves_flags),
         );
 
-        // 5. 나머지 세그먼트 레지스터는 새 데이터 세그먼트로 맞춰요.
-        //    옛 GDT를 가리키는 값이 남아 있으면, 인터럽트에서 돌아올 때(iretq) 오류가 나요.
         asm!(
             "mov ds, {0:x}",
             "mov es, {0:x}",
@@ -145,22 +164,38 @@ pub fn init() {
             options(nostack, preserves_flags),
         );
 
-        // 6. ltr로 TSS를 등록해요.
+        // TSS를 CPU에 알려요.
         asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nostack, preserves_flags));
+
+        // syscall 입구가 swapgs로 찾아갈 CPU별 칸
+        wrmsr(0xc000_0102, local as u64); // KERNEL_GS_BASE
     }
 }
 
-/// 사용자 모드에서 커널로 들어올 때 쓸 스택(rsp0)을 바꿔요. 스케줄러가 사용자 프로세스로
-/// 전환하기 직전에 불러요. 프로세스마다 커널 스택이 따로 있어서, 한 프로세스가 시스템 호출
-/// 안에서 잠들어 있어도 다른 프로세스의 시스템 호출이 그 스택을 덮어쓰지 않아요.
-pub fn set_kernel_stack(top: u64) {
-    unsafe { (*(&raw mut TSS)).privilege_stacks[0] = top };
-    // (11단계) syscall 명령으로 들어올 때는 CPU가 스택을 바꿔 주지 않아요. 입구 어셈블리가 여기서 읽어요.
-    SYSCALL_KERNEL_STACK.store(top, core::sync::atomic::Ordering::Relaxed);
+/// 지금 CPU의 번호. sgdt로 GDT 주소를 읽어서 GDTS 배열의 몇 번째인지 계산해요.
+/// (GDT를 올리기 전이면 0을 돌려줘요.)
+#[inline]
+pub fn cpu_index() -> usize {
+    let mut pointer = TablePointer { limit: 0, base: 0 };
+    unsafe { asm!("sgdt [{}]", in(reg) &mut pointer, options(nostack, preserves_flags)) };
+    let first = (&raw const GDTS) as u64;
+    let base = pointer.base;
+    if base < first {
+        return 0;
+    }
+    let index = ((base - first) / size_of::<CpuGdt>() as u64) as usize;
+    if index < MAX_CPUS { index } else { 0 }
 }
 
-/// (11단계) syscall 입구가 쓸 커널 스택 꼭대기(지금 태스크의 것)
-pub static SYSCALL_KERNEL_STACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// 사용자 모드에서 커널로 들어올 때 쓸 스택(TSS의 rsp0)을 바꿔요. 지금 CPU의 것만 바꿔요.
+/// syscall 명령은 TSS를 보지 않으니, syscall 입구용 칸도 함께 바꿔요.
+pub fn set_kernel_stack(top: u64) {
+    let cpu = cpu_index();
+    unsafe {
+        (*(&raw mut TSS[cpu])).privilege_stacks[0] = top;
+        (*(&raw mut CPU_LOCAL[cpu])).kernel_stack = top;
+    }
+}
 
 fn wrmsr(msr: u32, value: u64) {
     unsafe { asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags)) };
@@ -172,13 +207,11 @@ fn rdmsr(msr: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-/// (11단계) syscall 명령을 켜요. 리눅스 프로그램은 int 0x80이 아니라 syscall 명령으로 커널을 불러요.
-///   EFER(0xC000_0080)의 SCE 비트: syscall/sysret 명령 허락
-///   STAR(0xC000_0081): 들어올 때 쓸 커널 코드 세그먼트(0x08, 스택은 +8 = 0x10)
-///   LSTAR(0xC000_0082): 들어올 곳(linux.rs의 입구 어셈블리)
-///   FMASK(0xC000_0084): 들어올 때 꺼 둘 플래그. 인터럽트(IF), 방향(DF), 한 단계 실행(TF) 등.
-///                       그래서 int 0x80처럼 시스템 호출 도중에는 인터럽트가 꺼져 있어요.
-/// 돌아갈 때는 sysret 대신 iretq를 써요(int 0x80 길과 같은 모양이라 fork, exec가 그대로 통해요).
+/// (11단계) syscall 명령을 켜요. CPU마다 불러야 해요(MSR은 CPU마다 따로 있어요).
+///   - EFER(0xC0000080)의 SCE 비트: syscall/sysret 사용 허락
+///   - STAR(0xC0000081): syscall 때 쓸 커널 cs/ss 선택자
+///   - LSTAR(0xC0000082): syscall 때 뛰어갈 주소(입구)
+///   - FMASK(0xC0000084): syscall 때 끌 플래그. 인터럽트(IF), 방향(DF), 트랩(TF), AC 등을 꺼요.
 pub fn init_syscall(entry: u64) {
     wrmsr(0xc000_0080, rdmsr(0xc000_0080) | 1);
     wrmsr(0xc000_0081, (0x13u64 << 48) /* sysret용: 0x13+8 = 사용자 데이터, 0x13+16 = 사용자 코드 */ | ((KERNEL_CODE as u64) << 32));

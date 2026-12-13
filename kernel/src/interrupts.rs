@@ -92,6 +92,7 @@ impl IdtEntry {
 
 /// CPU 예외 번호들.
 const DIVIDE_ERROR: usize = 0;
+const NMI: usize = 2;
 const BREAKPOINT: usize = 3;
 const INVALID_OPCODE: usize = 6;
 const DOUBLE_FAULT: usize = 8;
@@ -119,7 +120,20 @@ pub fn init() {
         idt[KEYBOARD_VECTOR as usize] = IdtEntry::new(keyboard_entry as *const () as u64, 0);
         // 사용자 프로그램이 `int 0x80`으로 부를 수 있게 dpl 3으로 열어 둬요.
         idt[SYSCALL_VECTOR] = IdtEntry::with_privilege(crate::syscall::syscall_entry as *const () as u64, 0, 3);
+        // (14단계) CPU끼리 보내는 인터럽트와 AP의 타이머
+        idt[NMI] = IdtEntry::new(nmi_handler as *const () as u64, DOUBLE_FAULT_IST);
+        idt[crate::smp::VECTOR_FLUSH as usize] = IdtEntry::new(crate::smp::flush_handler as *const () as u64, 0);
+        idt[crate::smp::VECTOR_SPURIOUS as usize] = IdtEntry::new(crate::smp::spurious_handler as *const () as u64, 0);
+        idt[crate::smp::VECTOR_RESCHED as usize] = IdtEntry::new(resched_entry as *const () as u64, 0);
+        idt[crate::smp::VECTOR_LAPIC_TIMER as usize] = IdtEntry::new(lapic_timer_entry as *const () as u64, 0);
+    }
+    load_idt();
+}
 
+/// IDT를 이 CPU에 올려요. (14단계) 다른 CPU(AP)도 같은 IDT를 써요.
+pub fn load_idt() {
+    unsafe {
+        let idt = &mut *(&raw mut IDT);
         let pointer = TablePointer {
             limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,
             base: idt.as_ptr() as u64,
@@ -216,6 +230,7 @@ fn user_byte_at(address: u64) -> Option<u8> {
 
 /// 0번: 0으로 나누기
 extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
+    let _bkl = crate::smp::bkl_enter();
     if from_user(&frame) {
         kill_user("divide by zero", &frame);
     }
@@ -224,6 +239,7 @@ extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
 
 /// 6번: CPU가 모르는 명령(ud2 같은)
 extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
+    let _bkl = crate::smp::bkl_enter();
     if from_user(&frame) {
         kill_user("invalid instruction", &frame);
     }
@@ -233,6 +249,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
 /// 13번: 권한이나 세그먼트 규칙을 어기면 와요.
 /// 사용자 모드에서 cli, hlt, in/out 같은 "특권 명령"을 쓰면 여기로 와요.
 extern "x86-interrupt" fn general_protection_handler(frame: InterruptStackFrame, code: u64) {
+    let _bkl = crate::smp::bkl_enter();
     if from_user(&frame) {
         let what = match user_byte_at(frame.instruction_pointer) {
             Some(0xfa) => "privileged instruction (cli)",
@@ -260,6 +277,16 @@ fn read_cr2() -> u64 {
 ///   비트 4: 1이면 명령을 가져오다가 남(실행 금지 페이지를 실행)
 extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u64) {
     let address = read_cr2();
+    // (14단계) 다른 CPU가 커널 안에 있으면 기다려요(페이지 테이블은 한 번에 한 CPU만 고쳐요).
+    let _bkl = crate::smp::bkl_enter();
+    // (14단계) 다른 CPU가 이미 이 페이지를 고쳐 놨는데(COW 복사 등) 내 TLB에 옛 값이 남아서 난 폴트면,
+    // TLB만 비우고 다시 해 보면 돼요.
+    if from_user(&frame) && (memory::USER_START..memory::USER_END).contains(&address)
+        && memory::access_allowed(memory::current_l4(), address, code & 2 != 0, code & 16 != 0)
+    {
+        unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+        return;
+    }
     let action = if code & 16 != 0 { "execute" } else if code & 2 != 0 { "write" } else { "read" };
     // (8단계) 사용자 페이지에 "쓰기"를 하다가 권한 위반(비트 0과 1)이 났고, 그 페이지가 fork 뒤
     // 나눠 쓰는(copy-on-write) 페이지라면 잘못이 아니에요. 지금 복사해 주고 그냥 돌아가면,
@@ -336,16 +363,41 @@ core::arch::global_asm!(
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
     "iretq",
+    ".global lapic_timer_entry",
+    "lapic_timer_entry:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "call {lapic_timer}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    ".global resched_entry",
+    "resched_entry:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "call {resched}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
     timer = sym timer_handler,
     keyboard = sym keyboard_handler,
+    lapic_timer = sym lapic_timer_handler,
+    resched = sym resched_handler,
 );
 
 unsafe extern "C" {
     fn timer_entry();
     fn keyboard_entry();
+    fn lapic_timer_entry();
+    fn resched_entry();
 }
 
 extern "C" fn timer_handler(regs: &mut crate::syscall::Registers) {
+    let _bkl = crate::smp::bkl_enter();
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     if ticks % 10 == 0 {
         console::draw_status(ticks);
@@ -354,6 +406,32 @@ extern "C" fn timer_handler(regs: &mut crate::syscall::Registers) {
     pic::end_of_interrupt(TIMER_VECTOR);
     scheduler::on_timer_tick(ticks);
     crate::signal::deliver(regs, None);
+}
+
+/// (14단계) AP의 로컬 APIC 타이머(100 Hz). 전체 시계(TICKS)는 0번 CPU의 PIT이 세고,
+/// 여기서는 이 CPU에서 도는 태스크의 시간 조각만 세요.
+extern "C" fn lapic_timer_handler(regs: &mut crate::syscall::Registers) {
+    crate::apic::eoi();
+    let _bkl = crate::smp::bkl_enter();
+    scheduler::on_cpu_tick();
+    crate::signal::deliver(regs, None);
+}
+
+/// (14단계) 다른 CPU가 "할 일이 생겼어" 또는 "네가 돌리는 태스크가 끝났어"라고 알려 왔어요.
+extern "C" fn resched_handler(regs: &mut crate::syscall::Registers) {
+    crate::apic::eoi();
+    let _bkl = crate::smp::bkl_enter();
+    scheduler::on_resched();
+    crate::signal::deliver(regs, None);
+}
+
+/// (14단계) NMI: 다른 CPU가 패닉이 나서 모두 멈추라고 했어요.
+extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
+    if crate::PANICKING.load(Ordering::Relaxed) {
+        loop {
+            unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+        }
+    }
 }
 
 /// (6단계) 네트워크 카드 인터럽트가 들어오는 번호. set_nic_irq가 정해요.
@@ -375,6 +453,7 @@ pub fn set_nic_irq(irq: u8) {
 /// 여기서는 원인 레지스터를 읽어 카드를 진정시키고, net 태스크를 깨우기만 해요.
 /// 패킷 처리는 시간이 걸리니 인터럽트 안에서 하지 않고 net 태스크가 해요.
 extern "x86-interrupt" fn nic_handler(_frame: InterruptStackFrame) {
+    let _bkl = crate::smp::bkl_enter();
     crate::net::on_interrupt();
     pic::end_of_interrupt(NIC_VECTOR.load(Ordering::Relaxed));
     scheduler::wake_net_task();
@@ -386,6 +465,7 @@ extern "x86-interrupt" fn nic_handler(_frame: InterruptStackFrame) {
 /// 0x60번 포트에서 "스캔 코드"(어느 키가 눌렸는지를 나타내는 숫자)를 꼭 읽어야
 /// 키보드가 다음 키를 보내 줘요.
 extern "C" fn keyboard_handler(regs: &mut crate::syscall::Registers) {
+    let _bkl = crate::smp::bkl_enter();
     let scancode = unsafe { crate::port::inb(0x60) };
     let event = keyboard::handle_scancode(scancode);
     // EOI를 먼저 보내요. Ctrl+C 처리에서 다른 태스크로 넘어갈 수 있거든요.

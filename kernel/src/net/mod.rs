@@ -150,7 +150,7 @@ pub fn tsc_to_us(cycles: u64) -> u64 {
 }
 
 /// 타이머(10 ms 틱)로 TSC의 빠르기를 재요. 틱 경계에서 시작해서 5틱(50 ms) 동안 센 값으로 나눠요.
-fn calibrate_tsc() {
+pub fn calibrate_tsc() {
     let wait_tick = |t: u64| {
         while now_ticks() < t {
             unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };

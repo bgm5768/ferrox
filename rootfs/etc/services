@@ -1,0 +1,10 @@
+# (14단계) 서비스 관리자 svd가 부팅 때 띄우는 서비스 목록이에요.
+# 한 줄에 하나: 이름  명령 [인자...]
+# 서비스가 끝나면 1초, 2초, 4초 ... (최대 30초) 뒤에 다시 띄워요.
+# 출력은 /var/log/이름.log에 쌓여요. 상태는 svc, 로그는 svc log 이름.
+# 재부팅해도 남을 서비스는 /disk/etc/services에 적어요(같은 이름이면 그쪽이 이겨요).
+#
+# web: epoll 하나로 여러 연결을 받는 작은 HTTP 서버. 호스트에서 http://127.0.0.1:5581/
+web     /bin/cepoll serve 8080
+# www: busybox httpd가 /www 폴더를 내줘요. 호스트에서 http://127.0.0.1:5582/
+www     /bin/busybox httpd -f -p 8081 -h /www

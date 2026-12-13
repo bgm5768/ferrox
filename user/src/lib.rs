@@ -494,6 +494,11 @@ pub struct SysInfo {
     pub shared_frames: u64,
     pub cow_copies: u64,
     pub cow_reuses: u64,
+    /// (14단계) 켜진 CPU 수, 커널 잠금을 기다린 횟수, 다른 CPU의 TLB를 비운 횟수, CPU끼리 보낸 인터럽트 수
+    pub cpus: u64,
+    pub bkl_contended: u64,
+    pub shootdowns: u64,
+    pub ipis: u64,
 }
 
 pub fn sysinfo() -> SysInfo {

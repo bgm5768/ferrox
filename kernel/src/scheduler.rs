@@ -26,6 +26,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::syscall::SysError;
+use crate::smp::{cpu_id, MAX_CPUS};
 
 /// 타이머가 몇 번 울릴 때마다 다음 태스크로 넘길지. 100 Hz라서 2면 20 ms예요.
 pub const TIME_SLICE_TICKS: u64 = 2;
@@ -80,9 +81,12 @@ pub fn set_foreground(pgid: u64) {
 
 struct Scheduler {
     tasks: Vec<Task>,
-    current: u64,
+    /// (14단계) CPU마다 지금 돌고 있는 태스크
+    current: [u64; MAX_CPUS],
     next_id: u64,
-    slice_used: u64,
+    slice_used: [u64; MAX_CPUS],
+    /// (14단계) CPU마다 할 일이 없을 때 도는 idle 태스크 (NONE = 아직 없음)
+    idle: [u64; MAX_CPUS],
     /// 좀비들. wait가 가져가면 지워요.
     exited: Vec<Zombie>,
 }
@@ -95,19 +99,137 @@ pub static REAPED: AtomicU64 = AtomicU64::new(0);
 
 pub const KERNEL: u64 = 0;
 pub const IDLE: u64 = 1;
+const NONE: u64 = u64::MAX;
+
+impl Scheduler {
+    /// 지금 이 CPU에서 도는 태스크
+    fn cur(&self) -> u64 {
+        self.current[cpu_id()]
+    }
+
+    fn is_idle(&self, id: u64) -> bool {
+        self.idle.contains(&id)
+    }
+
+    /// 이 태스크가 지금 어느 CPU 위에서 돌고 있는지
+    fn running_on(&self, id: u64) -> Option<usize> {
+        self.current.iter().position(|&c| c == id)
+    }
+}
+
+/// (14단계) 태스크가 다른 CPU에서 돌고 있으면 그 CPU에게 스케줄러를 돌려 보라고 알려요.
+/// (시그널을 받았거나 끝났을 때 다음 타이머까지 기다리지 않게요.)
+fn nudge(s: &Scheduler, id: u64) {
+    if let Some(cpu) = s.running_on(id) {
+        crate::smp::resched(cpu);
+    }
+}
 
 /// 지금 흐름(kernel_main)을 태스크 0번으로 등록하고 idle 태스크(1번)를 만들어요.
 pub fn init() {
     let mut tasks = Vec::new();
     tasks.push(Task::from_boot(KERNEL, "kernel"));
     tasks.push(Task::new_kernel(IDLE, "idle", KERNEL, idle_task, 0).expect("no kernel stack for idle"));
-    *SCHED.lock() = Some(Scheduler { tasks, current: KERNEL, next_id: 2, slice_used: 0, exited: Vec::new() });
+    let mut current = [NONE; MAX_CPUS];
+    current[0] = KERNEL;
+    let mut idle = [NONE; MAX_CPUS];
+    idle[0] = IDLE;
+    *SCHED.lock() = Some(Scheduler { tasks, current, next_id: 2, slice_used: [0; MAX_CPUS], idle, exited: Vec::new() });
     TASK_COUNT.store(2, Ordering::Relaxed);
 }
 
 fn idle_task(_: usize) {
+    idle_loop()
+}
+
+/// (14단계) 할 일이 없는 CPU가 도는 곳. 큰 커널 잠금을 내놓고 인터럽트가 올 때까지 쉬어요.
+/// 인터럽트(타이머, 다른 CPU의 IPI)가 오면 처리 함수가 잠금을 잡고 스케줄러를 돌려요.
+pub fn idle_loop() -> ! {
     loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+        crate::smp::bkl_release_all();
+        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+    }
+}
+
+/// (14단계) 새로 켜진 CPU(AP)를 스케줄러에 넣어요. 지금 돌고 있는 흐름이 그 CPU의 idle 태스크가 돼요.
+pub fn add_idle_cpu(cpu: usize) {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut().unwrap();
+    let id = s.next_id;
+    s.next_id += 1;
+    let mut name = String::from("idle");
+    let _ = core::fmt::Write::write_fmt(&mut name, format_args!("{}", cpu));
+    s.tasks.push(Task::from_boot(id, &name));
+    s.current[cpu] = id;
+    s.idle[cpu] = id;
+    TASK_COUNT.store(s.tasks.len(), Ordering::Relaxed);
+}
+
+/// (14단계) 큰 커널 잠금을 내놓기 직전에 불러요. 기다리는(Ready) 태스크가 있는데 놀고 있는 CPU가
+/// 있으면 IPI로 깨워요. 그래야 새로 만든 스레드가 바로 다른 CPU에서 돌기 시작해요.
+/// (14단계) "놀고 있는 CPU가 데려가면 좋을 태스크가 생겼다"는 표시. 새로 만든 태스크(fork, 스레드)와
+/// 타이머에 밀려난 태스크일 때만 켜요. 커널 잠금을 풀 때 이게 켜져 있으면 놀고 있는 CPU를 IPI로 깨워요.
+/// 잠에서 깬 태스크(파이프·네트워크·키보드)는 깨운 CPU가 곧 직접 돌리는 일이 많아서 켜지 않아요.
+/// 그때마다 다른 CPU를 깨우면 커널 잠금 다툼과 IPI만 늘어서, 웹 서버 시험에서 처리량이 절반이 됐어요.
+/// (놀고 있는 CPU도 10 ms마다 타이머로 깨어나 일을 찾아요.)
+static KICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub fn mark_kick() {
+    KICK.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn take_kick() -> bool {
+    KICK.load(core::sync::atomic::Ordering::Relaxed) && KICK.swap(false, core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn kick_idle_cpus() {
+    let guard = SCHED.lock();
+    let Some(s) = guard.as_ref() else { return };
+    let mut ready = s.tasks.iter().filter(|t| t.state == State::Ready && !s.is_idle(t.id)).count();
+    if ready == 0 {
+        return;
+    }
+    let me = cpu_id();
+    for cpu in 0..MAX_CPUS {
+        if ready == 0 {
+            break;
+        }
+        if cpu != me && s.current[cpu] != NONE && s.current[cpu] == s.idle[cpu] && crate::smp::is_online(cpu) {
+            crate::smp::resched(cpu);
+            ready -= 1;
+        }
+    }
+}
+
+/// (14단계) 다른 CPU가 보낸 "스케줄러를 돌려 봐" IPI.
+pub fn on_resched() {
+    let switch = {
+        let guard = SCHED.lock();
+        let Some(s) = guard.as_ref() else { return };
+        let id = s.cur();
+        s.is_idle(id) || current_doomed(s)
+    };
+    if switch {
+        schedule();
+    }
+}
+
+/// (14단계) AP의 타이머 틱: 이 CPU에서 도는 태스크의 시간 조각만 세요.
+pub fn on_cpu_tick() {
+    let switch = {
+        let mut guard = SCHED.lock();
+        let Some(s) = guard.as_mut() else { return };
+        let cpu = cpu_id();
+        let id = s.current[cpu];
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.id == id) {
+            t.cpu_ticks += 1;
+        }
+        s.slice_used[cpu] += 1;
+        current_doomed(s) || s.slice_used[cpu] >= TIME_SLICE_TICKS || s.is_idle(id)
+    };
+    if switch {
+        schedule();
     }
 }
 
@@ -116,9 +238,10 @@ pub fn spawn_kernel(name: &str, entry: Entry, arg: usize) -> Option<u64> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut()?;
     let id = s.next_id;
-    let task = Task::new_kernel(id, name, s.current, entry, arg)?;
+    let task = Task::new_kernel(id, name, s.cur(), entry, arg)?;
     s.next_id += 1;
     s.tasks.push(task);
+    mark_kick();
     TASK_COUNT.store(s.tasks.len(), Ordering::Relaxed);
     Some(id)
 }
@@ -129,7 +252,7 @@ pub fn add_user(name: &str, user: UserInfo) -> Option<u64> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
     let id = s.next_id;
-    let me = s.current;
+    let me = s.cur();
     // (13단계) 부모는 "프로세스"(스레드 그룹) 번호예요. 스레드가 띄워도 부모는 그 프로세스예요.
     let parent = s.tasks.iter().find(|t| t.id == me).map_or(me, |t| t.tgid);
     // 새 프로세스는 부모의 지금 디렉터리를 물려받아요.
@@ -139,6 +262,7 @@ pub fn add_user(name: &str, user: UserInfo) -> Option<u64> {
     task.pgid = s.tasks.iter().find(|t| t.id == me && t.is_user()).map_or(id, |t| t.pgid);
     s.next_id += 1;
     s.tasks.push(task);
+    mark_kick();
     TASK_COUNT.store(s.tasks.len(), Ordering::Relaxed);
     Some(id)
 }
@@ -149,22 +273,23 @@ pub fn add_child(make: impl FnOnce(u64, &Task) -> Option<Task>) -> Option<u64> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
     let id = s.next_id;
-    let parent = s.tasks.iter().find(|t| t.id == s.current)?;
+    let parent = s.tasks.iter().find(|t| t.id == s.cur())?;
     let task = make(id, parent)?;
     s.next_id += 1;
     s.tasks.push(task);
+    mark_kick();
     TASK_COUNT.store(s.tasks.len(), Ordering::Relaxed);
     Some(id)
 }
 
 pub fn current_id() -> u64 {
-    SCHED.lock().as_ref().map_or(0, |s| s.current)
+    SCHED.lock().as_ref().map_or(0, |s| s.cur())
 }
 
 /// (13단계) 지금 태스크의 프로세스 번호(스레드 그룹 번호). getpid가 돌려주는 값이에요.
 pub fn current_tgid() -> u64 {
     let guard = SCHED.lock();
-    guard.as_ref().map_or(0, |s| s.tasks.iter().find(|t| t.id == s.current).map_or(s.current, |t| t.tgid))
+    guard.as_ref().map_or(0, |s| s.tasks.iter().find(|t| t.id == s.cur()).map_or(s.cur(), |t| t.tgid))
 }
 
 /// (13단계) 지금 프로세스의 살아 있는 스레드 모두(자기 자신 포함)에 f를 해요.
@@ -172,7 +297,7 @@ pub fn current_tgid() -> u64 {
 pub fn with_group(mut f: impl FnMut(&mut Task)) {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
-    let tgid = s.tasks.iter().find(|t| t.id == s.current).map_or(s.current, |t| t.tgid);
+    let tgid = s.tasks.iter().find(|t| t.id == s.cur()).map_or(s.cur(), |t| t.tgid);
     for t in s.tasks.iter_mut().filter(|t| t.tgid == tgid && t.state != State::Finished) {
         f(t);
     }
@@ -187,7 +312,7 @@ fn live_members(s: &Scheduler, tgid: u64) -> usize {
 pub fn thread_count() -> usize {
     let guard = SCHED.lock();
     let s = guard.as_ref().unwrap();
-    let tgid = s.tasks.iter().find(|t| t.id == s.current).map_or(s.current, |t| t.tgid);
+    let tgid = s.tasks.iter().find(|t| t.id == s.cur()).map_or(s.cur(), |t| t.tgid);
     live_members(s, tgid)
 }
 
@@ -196,7 +321,7 @@ pub fn thread_count() -> usize {
 pub fn with_current<R>(f: impl FnOnce(&mut Task) -> R) -> R {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
-    let id = s.current;
+    let id = s.cur();
     f(s.tasks.iter_mut().find(|t| t.id == id).unwrap())
 }
 
@@ -338,6 +463,13 @@ fn kill_group(s: &mut Scheduler, tgid: u64, code: i64) {
             t.state = State::Ready;
         }
     }
+    // (14단계) 다른 CPU에서 사용자 코드를 돌리고 있는 스레드에게 바로 알려요.
+    if crate::smp::online() > 1 {
+        let me = s.cur();
+        for t in s.tasks.iter().filter(|t| t.tgid == tgid && t.id != me) {
+            nudge(s, t.id);
+        }
+    }
 }
 
 /// (12단계) 시그널 하나를 받았을 때 할 일.
@@ -389,6 +521,18 @@ fn interruptible(state: State) -> bool {
 /// (12단계) 시그널 하나를 태스크 id에게 보내요(스케줄러 락을 잡은 채로).
 /// 결과: None = 그런 태스크 없음, Some(true) = 그 태스크가 끝났음, Some(false) = 끝나지 않았음
 fn post(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) -> Option<bool> {
+    let result = post_inner(s, id, sig, info);
+    // (14단계) 받는 태스크(또는 그 프로세스의 스레드들)가 다른 CPU에서 돌고 있으면 바로 알려요.
+    if result.is_some() && crate::smp::online() > 1 {
+        let tgid = s.tasks.iter().find(|t| t.id == id).map_or(id, |t| t.tgid);
+        for t in s.tasks.iter().filter(|t| t.tgid == tgid) {
+            nudge(s, t.id);
+        }
+    }
+    result
+}
+
+fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) -> Option<bool> {
     let t = s.tasks.iter_mut().find(|t| t.id == id && t.state != State::Finished && t.is_user())?;
     if sig == 0 {
         return Some(false);
@@ -462,7 +606,7 @@ fn post_process(s: &mut Scheduler, tgid: u64, sig: u64, info: crate::task::SigIn
 
 /// 지금 태스크가 끝났거나 끝나는 중인가요? (시그널을 보낸 뒤 부른 쪽이 바로 exit_current 해야 하는지)
 fn current_doomed(s: &Scheduler) -> bool {
-    s.tasks.iter().find(|t| t.id == s.current).is_some_and(|t| t.state == State::Finished || t.exiting.is_some())
+    s.tasks.iter().find(|t| t.id == s.cur()).is_some_and(|t| t.state == State::Finished || t.exiting.is_some())
 }
 
 /// 1..=64번 시그널의 비트. 리눅스의 sigset_t처럼 n번은 비트 n-1이에요.
@@ -492,7 +636,7 @@ pub fn signal_ex(target: i64, sig: u64, code: i32) -> Result<SignalResult, SysEr
     }
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
-    let sender = s.current;
+    let sender = s.cur();
     // (13단계) 받는 쪽은 프로세스(스레드 그룹) 단위예요. 스레드 번호로 불러도 그 스레드의 프로세스가 받아요.
     let mut targets: Vec<(u64, String)> = Vec::new();
     for t in s.tasks.iter().filter(|t| t.state != State::Finished && t.is_user()) {
@@ -531,7 +675,7 @@ pub fn signal_thread(tgid: i64, tid: u64, sig: u64) -> Result<bool, SysError> {
     if sig == 0 {
         return Ok(false);
     }
-    let sender = s.tasks.iter().find(|t| t.id == s.current).map_or(0, |t| t.tgid);
+    let sender = s.tasks.iter().find(|t| t.id == s.cur()).map_or(0, |t| t.tgid);
     // SI_TKILL(-6): tkill/tgkill로 보낸 시그널이라는 표시
     post(s, tid, sig, crate::task::SigInfo { code: -6, pid: sender as u32, status: 0 });
     Ok(current_doomed(s))
@@ -547,7 +691,7 @@ pub fn signal_self(sig: u64) {
     let terminated = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().unwrap();
-        let id = s.current;
+        let id = s.cur();
         post(s, id, sig, crate::task::SigInfo { code: 0x80, pid: 0, status: 0 });
         current_doomed(s)
     };
@@ -561,7 +705,7 @@ pub fn signal_self(sig: u64) {
 pub fn signal_pending() -> bool {
     let guard = SCHED.lock();
     let Some(s) = guard.as_ref() else { return false };
-    s.tasks.iter().find(|t| t.id == s.current).is_some_and(has_signal)
+    s.tasks.iter().find(|t| t.id == s.cur()).is_some_and(has_signal)
 }
 
 /// 이 태스크에 처리할 시그널이 와 있나요? (13단계) 프로세스가 끝나는 중이면 언제나 "예"예요.
@@ -610,6 +754,7 @@ pub fn interrupt_foreground() -> (Vec<(u64, String)>, bool, bool) {
 
 /// (8단계) 파이프 상태가 바뀌었어요: 그 파이프를 기다리던 태스크를 깨워요.
 pub fn wake_pipe_waiters(id: u64) {
+    POLL_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
         for t in s.tasks.iter_mut() {
@@ -632,7 +777,7 @@ pub fn reschedule() {
 
 /// (6단계) 지금 idle이 돌고 있다면 바로 다른 태스크로 넘겨요(인터럽트 처리 함수 안에서 불러요).
 pub fn preempt_idle() {
-    let idle = SCHED.lock().as_ref().is_some_and(|s| s.current == IDLE);
+    let idle = SCHED.lock().as_ref().is_some_and(|s| s.is_idle(s.cur()));
     if idle {
         schedule();
     }
@@ -655,6 +800,7 @@ pub fn wait_for_key(ready: fn() -> bool) {
 }
 
 pub fn wake_key_waiters() {
+    POLL_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
         for t in s.tasks.iter_mut().filter(|t| t.state == State::WaitingForKey || matches!(t.state, State::WaitingForPoll { .. })) {
@@ -706,6 +852,7 @@ pub fn wait_for_net(until: u64) {
 
 /// 네트워크에 무슨 일이 생겼어요: 기다리던 태스크를 모두 깨워 각자 조건을 다시 보게 해요.
 pub fn wake_net_waiters() {
+    POLL_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
         for t in s.tasks.iter_mut() {
@@ -715,6 +862,10 @@ pub fn wake_net_waiters() {
         }
     }
 }
+
+/// (14단계) 파이프·키보드·네트워크에 일이 생길 때마다 1씩 늘어요. epoll의 EPOLLET가
+/// "지난번 알린 뒤로 새 일이 있었나"를 볼 때 써요.
+pub static POLL_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// (12단계) poll/select가 잠들어요. 부르는 쪽이 인터럽트를 끈 채로 "준비된 것이 없다"를 확인한 뒤 불러요.
 pub fn wait_for_poll(until: u64) {
@@ -737,10 +888,10 @@ pub fn wait(pid: u64) -> Option<i64> {
             if let Some(i) = s.exited.iter().position(|z| z.pid == pid) {
                 return Some(s.exited.remove(i).code);
             }
-            if pid == s.current || !s.tasks.iter().any(|t| t.id == pid && t.state != State::Finished) {
+            if pid == s.cur() || !s.tasks.iter().any(|t| t.id == pid && t.state != State::Finished) {
                 return None;
             }
-            let me = s.current;
+            let me = s.cur();
             s.tasks.iter_mut().find(|t| t.id == me).unwrap().state = State::WaitingForExit { pid };
         }
         schedule();
@@ -757,7 +908,7 @@ pub fn waitpid(pid: i64, nohang: bool) -> Result<Option<(u64, i64)>, SysError> {
         {
             let mut guard = SCHED.lock();
             let s = guard.as_mut().unwrap();
-            let me_thread = s.current;
+            let me_thread = s.cur();
             // (13단계) 자식은 "프로세스"의 자식이에요. 어느 스레드가 기다려도 돼요.
             let me = s.tasks.iter().find(|t| t.id == me_thread).map_or(me_thread, |t| t.tgid);
             let mine = |p: u64| pid == -1 || p == pid as u64;
@@ -796,7 +947,7 @@ pub fn exit_current(code: i64) -> ! {
         let table = {
             let mut guard = SCHED.lock();
             let s = guard.as_mut().unwrap();
-            let id = s.current;
+            let id = s.cur();
             let tgid = s.tasks.iter().find(|t| t.id == id).map_or(id, |t| t.tgid);
             if live_members(s, tgid) > 1 {
                 kill_group(s, tgid, code);
@@ -811,7 +962,7 @@ pub fn exit_current(code: i64) -> ! {
         {
             let mut guard = SCHED.lock();
             let s = guard.as_mut().unwrap();
-            let id = s.current;
+            let id = s.cur();
             finish(s, id, code);
         }
         schedule();
@@ -826,7 +977,7 @@ pub fn exit_thread(code: i64) -> ! {
         let (others, ctid, l4) = {
             let guard = SCHED.lock();
             let s = guard.as_ref().unwrap();
-            let t = s.tasks.iter().find(|t| t.id == s.current).unwrap();
+            let t = s.tasks.iter().find(|t| t.id == s.cur()).unwrap();
             (live_members(s, t.tgid) > 1, t.clear_child_tid, t.l4())
         };
         if !others {
@@ -841,7 +992,7 @@ pub fn exit_thread(code: i64) -> ! {
         {
             let mut guard = SCHED.lock();
             let s = guard.as_mut().unwrap();
-            let id = s.current;
+            let id = s.cur();
             finish(s, id, code);
         }
         schedule();
@@ -851,13 +1002,18 @@ pub fn exit_thread(code: i64) -> ! {
 
 /// (13단계) 프로세스가 끝나는 중이라 이 스레드가 사용자 모드로 돌아가지 않고 끝나요(signal::deliver가 불러요).
 pub fn exit_if_dying() {
+    // (14단계) 다른 CPU가 이 태스크를 이미 끝냈으면(Finished) 바로 비켜요.
+    if with_current(|t| t.state == State::Finished) {
+        without_interrupts(schedule);
+        unreachable!("finished task was scheduled again");
+    }
     let code = with_current(|t| t.exiting);
     if let Some(code) = code {
         without_interrupts(|| {
             {
                 let mut guard = SCHED.lock();
                 let s = guard.as_mut().unwrap();
-                let id = s.current;
+                let id = s.cur();
                 finish(s, id, code);
             }
             schedule();
@@ -870,11 +1026,15 @@ pub fn exit_if_dying() {
 pub fn kill_other_threads() {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
-    let me = s.current;
+    let me = s.cur();
     let tgid = s.tasks.iter().find(|t| t.id == me).map_or(me, |t| t.tgid);
     for t in s.tasks.iter_mut().filter(|t| t.tgid == tgid && t.id != me && t.state != State::Finished) {
         serial_println!("[sched] #{} {} exec 때문에 스레드 끝남", t.id, t.name);
         t.state = State::Finished;
+    }
+    let ids: Vec<u64> = s.tasks.iter().filter(|t| t.tgid == tgid && t.id != me).map(|t| t.id).collect();
+    for id in ids {
+        nudge(s, id);
     }
 }
 
@@ -938,7 +1098,7 @@ pub fn futex_requeue(l4: u64, addr: u64, wake: u64, addr2: u64, mv: u64) -> (u64
 pub fn current_panel() -> Option<usize> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
-    let id = s.current;
+    let id = s.cur();
     if let Some(p) = s.tasks.iter().find(|t| t.id == id).and_then(|t| t.panel) {
         return Some(p);
     }
@@ -952,7 +1112,7 @@ fn block_current(state: State) {
         {
             let mut guard = SCHED.lock();
             let s = guard.as_mut().unwrap();
-            let id = s.current;
+            let id = s.cur();
             s.tasks.iter_mut().find(|t| t.id == id).unwrap().state = state;
         }
         schedule();
@@ -968,10 +1128,10 @@ pub fn on_timer_tick(now: u64) {
         let mut stuck = Vec::new();
         for t in s.tasks.iter_mut() {
             match t.state {
-                State::Sleeping { until } | State::WaitingForNic { until } if now >= until => t.state = State::Ready,
-                State::WaitingForNet { until } if until != 0 && now >= until => t.state = State::Ready,
-                State::WaitingForPoll { until } if now >= until => t.state = State::Ready,
-                State::WaitingForFutex { until, .. } if now >= until => t.state = State::Ready,
+                State::Sleeping { until } | State::WaitingForNic { until } if now >= until => { t.state = State::Ready; }
+                State::WaitingForNet { until } if until != 0 && now >= until => { t.state = State::Ready; }
+                State::WaitingForPoll { until } if now >= until => { t.state = State::Ready; }
+                State::WaitingForFutex { until, .. } if now >= until => { t.state = State::Ready; }
                 _ => {}
             }
             // (13단계) 끝내 달라고 한 지 1초가 넘었는데 아직 잠들어 있는 스레드: 깨워도 다시 잠드는 곳에 있나 봐요.
@@ -999,12 +1159,13 @@ pub fn on_timer_tick(now: u64) {
                 current_died = true;
             }
         }
-        let id = s.current;
+        let cpu = cpu_id();
+        let id = s.current[cpu];
         if let Some(t) = s.tasks.iter_mut().find(|t| t.id == id) {
             t.cpu_ticks += 1;
         }
-        s.slice_used += 1;
-        current_died || s.slice_used >= TIME_SLICE_TICKS || id == IDLE
+        s.slice_used[cpu] += 1;
+        current_died || current_doomed(s) || s.slice_used[cpu] >= TIME_SLICE_TICKS || s.is_idle(id)
     };
     if switch {
         schedule();
@@ -1025,10 +1186,11 @@ fn schedule() {
     let (old_rsp, new_rsp, new_l4) = {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().unwrap();
-        s.slice_used = 0;
+        let cpu = cpu_id();
+        s.slice_used[cpu] = 0;
 
         // 2. 지금 태스크가 계속 실행할 수 있는 상태였다면 줄 끝으로 돌려보내요.
-        let cur = s.tasks.iter().position(|t| t.id == s.current).unwrap();
+        let cur = s.tasks.iter().position(|t| t.id == s.cur()).unwrap();
         if s.tasks[cur].state == State::Running {
             s.tasks[cur].state = State::Ready;
         }
@@ -1037,13 +1199,17 @@ fn schedule() {
         let n = s.tasks.len();
         let next = (1..=n)
             .map(|step| (cur + step) % n)
-            .find(|&i| s.tasks[i].id != IDLE && s.tasks[i].state == State::Ready)
-            .unwrap_or_else(|| s.tasks.iter().position(|t| t.id == IDLE).unwrap());
+            .find(|&i| s.tasks[i].state == State::Ready && !s.is_idle(s.tasks[i].id))
+            .unwrap_or_else(|| s.tasks.iter().position(|t| t.id == s.idle[cpu]).unwrap());
         s.tasks[next].state = State::Running;
+        // 밀려난 태스크가 있으면 놀고 있는 CPU가 데려가게 해요.
+        if next != cur && s.tasks[cur].state == State::Ready && !s.is_idle(s.tasks[cur].id) {
+            mark_kick();
+        }
         if next == cur {
             return;
         }
-        s.current = s.tasks[next].id;
+        s.current[cpu] = s.tasks[next].id;
         SWITCHES.fetch_add(1, Ordering::Relaxed);
 
         // 4. (4단계) 사용자 프로세스라면, 사용자 모드에서 커널로 들어올 때 쓸 스택을 알려 줘요.
@@ -1070,18 +1236,23 @@ fn schedule() {
     if memory::current_l4() != new_l4 {
         unsafe { memory::switch_l4(new_l4) };
     }
+    // (14단계) 큰 커널 잠금은 이 CPU가 계속 쥔 채로 바꿔요. 몇 겹 쥐었는지만 태스크마다 달라서,
+    // 내 스택(지역 변수)에 적어 뒀다가 다시 돌아왔을 때 되돌려요.
+    let depth = crate::smp::bkl_depth();
     unsafe { switch_context(old_rsp, new_rsp) };
+    crate::smp::bkl_set_depth(depth);
 }
 
 /// Finished 태스크를 목록에서 빼고 커널 스택, 주소 공간, 화면 칸을 돌려받아요.
 /// (13단계) 주소 공간은 그걸 쓰는 마지막 스레드가 정리될 때만 돌려받아요(장부 Arc가 하나만 남았을 때).
 /// 파일 표도 Arc라서, 마지막으로 쥔 쪽이 사라질 때 진짜로 닫혀요. 그 Arc들은 락 밖에서 버리라고 돌려줘요.
 fn reap(s: &mut Scheduler) -> Vec<crate::task::Files> {
+    // (14단계) 어느 CPU에서든 아직 돌고 있는(그 스택 위에 있는) 태스크는 치우면 안 돼요.
     let current = s.current;
     let mut dead = Vec::new();
     let mut i = 0;
     while i < s.tasks.len() {
-        if s.tasks[i].state == State::Finished && s.tasks[i].id != current {
+        if s.tasks[i].state == State::Finished && !current.contains(&s.tasks[i].id) {
             dead.push(s.tasks.remove(i));
         } else {
             i += 1;

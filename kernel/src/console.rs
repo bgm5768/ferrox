@@ -505,10 +505,11 @@ pub fn draw_status(ticks: u64) {
     let _ = fmt::write(
         &mut line,
         format_args!(
-            " my_os stage 13 ({} {}x{})   uptime {}.{}s   tasks {}   switches {}   ip {}",
+            " my_os stage 14 ({} {}x{}, {} CPU)   uptime {}.{}s   tasks {}   switches {}   ip {}",
             s.firmware,
             s.width,
             s.height,
+            crate::smp::online(),
             ticks / hz,
             ticks % hz / 10,
             crate::scheduler::TASK_COUNT.load(Ordering::Relaxed),

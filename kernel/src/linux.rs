@@ -41,10 +41,14 @@ type SysResult = Result<u64, SysError>;
 global_asm!(
     ".global linux_syscall_entry",
     "linux_syscall_entry:",
-    "mov [rip + {scratch}], rsp",      // 사용자 rsp를 잠깐 적어 두고
-    "mov rsp, [rip + {kstack}]",       // 이 태스크의 커널 스택 꼭대기로 바꿔요.
+    // (14단계) CPU가 여러 개라 임시 칸도 CPU마다 따로예요. swapgs로 GS를 잠깐 "이 CPU의 칸"으로
+    // 바꿔서 쓰고 곧바로 되돌려요. 인터럽트가 꺼진 채로 들어오니 그 사이에 끼어들 것이 없어요.
+    "swapgs",
+    "mov gs:[8], rsp",                 // 사용자 rsp를 잠깐 적어 두고
+    "mov rsp, gs:[16]",                // 이 CPU에서 도는 태스크의 커널 스택 꼭대기로 바꿔요.
     "push {user_ss}",                  // ss
-    "push qword ptr [rip + {scratch}]", // rsp
+    "push qword ptr gs:[8]",           // rsp
+    "swapgs",
     "push r11",                        // rflags
     "push {user_cs}",                  // cs
     "push rcx",                        // rip
@@ -56,21 +60,21 @@ global_asm!(
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
     "iretq",
-    scratch = sym USER_RSP_SCRATCH,
-    kstack = sym crate::gdt::SYSCALL_KERNEL_STACK,
     user_ss = const crate::gdt::USER_DATA as u64,
     user_cs = const crate::gdt::USER_CODE as u64,
     dispatch = sym linux_dispatch,
 );
-
-#[unsafe(no_mangle)]
-static mut USER_RSP_SCRATCH: u64 = 0;
 
 unsafe extern "C" {
     fn linux_syscall_entry();
 }
 
 pub fn init() {
+    init_cpu();
+}
+
+/// (14단계) CPU마다 syscall MSR을 채워요.
+pub fn init_cpu() {
     crate::gdt::init_syscall(linux_syscall_entry as usize as u64);
 }
 
@@ -169,6 +173,8 @@ mod nr {
     pub const TIME: u64 = 201;
     pub const FUTEX: u64 = 202;
     pub const SCHED_GETAFFINITY: u64 = 204;
+    // (14단계) 지금 어느 CPU에서 도는지
+    pub const GETCPU: u64 = 309;
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const CLOCK_GETTIME: u64 = 228;
@@ -189,6 +195,12 @@ mod nr {
     pub const UTIMENSAT: u64 = 280;
     pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
+    // (14단계) epoll
+    pub const EPOLL_CREATE: u64 = 213;
+    pub const EPOLL_WAIT: u64 = 232;
+    pub const EPOLL_CTL: u64 = 233;
+    pub const EPOLL_PWAIT: u64 = 281;
+    pub const EPOLL_CREATE1: u64 = 291;
     pub const PRLIMIT64: u64 = 302;
     pub const RENAMEAT2: u64 = 316;
     pub const GETRANDOM: u64 = 318;
@@ -226,6 +238,10 @@ mod nr {
 
 /// 번호를 보고 알맞은 함수를 불러요. 인자는 rdi, rsi, rdx, r10, r8, r9 (리눅스 규칙: rcx 대신 r10).
 extern "C" fn linux_dispatch(regs: &mut Registers) {
+    // (14단계) 커널 코드는 한 번에 CPU 하나만: 큰 커널 잠금을 잡아요. 함수가 끝나면 저절로 풀려요.
+    let _bkl = crate::smp::bkl_enter();
+    // 다른 CPU가 이 스레드를 이미 끝냈으면(kill, exit_group) 시스템 호출을 하지 않고 끝나요.
+    scheduler::exit_if_dying();
     let number = regs.rax;
     let result = call(regs);
     let interrupted = (result == Err(SysError::Interrupted)).then_some(number);
@@ -278,6 +294,11 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::FACCESSAT | nr::FACCESSAT2 => path_at(a as i64, b).and_then(|p| access(&p)),
         nr::PIPE => sys_pipe2(a, 0),
         nr::PIPE2 => sys_pipe2(a, b),
+        nr::EPOLL_CREATE => if (a as i32) <= 0 { Err(SysError::Invalid) } else { crate::epoll::create(0) },
+        nr::EPOLL_CREATE1 => crate::epoll::create(a),
+        nr::EPOLL_CTL => crate::epoll::ctl(a, b, c, d),
+        nr::EPOLL_WAIT => crate::epoll::wait(a, b, c, c_int(d), 0),
+        nr::EPOLL_PWAIT => crate::epoll::wait(a, b, c, c_int(d), e),
         nr::DUP => syscall::sys_dup(a),
         nr::DUP2 => {
             if a == b { syscall::file(a).map(|_| b) } else { syscall::sys_dup2(a, b) }
@@ -378,11 +399,24 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::GETRUSAGE => sys_getrusage(b),
         nr::GETRLIMIT => getrlimit(a, b),
         nr::PRLIMIT64 => if c != 0 && b != 3 { Ok(0) } else { getrlimit(b, d) },
+        nr::GETCPU => {
+            let cpu = crate::smp::cpu_id() as u32;
+            if a != 0 {
+                write_user(a, &cpu.to_le_bytes())?;
+            }
+            if b != 0 {
+                write_user(b, &0u32.to_le_bytes())?;
+            }
+            Ok(0)
+        }
         nr::SCHED_GETAFFINITY => {
             if b < 8 {
                 return Err(SysError::Invalid);
             }
-            write_user(c, &1u64.to_le_bytes()).map(|_| 8)
+            // (14단계) 켜진 CPU 수만큼 비트를 켜요. pigz 같은 프로그램이 스레드 수를 정할 때 봐요.
+            let n = crate::smp::online() as u32;
+            let mask: u64 = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+            write_user(c, &mask.to_le_bytes()).map(|_| 8)
         }
         nr::SCHED_YIELD => {
             scheduler::reschedule();
@@ -993,6 +1027,8 @@ fn stat_handle(handle: &Handle, out: u64) -> SysResult {
         Handle::Null => write_stat(out, 3, 3, S_IFCHR | 0o666, 0, 1 << 8 | 3),
         Handle::PipeRead(p) | Handle::PipeWrite(p) => write_stat(out, 4, p.id, S_IFIFO | 0o600, 0, 0),
         Handle::Udp { .. } | Handle::Tcp { .. } | Handle::Socket(_) => write_stat(out, 5, 1, S_IFSOCK | 0o777, 0, 0),
+        // 리눅스는 anon_inode: 종류 비트가 없는 파일로 보여요.
+        Handle::Epoll(_) => write_stat(out, 6, 1, 0o600, 0, 0),
     }
 }
 
@@ -1125,7 +1161,11 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
 
 /// (12단계) 번호 하나가 지금 무엇을 할 수 있는지(poll의 revents 비트). events에 없는 것은 빼되,
 /// 오류(ERR), 끊김(HUP), 잘못된 번호(NVAL)는 리눅스처럼 늘 알려 줘요.
-fn fd_revents(fd: u64, events: u16) -> u16 {
+fn c_int(v: u64) -> i64 {
+    v as i32 as i64
+}
+
+pub(crate) fn fd_revents(fd: u64, events: u16) -> u16 {
     use crate::socket::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, POLLWRNORM};
     let Ok(open) = syscall::file(fd) else { return POLLNVAL };
     let mut bits = match &open.handle {
@@ -1145,6 +1185,7 @@ fn fd_revents(fd: u64, events: u16) -> u16 {
             if reader_closed { POLLOUT | POLLERR } else if room { POLLOUT } else { 0 }
         }
         Handle::Socket(sock) => crate::socket::poll_bits(sock),
+        Handle::Epoll(ep) => if ep.any_ready() { POLLIN } else { 0 },
         Handle::Udp { id } => {
             let id = *id;
             POLLOUT | if crate::net::with_stack(|s| crate::net::udp::peek_len(s, id)).flatten().is_some() { POLLIN } else { 0 }
@@ -1186,6 +1227,14 @@ fn timespec_ticks(ptr: u64) -> Result<Option<u64>, SysError> {
 }
 
 /// ppoll/pselect6의 "기다리는 동안만 쓸 시그널 마스크". 돌아갈 때 signal::deliver가 되돌려요.
+pub(crate) fn swap_mask_for_wait_pub(set: u64) -> Result<(), SysError> {
+    swap_mask_for_wait(set)
+}
+
+pub(crate) fn now_tick_pub() -> u64 {
+    now_tick()
+}
+
 fn swap_mask_for_wait(set: u64) -> Result<(), SysError> {
     if set == 0 {
         return Ok(());
@@ -1389,6 +1438,7 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
             _ => return Err(SysError::NoDevice),
         }
     };
+    crate::security::check_wx(prot, "mmap")?;
     let page_flags = vm::prot_to_flags(prot);
     let region = |start: u64| Region { start, end: start + len, flags: page_flags, kind: Kind::Mmap };
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
@@ -1411,7 +1461,7 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
         scheduler::with_current(|t| {
             let u = t.user.as_ref().unwrap();
             let mut mm = u.mm();
-            let gap = vm::find_gap(&mm.regions, len)?;
+            let gap = vm::find_gap(&mm.regions, len, mm.mmap_base)?;
             vm::insert(&mut mm.regions, region(gap));
             Some((u.l4, gap))
         })
@@ -1460,6 +1510,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     if addr < USER_START || end > USER_END {
         return Err(SysError::NoMemory);
     }
+    crate::security::check_wx(prot, "mprotect")?;
     let flags = vm::prot_to_flags(prot);
     let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
     let mut page = addr;
@@ -2014,7 +2065,7 @@ fn getrlimit(resource: u64, out: u64) -> SysResult {
 
 fn sys_uname(out: u64) -> SysResult {
     let mut b = [0u8; 65 * 6];
-    let fields = ["my_os", "my_os", "13.0", "my_os stage 13 (hobby OS in Rust)", "x86_64", "(none)"];
+    let fields = ["my_os", "my_os", "14.0", "my_os stage 14 (hobby OS in Rust, SMP)", "x86_64", "(none)"];
     for (i, f) in fields.iter().enumerate() {
         b[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
     }

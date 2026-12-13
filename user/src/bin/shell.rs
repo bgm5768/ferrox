@@ -665,6 +665,10 @@ fn mem() {
         "fork sharing  {} frames shared copy-on-write, {} copied on write, {} taken back without copying",
         info.shared_frames, info.cow_copies, info.cow_reuses
     );
+    println!(
+        "cpus          {} online, kernel lock waited {} times, {} TLB shootdowns, {} IPIs",
+        info.cpus, info.bkl_contended, info.shootdowns, info.ipis
+    );
 }
 
 /// df: 파일 시스템마다 크기와 사용량. / 는 램디스크, /disk 는 디스크예요.
