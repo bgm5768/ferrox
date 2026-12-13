@@ -31,6 +31,10 @@ Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 부트로더가 �
 | 15 | [`f45ea6b`](https://github.com/bgm5768/ferrox/tree/f45ea6b2d68c94a5e8460051ba19fb20a4fd06df) | 큰 커널 잠금(BKL) 쪼개기, 락 순서 검사기와 lockstat |
 | 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | CPU별 실행 대기열과 작업 훔치기 |
 
+## 라이선스
+
+Ferrox의 코드는 [MIT 라이선스](LICENSE)예요. 아래에 적은 다른 사람의 코드는 여기에 들어가지 않고, 각자의 라이선스를 그대로 따라요.
+
 ## 함께 들어 있는 다른 사람의 코드
 
 고치지 않은 원래 소스나 그 소스로 만든 파일이에요. 각자의 라이선스를 따라요.
