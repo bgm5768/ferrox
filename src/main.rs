@@ -1,12 +1,13 @@
-//! my_os: 직접 만드는 OS 2단계.
+//! my_os: 직접 만드는 OS 3단계.
 //!
 //! 1단계: 부팅해서 화면에 글자 찍기.
-//! 2단계(지금): 인터럽트(예외, 타이머, 키보드)와 페이징, 그리고 힙 메모리.
+//! 2단계: 인터럽트(예외, 타이머, 키보드)와 페이징, 그리고 힙 메모리.
+//! 3단계(지금): 멀티태스킹. 태스크, 문맥 전환, 타이머로 도는 선점형 스케줄러.
 //!
-//! 초기화 순서가 중요해요.
-//!   GDT/TSS -> IDT -> (예외 시험) -> PIC + 인터럽트 켜기 -> 페이징 -> 힙
-//! IDT보다 GDT가 먼저인 이유: IDT 칸이 GDT의 코드 세그먼트와 TSS의 비상 스택을 가리키거든요.
-//! 인터럽트를 켜기 전에 IDT가 있어야 하는 이유: 처리 함수가 없는데 타이머가 오면 바로 더블 폴트예요.
+//! 초기화 순서
+//!   GDT/TSS -> IDT -> PIC + 인터럽트 켜기 -> 페이징 -> 힙 -> 스케줄러
+//! 스케줄러는 힙이 있어야 해요(태스크 목록과 태스크 스택을 힙에서 받아요).
+//! 스케줄러를 켜기 전까지 타이머는 와도 전환하지 않고 그냥 지나가요.
 
 #![no_std] // std는 파일, 스레드 같은 OS 기능에 기대므로 쓸 수 없어요. core만 써요.
 #![no_main] // 보통의 main 진입 과정(런타임 초기화)이 없어서 직접 _start를 만들어요.
@@ -15,6 +16,7 @@
 extern crate alloc; // 힙을 붙였으니 Box, Vec, String을 쓸 수 있어요.
 
 mod allocator;
+mod demo;
 mod gdt;
 mod interrupts;
 mod keyboard;
@@ -22,7 +24,9 @@ mod lock;
 mod memory;
 mod pic;
 mod port;
+mod scheduler;
 mod serial;
+mod task;
 mod vga;
 
 use alloc::boxed::Box;
@@ -32,6 +36,7 @@ use bootloader::{entry_point, BootInfo};
 use core::arch::asm;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
+use lock::IrqLock;
 use memory::{FrameAllocator, Paging, WRITABLE};
 use vga::{Color, WRITER};
 
@@ -41,26 +46,23 @@ entry_point!(kernel_main);
 const DEMO_PAGE: u64 = 0x0000_3000_0000_0000;
 /// 일부러 매핑하지 않은 주소. 페이지 폴트 시험에 써요.
 /// 주의: x86_64 주소는 48~63번 비트가 47번 비트와 같아야 해요("정규 주소").
-/// 0xdead_beef_0000처럼 47번 비트가 1인데 위가 0이면 페이지 폴트 대신
-/// 일반 보호 예외(GPF)가 나요. 직접 바꿔서 확인해 보세요.
 const UNMAPPED: u64 = 0x0000_7777_dead_b000;
+
+/// 셸의 mem 명령이 쓸 수 있게 페이징 정보와 프레임 할당기를 보관해 둬요.
+static MEMORY: IrqLock<Option<(Paging, FrameAllocator)>> = IrqLock::new(None);
 
 fn kernel_main(boot_info: &'static BootInfo) -> ! {
     serial::init();
     WRITER.lock().clear_screen();
     vga::draw_status(0);
-    println!("Hello from my_os! Stage 2: interrupts, keyboard, paging.");
+    println!("Hello from my_os! Stage 3: multitasking.");
 
     // --- 1. 인터럽트 준비 ---------------------------------------------------
     gdt::init();
     ok("GDT + TSS loaded (double fault has its own stack)");
     interrupts::init();
-    ok("IDT loaded (breakpoint, double fault, GPF, page fault, timer, keyboard)");
-
-    // int3를 일부러 실행해서 예외 처리 함수가 불리고 다시 돌아오는지 시험해요.
     unsafe { asm!("int3", options(nomem, nostack)) };
-    ok("kernel is still running after the breakpoint");
-
+    ok("IDT loaded, breakpoint test passed");
     pic::init();
     interrupts::enable();
     ok("PIC remapped to 32-47, timer at 100 Hz, keyboard on");
@@ -68,84 +70,100 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // --- 2. 페이징 ----------------------------------------------------------
     let paging = unsafe { Paging::new(boot_info.physical_memory_offset) };
     let mut frames = unsafe { FrameAllocator::new(&boot_info.memory_map) };
-    ok_fmt(format_args!(
-        "paging: L4 table at phys {:#x}, {} MiB usable RAM",
-        paging.level4_physical(),
-        frames.usable_bytes() / 1024 / 1024
-    ));
-    show_translation(&paging, 0xb8000, "VGA buffer");
-    show_translation(&paging, kernel_main as *const () as u64, "kernel_main");
-
-    // 새 프레임을 하나 받아서 빈 가상 페이지에 매핑하고, 거기에 값을 써 봐요.
-    // 그리고 같은 값을 물리 주소 쪽에서 읽어서 정말 그 프레임에 써졌는지 확인해요.
     let frame = frames.allocate().expect("no free frame");
     paging.map(DEMO_PAGE, frame, WRITABLE, &mut frames).expect("map failed");
     unsafe { (DEMO_PAGE as *mut u64).write_volatile(0x05_2026_c0de) };
-    let seen = paging.read_physical_u64(frame);
-    let verdict = if seen == 0x05_2026_c0de { "same" } else { "DIFFERENT!" };
-    ok_fmt(format_args!("mapped {:#x} -> frame {:#x}, frame holds {:#x} ({})", DEMO_PAGE, frame, seen, verdict));
+    let verdict = if paging.read_physical_u64(frame) == 0x05_2026_c0de { "works" } else { "BROKEN" };
+    ok_fmt(format_args!("paging {}, {} MiB usable RAM", verdict, frames.usable_bytes() / 1024 / 1024));
 
     // --- 3. 힙 -------------------------------------------------------------
     allocator::init(&paging, &mut frames).expect("heap init failed");
     let boxed = Box::new(41);
     let numbers: Vec<u64> = (1..=10).collect();
-    let mut text = String::from("heap");
-    text.push_str(" works");
-    ok_fmt(format_args!(
-        "heap: Box={} at {:p}, Vec sum={}, String=\"{}\"",
-        *boxed + 1,
-        boxed,
-        numbers.iter().sum::<u64>(),
-        text
-    ));
-    drop((boxed, numbers, text));
+    ok_fmt(format_args!("heap {} KiB (free-list allocator), Box={} Vec sum={}",
+        allocator::HEAP_SIZE / 1024, *boxed + 1, numbers.iter().sum::<u64>()));
+    drop((boxed, numbers));
+    *MEMORY.lock() = Some((paging, frames));
 
-    serial_println!("[my_os] 2단계 초기화 완료. 키보드로 입력해 보세요.");
+    // --- 4. 멀티태스킹 -------------------------------------------------------
+    // 이 순간부터 지금 실행 흐름은 "셸 태스크(0번)"가 되고, 타이머가 태스크를 바꿔 끼워요.
+    scheduler::init();
+    ok_fmt(format_args!("scheduler on: round robin, {} ms time slice",
+        scheduler::TIME_SLICE_TICKS * 1000 / pic::TIMER_HZ as u64));
+    // 데모 태스크 두 개를 미리 띄워요. 화면 위쪽 칸에서 동시에 움직여요.
+    spawn_demo("spinner");
+    spawn_demo("counter");
 
-    // --- 4. 키보드로 한 줄씩 받아서 명령 실행 -------------------------------
+    serial_println!("[my_os] 3단계 초기화 완료. 키보드로 입력해 보세요.");
     println!();
     WRITER.lock().set_color(Color::Yellow, Color::Black);
-    println!("Type a line and press Enter. Try: help");
+    println!("Tasks run in the boxes above. Try: help, ps, spawn bar, kill 3");
     WRITER.lock().set_color(Color::LightGreen, Color::Black);
-    print!("> ");
+
+    shell()
+}
+
+/// 셸 태스크: 한 줄을 받아 명령을 실행하는 걸 영원히 반복해요.
+fn shell() -> ! {
     loop {
-        match keyboard::take_line() {
-            Some(line) => {
-                run_command(line.as_str(), &paging, &frames);
-                print!("> ");
+        print!("> ");
+        let line = loop {
+            if let Some(line) = keyboard::take_line() {
+                break line;
             }
-            // 할 일이 없으면 다음 인터럽트(타이머나 키보드)가 올 때까지 잠들어요.
-            // 타이머가 1초에 100번 깨우니, 키 입력을 놓쳐도 최대 0.01초 안에 다시 확인해요.
-            None => halt(),
-        }
+            // 입력이 없으면 키보드가 깨워 줄 때까지 잠들어요. 그동안 다른 태스크가 돌아요.
+            // 2단계에서는 여기서 hlt로 CPU 전체를 재웠는데, 이제는 셸만 쉬어요.
+            scheduler::wait_for_key(keyboard::has_line);
+        };
+        run_command(line.as_str());
     }
 }
 
 /// 입력한 한 줄을 처리해요.
-fn run_command(line: &str, paging: &Paging, frames: &FrameAllocator) {
-    match line.trim() {
+fn run_command(line: &str) {
+    let mut words = line.split_whitespace();
+    let command = words.next().unwrap_or("");
+    let argument = words.next();
+    match command {
         "" => {}
         "help" => {
-            println!("help   this list          uptime  timer ticks");
-            println!("heap   test Box/Vec       mem     page table walk");
-            println!("bp     breakpoint (int3)  clear   clear screen");
-            println!("pf     cause a page fault (kernel stops)");
-            println!("so     stack overflow -> double fault (kernel stops)");
+            println!("ps            list tasks        spawn NAME  start counter|spinner|bar");
+            println!("kill ID       stop a task       sleep N     shell sleeps N seconds");
+            println!("heap          heap usage        mem         page table walk");
+            println!("uptime        timer ticks       clear       clear screen");
+            println!("bp            breakpoint (int3) pf / so     page fault / double fault");
+        }
+        "ps" => ps(),
+        "spawn" => {
+            spawn_demo(argument.unwrap_or("spinner"));
+        }
+        "kill" => match argument.and_then(|a| a.parse::<u64>().ok()) {
+            None => println!("usage: kill ID   (see ps)"),
+            Some(id) => match scheduler::kill(id) {
+                Ok(name) => println!("task #{} {} killed, it will be cleaned up at the next switch", id, name),
+                Err(why) => println!("kill {}: {}", id, why),
+            },
+        },
+        "sleep" => {
+            let seconds = argument.and_then(|a| a.parse::<u64>().ok()).unwrap_or(1);
+            println!("shell sleeps {} s, the other tasks keep running...", seconds);
+            scheduler::sleep(seconds * pic::TIMER_HZ as u64);
+            println!("shell woke up");
         }
         "uptime" => {
             let ticks = interrupts::TICKS.load(Ordering::Relaxed);
             let hz = pic::TIMER_HZ as u64;
-            println!("{} ticks = {}.{:02} seconds", ticks, ticks / hz, ticks % hz);
+            println!("{} ticks = {}.{:02} seconds, {} task switches", ticks, ticks / hz, ticks % hz,
+                scheduler::SWITCHES.load(Ordering::Relaxed));
         }
         "heap" => {
-            // Vec이 커질 때마다 더 큰 메모리를 새로 받아요. 할당 횟수가 늘어나는 걸 보세요.
-            let squares: Vec<u64> = (1..=20).map(|n| n * n).collect();
-            let words: Vec<String> = ["boot", "irq", "page", "heap"].iter().map(|w| String::from(*w)).collect();
-            let (used, total, live, count) = allocator::stats();
-            println!("squares[19]={}  words={:?}", squares[19], words);
-            println!("heap used {} / {} bytes, {} live, {} allocations so far", used, total, live, count);
+            let h = allocator::stats();
+            println!("heap used {} / {} bytes, {} live allocations ({} so far)", h.used, h.size, h.live, h.total_allocs);
+            println!("free list: {} blocks, largest {} bytes", h.free_blocks, h.largest_free);
         }
         "mem" => {
+            let memory = MEMORY.lock();
+            let (paging, frames) = memory.as_ref().unwrap();
             println!("physical frames handed out: {}", frames.allocated);
             show_translation(paging, DEMO_PAGE, "demo page");
             show_translation(paging, allocator::HEAP_START, "heap start");
@@ -160,8 +178,31 @@ fn run_command(line: &str, paging: &Paging, frames: &FrameAllocator) {
             stack_overflow(0);
         }
         "clear" => WRITER.lock().clear_screen(),
-        other => println!("You typed \"{}\" ({} chars). Unknown command, try help.", other, other.len()),
+        other => println!("Unknown command \"{}\", try help.", other),
     }
+}
+
+/// 데모 태스크를 이름으로 찾아 띄워요.
+fn spawn_demo(name: &str) {
+    match demo::DEMOS.iter().find(|(n, _)| *n == name) {
+        None => println!("unknown demo \"{}\". Try: counter, spinner, bar", name),
+        Some((name, entry)) => match scheduler::spawn(name, *entry, true) {
+            Some(id) => println!("started task #{} {}", id, name),
+            None => println!("no free box on screen, kill a task first"),
+        },
+    }
+}
+
+/// ps: 태스크 목록. 스케줄러가 복사해 준 목록을 찍어요.
+fn ps() {
+    let tasks = scheduler::snapshot();
+    let hz = pic::TIMER_HZ as u64;
+    println!(" ID  NAME      STATE     CPU TIME  STACK");
+    for t in &tasks {
+        let stack = if t.stack_bytes == 0 { String::from("boot") } else { alloc::format!("{} KiB", t.stack_bytes / 1024) };
+        println!("{:3}  {:<8}  {:<8}  {:4}.{:02}s  {}", t.id, t.name, t.state.name(), t.cpu_ticks / hz, t.cpu_ticks % hz, stack);
+    }
+    println!("{} tasks, {} finished tasks cleaned up so far", tasks.len(), scheduler::REAPED.load(Ordering::Relaxed));
 }
 
 /// 가상 주소가 어느 물리 주소로 가는지 페이지 테이블을 따라가서 보여 줘요.
@@ -173,8 +214,8 @@ fn show_translation(paging: &Paging, virt: u64, name: &str) {
     }
 }
 
-/// 자기 자신을 끝없이 불러서 스택을 다 써 버려요. 스택 끝의 가드 페이지(매핑 안 된 페이지)를
-/// 건드리면 페이지 폴트가 나는데, CPU가 그 예외 정보를 스택에 쌓으려다 또 실패해서 더블 폴트가 돼요.
+/// 자기 자신을 끝없이 불러서 스택을 다 써 버려요. 셸은 부트로더 스택(아래에 가드 페이지가 있음)에서
+/// 돌아서, 가드 페이지를 건드리면 페이지 폴트 -> 더블 폴트가 나요.
 #[allow(unconditional_recursion)]
 fn stack_overflow(depth: u64) -> u64 {
     let local = [depth; 32]; // 한 번 부를 때마다 스택을 넉넉히 쓰게 해요.
@@ -195,21 +236,16 @@ fn ok_fmt(args: core::fmt::Arguments) {
     serial_println!("[ok] {}", args);
 }
 
-/// 다음 인터럽트가 올 때까지 CPU를 재워요.
-fn halt() {
-    unsafe { asm!("hlt", options(nomem, nostack)) };
-}
-
 fn halt_forever() -> ! {
     loop {
-        halt();
+        unsafe { asm!("hlt", options(nomem, nostack)) };
     }
 }
 
 /// 패닉이 나면 여기로 와요. 예외 처리 함수에서 복구할 수 없을 때도 패닉을 불러요.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    // 더 이상 인터럽트를 받지 않아요. 멈추기 직전이니까요.
+    // 더 이상 인터럽트를 받지 않아요. 타이머가 다른 태스크로 바꾸지도 못해요.
     unsafe { asm!("cli", options(nomem, nostack)) };
     // 누가 화면/시리얼 락을 잡은 채로 여기 왔을 수 있으니 억지로 풀어요.
     unsafe {

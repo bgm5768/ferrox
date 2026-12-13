@@ -2,23 +2,57 @@
 //!
 //! 1. 가상 주소 HEAP_START부터 HEAP_SIZE만큼의 페이지를 빈 프레임에 매핑해요.
 //! 2. 그 구역을 나눠 주는 할당기를 `#[global_allocator]`로 등록해요.
-//!    그러면 Rust의 alloc 크레이트가 메모리가 필요할 때마다 이 할당기를 불러요.
 //!
-//! 할당기는 가장 단순한 "범프(bump) 할당기"예요. 포인터 하나를 앞으로 밀면서
-//! 나눠 주기만 하고, 하나씩 돌려받지는 않아요. 대신 빌려 간 것이 전부
-//! 돌아오면(개수가 0이 되면) 맨 처음부터 다시 써요. 3단계 이후에 더 똑똑한
-//! 할당기(빈 조각 목록을 관리하는 방식)로 바꿔 볼 수 있어요.
+//! 3단계에서 할당기를 바꿨어요. 2단계의 범프 할당기는 하나씩 돌려받지 못해서,
+//! 태스크를 만들고 지울 때마다 스택(16 KiB)이 쌓이기만 하고 회수되지 않거든요.
+//!
+//! 새 할당기는 "빈 조각 목록(free list)" 방식이에요.
+//!   - 비어 있는 메모리 조각들을 주소 순서로 연결 리스트에 꿰어 둬요.
+//!     리스트의 연결 정보(크기, 다음 조각 주소)는 빈 조각 자기 자신 안에 적어요.
+//!     빈 메모리니까 거기 써도 아무도 안 다쳐요.
+//!   - 할당: 앞에서부터 보다가 충분히 큰 조각을 찾으면 필요한 만큼 잘라 줘요(first fit).
+//!     남는 앞뒤 부분은 다시 목록에 넣어요.
+//!   - 해제: 돌려받은 조각을 주소 순서에 맞게 끼워 넣고, 바로 옆 조각과 붙여요(병합).
+//!     붙이지 않으면 힙이 잘게 쪼개져서 큰 할당이 실패해요(단편화).
 
-use crate::interrupts::without_interrupts;
-use crate::lock::SpinLock;
+use crate::lock::IrqLock;
 use crate::memory::{FrameAllocator, Paging, PAGE_SIZE, WRITABLE};
 use core::alloc::{GlobalAlloc, Layout};
+use core::ptr::null_mut;
 
 /// 힙이 시작되는 가상 주소. 아무도 쓰지 않는 곳으로 골랐어요(L4 칸 160번).
 pub const HEAP_START: u64 = 0x0000_5000_0000_0000;
-pub const HEAP_SIZE: u64 = 128 * 1024; // 128 KiB
+/// 태스크 스택도 여기서 받으니 2단계(128 KiB)보다 넉넉하게 1 MiB로 늘렸어요.
+pub const HEAP_SIZE: u64 = 1024 * 1024;
 
-/// 힙 페이지들을 매핑하고 할당기를 준비해요.
+/// 빈 조각의 머리. 빈 조각의 맨 앞 16바이트에 그대로 적혀 있어요.
+struct FreeBlock {
+    size: u64,
+    next: *mut FreeBlock,
+}
+
+/// 모든 조각은 16바이트 단위로 자르고 16바이트 경계에서 시작해요.
+/// 그래야 남는 조각도 항상 FreeBlock 머리를 담을 수 있어요.
+const UNIT: u64 = 16;
+
+pub struct ListHeap {
+    head: *mut FreeBlock, // 주소가 가장 낮은 빈 조각
+    size: u64,
+    used: u64,
+    pub live: usize,         // 아직 안 돌아온 할당 개수
+    pub total_allocs: usize, // 지금까지 할당한 횟수
+}
+
+// 날 포인터가 들어 있어도, 락 안에서만 만지니 여러 곳에서 써도 괜찮아요.
+unsafe impl Send for ListHeap {}
+
+pub struct Locked(IrqLock<ListHeap>);
+
+#[global_allocator]
+pub static ALLOCATOR: Locked =
+    Locked(IrqLock::new(ListHeap { head: null_mut(), size: 0, used: 0, live: 0, total_allocs: 0 }));
+
+/// 힙 페이지들을 매핑하고, 힙 전체를 커다란 빈 조각 하나로 등록해요.
 pub fn init(paging: &Paging, frames: &mut FrameAllocator) -> Result<(), &'static str> {
     let mut page = HEAP_START;
     while page < HEAP_START + HEAP_SIZE {
@@ -26,40 +60,34 @@ pub fn init(paging: &Paging, frames: &mut FrameAllocator) -> Result<(), &'static
         paging.map(page, frame, WRITABLE, frames)?;
         page += PAGE_SIZE;
     }
-    without_interrupts(|| {
-        let mut heap = ALLOCATOR.0.lock();
-        heap.start = HEAP_START;
-        heap.end = HEAP_START + HEAP_SIZE;
-        heap.next = HEAP_START;
-    });
+    let mut heap = ALLOCATOR.0.lock();
+    heap.size = HEAP_SIZE;
+    unsafe { heap.insert_free(HEAP_START, HEAP_SIZE) };
     Ok(())
 }
 
-pub struct BumpHeap {
-    start: u64,
-    end: u64,
-    next: u64,              // 다음에 나눠 줄 주소
-    pub live: usize,        // 아직 안 돌아온 할당 개수
-    pub total_allocs: usize, // 지금까지 할당한 횟수
+/// 힙 상태 한눈에 보기.
+pub struct Stats {
+    pub used: u64,
+    pub size: u64,
+    pub live: usize,
+    pub total_allocs: usize,
+    pub free_blocks: usize,
+    pub largest_free: u64,
 }
 
-pub struct Locked(SpinLock<BumpHeap>);
-
-#[global_allocator]
-pub static ALLOCATOR: Locked = Locked(SpinLock::new(BumpHeap {
-    start: 0,
-    end: 0,
-    next: 0,
-    live: 0,
-    total_allocs: 0,
-}));
-
-/// 힙 사용량: (사용 중인 바이트, 전체 바이트, 살아 있는 할당 개수, 총 할당 횟수)
-pub fn stats() -> (u64, u64, usize, usize) {
-    without_interrupts(|| {
-        let h = ALLOCATOR.0.lock();
-        (h.next - h.start, h.end - h.start, h.live, h.total_allocs)
-    })
+pub fn stats() -> Stats {
+    let heap = ALLOCATOR.0.lock();
+    let (mut free_blocks, mut largest_free) = (0, 0);
+    let mut block = heap.head;
+    while !block.is_null() {
+        unsafe {
+            free_blocks += 1;
+            largest_free = largest_free.max((*block).size);
+            block = (*block).next;
+        }
+    }
+    Stats { used: heap.used, size: heap.size, live: heap.live, total_allocs: heap.total_allocs, free_blocks, largest_free }
 }
 
 /// addr을 align의 배수로 올림해요. align은 항상 2의 거듭제곱이라 비트 연산으로 돼요.
@@ -67,30 +95,100 @@ fn align_up(addr: u64, align: u64) -> u64 {
     (addr + align - 1) & !(align - 1)
 }
 
-unsafe impl GlobalAlloc for Locked {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        without_interrupts(|| {
-            let mut heap = self.0.lock();
-            let start = align_up(heap.next, layout.align() as u64);
-            let end = match start.checked_add(layout.size() as u64) {
-                Some(end) if end <= heap.end => end,
-                _ => return core::ptr::null_mut(), // 힙이 가득 찼어요
-            };
-            heap.next = end;
-            heap.live += 1;
-            heap.total_allocs += 1;
-            start as *mut u8
-        })
+/// 요청을 16바이트 단위로 맞춰요: (실제로 쓸 크기, 시작 주소 정렬)
+fn fit(layout: Layout) -> (u64, u64) {
+    let size = align_up((layout.size() as u64).max(UNIT), UNIT);
+    let align = (layout.align() as u64).max(UNIT);
+    (size, align)
+}
+
+impl ListHeap {
+    /// [addr, addr+size) 를 빈 조각 목록에 주소 순서대로 끼워 넣고, 이웃과 붙여요.
+    unsafe fn insert_free(&mut self, addr: u64, size: u64) {
+        unsafe {
+            // 1. 들어갈 자리 찾기: prev < addr < next 가 되는 곳.
+            let mut prev: *mut FreeBlock = null_mut();
+            let mut next = self.head;
+            while !next.is_null() && (next as u64) < addr {
+                prev = next;
+                next = (*next).next;
+            }
+
+            // 2. 새 조각을 만들고 끼워 넣어요.
+            let block = addr as *mut FreeBlock;
+            block.write(FreeBlock { size, next });
+            if prev.is_null() {
+                self.head = block;
+            } else {
+                (*prev).next = block;
+            }
+
+            // 3. 뒤 조각과 딱 붙어 있으면 하나로 합쳐요.
+            if !next.is_null() && addr + size == next as u64 {
+                (*block).size += (*next).size;
+                (*block).next = (*next).next;
+            }
+            // 4. 앞 조각과 딱 붙어 있으면 하나로 합쳐요.
+            if !prev.is_null() && prev as u64 + (*prev).size == addr {
+                (*prev).size += (*block).size;
+                (*prev).next = (*block).next;
+            }
+        }
     }
 
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        without_interrupts(|| {
-            let mut heap = self.0.lock();
-            heap.live -= 1;
-            if heap.live == 0 {
-                // 빌려 간 게 전부 돌아왔으니 처음부터 다시 쓸 수 있어요.
-                heap.next = heap.start;
+    /// 크기가 맞는 첫 번째 빈 조각을 찾아 잘라 줘요.
+    unsafe fn take(&mut self, size: u64, align: u64) -> *mut u8 {
+        unsafe {
+            let mut prev: *mut FreeBlock = null_mut();
+            let mut block = self.head;
+            while !block.is_null() {
+                let block_start = block as u64;
+                let block_end = block_start + (*block).size;
+                let start = align_up(block_start, align);
+                let end = start + size;
+                if end <= block_end {
+                    // 이 조각을 목록에서 빼고,
+                    let next = (*block).next;
+                    if prev.is_null() {
+                        self.head = next;
+                    } else {
+                        (*prev).next = next;
+                    }
+                    // 정렬 때문에 남은 앞부분과, 쓰고 남은 뒷부분을 다시 돌려 넣어요.
+                    if start > block_start {
+                        self.insert_free(block_start, start - block_start);
+                    }
+                    if block_end > end {
+                        self.insert_free(end, block_end - end);
+                    }
+                    return start as *mut u8;
+                }
+                prev = block;
+                block = (*block).next;
             }
-        })
+            null_mut() // 들어갈 자리가 없어요
+        }
+    }
+}
+
+unsafe impl GlobalAlloc for Locked {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let (size, align) = fit(layout);
+        let mut heap = self.0.lock();
+        let ptr = unsafe { heap.take(size, align) };
+        if !ptr.is_null() {
+            heap.used += size;
+            heap.live += 1;
+            heap.total_allocs += 1;
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let (size, _) = fit(layout);
+        let mut heap = self.0.lock();
+        unsafe { heap.insert_free(ptr as u64, size) };
+        heap.used -= size;
+        heap.live -= 1;
     }
 }

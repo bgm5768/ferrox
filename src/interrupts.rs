@@ -10,7 +10,7 @@
 
 use crate::gdt::{TablePointer, DOUBLE_FAULT_IST, KERNEL_CODE};
 use crate::pic::{self, KEYBOARD_VECTOR, TIMER_VECTOR};
-use crate::{keyboard, println, serial_println, vga};
+use crate::{keyboard, println, scheduler, serial_println, vga};
 use core::arch::asm;
 use core::fmt;
 use core::mem::size_of;
@@ -111,20 +111,16 @@ pub fn enable() {
     unsafe { asm!("sti", options(nomem, nostack)) };
 }
 
-/// 지금 인터럽트가 켜져 있는지: RFLAGS 레지스터의 9번 비트(IF)를 봐요.
-fn are_enabled() -> bool {
-    let flags: u64;
-    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags)) };
-    flags & (1 << 9) != 0
-}
-
 /// 잠깐 인터럽트를 끈 채로 f를 실행해요.
 ///
 /// 왜 필요할까요? 본 코드가 화면 락을 잡고 글자를 쓰는 도중에 키보드 인터럽트가 와서
 /// 처리 함수도 화면 락을 잡으려 하면, 본 코드는 영원히 다시 실행되지 못하니
 /// 락도 영원히 안 풀려요(데드락). 락을 잡는 동안만 인터럽트를 막으면 해결돼요.
+///
+/// 3단계부터 공유 데이터는 대부분 `lock::IrqLock`이 알아서 인터럽트를 꺼요.
+/// 이 함수는 락 없이 "확인하고 잠들기"처럼 여러 단계를 한 번에 해야 할 때 써요.
 pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
-    let was_enabled = are_enabled();
+    let was_enabled = crate::lock::interrupts_enabled();
     if was_enabled {
         unsafe { asm!("cli", options(nomem, nostack)) };
     }
@@ -176,13 +172,22 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u
 /// 부팅 후 타이머 인터럽트가 온 횟수. 초당 TIMER_HZ번 늘어나요.
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// 32번: 타이머. 횟수를 세고, 화면 오른쪽 위에 경과 시간을 그려요.
+/// 32번: 타이머. 횟수를 세고, 상태 표시줄을 그리고, 스케줄러에게 알려요.
+///
+/// 3단계의 핵심: 스케줄러가 여기서 다른 태스크로 전환할 수 있어요.
+/// 그러면 이 함수는 "전환한 태스크가 다시 차례를 받을 때까지" 돌아오지 않아요.
+/// 지금 태스크의 레지스터와 iretq로 돌아갈 정보는 모두 지금 태스크의 스택에 남아 있어서,
+/// 나중에 다시 차례가 오면 아무 일 없었던 것처럼 iretq로 원래 하던 일에 돌아가요.
+///
+/// 그래서 EOI는 전환하기 "전에" 보내야 해요. 다음 태스크가 이 함수로 돌아오지 않는
+/// 새 태스크라면, EOI를 안 보낸 PIC가 다음 타이머를 영영 안 보내거든요.
 extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     if ticks % 10 == 0 {
         vga::draw_status(ticks);
     }
     pic::end_of_interrupt(TIMER_VECTOR);
+    scheduler::on_timer_tick(ticks);
 }
 
 /// 33번: 키보드. 키를 누르거나 뗄 때마다 와요.
@@ -190,6 +195,9 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
 /// 키보드가 다음 키를 보내 줘요.
 extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
     let scancode = unsafe { crate::port::inb(0x60) };
-    keyboard::handle_scancode(scancode);
+    if keyboard::handle_scancode(scancode) {
+        // 한 줄이 완성됐어요. 입력을 기다리며 자던 셸 태스크를 깨워요.
+        scheduler::wake_key_waiters();
+    }
     pic::end_of_interrupt(KEYBOARD_VECTOR);
 }

@@ -6,8 +6,7 @@
 //!   - 뗄 때: 누를 때 값에 0x80을 더한 값 (예: A를 떼면 0x9E)
 //!   - 0xE0이 먼저 오면 화살표 같은 확장 키예요. 지금은 무시해요.
 
-use crate::interrupts::without_interrupts;
-use crate::lock::SpinLock;
+use crate::lock::IrqLock;
 use crate::{print, vga};
 
 /// 미국식 배열. 스캔 코드를 배열 위치로 써서 글자를 찾아요. 0은 "글자 없는 키".
@@ -51,7 +50,7 @@ struct KeyboardState {
     finished: Option<Line>,
 }
 
-static STATE: SpinLock<KeyboardState> = SpinLock::new(KeyboardState {
+static STATE: IrqLock<KeyboardState> = IrqLock::new(KeyboardState {
     shift: false,
     caps_lock: false,
     extended: false,
@@ -60,17 +59,18 @@ static STATE: SpinLock<KeyboardState> = SpinLock::new(KeyboardState {
 });
 
 /// 키보드 인터럽트 처리 함수가 스캔 코드 하나마다 불러요.
-pub fn handle_scancode(code: u8) {
+/// Enter로 한 줄이 완성되면 true를 돌려줘요(그러면 셸 태스크를 깨워요).
+pub fn handle_scancode(code: u8) -> bool {
     let mut state = STATE.lock();
 
     if code == EXTENDED_PREFIX {
         state.extended = true;
-        return;
+        return false;
     }
     if state.extended {
         // 확장 키(화살표, 오른쪽 Ctrl 등)의 두 번째 바이트는 건너뛰어요.
         state.extended = false;
-        return;
+        return false;
     }
 
     let released = code & RELEASED != 0;
@@ -79,16 +79,16 @@ pub fn handle_scancode(code: u8) {
     match key {
         LEFT_SHIFT | RIGHT_SHIFT => {
             state.shift = !released;
-            return;
+            return false;
         }
         CAPS_LOCK if !released => {
             state.caps_lock = !state.caps_lock;
-            return;
+            return false;
         }
         _ => {}
     }
     if released || key as usize >= NORMAL.len() {
-        return;
+        return false;
     }
 
     let mut ch = if state.shift { SHIFTED[key as usize] } else { NORMAL[key as usize] };
@@ -103,6 +103,7 @@ pub fn handle_scancode(code: u8) {
             // 이전 줄을 아직 main이 안 가져갔다면 새 줄로 덮어써요.
             state.finished = Some(state.editing);
             state.editing = Line::new();
+            return true;
         }
         0x08 => {
             // 백스페이스: 줄에 글자가 있을 때만 하나 지워요. 프롬프트는 지우면 안 되니까요.
@@ -121,10 +122,16 @@ pub fn handle_scancode(code: u8) {
         }
         _ => {} // Esc, Tab 같은 키는 무시해요.
     }
+    false
 }
 
-/// 완성된 줄이 있으면 가져가요. main의 반복문이 불러요.
-/// 키보드 인터럽트도 같은 STATE 락을 잡으니, 락을 잡는 동안은 인터럽트를 꺼요.
+/// 완성된 줄이 있으면 가져가요. 셸 태스크가 불러요.
+/// 키보드 인터럽트도 같은 STATE 락을 잡지만, IrqLock이 잡는 동안 인터럽트를 꺼 줘요.
 pub fn take_line() -> Option<Line> {
-    without_interrupts(|| STATE.lock().finished.take())
+    STATE.lock().finished.take()
+}
+
+/// 가져갈 줄이 있는지만 봐요. 셸이 잠들기 직전에 확인해요.
+pub fn has_line() -> bool {
+    STATE.lock().finished.is_some()
 }

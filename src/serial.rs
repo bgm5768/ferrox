@@ -4,7 +4,7 @@
 //! 그대로 보여 줘서, 화면 없이도 커널이 뭘 하는지 볼 수 있어요.
 //! 나중에 자동 테스트를 만들 때도 이 출력을 써요.
 
-use crate::lock::SpinLock;
+use crate::lock::IrqLock;
 use crate::port::{inb, outb};
 use core::fmt;
 
@@ -12,7 +12,7 @@ const COM1: u16 = 0x3f8;
 
 pub struct Serial;
 
-pub static SERIAL: SpinLock<Serial> = SpinLock::new(Serial);
+pub static SERIAL: IrqLock<Serial> = IrqLock::new(Serial);
 
 /// 시리얼 칩(16550 UART)을 초기화해요. 속도 38400bps, 8비트, 패리티 없음.
 pub fn init() {
@@ -52,7 +52,7 @@ impl fmt::Write for Serial {
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
-    crate::interrupts::without_interrupts(|| SERIAL.lock().write_fmt(args).unwrap());
+    SERIAL.lock().write_fmt(args).unwrap();
 }
 
 #[macro_export]

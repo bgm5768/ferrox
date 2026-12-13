@@ -1,9 +1,19 @@
-//! 아주 단순한 스핀락.
+//! 락 두 가지.
 //!
 //! 커널에는 표준 라이브러리의 Mutex가 없어서 직접 만들어요.
-//! 락이 풀릴 때까지 CPU가 계속 확인하며 기다리는(spin) 방식이에요.
-//! CPU는 하나지만 인터럽트가 아무 때나 끼어들기 때문에 공유 데이터를 보호해야 해요.
+//!
+//! - `SpinLock`: 락이 풀릴 때까지 CPU가 계속 확인하며 기다리는(spin) 가장 단순한 락.
+//! - `IrqLock` (3단계 새로 추가): 락을 잡는 동안 인터럽트를 꺼 두는 락.
+//!
+//! CPU가 하나뿐인 지금 커널에서는 공유 데이터를 모두 `IrqLock`으로 보호해요.
+//! 인터럽트를 끄면 두 가지가 한 번에 해결되거든요.
+//!   1. 데드락 방지: 락을 잡은 코드에 인터럽트 처리 함수가 끼어들어 같은 락을
+//!      기다리는 일이 없어요. (2단계에서 `without_interrupts`로 감싸던 일)
+//!   2. 선점 방지: 3단계부터는 타이머 인터럽트가 오면 다른 태스크로 바뀌어요.
+//!      인터럽트가 꺼져 있으면 락을 잡은 태스크가 중간에 쫓겨나지 않으니,
+//!      다른 태스크가 "반쯤 고친" 데이터를 보는 일이 없어요.
 
+use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -63,4 +73,67 @@ impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
     }
+}
+
+// ---------------------------------------------------------------------------
+// IrqLock: 인터럽트를 끄고 잡는 락
+// ---------------------------------------------------------------------------
+
+pub struct IrqLock<T> {
+    inner: SpinLock<T>,
+}
+
+impl<T> IrqLock<T> {
+    pub const fn new(value: T) -> Self {
+        IrqLock { inner: SpinLock::new(value) }
+    }
+
+    /// 순서가 중요해요: 인터럽트를 먼저 끄고 락을 잡아요.
+    /// 반대로 하면 "락은 잡았는데 인터럽트는 아직 켜진" 짧은 틈에 타이머가 끼어들 수 있어요.
+    pub fn lock(&self) -> IrqLockGuard<'_, T> {
+        let was_enabled = interrupts_enabled();
+        unsafe { asm!("cli", options(nomem, nostack)) };
+        IrqLockGuard { guard: Some(self.inner.lock()), was_enabled }
+    }
+
+    /// 패닉 처리 전용. SpinLock::force_unlock과 같아요.
+    pub unsafe fn force_unlock(&self) {
+        unsafe { self.inner.force_unlock() }
+    }
+}
+
+pub struct IrqLockGuard<'a, T> {
+    guard: Option<SpinLockGuard<'a, T>>,
+    /// 락을 잡기 전에 인터럽트가 켜져 있었는지. 풀 때 원래대로 돌려놔요.
+    was_enabled: bool,
+}
+
+impl<T> Deref for IrqLockGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl<T> DerefMut for IrqLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for IrqLockGuard<'_, T> {
+    fn drop(&mut self) {
+        // 잡을 때와 반대 순서: 락을 먼저 풀고, 그다음 인터럽트를 원래대로 돌려놔요.
+        drop(self.guard.take());
+        if self.was_enabled {
+            unsafe { asm!("sti", options(nomem, nostack)) };
+        }
+    }
+}
+
+/// 지금 인터럽트가 켜져 있는지: RFLAGS 레지스터의 9번 비트(IF)를 봐요.
+pub fn interrupts_enabled() -> bool {
+    let flags: u64;
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags)) };
+    flags & (1 << 9) != 0
 }

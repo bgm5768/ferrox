@@ -5,19 +5,32 @@
 //!   - 1바이트: 글자 (ASCII 코드)
 //!   - 1바이트: 색 (위 4비트 = 배경색, 아래 4비트 = 글자색)
 //!
-//! 2단계부터 맨 윗줄(0번 줄)은 상태 표시줄로 남겨 두고, 글은 1번 줄부터 써요.
-//! 타이머 인터럽트가 상태 표시줄에 경과 시간을 그려요.
+//! 3단계의 화면 배치:
+//!   0번 줄      상태 표시줄 (타이머 인터럽트가 그려요)
+//!   1~4번 줄    태스크 칸 8개 (2열 x 4줄, 칸마다 40글자). 데모 태스크가 자기 칸에만 그려요.
+//!   5번 줄      구분선
+//!   6~24번 줄   셸이 쓰는 글 영역 (여기만 스크롤돼요)
+//!
+//! 화면은 여러 태스크가 같이 쓰는 자원이라 WRITER 락(IrqLock)으로 보호해요.
+//! 락을 잡는 동안은 인터럽트가 꺼져서, 글을 쓰다가 다른 태스크로 바뀌는 일이 없어요.
 
-use crate::interrupts::without_interrupts;
-use crate::lock::SpinLock;
+use crate::lock::IrqLock;
 use crate::port::outb;
 use core::fmt;
+use core::sync::atomic::Ordering;
 
 const WIDTH: usize = 80;
 const HEIGHT: usize = 25;
 const BUFFER: *mut u16 = 0xb8000 as *mut u16;
-/// 글을 쓰는 첫 줄. 0번 줄은 상태 표시줄이에요.
-const TOP: usize = 1;
+/// 태스크 칸: 1번 줄부터 PANEL_ROWS줄, 한 줄에 2칸.
+const PANEL_TOP: usize = 1;
+const PANEL_ROWS: usize = 4;
+const PANEL_WIDTH: usize = WIDTH / 2;
+pub const PANEL_COUNT: usize = PANEL_ROWS * 2;
+/// 태스크 칸과 글 영역 사이의 구분선
+const DIVIDER: usize = PANEL_TOP + PANEL_ROWS;
+/// 글을 쓰는 첫 줄
+const TOP: usize = DIVIDER + 1;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
@@ -38,7 +51,7 @@ pub struct Writer {
 const BLANK: u16 = (Color::Black as u16) << 12 | (Color::LightGray as u16) << 8 | b' ' as u16;
 
 /// 화면은 하나뿐이니 전역 Writer도 하나만 두고, 락으로 보호해요.
-pub static WRITER: SpinLock<Writer> = SpinLock::new(Writer {
+pub static WRITER: IrqLock<Writer> = IrqLock::new(Writer {
     row: TOP,
     column: 0,
     color: (Color::Black as u8) << 4 | Color::LightGreen as u8,
@@ -106,10 +119,15 @@ impl Writer {
         }
     }
 
-    /// 글 영역을 지우고 커서를 맨 앞으로 옮겨요. 상태 표시줄(0번 줄)은 그대로 둬요.
+    /// 글 영역을 지우고 커서를 맨 앞으로 옮겨요. 상태 표시줄과 태스크 칸은 그대로 둬요.
     pub fn clear_screen(&mut self) {
         for row in TOP..HEIGHT {
             self.clear_row(row);
+        }
+        // 구분선
+        let color = (Color::LightGray as u16) << 8;
+        for col in 0..WIDTH {
+            self.put(DIVIDER, col, color | 0xc4); // 0xc4 = 가로줄 모양 글자
         }
         self.row = TOP;
         self.column = 0;
@@ -166,7 +184,13 @@ pub fn draw_status(ticks: u64) {
     let hz = crate::pic::TIMER_HZ as u64;
     let _ = fmt::write(
         &mut line,
-        format_args!(" my_os stage 2   uptime {}.{}s   timer ticks {}", ticks / hz, ticks % hz / 10, ticks),
+        format_args!(
+            " my_os stage 3   uptime {}.{}s   tasks {}   switches {}",
+            ticks / hz,
+            ticks % hz / 10,
+            crate::scheduler::TASK_COUNT.load(Ordering::Relaxed),
+            crate::scheduler::SWITCHES.load(Ordering::Relaxed)
+        ),
     );
     for (col, &byte) in line.buf.iter().enumerate() {
         put(0, col, color << 8 | byte as u16);
@@ -202,14 +226,72 @@ impl fmt::Write for Writer {
 
 /// 키보드 처리 함수가 부르는 백스페이스.
 pub fn backspace() {
-    without_interrupts(|| WRITER.lock().backspace());
+    WRITER.lock().backspace();
+}
+
+/// 태스크 칸 하나에 글자를 그려요. 칸 너비(40글자)를 넘는 부분은 잘라요.
+/// 칸은 Writer가 건드리지 않는 줄에 있지만, 화면 전체를 한 락으로 다루는 게 규칙이라
+/// 같은 WRITER 락을 잡아요. 그래서 칸을 반쯤 그리다가 다른 태스크로 바뀌는 일이 없어요.
+pub fn draw_panel(panel: usize, text: &str, fg: Color) {
+    let row = PANEL_TOP + panel / 2;
+    let col0 = (panel % 2) * PANEL_WIDTH;
+    let color = (Color::Black as u16) << 12 | (fg as u16) << 8;
+    let mut bytes = text.bytes();
+    let _screen = WRITER.lock();
+    for col in 0..PANEL_WIDTH - 1 {
+        let b = bytes.next().filter(|b| (0x20..=0x7e).contains(b)).unwrap_or(b' ');
+        put(row, col0 + col, color | b as u16);
+    }
+}
+
+/// 태스크가 끝나면 스케줄러가 그 칸을 지워요.
+pub fn clear_panel(panel: usize) {
+    draw_panel(panel, "", Color::DarkGray);
+}
+
+/// 힙 없이 짧은 글자를 만드는 버퍼. 태스크 칸 그리기에 써요.
+pub struct PanelText {
+    buf: [u8; WIDTH],
+    len: usize,
+}
+
+impl PanelText {
+    pub fn new() -> PanelText {
+        PanelText { buf: [0; WIDTH], len: 0 }
+    }
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl fmt::Write for PanelText {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &b in s.as_bytes() {
+            if self.len < WIDTH {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 태스크 칸에 format!처럼 쓰는 매크로: panel!(칸, 색, "형식", 값...)
+#[macro_export]
+macro_rules! panel {
+    ($panel:expr, $color:expr, $($arg:tt)*) => {{
+        let mut text = $crate::vga::PanelText::new();
+        let _ = core::fmt::Write::write_fmt(&mut text, format_args!($($arg)*));
+        $crate::vga::draw_panel($panel, text.as_str(), $color);
+    }};
 }
 
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
-    // 락을 잡은 채로 인터럽트가 끼어들면 데드락이 나요. 자세한 이유는 interrupts.rs에 있어요.
-    without_interrupts(|| WRITER.lock().write_fmt(args).unwrap());
+    // WRITER는 IrqLock이라 잡는 동안 인터럽트가 꺼져요. 그래서 한 번의 print!는
+    // 다른 태스크의 출력과 섞이지 않고 통째로 찍혀요.
+    WRITER.lock().write_fmt(args).unwrap();
 }
 
 /// 표준 라이브러리의 print!와 똑같이 쓰는 화면 출력 매크로.
