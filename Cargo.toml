@@ -5,7 +5,9 @@ edition = "2021"
 
 [dependencies]
 # BIOS 부트로더: CPU를 64비트 모드로 바꾸고, 페이지 테이블을 만든 다음 우리 커널로 점프해 줘요.
-bootloader = "0.9"
+# map_physical_memory: 물리 메모리 전체를 가상 주소 공간 어딘가에 통째로 매핑해 달라는 옵션이에요.
+# 그래야 커널이 페이지 테이블(물리 주소에 있음)을 읽고 고칠 수 있어요.
+bootloader = { version = "0.9", features = ["map_physical_memory"] }
 
 [package.metadata.bootimage]
 # QEMU에 넘길 추가 옵션: 시리얼 포트를 터미널로 연결해요.

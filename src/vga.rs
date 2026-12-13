@@ -4,7 +4,11 @@
 //! 값을 쓰면 그게 곧바로 화면에 나타나요. 칸 하나는 2바이트예요.
 //!   - 1바이트: 글자 (ASCII 코드)
 //!   - 1바이트: 색 (위 4비트 = 배경색, 아래 4비트 = 글자색)
+//!
+//! 2단계부터 맨 윗줄(0번 줄)은 상태 표시줄로 남겨 두고, 글은 1번 줄부터 써요.
+//! 타이머 인터럽트가 상태 표시줄에 경과 시간을 그려요.
 
+use crate::interrupts::without_interrupts;
 use crate::lock::SpinLock;
 use crate::port::outb;
 use core::fmt;
@@ -12,6 +16,8 @@ use core::fmt;
 const WIDTH: usize = 80;
 const HEIGHT: usize = 25;
 const BUFFER: *mut u16 = 0xb8000 as *mut u16;
+/// 글을 쓰는 첫 줄. 0번 줄은 상태 표시줄이에요.
+const TOP: usize = 1;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
@@ -33,7 +39,7 @@ const BLANK: u16 = (Color::Black as u16) << 12 | (Color::LightGray as u16) << 8 
 
 /// 화면은 하나뿐이니 전역 Writer도 하나만 두고, 락으로 보호해요.
 pub static WRITER: SpinLock<Writer> = SpinLock::new(Writer {
-    row: 0,
+    row: TOP,
     column: 0,
     color: (Color::Black as u8) << 4 | Color::LightGreen as u8,
 });
@@ -47,7 +53,7 @@ impl Writer {
     /// write_volatile을 쓰는 이유: 컴파일러는 "아무도 안 읽는 메모리"라며
     /// 이 쓰기를 지워버릴 수 있는데, 실제로는 화면 하드웨어가 읽고 있거든요.
     fn put(&self, row: usize, col: usize, cell: u16) {
-        unsafe { BUFFER.add(row * WIDTH + col).write_volatile(cell) }
+        put(row, col, cell)
     }
 
     fn get(&self, row: usize, col: usize) -> u16 {
@@ -86,7 +92,7 @@ impl Writer {
             self.row += 1;
             return;
         }
-        for row in 1..HEIGHT {
+        for row in TOP + 1..HEIGHT {
             for col in 0..WIDTH {
                 self.put(row - 1, col, self.get(row, col));
             }
@@ -100,18 +106,88 @@ impl Writer {
         }
     }
 
-    /// 화면을 지우고, BIOS가 켜 둔 깜빡이는 커서도 숨겨요.
+    /// 글 영역을 지우고 커서를 맨 앞으로 옮겨요. 상태 표시줄(0번 줄)은 그대로 둬요.
     pub fn clear_screen(&mut self) {
-        for row in 0..HEIGHT {
+        for row in TOP..HEIGHT {
             self.clear_row(row);
         }
-        self.row = 0;
+        self.row = TOP;
         self.column = 0;
-        // VGA 컨트롤러의 0x0A번 레지스터(커서 시작) 5번 비트를 켜면 커서가 사라져요.
+        // 커서 모양: VGA 레지스터 0x0A(시작 줄)와 0x0B(끝 줄)에 14, 15를 넣으면
+        // 글자 칸 아래쪽에 얇은 밑줄 커서가 깜빡여요. (1단계에서는 숨겼어요.)
         unsafe {
             outb(0x3d4, 0x0a);
-            outb(0x3d5, 0x20);
+            outb(0x3d5, 14);
+            outb(0x3d4, 0x0b);
+            outb(0x3d5, 15);
         }
+        self.move_cursor();
+    }
+
+    /// 깜빡이는 커서를 지금 쓰는 위치로 옮겨요.
+    /// 커서 위치는 "몇 번째 칸인지"를 VGA 레지스터 0x0E(위 바이트), 0x0F(아래 바이트)에 써요.
+    fn move_cursor(&self) {
+        let pos = (self.row * WIDTH + self.column.min(WIDTH - 1)) as u16;
+        unsafe {
+            outb(0x3d4, 0x0f);
+            outb(0x3d5, (pos & 0xff) as u8);
+            outb(0x3d4, 0x0e);
+            outb(0x3d5, (pos >> 8) as u8);
+        }
+    }
+
+    /// 백스페이스: 한 칸 뒤로 가서 그 칸을 지워요. 줄의 맨 앞이면 윗줄 끝으로 가요.
+    pub fn backspace(&mut self) {
+        if self.column > 0 {
+            self.column -= 1;
+        } else if self.row > TOP {
+            self.row -= 1;
+            self.column = WIDTH - 1;
+        } else {
+            return;
+        }
+        self.put(self.row, self.column, BLANK);
+        self.move_cursor();
+    }
+}
+
+/// 화면의 (row, col) 칸에 값을 써요.
+/// write_volatile을 쓰는 이유: 컴파일러는 "아무도 안 읽는 메모리"라며
+/// 이 쓰기를 지워버릴 수 있는데, 실제로는 화면 하드웨어가 읽고 있거든요.
+fn put(row: usize, col: usize, cell: u16) {
+    unsafe { BUFFER.add(row * WIDTH + col).write_volatile(cell) }
+}
+
+/// 맨 윗줄 상태 표시줄을 그려요. 타이머 인터럽트가 부르니 락 없이 0번 줄에만 바로 써요.
+/// 0번 줄은 Writer가 절대 건드리지 않아서 서로 부딪히지 않아요.
+pub fn draw_status(ticks: u64) {
+    let color = (Color::Blue as u16) << 4 | Color::White as u16;
+    let mut line = StatusLine { buf: [b' '; WIDTH], len: 0 };
+    let hz = crate::pic::TIMER_HZ as u64;
+    let _ = fmt::write(
+        &mut line,
+        format_args!(" my_os stage 2   uptime {}.{}s   timer ticks {}", ticks / hz, ticks % hz / 10, ticks),
+    );
+    for (col, &byte) in line.buf.iter().enumerate() {
+        put(0, col, color << 8 | byte as u16);
+    }
+}
+
+/// 힙 없이 글자를 모으는 작은 고정 크기 버퍼(인터럽트 안에서는 메모리 할당을 피해요).
+struct StatusLine {
+    buf: [u8; WIDTH],
+    len: usize,
+}
+
+impl fmt::Write for StatusLine {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &b in s.as_bytes() {
+            if self.len < WIDTH {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -119,14 +195,21 @@ impl Writer {
 impl fmt::Write for Writer {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.write_str_bytes(s);
+        self.move_cursor();
         Ok(())
     }
+}
+
+/// 키보드 처리 함수가 부르는 백스페이스.
+pub fn backspace() {
+    without_interrupts(|| WRITER.lock().backspace());
 }
 
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
-    WRITER.lock().write_fmt(args).unwrap();
+    // 락을 잡은 채로 인터럽트가 끼어들면 데드락이 나요. 자세한 이유는 interrupts.rs에 있어요.
+    without_interrupts(|| WRITER.lock().write_fmt(args).unwrap());
 }
 
 /// 표준 라이브러리의 print!와 똑같이 쓰는 화면 출력 매크로.

@@ -52,7 +52,7 @@ impl fmt::Write for Serial {
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
-    SERIAL.lock().write_fmt(args).unwrap();
+    crate::interrupts::without_interrupts(|| SERIAL.lock().write_fmt(args).unwrap());
 }
 
 #[macro_export]

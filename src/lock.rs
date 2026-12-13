@@ -2,7 +2,7 @@
 //!
 //! 커널에는 표준 라이브러리의 Mutex가 없어서 직접 만들어요.
 //! 락이 풀릴 때까지 CPU가 계속 확인하며 기다리는(spin) 방식이에요.
-//! 지금은 CPU 하나만 쓰지만, 2단계에서 인터럽트가 생기면 이게 꼭 필요해져요.
+//! CPU는 하나지만 인터럽트가 아무 때나 끼어들기 때문에 공유 데이터를 보호해야 해요.
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
@@ -31,6 +31,13 @@ impl<T> SpinLock<T> {
             core::hint::spin_loop();
         }
         SpinLockGuard { lock: self }
+    }
+
+    /// 패닉 처리 전용: 누가 락을 잡은 채로 멈췄어도 억지로 풀어요.
+    /// 예를 들어 글자를 찍던 도중 예외가 나서 패닉으로 오면, 화면 락이 잡혀 있어
+    /// 패닉 메시지를 영원히 못 찍게 돼요. 커널이 곧 멈출 때만 써야 해요.
+    pub unsafe fn force_unlock(&self) {
+        self.locked.store(false, Ordering::Release);
     }
 }
 
