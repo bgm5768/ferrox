@@ -90,7 +90,7 @@ impl Dhcp {
 pub fn start(stack: &mut Stack, now: u64) {
     stack.config.ip = ZERO_IP;
     stack.config.how = How::None;
-    stack.arp.clear();
+    super::arp::with(|a| a.clear());
     let d = &mut stack.dhcp;
     d.state = State::Selecting;
     d.xid = rdtsc() as u32 ^ 0x6d79_6f73; // 대화 번호: 답이 내 질문에 대한 것인지 구별해요.

@@ -124,22 +124,22 @@ pub fn take(stack: &mut Stack, id: u32) -> Option<Result<Datagram, SysError>> {
 
 /// 받은 UDP 처리
 pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, ip_packet: &[u8], data: &[u8]) {
-    stack.stats.udp_in += 1;
+    super::STATS.udp_in.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if data.len() < 8 {
-        stack.stats.dropped += 1;
+        super::dropped();
         return;
     }
     let src_port = be16(data, 0);
     let dst_port = be16(data, 2);
     let length = be16(data, 4) as usize;
     if length < 8 || length > data.len() {
-        stack.stats.dropped += 1;
+        super::dropped();
         return;
     }
     let data = &data[..length];
     // 체크섬이 0이면 보낸 쪽이 계산하지 않은 거예요(UDP에서는 허락돼요).
     if be16(data, 6) != 0 && wire::checksum(data, wire::pseudo_header_sum(src, dst, PROTO_UDP, length)) != 0 {
-        stack.stats.dropped += 1;
+        super::dropped();
         return;
     }
     let payload = &data[8..];

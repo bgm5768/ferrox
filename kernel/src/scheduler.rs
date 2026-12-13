@@ -232,6 +232,7 @@ pub fn reset_stats() {
 /// lockstat용 한 줄 요약
 pub fn stats_text(out: &mut String) {
     use core::fmt::Write;
+
     let n = cpu_slots();
     let _ = write!(out, "sched: steals {}, pulls {}, wakes same-cpu {} moved {} still-running {}, kicks {}\n",
         STATS.steals.load(Ordering::Relaxed), STATS.pulls.load(Ordering::Relaxed),
@@ -593,6 +594,7 @@ fn tick_current(cpu: usize) {
 
 /// (14단계) AP의 타이머 틱: 이 CPU에서 도는 태스크의 시간 조각만 세요.
 pub fn on_cpu_tick() {
+    crate::e1000::doorbell();
     tick_current(cpu_id());
 }
 
@@ -1179,7 +1181,7 @@ pub fn wake_pipe_waiters(id: u64) {
 /// (8단계) 파이프를 기다리며 잠들어요. 부르는 쪽이 인터럽트를 끈 채로 조건을 확인한 뒤 불러요.
 /// (15단계) seq: 조건을 확인하기 전에 읽어 둔 POLL_SEQ. 그 사이 누가 깨웠으면 잠들지 않고 바로 돌아와요.
 pub fn wait_for_pipe(id: u64, seq: u64) {
-    block_current_seq(State::WaitingForPipe { id }, Some(seq));
+    block_current_seq(State::WaitingForPipe { id }, Some(seq), !0);
 }
 
 /// 지금 바로 다음 태스크로 넘겨요(sched_yield, 키보드 등). 인터럽트가 꺼진 채로 불러도 돼요.
@@ -1211,7 +1213,7 @@ pub fn wait_for_key(ready: fn() -> bool) {
     without_interrupts(|| {
         let seq = poll_seq();
         if !ready() {
-            block_current_seq(State::WaitingForKey, Some(seq));
+            block_current_seq(State::WaitingForKey, Some(seq), !0);
         }
     });
 }
@@ -1242,7 +1244,7 @@ pub fn wait_for_nic(until: u64, ready: impl Fn() -> bool) {
     without_interrupts(|| {
         let seq = poll_seq();
         if !ready() {
-            block_current_seq(State::WaitingForNic { until }, Some(seq));
+            block_current_seq(State::WaitingForNic { until }, Some(seq), !0);
         }
     });
 }
@@ -1267,11 +1269,19 @@ pub fn wake_net_task() {
 /// 시스템 호출이 네트워크 일을 기다리며 잠들어요. 부르는 쪽이 인터럽트를 끈 채로 조건을 확인한 뒤 불러요.
 /// until이 0이면 누가 깨울 때까지 자요.
 pub fn wait_for_net(until: u64, seq: u64) {
-    block_current_seq(State::WaitingForNet { until }, Some(seq));
+    block_current_seq(State::WaitingForNet { until }, Some(seq), !0);
+}
+
+/// (17단계) 정해진 소켓 일만 기다리며 잠들어요. mask는 net::key_bit들의 모음.
+pub fn wait_for_net_mask(until: u64, seq: u64, mask: u64) {
+    block_current_seq(State::WaitingForNet { until }, Some(seq), mask);
 }
 
 /// 네트워크에 무슨 일이 생겼어요: 기다리던 태스크를 모두 깨워 각자 조건을 다시 보게 해요.
-pub fn wake_net_waiters() {
+/// (17단계) mask: 일이 생긴 소켓들의 비트(net::key_bit). 그 비트를 기다리는 태스크만 깨워요.
+/// 패킷 하나에 네트워크를 기다리는 모든 태스크(다른 서버, 다른 일꾼)를 깨워 다른 CPU로 IPI를 보내던 걸 줄여요.
+/// 비트가 겹쳐 잘못 깨우는 일은 있어도(깨어나서 다시 확인하고 다시 자요), 깨워야 할 태스크를 빠뜨리지는 않아요.
+pub fn wake_net_waiters(mask: u64) {
     POLL_SEQ.fetch_add(1, Ordering::SeqCst);
     // (15단계) 기다리는 태스크가 하나도 없으면 스케줄러 락을 잡지 않아요(net 태스크가 패킷마다 부르거든요).
     if WAITERS.load(Ordering::SeqCst) == 0 {
@@ -1280,7 +1290,7 @@ pub fn wake_net_waiters() {
     let mut guard = SCHED.lock();
     if let Some(s) = guard.as_mut() {
         for t in s.tasks.iter_mut() {
-            if matches!(t.state, State::WaitingForNet { .. } | State::WaitingForPoll { .. }) {
+            if matches!(t.state, State::WaitingForNet { .. } | State::WaitingForPoll { .. }) && t.net_mask & mask != 0 {
                 wake(t);
             }
         }
@@ -1302,7 +1312,12 @@ pub fn poll_seq() -> u64 {
 
 /// (12단계) poll/select가 잠들어요. 부르는 쪽이 인터럽트를 끈 채로 "준비된 것이 없다"를 확인한 뒤 불러요.
 pub fn wait_for_poll(until: u64, seq: u64) {
-    block_current_seq(State::WaitingForPoll { until }, Some(seq));
+    block_current_seq(State::WaitingForPoll { until }, Some(seq), !0);
+}
+
+/// (17단계) poll/epoll이 잠들어요. mask: 지켜보는 소켓들의 비트(파이프·키보드는 따로 깨워요).
+pub fn wait_for_poll_mask(until: u64, seq: u64, mask: u64) {
+    block_current_seq(State::WaitingForPoll { until }, Some(seq), mask);
 }
 
 /// 이 번호의 태스크가 아직 살아 있나요? (주인 없는 소켓을 치울 때 봐요)
@@ -1555,14 +1570,14 @@ pub fn current_panel() -> Option<usize> {
 }
 
 fn block_current(state: State) {
-    block_current_seq(state, None);
+    block_current_seq(state, None, !0);
 }
 
 /// (15단계) 잠들기. 큰 커널 잠금이 없으니 "조건 확인"과 "잠들기" 사이에 다른 CPU가 조건을 바꾸고 깨울 수 있어요.
 /// 그래서 깨우는 쪽은 (데이터를 바꾼 뒤) POLL_SEQ를 올리고 나서 스케줄러 락을 잡고, 잠드는 쪽은 스케줄러 락
 /// 안에서 POLL_SEQ가 확인 전에 읽은 값(seq) 그대로일 때만 잠들어요. 둘 중 하나는 반드시 상대를 봐요.
 /// 시그널도 마찬가지예요: 잠들기 직전에 처리할 시그널이 와 있으면 잠들지 않아요(깨어난 쪽이 EINTR을 봐요).
-fn block_current_seq(state: State, seq: Option<u64>) {
+fn block_current_seq(state: State, seq: Option<u64>, net_mask: u64) {
     without_interrupts(|| {
         let counted = seq.is_some();
         {
@@ -1582,6 +1597,7 @@ fn block_current_seq(state: State, seq: Option<u64>) {
                 }
                 return;
             }
+            t.net_mask = net_mask;
             sleep_current(t, state);
         }
         schedule();
@@ -1615,6 +1631,7 @@ fn state_deadline(state: State) -> Option<u64> {
 
 /// 타이머 인터럽트 처리 함수가 CPU 0에서 매번 불러요(인터럽트는 꺼져 있어요).
 pub fn on_timer_tick(now: u64) {
+    crate::e1000::doorbell();
     if now >= NEXT_DUE.load(Ordering::SeqCst) {
         timed_events(now);
     }
@@ -1682,6 +1699,9 @@ fn timed_events(now: u64) {
 ///   3. 지금 태스크가 더 돌 수 있으면 그대로, 아니면 idle
 fn schedule() {
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    // (17단계) 이 CPU가 쌓아 둔 보낼 패킷을 카드에 알려요. 시스템 호출마다 알리지 않고 태스크가 잠들거나
+    // 바뀔 때 한 번에 알려서, QEMU로 빠져나가는 비싼 TDT 쓰기를 줄여요.
+    crate::e1000::doorbell();
     // 1. 끝난 태스크를 치워요(어느 CPU 위에도, 어느 줄에도 없는 것만). 목록에서 빼는 것만 락 안에서 하고,
     //    주소 공간과 열린 파일 정리는 락 밖에서 해요(오래 걸리고, 파이프를 닫으면 스케줄러 락을 또 잡거든요).
     if MAYBE_DEAD.load(Ordering::Relaxed) {

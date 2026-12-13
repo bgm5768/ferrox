@@ -1233,6 +1233,18 @@ fn c_int(v: u64) -> i64 {
     v as i32 as i64
 }
 
+/// (17단계) 이 번호를 기다리며 잠들 때 어떤 네트워크 일에 깨면 되는지(net::key_bit들).
+/// 파이프·키보드는 자기 깨우기가 따로 있어 0, 모르는 것은 아무 네트워크 일에나(!0).
+pub(crate) fn fd_net_mask(fd: u64) -> u64 {
+    let Ok(open) = syscall::file(fd) else { return 0 };
+    match &open.handle {
+        Handle::Socket(sock) => crate::socket::net_mask(sock),
+        Handle::Tcp { conn } => crate::net::key_bit(conn.id),
+        Handle::Udp { .. } | Handle::Epoll(_) => !0,
+        _ => 0,
+    }
+}
+
 pub(crate) fn fd_revents(fd: u64, events: u16) -> u16 {
     use crate::socket::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, POLLWRNORM};
     let Ok(open) = syscall::file(fd) else { return POLLNVAL };
@@ -1258,9 +1270,8 @@ pub(crate) fn fd_revents(fd: u64, events: u16) -> u16 {
             let id = *id;
             POLLOUT | if crate::net::with_stack(|s| crate::net::udp::peek_len(s, id)).flatten().is_some() { POLLIN } else { 0 }
         }
-        Handle::Tcp { id } => {
-            let id = *id;
-            let (r, w, e) = crate::net::with_stack(|s| crate::net::tcp::readiness(s, id)).unwrap_or((true, true, true));
+        Handle::Tcp { conn } => {
+            let (r, w, e, _) = crate::net::tcp::readiness(conn);
             (if r { POLLIN } else { 0 }) | (if w { POLLOUT } else { 0 }) | if e { POLLERR } else { 0 }
         }
     };
@@ -1330,6 +1341,7 @@ fn do_poll(fds: u64, count: u64, deadline: u64) -> SysResult {
     loop {
         let seq = scheduler::poll_seq();
         let mut ready = 0;
+        let mut mask = 0u64;
         for i in 0..count {
             let at = fds + i * 8;
             let b = syscall::user_bytes(at, 8)?;
@@ -1338,6 +1350,8 @@ fn do_poll(fds: u64, count: u64, deadline: u64) -> SysResult {
             let revents = if fd < 0 { 0 } else { fd_revents(fd as u64, events) };
             if revents != 0 {
                 ready += 1;
+            } else if fd >= 0 {
+                mask |= fd_net_mask(fd as u64);
             }
             write_user(at + 6, &revents.to_le_bytes())?;
         }
@@ -1347,7 +1361,7 @@ fn do_poll(fds: u64, count: u64, deadline: u64) -> SysResult {
         if scheduler::signal_pending() {
             return Err(SysError::Interrupted);
         }
-        scheduler::wait_for_poll(deadline, seq);
+        scheduler::wait_for_poll_mask(deadline, seq, mask);
     }
 }
 
@@ -1380,6 +1394,7 @@ fn do_select(nfds: u64, sets: [u64; 3], deadline: u64) -> SysResult {
     }
     loop {
         let seq = scheduler::poll_seq();
+        let mut mask = 0u64;
         let mut got = [[0u64; 16]; 3];
         let mut count = 0;
         for fd in 0..nfds as usize {
@@ -1389,6 +1404,7 @@ fn do_select(nfds: u64, sets: [u64; 3], deadline: u64) -> SysResult {
                 continue;
             }
             let r = fd_revents(fd as u64, POLLIN | POLLOUT | POLLPRI);
+            mask |= fd_net_mask(fd as u64);
             if r & POLLNVAL != 0 {
                 return Err(SysError::BadFd);
             }
@@ -1413,7 +1429,7 @@ fn do_select(nfds: u64, sets: [u64; 3], deadline: u64) -> SysResult {
         if scheduler::signal_pending() {
             return Err(SysError::Interrupted);
         }
-        scheduler::wait_for_poll(deadline, seq);
+        scheduler::wait_for_poll_mask(deadline, seq, mask);
     }
 }
 
@@ -2142,7 +2158,7 @@ fn getrlimit(resource: u64, out: u64) -> SysResult {
 
 fn sys_uname(out: u64) -> SysResult {
     let mut b = [0u8; 65 * 6];
-    let fields = ["my_os", "my_os", "16.0", "my_os stage 16 (hobby OS in Rust, SMP)", "x86_64", "(none)"];
+    let fields = ["my_os", "my_os", "17.0", "my_os stage 17 (hobby OS in Rust, SMP)", "x86_64", "(none)"];
     for (i, f) in fields.iter().enumerate() {
         b[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
     }

@@ -1,7 +1,10 @@
 /* 14단계: epoll. 서버가 연결 여러 개를 한 스레드로 지켜보는 방법.
  *   cepoll              모든 검사를 하고 "cepoll: all N checks passed"를 찍어요.
- *   cepoll serve PORT   epoll 하나로 여러 연결을 받는 작은 HTTP 서버(Ctrl+C로 끝)
+ *   cepoll serve PORT [N]   epoll로 여러 연결을 받는 작은 HTTP 서버(Ctrl+C로 끝). (17단계) 일꾼 N개(기본 1,
+ *                           -1이면 CPU 수만큼). 일꾼마다 epoll 하나, 듣는 소켓은 같이 써요
  * 리눅스(내 컴퓨터)에서 돌려도 똑같이 나와요. */
+#define _GNU_SOURCE
+#include <sched.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -231,14 +234,11 @@ static int tests(void) {
     return failed != 0;
 }
 
-/* epoll 하나로 돌아가는 아주 작은 HTTP 서버 */
-static int serve(int port) {
-    signal(SIGPIPE, SIG_IGN);
-    int ls = listen_on(port);
+/* (17단계) 일꾼 하나: 자기 epoll 하나로 같은 듣는 소켓을 나눠 받아요(nginx의 worker처럼).
+ * 듣는 소켓은 막히지 않게(O_NONBLOCK) 해서 다른 일꾼이 먼저 받아 가면 EAGAIN만 받고 넘어가요. */
+static int serve_worker(int ls, int id) {
     int ep = epoll_create1(0);
     add(ep, ls, EPOLLIN, (unsigned long)ls);
-    printf("cepoll: serving HTTP on port %d with one epoll\n", port);
-    fflush(stdout);
     long served = 0;
     struct epoll_event ev[32];
     for (;;) {
@@ -251,8 +251,12 @@ static int serve(int port) {
         for (int i = 0; i < n; i++) {
             int fd = (int)ev[i].data.u64;
             if (fd == ls) {
-                int a = accept(ls, NULL, NULL);
-                if (a >= 0 && add(ep, a, EPOLLIN | EPOLLRDHUP, (unsigned long)a) < 0) close(a);
+                /* 쌓인 연결을 한 번에 다 받아요 */
+                for (;;) {
+                    int a = accept(ls, NULL, NULL);
+                    if (a < 0) break;
+                    if (add(ep, a, EPOLLIN | EPOLLRDHUP, (unsigned long)a) < 0) close(a);
+                }
                 continue;
             }
             char req[2048];
@@ -263,7 +267,7 @@ static int serve(int port) {
             }
             served++;
             char body[128];
-            int bl = snprintf(body, sizeof body, "hello from my_os epoll server, request %ld\n", served);
+            int bl = snprintf(body, sizeof body, "hello from my_os epoll server, request %ld (worker %d)\n", served, id);
             char resp[256];
             int rl = snprintf(resp, sizeof resp,
                               "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
@@ -274,8 +278,29 @@ static int serve(int port) {
     }
 }
 
+/* epoll로 돌아가는 아주 작은 HTTP 서버. 일꾼 수를 안 주면 CPU 수만큼 띄워요. */
+static int serve(int port, int workers) {
+    signal(SIGPIPE, SIG_IGN);
+    if (workers == 0) workers = 1;
+    if (workers < 0) { /* -1: CPU 수만큼 */
+        cpu_set_t set;
+        workers = sched_getaffinity(0, sizeof set, &set) == 0 ? CPU_COUNT(&set) : 1;
+    }
+    if (workers > 16) workers = 16;
+    int ls = listen_on(port);
+    fcntl(ls, F_SETFL, fcntl(ls, F_GETFL) | O_NONBLOCK);
+    if (workers == 1) printf("cepoll: serving HTTP on port %d with one epoll\n", port);
+    else printf("cepoll: serving HTTP on port %d with %d workers, one epoll each\n", port, workers);
+    fflush(stdout);
+    for (int w = 1; w < workers; w++) {
+        pid_t pid = fork();
+        if (pid == 0) _exit(serve_worker(ls, w));
+    }
+    return serve_worker(ls, 0);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc >= 3 && strcmp(argv[1], "serve") == 0) return serve(atoi(argv[2]));
+    if (argc >= 3 && strcmp(argv[1], "serve") == 0) return serve(atoi(argv[2]), argc >= 4 ? atoi(argv[3]) : 0);
     return tests();
 }

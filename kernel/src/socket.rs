@@ -18,7 +18,9 @@
 //!
 //! 기다리기: 데이터가 없으면 net::wait_until로 잠들어요. O_NONBLOCK이나 MSG_DONTWAIT면 바로 EAGAIN,
 //! SO_RCVTIMEO/SO_SNDTIMEO를 정했으면 그 시간만큼만 기다려요. 시그널이 오면 EINTR이에요.
-//! 락 순서: 소켓의 inner 락 → NET 락. 잠들 때는 소켓 락을 쥐고 있지 않아요.
+//! 락 순서: 소켓의 inner 락 → NET 락(UDP) 또는 TCP 연결 락. 잠들 때는 소켓 락을 쥐고 있지 않아요.
+//! (17단계) TCP 소켓은 연결 번호 대신 연결 자체(tcp::ConnRef, listen이면 tcp::ListenRef)를 들고 있어요.
+//! 그래서 읽기/쓰기/poll이 NET 락도, 표 찾기도 없이 그 연결의 락만 잡아요.
 
 use crate::lock::IrqLock;
 pub static SOCKET_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("socket", crate::lock::rank::SOCKET);
@@ -70,10 +72,10 @@ struct Inner {
     kind: Kind,
     /// UDP: 스택 안 소켓 번호(bind하면 생겨요)
     udp: Option<u32>,
-    /// TCP: 스택 안 연결 번호(connect나 accept로 생겨요)
-    tcp: Option<u32>,
-    /// TCP: listen 중이면 스택 안 Listener 번호
-    listener: Option<u32>,
+    /// TCP: 연결(connect나 accept로 생겨요)
+    tcp: Option<tcp::ConnRef>,
+    /// TCP: listen 중이면 그 대기열
+    listener: Option<tcp::ListenRef>,
     /// bind로 고른 내 주소와 포트(TCP는 connect/listen 때 이 포트를 써요)
     addr: Ipv4,
     port: u16,
@@ -133,20 +135,18 @@ impl Socket {
 impl Drop for Socket {
     fn drop(&mut self) {
         let (udp, tcp, listener) = {
-            let i = self.inner.lock();
-            (i.udp, i.tcp, i.listener)
+            let mut i = self.inner.lock();
+            (i.udp, i.tcp.take(), i.listener.take())
         };
-        net::with_stack(|s| {
-            if let Some(id) = udp {
-                udp::close(s, id);
-            }
-            if let Some(id) = tcp {
-                tcp::close(s, id);
-            }
-            if let Some(id) = listener {
-                tcp::close_listener(s, id);
-            }
-        });
+        if let Some(id) = udp {
+            net::with_stack(|s| udp::close(s, id));
+        }
+        if let Some(c) = tcp {
+            tcp::close(&c);
+        }
+        if let Some(l) = listener {
+            tcp::close_listener(&l);
+        }
         net::kick();
     }
 }
@@ -166,6 +166,21 @@ fn wait<T>(nonblock: bool, timeout: u64, mut check: impl FnMut(&mut Stack) -> Op
     }
     let deadline = if timeout == 0 { u64::MAX } else { net::now_ticks() + timeout };
     match net::wait_until(deadline, check) {
+        Err(SysError::TimedOut) if timeout != 0 => Err(SysError::Again),
+        r => r,
+    }
+}
+
+/// (17단계) TCP용 기다리기: NET 락 없이, check가 연결 락만 잡아요.
+/// (17단계) key: 기다리는 소켓 번호(연결이나 듣는 소켓). 그 소켓에 일이 생길 때만 깨요.
+fn twait<T>(nonblock: bool, timeout: u64, key: u32, mut check: impl FnMut() -> Option<Result<T, SysError>>) -> Result<T, SysError> {
+    if nonblock {
+        let r = check().unwrap_or(Err(SysError::Again));
+        net::tx_later();
+        return r;
+    }
+    let deadline = if timeout == 0 { u64::MAX } else { net::now_ticks() + timeout };
+    match net::wait_cond_mask(deadline, net::key_bit(key), check) {
         Err(SysError::TimedOut) if timeout != 0 => Err(SysError::Again),
         r => r,
     }
@@ -264,13 +279,14 @@ fn settle_connect(sock: &Socket) -> Option<Result<(), SysError>> {
     if !i.connecting {
         return Some(Ok(()));
     }
-    let id = i.tcp?;
-    let result = net::with_stack(|s| tcp::connect_result(s, id)).flatten()?;
+    let c = i.tcp.clone()?;
+    let result = tcp::connect_result(&c)?;
     i.connecting = false;
     if let Err(e) = result {
         i.error = Some(e);
         i.tcp = None;
-        net::with_stack(|s| tcp::close(s, id));
+        drop(i);
+        tcp::close(&c);
     }
     Some(result)
 }
@@ -290,7 +306,7 @@ pub fn sys_socket(domain: u64, ty: u64, protocol: u64) -> SysResult {
         SOCK_STREAM | SOCK_DGRAM => return Err(SysError::ProtoNoSupport),
         _ => return Err(SysError::ProtoNoSupport), // SOCK_RAW(ping) 등
     };
-    if net::with_stack(|_| ()).is_none() {
+    if !net::present() {
         return Err(SysError::NoDevice);
     }
     new_fd(Socket::new(kind), ty)
@@ -332,7 +348,7 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
             let port = stack(|s| {
                 if port == 0 {
                     Ok(s.alloc_port())
-                } else if s.tcp.port_in_use(port) {
+                } else if tcp::port_in_use(port) {
                     Err(SysError::AddrInUse)
                 } else {
                     Ok(port)
@@ -354,19 +370,16 @@ pub fn sys_listen(fd: u64, backlog: u64) -> SysResult {
     if i.tcp.is_some() {
         return Err(SysError::Invalid);
     }
-    if let Some(id) = i.listener {
+    if let Some(l) = &i.listener {
         let backlog = (backlog as i32).clamp(1, 128) as usize;
-        stack(|s| {
-            if let Some(l) = s.tcp.listeners.iter_mut().find(|l| l.id == id) {
-                l.backlog = backlog;
-            }
-        })?;
+        tcp::set_backlog(l, backlog);
         return Ok(0);
     }
     let backlog = (backlog as i32).clamp(1, 128) as usize;
     let port = i.port;
-    let (id, port) = stack(|s| tcp::listen(s, port, OWNER, backlog))??;
-    i.listener = Some(id);
+    let l = tcp::listen(port, OWNER, backlog)?;
+    let port = l.port;
+    i.listener = Some(l);
     i.port = port;
     crate::serial_println!("[socket] TCP 포트 {}에서 연결을 기다려요(listen)", port);
     Ok(0)
@@ -377,14 +390,14 @@ pub fn sys_accept(fd: u64, addr: u64, lenp: u64, flags: u64) -> SysResult {
     let nonblock = syscall::nonblocking(fd);
     let (listener, timeout) = {
         let i = sock.inner.lock();
-        (i.listener.ok_or(SysError::Invalid)?, i.rcvtimeo)
+        (i.listener.clone().ok_or(SysError::Invalid)?, i.rcvtimeo)
     };
-    let id = wait(nonblock, timeout, |s| tcp::accept(s, listener, OWNER))?;
-    let (local_ip, local_port, remote, remote_port) = stack(|s| tcp::endpoints(s, id))?.unwrap_or((ZERO_IP, 0, ZERO_IP, 0));
+    let conn = twait(nonblock, timeout, listener.id, || tcp::accept(&listener, OWNER))?;
+    let (local_ip, local_port, remote, remote_port) = tcp::endpoints(&conn);
     let new = Socket::new(Kind::Stream);
     {
         let mut i = new.inner.lock();
-        i.tcp = Some(id);
+        i.tcp = Some(conn);
         i.addr = local_ip;
         i.port = local_port;
     }
@@ -415,7 +428,7 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
     if family != AF_INET {
         return Err(SysError::AfNoSupport);
     }
-    let id = {
+    let conn = {
         let mut i = sock.inner.lock();
         if i.listener.is_some() {
             return Err(SysError::Invalid);
@@ -434,11 +447,11 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
             return Err(SysError::ConnRefused);
         }
         let local_port = i.port;
-        let id = stack(|s| tcp::connect_from(s, OWNER, local_port, fix_dst(ip), port))??;
-        i.tcp = Some(id);
+        let conn = tcp::connect(OWNER, local_port, fix_dst(ip), port)?;
+        i.tcp = Some(conn.clone());
         i.connecting = true;
         i.error = None;
-        id
+        conn
     };
     net::kick();
     if nonblock {
@@ -446,14 +459,13 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
     }
     let timeout = sock.inner.lock().sndtimeo;
     let timeout = if timeout == 0 { CONNECT_TIMEOUT_TICKS } else { timeout };
-    match wait(false, timeout, |s| tcp::connect_result(s, id)) {
+    match twait(false, timeout, conn.id, || tcp::connect_result(&conn)) {
         Ok(()) => {
             let mut i = sock.inner.lock();
             i.connecting = false;
-            if let Some((local_ip, local_port, _, _)) = net::with_stack(|s| tcp::endpoints(s, id)).flatten() {
-                i.addr = local_ip;
-                i.port = local_port;
-            }
+            let (local_ip, local_port, _, _) = tcp::endpoints(&conn);
+            i.addr = local_ip;
+            i.port = local_port;
             Ok(0)
         }
         // 시그널: 연결 맺기는 계속돼요(리눅스와 같아요). 나중에 poll/SO_ERROR로 볼 수 있어요.
@@ -463,7 +475,7 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
             i.connecting = false;
             i.tcp = None;
             drop(i);
-            net::with_stack(|s| tcp::close(s, id));
+            tcp::close(&conn);
             Err(if e == SysError::Again { SysError::TimedOut } else { e })
         }
     }
@@ -492,21 +504,21 @@ pub fn send(sock: &Socket, bytes: &[u8], flags: u64, nonblock: bool, to: Option<
             Ok(bytes.len() as u64)
         }
         Kind::Stream => {
-            let (id, shut_wr, connecting, timeout) = {
+            let (conn, shut_wr, connecting, timeout) = {
                 let i = sock.inner.lock();
-                (i.tcp, i.shut_wr, i.connecting, i.sndtimeo)
+                (i.tcp.clone(), i.shut_wr, i.connecting, i.sndtimeo)
             };
             if shut_wr {
                 return broken(nosignal);
             }
-            let id = id.ok_or(SysError::NotConnected)?;
+            let conn = conn.ok_or(SysError::NotConnected)?;
             if connecting {
-                wait(nonblock, 0, |s| tcp::connect_result(s, id))?;
+                twait(nonblock, 0, conn.id, || tcp::connect_result(&conn))?;
                 settle_connect(sock);
             }
             let mut done = 0;
             while done < bytes.len() {
-                match wait(nonblock, timeout, |s| tcp::send(s, id, &bytes[done..])) {
+                match twait(nonblock, timeout, conn.id, || tcp::send(&conn, &bytes[done..])) {
                     Ok(n) => done += n,
                     Err(_) if done > 0 => break,
                     Err(SysError::NotConnected | SysError::Pipe) => return broken(nosignal),
@@ -550,19 +562,19 @@ pub fn recv(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
             }
         }
         Kind::Stream => {
-            let (id, shut_rd, connecting, timeout, listener) = {
+            let (conn, shut_rd, connecting, timeout, listening) = {
                 let i = sock.inner.lock();
-                (i.tcp, i.shut_rd, i.connecting, i.rcvtimeo, i.listener)
+                (i.tcp.clone(), i.shut_rd, i.connecting, i.rcvtimeo, i.listener.is_some())
             };
-            if listener.is_some() {
+            if listening {
                 return Err(SysError::NotConnected);
             }
-            let id = id.ok_or(SysError::NotConnected)?;
+            let conn = conn.ok_or(SysError::NotConnected)?;
             if shut_rd {
                 return Ok((0, None));
             }
             if connecting {
-                wait(nonblock, 0, |s| tcp::connect_result(s, id))?;
+                twait(nonblock, 0, conn.id, || tcp::connect_result(&conn))?;
                 settle_connect(sock);
             }
             if buf.is_empty() {
@@ -570,7 +582,7 @@ pub fn recv(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
             }
             let mut done = 0;
             loop {
-                let r = wait(nonblock, timeout, |s| if peek { tcp::peek(s, id, &mut buf[done..]) } else { tcp::recv(s, id, &mut buf[done..]) });
+                let r = twait(nonblock, timeout, conn.id, || if peek { tcp::peek(&conn, &mut buf[done..]) } else { tcp::recv(&conn, &mut buf[done..]) });
                 match r {
                     Ok(0) => break,
                     Ok(n) => {
@@ -720,8 +732,12 @@ pub fn sys_shutdown(fd: u64, how: u64) -> SysResult {
     }
     if how == 1 || how == 2 {
         i.shut_wr = true;
-        if let Some(id) = i.tcp {
-            stack(|s| tcp::shutdown_write(s, id))?;
+        if let Some(c) = i.tcp.clone() {
+            drop(i);
+            tcp::shutdown_write(&c);
+            net::kick();
+            net::wake_users();
+            return Ok(0);
         }
     }
     drop(i);
@@ -733,11 +749,11 @@ pub fn sys_shutdown(fd: u64, how: u64) -> SysResult {
 /// (내 주소, 내 포트, 상대 주소, 상대 포트). 상대가 없으면 None.
 fn peer_of(sock: &Socket) -> Option<(Ipv4, u16, Ipv4, u16)> {
     let i = sock.inner.lock();
-    if let Some(id) = i.tcp {
+    if let Some(c) = &i.tcp {
         if i.connecting {
             return None;
         }
-        return net::with_stack(|s| tcp::endpoints(s, id)).flatten();
+        return Some(tcp::endpoints(c));
     }
     i.peer.map(|(ip, port)| (i.addr, i.port, ip, port))
 }
@@ -837,7 +853,7 @@ pub fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, lenp: u64) -> Sy
             (SOL_SOCKET, SO_PROTOCOL) => if i.kind == Kind::Stream { 6 } else { 17 },
             (SOL_SOCKET, SO_ERROR) => {
                 let e = i.error.take().or_else(|| {
-                    i.tcp.and_then(|id| net::with_stack(|s| tcp::error_of(s, id)).flatten())
+                    i.tcp.as_ref().and_then(|c| tcp::error_of(c))
                 });
                 e.map_or(0, |e| e as i32)
             }
@@ -860,10 +876,25 @@ pub fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, lenp: u64) -> Sy
 }
 
 /// poll/select가 묻는 "지금 무엇을 할 수 있나"(POLLIN 등 비트)
+/// (17단계) 이 소켓을 기다리며 잘 때 어떤 네트워크 일에 깨면 되는지(net::key_bit).
+pub fn net_mask(sock: &Socket) -> u64 {
+    let i = sock.inner.lock();
+    if i.kind != Kind::Stream {
+        return !0;
+    }
+    if let Some(l) = &i.listener {
+        net::key_bit(l.id)
+    } else if let Some(c) = &i.tcp {
+        net::key_bit(c.id)
+    } else {
+        !0
+    }
+}
+
 pub fn poll_bits(sock: &Socket) -> u16 {
     let (kind, udp, tcp, listener, connecting, shut_rd, shut_wr) = {
         let i = sock.inner.lock();
-        (i.kind, i.udp, i.tcp, i.listener, i.connecting, i.shut_rd, i.shut_wr)
+        (i.kind, i.udp, i.tcp.clone(), i.listener.clone(), i.connecting, i.shut_rd, i.shut_wr)
     };
     match kind {
         Kind::Dgram => {
@@ -875,22 +906,22 @@ pub fn poll_bits(sock: &Socket) -> u16 {
             bits
         }
         Kind::Stream => {
-            if let Some(id) = listener {
-                return if net::with_stack(|s| tcp::accept_ready(s, id)).unwrap_or(false) { POLLIN } else { 0 };
+            if let Some(l) = listener {
+                return if tcp::accept_ready(&l) { POLLIN } else { 0 };
             }
-            let Some(id) = tcp else {
+            let Some(conn) = tcp else {
                 // 연결이 없는 TCP 소켓(만들기만 함, 또는 connect 실패): 리눅스처럼 OUT|HUP
                 let failed = sock.inner.lock().error.is_some();
                 return POLLOUT | POLLHUP | if failed { POLLERR } else { 0 };
             };
             if connecting {
-                return match net::with_stack(|s| tcp::connect_result(s, id)).flatten() {
+                return match tcp::connect_result(&conn) {
                     None => 0,
                     Some(Ok(())) => POLLOUT,
                     Some(Err(_)) => POLLOUT | POLLERR | POLLHUP,
                 };
             }
-            let (r, w, e) = net::with_stack(|s| tcp::readiness(s, id)).unwrap_or((true, true, true));
+            let (r, w, e, closed) = tcp::readiness(&conn);
             let mut bits = 0;
             if r || shut_rd {
                 bits |= POLLIN;
@@ -901,7 +932,6 @@ pub fn poll_bits(sock: &Socket) -> u16 {
             if e {
                 bits |= POLLERR;
             }
-            let closed = net::with_stack(|s| s.tcp.find(id).map(|c| c.state == tcp::State::Closed)).flatten().unwrap_or(true);
             if closed {
                 bits |= POLLHUP;
             }
@@ -914,12 +944,13 @@ pub fn poll_bits(sock: &Socket) -> u16 {
 pub fn pending(sock: &Socket) -> usize {
     let (udp, tcp) = {
         let i = sock.inner.lock();
-        (i.udp, i.tcp)
+        (i.udp, i.tcp.clone())
     };
+    if let Some(c) = tcp {
+        return tcp::pending_bytes(&c);
+    }
     net::with_stack(|s| {
-        if let Some(id) = tcp {
-            tcp::pending_bytes(s, id)
-        } else if let Some(id) = udp {
+        if let Some(id) = udp {
             udp::peek_len(s, id).unwrap_or(0)
         } else {
             0

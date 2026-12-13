@@ -15,7 +15,9 @@
 //!   6~7 op(1 요청, 2 응답)  8~13 보낸 쪽 MAC  14~17 보낸 쪽 IP  18~23 받는 쪽 MAC  24~27 받는 쪽 IP
 
 use super::wire::{self, be16, ip_at, mac_at, Ipv4, Mac, BROADCAST_MAC};
-use super::{now_ticks, Stack, ETH_ARP, ETH_IPV4};
+use super::{now_ticks, ETH_ARP, ETH_IPV4, STATS};
+use crate::lock::IrqLock;
+use core::sync::atomic::Ordering;
 use alloc::vec::Vec;
 
 const OP_REQUEST: u16 = 1;
@@ -55,7 +57,7 @@ pub struct Arp {
 }
 
 impl Arp {
-    pub fn new() -> Arp {
+    pub const fn new() -> Arp {
         Arp { entries: Vec::new(), waiting: Vec::new(), failed: Vec::new(), requests_sent: 0, replies_sent: 0 }
     }
 
@@ -89,43 +91,61 @@ impl Arp {
 }
 
 /// ARP 패킷 하나를 만들어 보내요.
-fn send(stack: &mut Stack, op: u16, target_mac: Mac, target_ip: Ipv4, frame_dst: Mac) {
+/// (17단계) ARP 표는 NET 락 밖으로 나왔어요. TCP가 NET 락 없이 보낼 때도 MAC 주소를 찾아야 하거든요.
+pub static ARP_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("arp", crate::lock::rank::ARP);
+pub static ARP: IrqLock<Arp> = IrqLock::named(&ARP_CLASS, Arp::new());
+
+/// ARP 표를 잠깐 빌려요.
+pub fn with<R>(f: impl FnOnce(&mut Arp) -> R) -> R {
+    f(&mut ARP.lock())
+}
+
+/// ARP 패킷 하나를 만들어 보내요.
+fn send(op: u16, target_mac: Mac, target_ip: Ipv4, frame_dst: Mac) {
     let mut p = Vec::with_capacity(28);
     wire::push16(&mut p, 1); // 이더넷
     wire::push16(&mut p, ETH_IPV4);
     p.extend_from_slice(&[6, 4]);
     wire::push16(&mut p, op);
-    p.extend_from_slice(&stack.mac);
-    p.extend_from_slice(&stack.config.ip);
+    p.extend_from_slice(&super::mac());
+    p.extend_from_slice(&super::config().ip);
     p.extend_from_slice(&target_mac);
     p.extend_from_slice(&target_ip);
-    stack.send_frame(frame_dst, ETH_ARP, &p);
+    super::send_frame(frame_dst, ETH_ARP, &p);
 }
 
-fn send_request(stack: &mut Stack, ip: Ipv4) {
-    stack.arp.requests_sent += 1;
-    // 받는 쪽 MAC은 모르니 0으로 두고, 프레임은 모두에게 보내요.
-    send(stack, OP_REQUEST, [0; 6], ip, BROADCAST_MAC);
+fn send_request(ip: Ipv4) {
+    ARP.lock().requests_sent += 1;
+    send(OP_REQUEST, [0; 6], ip, BROADCAST_MAC);
 }
 
-/// IP 패킷을 줄 세워 두고, 처음 기다리는 주소면 바로 물어봐요.
-pub fn queue_and_ask(stack: &mut Stack, ip: Ipv4, packet: Vec<u8>) {
+/// MAC 주소를 모르는 곳으로 갈 IP 패킷: 줄 세워 두고 ARP로 물어봐요. 답이 오면 한꺼번에 보내요.
+pub fn queue_and_ask(ip: Ipv4, packet: Vec<u8>) {
     let now = now_ticks();
-    if let Some(w) = stack.arp.waiting.iter_mut().find(|w| w.ip == ip) {
-        if w.packets.len() < MAX_QUEUED {
-            w.packets.push(packet);
+    {
+        let mut arp = ARP.lock();
+        if let Some(mac) = arp.lookup(ip) {
+            // 그사이 답이 왔어요.
+            drop(arp);
+            super::send_frame(mac, ETH_IPV4, &packet);
+            return;
         }
-        return;
+        if let Some(w) = arp.waiting.iter_mut().find(|w| w.ip == ip) {
+            if w.packets.len() < MAX_QUEUED {
+                w.packets.push(packet);
+            }
+            return;
+        }
+        arp.waiting.push(Waiting { ip, tries: 1, next_try: now + RETRY_TICKS, packets: alloc::vec![packet] });
     }
-    stack.arp.waiting.push(Waiting { ip, tries: 1, next_try: now + RETRY_TICKS, packets: alloc::vec![packet] });
-    send_request(stack, ip);
+    send_request(ip);
 }
 
-/// 받은 ARP 패킷 처리
-pub fn receive(stack: &mut Stack, data: &[u8]) {
-    stack.stats.arp_in += 1;
+/// 받은 ARP 패킷 처리. 질문이 나에게 온 것이면 답하고, 보낸 쪽의 MAC은 표에 적어 둬요.
+pub fn receive(data: &[u8]) {
+    STATS.arp_in.fetch_add(1, Ordering::Relaxed);
     if data.len() < 28 || be16(data, 0) != 1 || be16(data, 2) != ETH_IPV4 || data[4] != 6 || data[5] != 4 {
-        stack.stats.dropped += 1;
+        STATS.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let op = be16(data, 6);
@@ -133,58 +153,73 @@ pub fn receive(stack: &mut Stack, data: &[u8]) {
     let sender_ip = ip_at(data, 14);
     let target_ip = ip_at(data, 24);
     let now = now_ticks();
-    let me = stack.config.ip;
-    let known = stack.arp.entries.iter().any(|e| e.ip == sender_ip);
-    // 나에게 물었거나 나에게 답한 것이면 보낸 쪽을 기억해요. 이미 아는 짝이면 새 MAC으로 고쳐 둬요.
-    // (모르는 컴퓨터끼리 묻고 답하는 걸 다 적으면 표가 남의 정보로 차니까 그건 적지 않아요.)
-    if sender_ip != [0; 4] && (known || (stack.config.configured() && target_ip == me)) {
-        stack.arp.insert(sender_ip, sender_mac, now);
-        flush_waiting(stack, sender_ip, sender_mac);
-    }
-    if op == OP_REQUEST && stack.config.configured() && target_ip == me {
-        stack.arp.replies_sent += 1;
-        send(stack, OP_REPLY, sender_mac, sender_ip, sender_mac);
-    }
-}
-
-/// 답을 받았으니 기다리던 패킷을 모두 보내요.
-fn flush_waiting(stack: &mut Stack, ip: Ipv4, mac: Mac) {
-    if let Some(i) = stack.arp.waiting.iter().position(|w| w.ip == ip) {
-        let waiting = stack.arp.waiting.remove(i);
-        for packet in waiting.packets {
-            stack.send_frame(mac, ETH_IPV4, &packet);
+    let config = super::config();
+    let me = config.ip;
+    let mut flush = None;
+    let mut reply = false;
+    {
+        let mut arp = ARP.lock();
+        let known = arp.entries.iter().any(|e| e.ip == sender_ip);
+        if sender_ip != [0; 4] && (known || (config.configured() && target_ip == me)) {
+            arp.insert(sender_ip, sender_mac, now);
+            if let Some(i) = arp.waiting.iter().position(|w| w.ip == sender_ip) {
+                flush = Some(arp.waiting.remove(i));
+            }
+        }
+        if op == OP_REQUEST && config.configured() && target_ip == me {
+            arp.replies_sent += 1;
+            reply = true;
         }
     }
+    // 이 주소로 가려고 기다리던 패킷들을 이제 보내요(ARP 락을 놓은 뒤에).
+    if let Some(waiting) = flush {
+        for packet in waiting.packets {
+            super::send_frame(sender_mac, ETH_IPV4, &packet);
+        }
+    }
+    if reply {
+        send(OP_REPLY, sender_mac, sender_ip, sender_mac);
+    }
 }
 
-/// 1초가 지났는데 답이 없으면 다시 물어요. 세 번째도 없으면 포기해요.
-pub fn poll(stack: &mut Stack, now: u64) {
+/// 답이 없는 질문은 1초마다 다시, 3번 넘게 답이 없으면 기다리던 패킷을 버려요.
+pub fn poll(now: u64) {
     let mut ask = Vec::new();
-    let mut give_up = Vec::new();
-    for w in stack.arp.waiting.iter_mut() {
-        if now >= w.next_try {
-            if w.tries >= MAX_TRIES {
-                give_up.push(w.ip);
-            } else {
-                w.tries += 1;
-                w.next_try = now + RETRY_TICKS;
-                ask.push(w.ip);
+    let mut gave_up = false;
+    {
+        let mut arp = ARP.lock();
+        if arp.waiting.is_empty() {
+            return;
+        }
+        let mut give_up = Vec::new();
+        for w in arp.waiting.iter_mut() {
+            if now >= w.next_try {
+                if w.tries >= MAX_TRIES {
+                    give_up.push(w.ip);
+                } else {
+                    w.tries += 1;
+                    w.next_try = now + RETRY_TICKS;
+                    ask.push(w.ip);
+                }
             }
+        }
+        if !give_up.is_empty() {
+            arp.waiting.retain(|w| !give_up.contains(&w.ip));
+            for ip in give_up {
+                crate::serial_println!("[arp] {} 에서 답이 없어요. 기다리던 패킷을 버려요.", wire::IpFmt(ip));
+                arp.failed.retain(|(f, _)| *f != ip);
+                arp.failed.push((ip, now));
+                if arp.failed.len() > 8 {
+                    arp.failed.remove(0);
+                }
+            }
+            gave_up = true;
         }
     }
     for ip in ask {
-        send_request(stack, ip);
+        send_request(ip);
     }
-    if !give_up.is_empty() {
-        stack.arp.waiting.retain(|w| !give_up.contains(&w.ip));
-        for ip in give_up {
-            crate::serial_println!("[arp] {} 에서 답이 없어요. 기다리던 패킷을 버려요.", wire::IpFmt(ip));
-            stack.arp.failed.retain(|(f, _)| *f != ip);
-            stack.arp.failed.push((ip, now));
-            if stack.arp.failed.len() > 8 {
-                stack.arp.failed.remove(0);
-            }
-        }
+    if gave_up {
         super::wake_users(); // ping이 기다리고 있다면 "host unreachable"을 알려 줄 수 있게
     }
 }

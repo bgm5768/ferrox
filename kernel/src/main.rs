@@ -254,7 +254,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     match nic_result {
         Ok(()) => {
             let (mac, irq) = e1000::NIC.lock().as_ref().map(|n| (n.mac, n.irq)).unwrap();
-            ok_fmt(format_args!("e1000 NIC: MAC {}, IRQ {}, 32 RX + 16 TX DMA descriptors", net::wire::MacFmt(mac), irq));
+            ok_fmt(format_args!("e1000 NIC: MAC {}, IRQ {}, 128 RX + 64 TX DMA descriptors", net::wire::MacFmt(mac), irq));
         }
         Err(e) => {
             WRITER.lock().set_color(Color::Yellow, Color::Black);

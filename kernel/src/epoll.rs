@@ -169,10 +169,13 @@ pub fn wait(epfd: u64, out: u64, max: u64, timeout_ms: i64, sigmask: u64) -> Sys
             items.iter().enumerate().filter(|(_, i)| !i.disarmed).map(|(n, i)| (n, i.fd, i.file.clone(), i.events)).collect()
         };
         let mut found: Vec<(usize, u64, u32)> = Vec::new();
+        // (17단계) 잠들 때 어떤 소켓 일에 깨면 되는지 모아 둬요(다른 소켓 일에는 깨지 않게).
+        let mut mask = 0u64;
         for (n, fd, file, events) in snapshot {
             if !still_same(fd, &file) {
                 continue;
             }
+            mask |= crate::linux::fd_net_mask(fd);
             found.push((n, fd, poll_bits(fd, events)));
         }
         let mut ready = 0u64;
@@ -213,6 +216,6 @@ pub fn wait(epfd: u64, out: u64, max: u64, timeout_ms: i64, sigmask: u64) -> Sys
         if scheduler::signal_pending() {
             return Err(SysError::Interrupted);
         }
-        scheduler::wait_for_poll(deadline, seq);
+        scheduler::wait_for_poll_mask(deadline, seq, mask);
     }
 }

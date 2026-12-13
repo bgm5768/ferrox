@@ -92,9 +92,9 @@ pub fn send_port_unreachable(stack: &mut Stack, original_ip_packet: &[u8]) {
 
 /// 받은 ICMP 처리
 pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, ttl: u8, _ip_packet: &[u8], data: &[u8]) {
-    stack.stats.icmp_in += 1;
+    super::STATS.icmp_in.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if data.len() < 8 || wire::checksum(data, 0) != 0 {
-        stack.stats.dropped += 1;
+        super::dropped();
         return;
     }
     match data[0] {

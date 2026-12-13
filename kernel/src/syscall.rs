@@ -385,10 +385,10 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
             crate::socket::send(&sock, bytes, 0, nonblock, None)
         }
         // (6단계) TCP: 보내기 버퍼에 다 넣을 때까지(필요하면 ACK를 기다리며) 이어서 넣어요.
-        Handle::Tcp { id } => {
+        Handle::Tcp { conn } => {
             let mut done = 0;
             while done < bytes.len() {
-                done += net::wait_until(u64::MAX, |stack| tcp::send(stack, id, &bytes[done..]))?;
+                done += net::wait_cond_mask(u64::MAX, net::key_bit(conn.id), || tcp::send(&conn, &bytes[done..]))?;
             }
             Ok(done as u64)
         }
@@ -428,7 +428,7 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             crate::socket::recv(&sock, buf, 0, nonblock).map(|r| r.0)
         }
         // (6단계) TCP: 데이터가 올 때까지 기다려요. 상대가 끊으면 0(파일 끝처럼).
-        Handle::Tcp { id } => net::wait_until(u64::MAX, |stack| tcp::recv(stack, id, buf)).map(|n| n as u64),
+        Handle::Tcp { conn } => net::wait_cond_mask(u64::MAX, net::key_bit(conn.id), || tcp::recv(&conn, buf)).map(|n| n as u64),
         // (6단계) UDP를 read로 읽으면 다음 데이터그램의 내용만 줘요(보낸 곳은 버려요).
         Handle::Udp { id } => net::wait_until(u64::MAX, |stack| udp::take(stack, id)).map(|d| {
             let n = d.data.len().min(buf.len());
@@ -1128,31 +1128,36 @@ struct NetInfo {
 
 fn sys_net_info(out: u64) -> SysResult {
     let buf = user_bytes_mut(out, core::mem::size_of::<NetInfo>() as u64)?;
-    let nic = crate::e1000::NIC.lock();
-    let nic = nic.as_ref().ok_or(SysError::NoDevice)?;
+    let (link_up, irq, tx_packets, tx_bytes, tx_dropped) = {
+        let nic = crate::e1000::NIC.lock();
+        let nic = nic.as_ref().ok_or(SysError::NoDevice)?;
+        (nic.link_up(), nic.irq, nic.tx_packets, nic.tx_bytes, nic.tx_dropped)
+    };
+    let (rx_packets, rx_bytes) = crate::e1000::NIC_RX.lock().as_ref().map_or((0, 0), |rx| (rx.rx_packets, rx.rx_bytes));
+    let st = |c: &core::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
     let info = net::with_stack(|s| NetInfo {
         mac: s.mac,
         how: s.config.how as u8,
-        link_up: nic.link_up() as u8,
+        link_up: link_up as u8,
         ip: wire::ip_to_u32(s.config.ip),
         mask: wire::ip_to_u32(s.config.mask),
         gateway: wire::ip_to_u32(s.config.gateway),
         dns: wire::ip_to_u32(s.config.dns),
-        irq: if net::uses_irq() { nic.irq } else { 255 },
+        irq: if net::uses_irq() { irq } else { 255 },
         dhcp_state: s.dhcp.state as u8,
         _pad: [0; 2],
         lease_secs: s.dhcp.lease_secs,
-        rx_packets: nic.rx_packets,
-        tx_packets: nic.tx_packets,
-        rx_bytes: nic.rx_bytes,
-        tx_bytes: nic.tx_bytes,
-        tx_dropped: nic.tx_dropped,
-        interrupts: nic.interrupts,
-        arp_in: s.stats.arp_in,
-        icmp_in: s.stats.icmp_in,
-        udp_in: s.stats.udp_in,
-        tcp_in: s.stats.tcp_in,
-        dropped: s.stats.dropped,
+        rx_packets,
+        tx_packets,
+        rx_bytes,
+        tx_bytes,
+        tx_dropped,
+        interrupts: crate::e1000::INTERRUPTS.load(Ordering::Relaxed),
+        arp_in: st(&net::STATS.arp_in),
+        icmp_in: st(&net::STATS.icmp_in),
+        udp_in: st(&net::STATS.udp_in),
+        tcp_in: st(&net::STATS.tcp_in),
+        dropped: st(&net::STATS.dropped),
     })
     .ok_or(SysError::NoDevice)?;
     unsafe { (buf.as_mut_ptr() as *mut NetInfo).write_unaligned(info) };
@@ -1187,7 +1192,7 @@ fn sys_net_config(op: u64, a: u64, b: u64, c: u64) -> SysResult {
                 s.config.mask = mask;
                 s.config.gateway = gateway;
                 s.config.how = net::How::Static;
-                s.arp.clear();
+                net::arp::with(|a| a.clear());
                 crate::serial_println!("[net] 고정 주소 {}/{} 게이트웨이 {}", wire::IpFmt(ip), wire::IpFmt(mask), wire::IpFmt(gateway));
             })
             .ok_or(SysError::NoDevice)?;
@@ -1212,14 +1217,15 @@ fn sys_arp_list(out: u64, max: u64) -> SysResult {
     let size = core::mem::size_of::<ArpEntry>() as u64;
     let buf = user_bytes_mut(out, max.checked_mul(size).ok_or(SysError::Fault)?)?;
     let now = net::now_ticks();
-    let entries: alloc::vec::Vec<ArpEntry> = net::with_stack(|s| {
-        s.arp
-            .entries
+    if !net::present() {
+        return Err(SysError::NoDevice);
+    }
+    let entries: alloc::vec::Vec<ArpEntry> = net::arp::with(|a| {
+        a.entries
             .iter()
             .map(|e| ArpEntry { ip: wire::ip_to_u32(e.ip), mac: e.mac, _pad: [0; 2], age_secs: ((now - e.updated) / pic::TIMER_HZ as u64) as u32 })
             .collect()
-    })
-    .ok_or(SysError::NoDevice)?;
+    });
     for (i, e) in entries.iter().take(max as usize).enumerate() {
         unsafe { (buf[i * size as usize..].as_mut_ptr() as *mut ArpEntry).write_unaligned(*e) };
     }
@@ -1252,7 +1258,7 @@ fn sys_ping(ip: u64, seq: u64, timeout_ms: u64, out: u64) -> SysResult {
         if let Some(r) = net::icmp::take_result(s, id, seq) {
             return Some(Ok(r));
         }
-        if s.arp.failed_since(next_hop, started) {
+        if net::arp::with(|a| a.failed_since(next_hop, started)) {
             return Some(Err(SysError::HostUnreachable));
         }
         None
@@ -1327,14 +1333,17 @@ fn sys_tcp_connect(ip: u64, port: u64, timeout_ms: u64) -> SysResult {
     }
     let owner = scheduler::current_tgid();
     let remote = wire::u32_to_ip(ip as u32);
-    let id = net::with_stack(|s| tcp::connect(s, owner, remote, port as u16)).ok_or(SysError::NoDevice)??;
+    if !net::present() {
+        return Err(SysError::NoDevice);
+    }
+    let conn = tcp::connect(owner, 0, remote, port as u16)?;
     net::kick();
-    let result = net::wait_until(net::deadline_from_ms(timeout_ms.clamp(1, 120_000)), |s| tcp::connect_result(s, id));
+    let result = net::wait_cond_mask(net::deadline_from_ms(timeout_ms.clamp(1, 120_000)), net::key_bit(conn.id), || tcp::connect_result(&conn));
     if let Err(e) = result {
-        net::with_stack(|s| tcp::close(s, id));
+        tcp::close(&conn);
         return Err(e);
     }
-    alloc_fd(OpenFile::new(Handle::Tcp { id })) // 실패하면 OpenFile::drop이 연결을 닫아요.
+    alloc_fd(OpenFile::new(Handle::Tcp { conn })) // 실패하면 OpenFile::drop이 연결을 닫아요.
 }
 
 /// lspci 한 칸. 16바이트.
@@ -1397,21 +1406,23 @@ fn sys_netstat(out: u64, max: u64) -> SysResult {
         for u in s.udp.sockets.iter() {
             v.push(SocketEntry { kind: 1, state: 0, _pad: 0, local_port: u.port, remote_port: 0, remote_ip: 0, queued: u.queue.len() as u32, owner: u.owner });
         }
-        for c in s.tcp.conns.iter() {
-            v.push(SocketEntry {
-                kind: 2,
-                state: c.state as u8,
-                _pad: 0,
-                local_port: c.local_port,
-                remote_port: c.remote_port,
-                remote_ip: wire::ip_to_u32(c.remote),
-                queued: c.recv_buf.len() as u32,
-                owner: c.owner,
-            });
-        }
         v
     })
     .ok_or(SysError::NoDevice)?;
+    // (17단계) TCP 연결은 NET 락 밖의 표에 있어요.
+    let mut entries = entries;
+    tcp::for_each(|c| {
+        entries.push(SocketEntry {
+            kind: 2,
+            state: c.state as u8,
+            _pad: 0,
+            local_port: c.local_port,
+            remote_port: c.remote_port,
+            remote_ip: wire::ip_to_u32(c.remote),
+            queued: c.recv_buf.len() as u32,
+            owner: c.owner,
+        });
+    });
     for (i, e) in entries.iter().take(max as usize).enumerate() {
         unsafe { (buf[i * size as usize..].as_mut_ptr() as *mut SocketEntry).write_unaligned(*e) };
     }
@@ -1481,6 +1492,7 @@ fn sys_lockstat(ptr: u64, len: u64, flags: u64) -> SysResult {
         }
         crate::smp::reset_stats();
         crate::scheduler::reset_stats();
+        crate::e1000::reset_stats();
         return Ok(0);
     }
     if flags & 2 != 0 {
@@ -1516,6 +1528,15 @@ fn sys_lockstat(ptr: u64, len: u64, flags: u64) -> SysResult {
         crate::smp::SHOOTDOWNS.load(Ordering::Relaxed),
         crate::smp::IPIS.load(Ordering::Relaxed)
     );
+    // (17단계) 네트워크 카드 알림 횟수: 도어벨(TDT 쓰기)과 인터럽트는 QEMU로 빠져나가는 비싼 일
+    {
+        let (irqs, bells, txp, rxp) = crate::e1000::stats();
+        let _ = writeln!(
+            out,
+            "nic: interrupts {}, tx doorbells {}, tx packets {}, rx packets {}",
+            irqs, bells, txp, rxp
+        );
+    }
     for (outer, inner, n) in crate::lock::violations() {
         let _ = writeln!(out, "  {} held while taking {} ({} times)", outer, inner, n);
     }

@@ -94,6 +94,18 @@ pub mod rank {
     pub const PIPE: u8 = 25;
     pub const DISK: u8 = 28;
     pub const NET: u8 = 30;
+    /// (17단계) TCP listen 표와 쓰는 포트 장부
+    pub const TCP_LISTEN: u8 = 31;
+    /// (17단계) TCP 연결 해시 표의 칸 하나(칸마다 락이 따로 있어요)
+    pub const TCP_HASH: u8 = 32;
+    /// (17단계) TCP 연결 하나
+    pub const TCP_CONN: u8 = 34;
+    /// (17단계) listen 소켓 하나의 accept 대기열. 연결 락 안에서 잡아요(맺어진 연결을 넣을 때).
+    pub const ACCEPT: u8 = 35;
+    /// (17단계) ARP 표
+    pub const ARP: u8 = 36;
+    /// (17단계) 루프백(나에게 보낸 패킷) 줄
+    pub const LOOPBACK: u8 = 38;
     pub const SCHED: u8 = 50;
     /// (16단계) CPU별 실행 대기열. 스케줄러 락 안에서 잡을 수 있어요. 둘을 함께 쥘 때는 try_lock만 써요(일 훔치기).
     pub const RUNQUEUE: u8 = 51;
@@ -103,12 +115,15 @@ pub mod rank {
     pub const KSTACK: u8 = 60;
     pub const SHARED: u8 = 62;
     pub const FRAMES: u8 = 64;
+    /// (17단계) 카드의 보내기 링. 문 두드리기(TDT 쓰기)는 이 락 밖에서 해요.
     pub const NIC: u8 = 70;
+    /// (17단계) 카드의 받기 링(net 태스크만 써요)
+    pub const NIC_RX: u8 = 71;
     pub const HEAP: u8 = 90;
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 17] {
+pub fn classes() -> [&'static LockClass; 24] {
     [
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
@@ -124,6 +139,13 @@ pub fn classes() -> [&'static LockClass; 17] {
         &crate::kstack::KSTACK_CLASS,
         &crate::allocator::HEAP_CLASS,
         &crate::e1000::NIC_CLASS,
+        &crate::e1000::NIC_RX_CLASS,
+        &crate::net::tcp::LISTEN_CLASS,
+        &crate::net::tcp::HASH_CLASS,
+        &crate::net::tcp::CONN_CLASS,
+        &crate::net::tcp::ACCEPT_CLASS,
+        &crate::net::arp::ARP_CLASS,
+        &crate::net::LOOPBACK_CLASS,
         &crate::vfs::DISK_CLASS,
         &crate::fs::FS_CLASS,
         &OTHER,

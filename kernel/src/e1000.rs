@@ -12,22 +12,29 @@
 //!
 //! 링은 칸이 정해진 둥근 줄이에요. 커널과 카드가 "머리(head)"와 "꼬리(tail)" 두 번호로 나눠 써요.
 //!
-//!   받기 링(RX, 32칸)
+//!   받기 링(RX, 128칸 — 17단계에서 32칸에서 늘렸어요)
 //!     - 카드는 head부터 tail 직전까지의 칸에 받은 패킷을 채우고, 채운 칸에 DD(다 됐음) 표시를 해요.
 //!     - 커널은 DD가 켜진 칸에서 패킷을 꺼내고, 표시를 지우고, tail을 그 칸으로 옮겨 "다시 써도 돼요"라고 알려요.
 //!
-//!   보내기 링(TX, 16칸)
+//!   보내기 링(TX, 64칸 — 17단계에서 16칸에서 늘렸어요)
 //!     - 커널이 tail 칸에 패킷 주소와 길이를 적고 tail을 한 칸 밀면, 카드가 head부터 그 칸까지 보내요.
 //!     - 보낸 칸에는 카드가 DD 표시를 해 줘요. 커널은 DD가 켜진 칸만 다시 써요.
 //!
 //! 인터럽트: 패킷을 받으면 카드가 IRQ(QEMU에서는 보통 11번)를 올려요. 처리 함수는 ICR(인터럽트 원인)
 //! 레지스터를 읽어 표시를 지우고, 네트워크 태스크를 깨우기만 해요. 진짜 처리는 그 태스크가 해요.
+//!
+//! (17단계) 락을 둘로 나눴어요. 보내기 링은 NIC 락(여러 CPU가 동시에 보내요), 받기 링은 NIC_RX 락
+//! (net 태스크만 써요). 보내기 링의 꼬리(TDT) 레지스터 쓰기는 가상 기계에서 아주 느린 일이라(QEMU가
+//! 그 자리에서 패킷을 내보내요) 락 밖에서 해요: 보내는 쪽은 "여기까지 채웠어요"를 원자 변수에 적고,
+//! doorbell()이 한 번에 한 CPU만 그 값을 레지스터에 써요. 그동안 다른 CPU는 기다리지 않고 지나가요.
+//! 인터럽트 원인(ICR) 읽기도 락 없이 해요.
 
 use crate::memory::{self, PAGE_SIZE};
 use crate::pci::{self, Bar, Device};
 use crate::{serial_println, lock::IrqLock};
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// QEMU의 e1000 = 인텔 82540EM. (82545EM도 같은 방식이라 같이 받아 줘요.)
 const INTEL: u16 = 0x8086;
@@ -87,8 +94,8 @@ const TX_CMD_IFCS: u8 = 1 << 1; // CRC를 카드가 붙여 줘요
 const TX_CMD_RS: u8 = 1 << 3; // 다 보내면 status에 DD를 써 줘요
 const TX_DD: u8 = 1 << 0;
 
-const RX_COUNT: usize = 32;
-const TX_COUNT: usize = 16;
+const RX_COUNT: usize = 128;
+const TX_COUNT: usize = 64;
 /// 버퍼 하나 크기. 이더넷 프레임은 길어야 1518바이트라 2048이면 충분해요.
 const BUFFER_SIZE: usize = 2048;
 
@@ -118,38 +125,120 @@ struct TxDesc {
 }
 
 pub struct E1000 {
-    /// BAR0을 매핑한 가상 주소. 여기에 레지스터 위치를 더해서 읽고 써요.
     regs: u64,
     pub mac: [u8; 6],
     pub irq: u8,
-    rx_ring: *mut RxDesc,
     tx_ring: *mut TxDesc,
-    /// 칸마다의 버퍼: (물리 주소, 커널이 쓰는 가상 주소)
-    rx_buffers: [(u64, u64); RX_COUNT],
     tx_buffers: [(u64, u64); TX_COUNT],
-    /// 다음에 확인할 받기 칸
-    rx_next: usize,
-    /// 다음에 쓸 보내기 칸 (= 커널이 아는 TDT)
     tx_next: usize,
-    /// (16단계) 설명서는 썼지만 아직 카드에 알리지(TDT) 않은 보내기 칸 수
-    tx_unflushed: usize,
-    /// (16단계) 다 읽었지만 아직 카드에 돌려주지(RDT) 않은 받기 칸 수, 그리고 마지막 칸
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub tx_dropped: u64,
+}
+
+/// (17단계) 받기 링. 보내기와 따로 잠가요.
+pub struct RxRing {
+    regs: u64,
+    rx_ring: *mut RxDesc,
+    rx_buffers: [(u64, u64); RX_COUNT],
+    rx_next: usize,
     rx_unreleased: usize,
     rx_last: usize,
     pub rx_packets: u64,
-    pub tx_packets: u64,
     pub rx_bytes: u64,
-    pub tx_bytes: u64,
-    pub tx_dropped: u64,
-    pub interrupts: u64,
 }
 
-// 포인터가 들어 있어서 컴파일러는 다른 곳에서 써도 되는지 몰라요. 락으로만 접근하니 괜찮아요.
+unsafe impl Send for RxRing {}
+
+/// (17단계) 레지스터 주소(락 없이 ICR을 읽고 TDT를 쓰려고 따로 둬요)
+static REGS: AtomicU64 = AtomicU64::new(0);
+/// 인터럽트 횟수
+pub static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+/// 보내기 링: 커널이 여기까지 채웠어요(다음에 TDT에 쓸 값)
+static TX_TAIL: AtomicU32 = AtomicU32::new(0);
+/// 보내기 링: 카드에 마지막으로 알린 TDT 값
+static TX_RUNG: AtomicU32 = AtomicU32::new(0);
+/// 지금 누가 TDT를 쓰는 중인가요?
+static DOORBELL_BUSY: AtomicBool = AtomicBool::new(false);
+/// TDT를 실제로 쓴 횟수(lockstat에 보여요)
+pub static DOORBELLS: AtomicU64 = AtomicU64::new(0);
+/// lockstat용 패킷 수 (lockstat reset으로 0이 됨)
+static STAT_TX: AtomicU64 = AtomicU64::new(0);
+static STAT_RX: AtomicU64 = AtomicU64::new(0);
+static STAT_IRQ_BASE: AtomicU64 = AtomicU64::new(0);
+static STAT_BELL_BASE: AtomicU64 = AtomicU64::new(0);
+
+pub fn reset_stats() {
+    STAT_TX.store(0, Ordering::Relaxed);
+    STAT_RX.store(0, Ordering::Relaxed);
+    STAT_IRQ_BASE.store(INTERRUPTS.load(Ordering::Relaxed), Ordering::Relaxed);
+    STAT_BELL_BASE.store(DOORBELLS.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// (인터럽트, 도어벨, 보낸 패킷, 받은 패킷) — 마지막 reset 이후
+pub fn stats() -> (u64, u64, u64, u64) {
+    (
+        INTERRUPTS.load(Ordering::Relaxed) - STAT_IRQ_BASE.load(Ordering::Relaxed),
+        DOORBELLS.load(Ordering::Relaxed) - STAT_BELL_BASE.load(Ordering::Relaxed),
+        STAT_TX.load(Ordering::Relaxed),
+        STAT_RX.load(Ordering::Relaxed),
+    )
+}
+
 unsafe impl Send for E1000 {}
 
 /// 카드는 하나만 다뤄요.
-pub static NIC_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("nic", crate::lock::rank::NIC);
+pub static NIC_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("nic-tx", crate::lock::rank::NIC);
 pub static NIC: IrqLock<Option<E1000>> = IrqLock::named(&NIC_CLASS, None);
+pub static NIC_RX_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("nic-rx", crate::lock::rank::NIC_RX);
+pub static NIC_RX: IrqLock<Option<RxRing>> = IrqLock::named(&NIC_RX_CLASS, None);
+
+fn mmio_read(reg: usize) -> u32 {
+    let base = REGS.load(Ordering::Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    unsafe { read_volatile((base + reg as u64) as *const u32) }
+}
+
+fn mmio_write(reg: usize, value: u32) {
+    let base = REGS.load(Ordering::Relaxed);
+    if base != 0 {
+        unsafe { write_volatile((base + reg as u64) as *mut u32, value) }
+    }
+}
+
+/// (17단계) 인터럽트 원인 읽기(읽으면 카드가 인터럽트 선을 내려요). 락이 필요 없어요.
+pub fn take_interrupt_cause() -> u32 {
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    mmio_read(ICR)
+}
+
+/// (17단계) 채워 둔 보내기 칸을 카드에 알려요(TDT 쓰기). 어떤 락도 쥐지 않고 불러도 돼요.
+/// 한 번에 한 CPU만 써요. 이미 누가 쓰는 중이면 그냥 돌아가요: 그 CPU가 쓰고 나서 꼬리가 더 밀렸는지
+/// 다시 보고 한 번 더 써 줘요. 그래서 알림을 잃지 않고, 기다리는 CPU도 없어요.
+pub fn doorbell() {
+    loop {
+        if TX_TAIL.load(Ordering::SeqCst) == TX_RUNG.load(Ordering::SeqCst) {
+            return;
+        }
+        if DOORBELL_BUSY.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let tail = TX_TAIL.load(Ordering::SeqCst);
+        if tail != TX_RUNG.load(Ordering::SeqCst) {
+            mmio_write(TDT, tail);
+            TX_RUNG.store(tail, Ordering::SeqCst);
+            DOORBELLS.fetch_add(1, Ordering::Relaxed);
+        }
+        DOORBELL_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 카드에 아직 알리지 않은 보내기 칸 수
+fn tx_unrung() -> usize {
+    (TX_TAIL.load(Ordering::SeqCst) as usize + TX_COUNT - TX_RUNG.load(Ordering::SeqCst) as usize) % TX_COUNT
+}
 
 /// 카드를 켜지 못한 까닭(부팅 화면에 Debug 모양으로 찍어요)
 #[derive(Debug)]
@@ -189,80 +278,20 @@ impl E1000 {
         None
     }
 
-    /// 인터럽트 처리 함수가 불러요. ICR을 읽으면 카드가 인터럽트 선을 내려요.
-    pub fn take_interrupt_cause(&mut self) -> u32 {
-        self.interrupts += 1;
-        self.read(ICR)
-    }
-
-    /// 받은 패킷이 있으면 하나 꺼내요(복사본). 없으면 None.
-    pub fn receive(&mut self) -> Option<Vec<u8>> {
-        let i = self.rx_next;
-        let desc = unsafe { read_volatile(self.rx_ring.add(i)) };
-        if desc.status & RX_DD == 0 {
-            return None;
-        }
-        let mut packet = Vec::new();
-        // 버퍼보다 큰 패킷은 여러 칸에 나뉘어 올 수 있어요(EOP가 없는 칸). 우리는 큰 패킷을 받지
-        // 않도록 설정했으니(LPE 꺼짐) 그런 칸은 그냥 버려요.
-        if desc.status & RX_EOP != 0 && desc.errors == 0 {
-            let len = (desc.length as usize).min(BUFFER_SIZE);
-            let data = unsafe { core::slice::from_raw_parts(self.rx_buffers[i].1 as *const u8, len) };
-            packet.extend_from_slice(data);
-            self.rx_packets += 1;
-            self.rx_bytes += len as u64;
-        }
-        // 칸을 비우고 카드에게 돌려줘요: 표시를 지우고 tail을 이 칸으로 옮겨요.
-        // tail이 가리키는 칸은 카드가 아직 못 써요. 그래서 tail = "커널이 마지막으로 돌려준 칸"이에요.
-        unsafe {
-            let d = self.rx_ring.add(i);
-            write_volatile(&raw mut (*d).status, 0);
-        }
-        // (16단계) RDT 레지스터 쓰기는 가상 기계에서 비싼 일이라(쓸 때마다 에뮬레이터로 빠져나가요)
-        // 칸을 바로 돌려주지 않고 모아 뒀다가 rx_release에서 한 번에 돌려줘요. 너무 많이 쌓이면 여기서 돌려줘요.
-        self.rx_last = i;
-        self.rx_unreleased += 1;
-        if self.rx_unreleased >= RX_COUNT / 4 {
-            self.rx_release();
-        }
-        self.rx_next = (i + 1) % RX_COUNT;
-        Some(packet)
-    }
-
-    /// (16단계) 다 읽은 받기 칸을 카드에 돌려줘요(RDT 한 번).
-    pub fn rx_release(&mut self) {
-        if self.rx_unreleased > 0 {
-            self.write(RDT, self.rx_last as u32);
-            self.rx_unreleased = 0;
-        }
-    }
-
-    /// (16단계) 써 둔 보내기 칸을 카드에 알려요(TDT 한 번). 여러 프레임을 한 번에 보내요.
-    pub fn flush_tx(&mut self) {
-        if self.tx_unflushed > 0 {
-            self.write(TDT, self.tx_next as u32);
-            self.tx_unflushed = 0;
-        }
-    }
-
-    /// 받을 패킷이 있나요? (태스크가 잠들기 전에 확인해요)
-    pub fn has_packet(&self) -> bool {
-        let desc = unsafe { read_volatile(self.rx_ring.add(self.rx_next)) };
-        desc.status & RX_DD != 0
-    }
-
     /// 이더넷 프레임 하나를 보내요. 보내기 링이 꽉 찼으면 버려요(false).
-    pub fn transmit(&mut self, frame: &[u8]) -> bool {
+    /// (17단계) 칸을 채우고 꼬리 값을 TX_TAIL에 적기만 해요. 카드에 알리기(TDT)는 락을 놓은 뒤
+    /// doorbell()이 해요. 돌려주는 두 번째 값이 참이면 알리지 않은 칸이 많이 쌓였으니 곧 알려야 해요.
+    pub fn transmit(&mut self, frame: &[u8]) -> (bool, bool) {
         if frame.len() > BUFFER_SIZE {
             self.tx_dropped += 1;
-            return false;
+            return (false, false);
         }
         let i = self.tx_next;
         let desc = unsafe { read_volatile(self.tx_ring.add(i)) };
-        // 이 칸을 처음 쓰거나(command 0), 카드가 다 보냈다고(DD) 표시한 칸만 다시 써요.
+        // 한 번이라도 쓴 칸인데 아직 DD가 없다 = 카드가 아직 못 보냈어요. 링이 꽉 찼어요.
         if desc.command != 0 && desc.status & TX_DD == 0 {
             self.tx_dropped += 1;
-            return false;
+            return (false, true);
         }
         let (physical, virt) = self.tx_buffers[i];
         unsafe {
@@ -281,21 +310,76 @@ impl E1000 {
             );
         }
         self.tx_next = (i + 1) % TX_COUNT;
-        // tail을 밀면 카드가 보내기 시작해요. 메모리 쓰기(설명서)가 레지스터 쓰기보다 먼저
-        // 끝나야 하는데, x86은 쓰기 순서를 지켜 주고 MMIO는 캐시를 안 거치니 그대로 괜찮아요.
-        // (16단계) tail은 바로 밀지 않고 flush_tx에서 모아서 밀어요(net::flush_tx가 락을 놓은 뒤 불러요).
-        self.tx_unflushed += 1;
-        if self.tx_unflushed >= TX_COUNT / 2 {
-            self.flush_tx();
-        }
+        TX_TAIL.store(self.tx_next as u32, Ordering::SeqCst);
         self.tx_packets += 1;
+        STAT_TX.fetch_add(1, Ordering::Relaxed);
         self.tx_bytes += frame.len() as u64;
-        true
+        (true, tx_unrung() >= TX_COUNT / 4)
     }
 }
 
-/// 4 KiB 프레임 하나를 받아 0으로 채우고 (물리 주소, 가상 주소)를 돌려줘요.
-/// DMA는 물리 주소로 해요. 카드는 페이지 테이블을 모르거든요.
+impl RxRing {
+    fn write(&self, reg: usize, value: u32) {
+        unsafe { write_volatile((self.regs + reg as u64) as *mut u32, value) }
+    }
+
+    /// 받은 패킷이 있으면 하나 꺼내요(복사본). 없으면 None. 오류 난 칸은 빈 Vec로 돌려줘요.
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        let i = self.rx_next;
+        let desc = unsafe { read_volatile(self.rx_ring.add(i)) };
+        if desc.status & RX_DD == 0 {
+            return None;
+        }
+        let mut packet = Vec::new();
+        if desc.status & RX_EOP != 0 && desc.errors == 0 {
+            let len = (desc.length as usize).min(BUFFER_SIZE);
+            let data = unsafe { core::slice::from_raw_parts(self.rx_buffers[i].1 as *const u8, len) };
+            packet.extend_from_slice(data);
+            self.rx_packets += 1;
+            STAT_RX.fetch_add(1, Ordering::Relaxed);
+            self.rx_bytes += len as u64;
+        }
+        unsafe {
+            let d = self.rx_ring.add(i);
+            write_volatile(&raw mut (*d).status, 0);
+        }
+        self.rx_last = i;
+        self.rx_unreleased += 1;
+        if self.rx_unreleased >= RX_COUNT / 4 {
+            self.rx_release();
+        }
+        self.rx_next = (i + 1) % RX_COUNT;
+        Some(packet)
+    }
+
+    /// (17단계) 받은 패킷을 max개까지 한 번에 꺼내요(락을 한 번만 잡게). 다 읽은 칸은 카드에 돌려줘요.
+    pub fn receive_batch(&mut self, max: usize) -> Vec<Vec<u8>> {
+        let mut v = Vec::new();
+        while v.len() < max {
+            match self.receive() {
+                Some(p) => v.push(p),
+                None => break,
+            }
+        }
+        self.rx_release();
+        v
+    }
+
+    /// (16단계) 다 읽은 받기 칸을 카드에 돌려줘요(RDT 한 번).
+    pub fn rx_release(&mut self) {
+        if self.rx_unreleased > 0 {
+            self.write(RDT, self.rx_last as u32);
+            self.rx_unreleased = 0;
+        }
+    }
+
+    /// 받을 패킷이 있나요? (태스크가 잠들기 전에 확인해요)
+    pub fn has_packet(&self) -> bool {
+        let desc = unsafe { read_volatile(self.rx_ring.add(self.rx_next)) };
+        desc.status & RX_DD != 0
+    }
+}
+
 fn dma_frame() -> Option<(u64, u64)> {
     let physical = memory::alloc_zeroed_frame()?;
     Some((physical, memory::phys_to_virt(physical)))
@@ -334,21 +418,22 @@ pub fn init(devices: &[Device]) -> Result<(), InitError> {
         regs,
         mac: [0; 6],
         irq: dev.irq,
-        rx_ring: rx_ring_virt as *mut RxDesc,
         tx_ring: tx_ring_virt as *mut TxDesc,
-        rx_buffers,
         tx_buffers,
-        rx_next: 0,
         tx_next: 0,
-        tx_unflushed: 0,
+        tx_packets: 0,
+        tx_bytes: 0,
+        tx_dropped: 0,
+    };
+    let rx = RxRing {
+        regs,
+        rx_ring: rx_ring_virt as *mut RxDesc,
+        rx_buffers,
+        rx_next: 0,
         rx_unreleased: 0,
         rx_last: 0,
         rx_packets: 0,
-        tx_packets: 0,
         rx_bytes: 0,
-        tx_bytes: 0,
-        tx_dropped: 0,
-        interrupts: 0,
     };
 
     // 3. 카드 리셋. 인터럽트를 모두 끄고, 리셋 비트를 쓰고, 비트가 저절로 내려갈 때까지 기다려요.
@@ -394,8 +479,8 @@ pub fn init(devices: &[Device]) -> Result<(), InitError> {
     for i in 0..RX_COUNT {
         unsafe {
             write_volatile(
-                nic.rx_ring.add(i),
-                RxDesc { address: nic.rx_buffers[i].0, length: 0, checksum: 0, status: 0, errors: 0, special: 0 },
+                rx.rx_ring.add(i),
+                RxDesc { address: rx.rx_buffers[i].0, length: 0, checksum: 0, status: 0, errors: 0, special: 0 },
             );
         }
     }
@@ -421,6 +506,8 @@ pub fn init(devices: &[Device]) -> Result<(), InitError> {
     nic.write(IMS, ICR_RXT0 | ICR_RXDMT0 | ICR_RXO | ICR_LSC);
     let _ = nic.read(ICR);
 
+    REGS.store(regs, Ordering::SeqCst);
+    *NIC_RX.lock() = Some(rx);
     *NIC.lock() = Some(nic);
     Ok(())
 }

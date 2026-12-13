@@ -17,7 +17,11 @@
 //!     타이머 일(ARP 재시도, DHCP 재시도, TCP 재전송, 주인 없는 소켓 정리)을 하고 다시 잠들어요.
 //!   - 시스템 호출: 사용자 프로그램이 보내기(ping, UDP 보내기, TCP 연결)를 부탁하면 그 자리에서
 //!     패킷을 만들어 보내고, 답을 기다려야 하면 잠들어요. net 태스크가 답을 넣고 깨워 줘요.
-//! 스택의 모든 상태는 NET 락 하나 안에 있어요. CPU가 하나라서 이걸로 충분해요.
+//! 스택의 모든 상태는 NET 락 하나 안에 있었어요(16단계까지).
+//! (17단계) TCP는 NET 락 밖으로 나왔어요. 연결마다 락이 있고(tcp.rs), 연결 표는 64칸으로 나눠 칸마다
+//! 잠가요. ARP 표, 루프백 줄, 카드의 보내기/받기 링도 각자 락이 있어요. 주소 설정은 원자 변수에도
+//! 적어 둬서 락 없이 읽어요. 그래서 한 CPU가 연결 A를 처리하는 동안 다른 CPU가 연결 B를 처리할 수 있어요.
+//! NET 락에는 UDP, ICMP(ping), DHCP와 설정만 남았어요. 락 순서는 docs/LOCKING.md에 있어요.
 
 pub mod arp;
 pub mod dhcp;
@@ -26,14 +30,14 @@ pub mod tcp;
 pub mod udp;
 pub mod wire;
 
-use crate::e1000::NIC;
+use crate::e1000::{NIC, NIC_RX};
 use crate::interrupts::TICKS;
 use crate::lock::IrqLock;
 use crate::syscall::SysError;
 use crate::{pic, scheduler, serial_println};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use wire::{be16, ip_at, mac_at, Ipv4, Mac, BROADCAST_IP, BROADCAST_MAC, ZERO_IP};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use wire::{be16, ip_at, Ipv4, Mac, BROADCAST_IP, BROADCAST_MAC, ZERO_IP};
 
 /// 이더넷 헤더의 "다음은 무엇" 번호(EtherType)
 pub const ETH_IPV4: u16 = 0x0800;
@@ -93,29 +97,89 @@ impl Config {
     }
 }
 
-/// 층마다 센 숫자(ifconfig에 보여요)
-#[derive(Default, Clone, Copy)]
+/// 층마다 센 숫자(ifconfig에 보여요). (17단계) 락 없이 세려고 원자 변수예요.
 pub struct Stats {
-    pub arp_in: u64,
-    pub icmp_in: u64,
-    pub udp_in: u64,
-    pub tcp_in: u64,
-    pub dropped: u64,
+    pub arp_in: AtomicU64,
+    pub icmp_in: AtomicU64,
+    pub udp_in: AtomicU64,
+    pub tcp_in: AtomicU64,
+    pub dropped: AtomicU64,
+}
+
+pub static STATS: Stats = Stats {
+    arp_in: AtomicU64::new(0),
+    icmp_in: AtomicU64::new(0),
+    udp_in: AtomicU64::new(0),
+    tcp_in: AtomicU64::new(0),
+    dropped: AtomicU64::new(0),
+};
+
+/// 버린 패킷 하나 세기
+pub fn dropped() {
+    STATS.dropped.fetch_add(1, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// (17단계) 락 없이 읽는 설정: 내 MAC, IP, 마스크, 게이트웨이, DNS
+// ---------------------------------------------------------------------------
+
+static MAC_BITS: AtomicU64 = AtomicU64::new(0);
+static CFG_IP: AtomicU32 = AtomicU32::new(0);
+static CFG_MASK: AtomicU32 = AtomicU32::new(0);
+static CFG_GATEWAY: AtomicU32 = AtomicU32::new(0);
+static CFG_DNS: AtomicU32 = AtomicU32::new(0);
+static CFG_HOW: AtomicU8 = AtomicU8::new(0);
+static IP_ID: AtomicU32 = AtomicU32::new(0);
+static SOCKET_ID: AtomicU32 = AtomicU32::new(0);
+
+pub fn mac() -> Mac {
+    let b = MAC_BITS.load(Ordering::Relaxed).to_le_bytes();
+    [b[0], b[1], b[2], b[3], b[4], b[5]]
+}
+
+/// 지금 설정(락 없이). 설정이 바뀌는 순간에 읽으면 잠깐 옛 값과 새 값이 섞일 수 있지만,
+/// 설정은 DHCP나 ifconfig 때만 바뀌고 그때 오가던 패킷은 어차피 다시 보내져요.
+pub fn config() -> Config {
+    Config {
+        ip: wire::u32_to_ip(CFG_IP.load(Ordering::Acquire)),
+        mask: wire::u32_to_ip(CFG_MASK.load(Ordering::Acquire)),
+        gateway: wire::u32_to_ip(CFG_GATEWAY.load(Ordering::Acquire)),
+        dns: wire::u32_to_ip(CFG_DNS.load(Ordering::Acquire)),
+        how: match CFG_HOW.load(Ordering::Acquire) {
+            1 => How::Dhcp,
+            2 => How::Static,
+            3 => How::Fallback,
+            _ => How::None,
+        },
+    }
+}
+
+/// NET 락 안의 설정을 원자 변수에 옮겨 적어요(NET 락을 놓기 전에 불러요).
+fn publish(c: &Config) {
+    CFG_MASK.store(wire::ip_to_u32(c.mask), Ordering::Release);
+    CFG_GATEWAY.store(wire::ip_to_u32(c.gateway), Ordering::Release);
+    CFG_DNS.store(wire::ip_to_u32(c.dns), Ordering::Release);
+    CFG_HOW.store(match c.how { How::None => 0, How::Dhcp => 1, How::Static => 2, How::Fallback => 3 }, Ordering::Release);
+    CFG_IP.store(wire::ip_to_u32(c.ip), Ordering::Release);
+    STATUS_IP.store(wire::ip_to_u32(c.ip), Ordering::Relaxed);
+}
+
+/// 새 소켓/연결 번호
+pub fn alloc_socket_id() -> u32 {
+    SOCKET_ID.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// 이 곳으로 보낼 때 쓸 내 주소(127.x면 그 주소 그대로)
+pub fn source_ip(dst: Ipv4) -> Ipv4 {
+    if dst[0] == 127 { dst } else { config().ip }
 }
 
 pub struct Stack {
     pub mac: Mac,
     pub config: Config,
-    pub arp: arp::Arp,
     pub icmp: icmp::Icmp,
     pub udp: udp::Udp,
-    pub tcp: tcp::Tcp,
     pub dhcp: dhcp::Dhcp,
-    pub stats: Stats,
-    /// 자기 자신(내 IP)에게 보낸 패킷. 카드로 내보내지 않고 net 태스크가 받은 것처럼 처리해요.
-    loopback: Vec<Vec<u8>>,
-    next_ip_id: u16,
-    next_socket_id: u32,
     next_port: u16,
     last_cleanup: u64,
 }
@@ -123,10 +187,16 @@ pub struct Stack {
 pub static NET_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("net", crate::lock::rank::NET);
 pub static NET: IrqLock<Option<Stack>> = IrqLock::named(&NET_CLASS, None);
 
+/// (17단계) 자기 자신(내 IP, 127.x)에게 보낸 패킷. 카드로 내보내지 않고 net 태스크가 받은 것처럼 처리해요.
+/// 이더넷 헤더 자리(14바이트)까지 든 프레임 모양이에요.
+pub static LOOPBACK_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("loopback", crate::lock::rank::LOOPBACK);
+static LOOPBACK: IrqLock<Vec<Vec<u8>>> = IrqLock::named(&LOOPBACK_CLASS, Vec::new());
+
 /// 소켓에 뭔가 도착해서 기다리던 프로세스를 깨워야 하나요? (락을 놓은 뒤에 깨우려고 표시만 해 둬요)
 /// 상태 표시줄에 보일 지금 주소(인터럽트 안에서 락 없이 읽으려고 따로 적어 둬요)
 pub static STATUS_IP: AtomicU32 = AtomicU32::new(0);
-static WAKE_USERS: AtomicBool = AtomicBool::new(false);
+/// (17단계) net 태스크가 이번 바퀴를 마치면 깨울 소켓 비트들(key_bit). !0이면 네트워크를 기다리는 모두.
+static WAKE_MASK: AtomicU64 = AtomicU64::new(0);
 /// 카드가 인터럽트를 쓰나요? 아니면 net 태스크가 틱마다 확인해요(폴링).
 static USE_IRQ: AtomicBool = AtomicBool::new(false);
 /// TSC(CPU 시계)가 1마이크로초에 몇 번 똑딱이는지. ping 시간을 재는 데 써요.
@@ -173,8 +243,7 @@ impl Stack {
     }
 
     pub fn alloc_socket_id(&mut self) -> u32 {
-        self.next_socket_id += 1;
-        self.next_socket_id
+        alloc_socket_id()
     }
 
     /// 비어 있는 임시 포트 하나(49152~65535). 사용자가 포트 0을 달라고 할 때 써요.
@@ -182,203 +251,249 @@ impl Stack {
         loop {
             self.next_port = if self.next_port >= 65535 { 49152 } else { self.next_port + 1 };
             let port = self.next_port;
-            if !self.udp.port_in_use(port) && !self.tcp.port_in_use(port) {
+            if !self.udp.port_in_use(port) && !tcp::port_in_use(port) {
                 return port;
             }
         }
     }
 
-    // -----------------------------------------------------------------------
-    // 이더넷 층
-    // -----------------------------------------------------------------------
-
-    /// 이더넷 프레임으로 감싸서 카드로 보내요.
-    ///   [도착지 MAC 6B | 출발지 MAC 6B | EtherType 2B | 내용]
-    pub fn send_frame(&mut self, dst: Mac, ethertype: u16, payload: &[u8]) {
-        let mut frame = Vec::with_capacity(14 + payload.len());
-        frame.extend_from_slice(&dst);
-        frame.extend_from_slice(&self.mac);
-        wire::push16(&mut frame, ethertype);
-        frame.extend_from_slice(payload);
-        if let Some(nic) = NIC.lock().as_mut() {
-            nic.transmit(&frame);
-        }
-        TX_PENDING.store(true, Ordering::Release);
-    }
-
-    /// 받은 이더넷 프레임 하나를 처리해요.
-    fn handle_frame(&mut self, frame: &[u8]) {
-        if frame.len() < 14 {
-            self.stats.dropped += 1;
-            return;
-        }
-        let src = mac_at(frame, 6);
-        let payload = &frame[14..];
-        match be16(frame, 12) {
-            ETH_ARP => arp::receive(self, payload),
-            ETH_IPV4 => self.receive_ip(Some(src), payload),
-            _ => self.stats.dropped += 1, // IPv6 같은 건 모르니 버려요.
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // IPv4 층
-    // -----------------------------------------------------------------------
-
-    /// IPv4 헤더(20바이트, 옵션 없음)를 붙여 dst로 보내요.
-    ///
-    ///   0      버전 4 + 헤더 길이 5(x4바이트) = 0x45
-    ///   1      서비스 종류(안 씀)
-    ///   2~3    전체 길이
-    ///   4~5    식별 번호(조각 맞추기용)
-    ///   6~7    플래그(DF = 조각내지 마세요) + 조각 위치
-    ///   8      TTL: 라우터를 지날 때마다 1씩 줄고 0이 되면 버려져요(빙빙 도는 패킷 막기)
-    ///   9      프로토콜(ICMP 1, TCP 6, UDP 17)
-    ///   10~11  헤더 체크섬
-    ///   12~15  출발지 IP,  16~19 도착지 IP
+    /// IP 패킷으로 보내요. (17단계) 실제 일은 NET 락이 필요 없는 ip_out이 해요.
+    /// 다만 설정은 이 스택의 것(DHCP 도중일 수 있어요)을 써요.
     pub fn send_ip(&mut self, dst: Ipv4, protocol: u8, payload: &[u8]) -> Result<(), SysError> {
-        if 20 + payload.len() > MTU {
-            return Err(SysError::Invalid);
-        }
-        let mut packet = Vec::with_capacity(20 + payload.len());
-        packet.extend_from_slice(&[0x45, 0]);
-        wire::push16(&mut packet, (20 + payload.len()) as u16);
-        self.next_ip_id = self.next_ip_id.wrapping_add(1);
-        wire::push16(&mut packet, self.next_ip_id);
-        wire::push16(&mut packet, 0x4000); // DF
-        packet.extend_from_slice(&[64, protocol, 0, 0]);
-        let src = self.source_ip(dst);
-        packet.extend_from_slice(&src);
-        packet.extend_from_slice(&dst);
-        let sum = wire::checksum(&packet[..20], 0);
-        wire::put16(&mut packet, 10, sum);
-        packet.extend_from_slice(payload);
-        self.route(dst, packet)
+        ip_out_with(&self.config, dst, protocol, payload)
     }
 
-    /// 다 만든 IP 패킷을 어느 MAC 주소로 보낼지 정해요(라우팅).
-    ///   - 브로드캐스트 주소면 모두에게(ff:ff:ff:ff:ff:ff)
-    ///   - 내 IP면 카드로 안 보내고 루프백(나에게 돌려주기)
-    ///   - 같은 서브넷이면 그 컴퓨터에게 직접, 아니면 게이트웨이(라우터)에게
-    ///   그 IP의 MAC 주소는 ARP로 알아내요. 아직 모르면 패킷을 잠깐 줄 세워 두고 ARP로 물어봐요.
-    fn route(&mut self, dst: Ipv4, packet: Vec<u8>) -> Result<(), SysError> {
-        if dst == BROADCAST_IP || (self.config.configured() && dst == self.config.subnet_broadcast()) {
-            self.send_frame(BROADCAST_MAC, ETH_IPV4, &packet);
-            return Ok(());
-        }
-        if !self.config.configured() {
-            return Err(SysError::NetUnreachable);
-        }
-        if dst == self.config.ip || dst[0] == 127 {
-            self.loopback.push(packet);
-            kick();
-            return Ok(());
-        }
-        let next_hop = if self.config.same_subnet(dst) {
-            dst
-        } else if self.config.gateway != ZERO_IP {
-            self.config.gateway
-        } else {
-            return Err(SysError::NetUnreachable);
-        };
-        match self.arp.lookup(next_hop) {
-            Some(mac) => {
-                self.send_frame(mac, ETH_IPV4, &packet);
-                Ok(())
-            }
-            None => {
-                arp::queue_and_ask(self, next_hop, packet);
-                Ok(())
-            }
-        }
-    }
-
-    /// 받은 IP 패킷을 확인하고 위층(ICMP/UDP/TCP)으로 넘겨요.
-    fn receive_ip(&mut self, _src_mac: Option<Mac>, data: &[u8]) {
-        if data.len() < 20 || data[0] >> 4 != 4 {
-            self.stats.dropped += 1;
-            return;
-        }
-        let header_len = (data[0] & 0x0f) as usize * 4;
-        let total_len = be16(data, 2) as usize;
-        if header_len < 20 || total_len < header_len || total_len > data.len() {
-            self.stats.dropped += 1;
-            return;
-        }
-        // 헤더 체크섬: 체크섬 칸까지 포함해 더하면 0이 나와야 해요.
-        if wire::checksum(&data[..header_len], 0) != 0 {
-            self.stats.dropped += 1;
-            return;
-        }
-        // 조각난 패킷(MF 플래그가 있거나 조각 위치가 0이 아님)은 다시 맞추지 않고 버려요.
-        let fragment = be16(data, 6);
-        if fragment & 0x2000 != 0 || fragment & 0x1fff != 0 {
-            self.stats.dropped += 1;
-            return;
-        }
-        let ttl = data[8];
-        let protocol = data[9];
-        let src = ip_at(data, 12);
-        let dst = ip_at(data, 16);
-        let for_me = dst == self.config.ip
-            // (12단계) 루프백(카드를 거치지 않은 패킷)이면 127.x도 내 주소예요.
-            || (_src_mac.is_none() && dst[0] == 127)
-            || dst == BROADCAST_IP
-            || (self.config.configured() && dst == self.config.subnet_broadcast())
-            // 주소가 아직 없을 때(DHCP 중)는 내 MAC으로 온 UDP를 받아요. DHCP 답이 그렇게 오거든요.
-            || (!self.config.configured() && protocol == PROTO_UDP);
-        if !for_me {
-            self.stats.dropped += 1;
-            return;
-        }
-        let packet = &data[..total_len];
-        let payload = &data[header_len..total_len];
-        match protocol {
-            PROTO_ICMP => icmp::receive(self, src, dst, ttl, packet, payload),
-            PROTO_UDP => udp::receive(self, src, dst, packet, payload),
-            PROTO_TCP => tcp::receive(self, src, dst, payload),
-            _ => self.stats.dropped += 1,
-        }
-    }
-
-    /// 시간이 지나야 하는 일들. net 태스크가 깰 때마다 불러요.
+    /// 시간이 지나야 하는 일들(UDP/DHCP 쪽). net 태스크가 틱마다 불러요.
     fn poll(&mut self, now: u64) {
-        arp::poll(self, now);
         dhcp::poll(self, now);
-        tcp::poll(self, now);
         // 1초마다: 끝난 프로세스가 닫지 않고 남긴 소켓을 치워요(Ctrl+C로 끝난 경우 등).
         if now >= self.last_cleanup + 100 {
             self.last_cleanup = now;
             self.udp.sockets.retain(|s| scheduler::task_alive(s.owner));
-            tcp::close_orphans(self);
         }
     }
 }
 
+// ---------------------------------------------------------------------------
+// 이더넷 층 (17단계: NET 락 없이)
+// ---------------------------------------------------------------------------
+
+/// 이더넷 프레임으로 감싸서 카드로 보내요.
+///   [도착지 MAC 6B | 출발지 MAC 6B | EtherType 2B | 내용]
+pub fn send_frame(dst: Mac, ethertype: u16, payload: &[u8]) {
+    let mut frame = Vec::with_capacity(14 + payload.len());
+    frame.extend_from_slice(&[0; 14]);
+    frame.extend_from_slice(payload);
+    send_ready_frame(dst, ethertype, &mut frame);
+}
+
+/// 앞 14바이트를 비워 둔 프레임에 이더넷 헤더를 채워서 보내요.
+/// 보내기 링에 넣기만 하고, 카드에 알리기는 flush_tx(문 두드리기)가 락 밖에서 해요.
+fn send_ready_frame(dst: Mac, ethertype: u16, frame: &mut [u8]) {
+    frame[0..6].copy_from_slice(&dst);
+    frame[6..12].copy_from_slice(&mac());
+    frame[12..14].copy_from_slice(&ethertype.to_be_bytes());
+    let ring_now = match NIC.lock().as_mut() {
+        Some(nic) => nic.transmit(frame).1,
+        None => false,
+    };
+    if ring_now {
+        crate::e1000::doorbell();
+    }
+}
+
+/// 받은 이더넷 프레임 하나를 처리해요.
+fn handle_frame(frame: &[u8]) {
+    if frame.len() < 14 {
+        dropped();
+        return;
+    }
+    let payload = &frame[14..];
+    match be16(frame, 12) {
+        ETH_ARP => arp::receive(payload),
+        ETH_IPV4 => receive_ip(true, payload),
+        _ => dropped(), // IPv6 같은 건 모르니 버려요.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 층
+// ---------------------------------------------------------------------------
+
+/// IPv4 헤더(20바이트, 옵션 없음)를 붙여 dst로 보내요. (17단계) NET 락이 필요 없어요.
+///
+///   0      버전 4 + 헤더 길이 5(x4바이트) = 0x45
+///   1      서비스 종류(안 씀)
+///   2~3    전체 길이
+///   4~5    식별 번호(조각 맞추기용)
+///   6~7    플래그(DF = 조각내지 마세요) + 조각 위치
+///   8      TTL: 라우터를 지날 때마다 1씩 줄고 0이 되면 버려져요(빙빙 도는 패킷 막기)
+///   9      프로토콜(ICMP 1, TCP 6, UDP 17)
+///   10~11  헤더 체크섬
+///   12~15  출발지 IP,  16~19 도착지 IP
+pub fn ip_out(dst: Ipv4, protocol: u8, payload: &[u8]) -> Result<(), SysError> {
+    ip_out_with(&config(), dst, protocol, payload)
+}
+
+fn ip_out_with(config: &Config, dst: Ipv4, protocol: u8, payload: &[u8]) -> Result<(), SysError> {
+    if 20 + payload.len() > MTU {
+        return Err(SysError::Invalid);
+    }
+    // 이더넷 헤더 자리(14바이트)를 미리 비워 두고 만들어요. 그러면 복사를 한 번 덜 해요.
+    let mut frame = Vec::with_capacity(14 + 20 + payload.len());
+    frame.extend_from_slice(&[0; 14]);
+    frame.extend_from_slice(&[0x45, 0]);
+    wire::push16(&mut frame, (20 + payload.len()) as u16);
+    let id = IP_ID.fetch_add(1, Ordering::Relaxed) as u16;
+    wire::push16(&mut frame, id);
+    wire::push16(&mut frame, 0x4000); // DF
+    frame.extend_from_slice(&[64, protocol, 0, 0]);
+    let src = if dst[0] == 127 { dst } else { config.ip };
+    frame.extend_from_slice(&src);
+    frame.extend_from_slice(&dst);
+    let sum = wire::checksum(&frame[14..34], 0);
+    wire::put16(&mut frame, 24, sum);
+    frame.extend_from_slice(payload);
+    route(config, dst, frame)
+}
+
+/// 다 만든 IP 패킷을 어느 MAC 주소로 보낼지 정해요(라우팅).
+///   - 브로드캐스트 주소면 모두에게(ff:ff:ff:ff:ff:ff)
+///   - 내 IP면 카드로 안 보내고 루프백(나에게 돌려주기)
+///   - 같은 서브넷이면 그 컴퓨터에게 직접, 아니면 게이트웨이(라우터)에게
+///   그 IP의 MAC 주소는 ARP로 알아내요. 아직 모르면 패킷을 잠깐 줄 세워 두고 ARP로 물어봐요.
+fn route(config: &Config, dst: Ipv4, mut frame: Vec<u8>) -> Result<(), SysError> {
+    if dst == BROADCAST_IP || (config.configured() && dst == config.subnet_broadcast()) {
+        send_ready_frame(BROADCAST_MAC, ETH_IPV4, &mut frame);
+        return Ok(());
+    }
+    if !config.configured() {
+        return Err(SysError::NetUnreachable);
+    }
+    if dst == config.ip || dst[0] == 127 {
+        LOOPBACK.lock().push(frame);
+        kick();
+        return Ok(());
+    }
+    let next_hop = if config.same_subnet(dst) {
+        dst
+    } else if config.gateway != ZERO_IP {
+        config.gateway
+    } else {
+        return Err(SysError::NetUnreachable);
+    };
+    let known = arp::ARP.lock().lookup(next_hop);
+    match known {
+        Some(mac) => send_ready_frame(mac, ETH_IPV4, &mut frame),
+        None => arp::queue_and_ask(next_hop, frame[14..].to_vec()),
+    }
+    Ok(())
+}
+
+/// 받은 IP 패킷을 확인하고 위층(ICMP/UDP/TCP)으로 넘겨요.
+/// (17단계) TCP는 NET 락 없이, UDP와 ICMP는 NET 락을 잡고 처리해요.
+fn receive_ip(from_wire: bool, data: &[u8]) {
+    if data.len() < 20 || data[0] >> 4 != 4 {
+        dropped();
+        return;
+    }
+    let header_len = (data[0] & 0x0f) as usize * 4;
+    let total_len = be16(data, 2) as usize;
+    if header_len < 20 || total_len < header_len || total_len > data.len() {
+        dropped();
+        return;
+    }
+    // 헤더 체크섬: 체크섬 칸까지 포함해 더하면 0이 나와야 해요.
+    if wire::checksum(&data[..header_len], 0) != 0 {
+        dropped();
+        return;
+    }
+    // 조각난 패킷(MF 플래그가 있거나 조각 위치가 0이 아님)은 다시 맞추지 않고 버려요.
+    let fragment = be16(data, 6);
+    if fragment & 0x2000 != 0 || fragment & 0x1fff != 0 {
+        dropped();
+        return;
+    }
+    let ttl = data[8];
+    let protocol = data[9];
+    let src = ip_at(data, 12);
+    let dst = ip_at(data, 16);
+    let config = config();
+    let for_me = dst == config.ip
+        // (12단계) 루프백(카드를 거치지 않은 패킷)이면 127.x도 내 주소예요.
+        || (!from_wire && dst[0] == 127)
+        || dst == BROADCAST_IP
+        || (config.configured() && dst == config.subnet_broadcast())
+        // 주소가 아직 없을 때(DHCP 중)는 내 MAC으로 온 UDP를 받아요. DHCP 답이 그렇게 오거든요.
+        || (!config.configured() && protocol == PROTO_UDP);
+    if !for_me {
+        dropped();
+        return;
+    }
+    let packet = &data[..total_len];
+    let payload = &data[header_len..total_len];
+    match protocol {
+        PROTO_TCP => tcp::receive(src, dst, payload),
+        PROTO_ICMP => {
+            locked(|s| icmp::receive(s, src, dst, ttl, packet, payload));
+        }
+        PROTO_UDP => {
+            locked(|s| udp::receive(s, src, dst, packet, payload));
+        }
+        _ => dropped(),
+    }
+}
+
+/// NET 락을 잡고 f를 해요. 놓기 전에 바뀌었을지 모르는 설정을 원자 변수에도 적어요.
+fn locked<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
+    let mut guard = NET.lock();
+    let stack = guard.as_mut()?;
+    let r = f(stack);
+    publish(&stack.config);
+    Some(r)
+}
+
 /// 소켓에 데이터가 도착했다고 표시해요. net 태스크가 락을 놓은 뒤 기다리던 프로세스를 깨워요.
 pub fn wake_users() {
-    WAKE_USERS.store(true, Ordering::Relaxed);
+    WAKE_MASK.store(!0, Ordering::Relaxed);
+}
+
+/// (17단계) 소켓(연결·듣는 소켓) 번호를 깨우기 비트로. 번호가 차례로 늘어서 64개까지는 겹치지 않아요.
+#[inline]
+pub fn key_bit(id: u32) -> u64 {
+    1u64 << (id % 64)
+}
+
+/// (17단계) 이 소켓을 기다리는 태스크만 깨워 달라고 표시해요(net 태스크가 이번 바퀴 끝에 깨워요).
+pub fn wake_key(id: u32) {
+    WAKE_MASK.fetch_or(key_bit(id), Ordering::Relaxed);
 }
 
 /// 스택을 잠깐 빌려 f를 실행해요. 카드가 없어 스택이 없으면 None.
 /// (16단계) 그사이 보낼 프레임이 생겼으면 NET 락을 놓은 뒤 카드에 한 번에 알려요.
 pub fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
-    let r = NET.lock().as_mut().map(f);
+    let r = locked(f);
     flush_tx();
     r
 }
 
-/// (16단계) 카드에 써 둔(아직 알리지 않은) 보내기 프레임이 있나요?
-static TX_PENDING: AtomicBool = AtomicBool::new(false);
+/// 네트워크 카드가 있나요?
+pub fn present() -> bool {
+    MAC_BITS.load(Ordering::Relaxed) != 0
+}
 
-/// (16단계) 써 둔 보내기 프레임을 카드에 알려요. NET 락 밖에서 불러요: 카드 레지스터 쓰기는 가상 기계에서
-/// 느린 일이라, NET 락을 쥔 채로 하면 다른 CPU가 그동안 NET 락을 기다려요.
+/// (16단계) 써 둔 보내기 프레임을 카드에 알려요. 락 밖에서 불러요: 카드 레지스터 쓰기는 가상 기계에서
+/// 느린 일이라, 락을 쥔 채로 하면 다른 CPU가 그동안 그 락을 기다려요.
+/// (17단계) 카드 락도 잡지 않아요(e1000::doorbell). 알릴 것이 없으면 원자 변수 두 개만 보고 끝나요.
 pub fn flush_tx() {
-    if TX_PENDING.load(Ordering::Relaxed) && TX_PENDING.swap(false, Ordering::Acquire) {
-        if let Some(nic) = NIC.lock().as_mut() {
-            nic.flush_tx();
-        }
-    }
+    crate::e1000::doorbell();
+}
+
+/// (17단계) 시스템 호출 쪽에서 패킷을 링에 넣은 뒤 불러요. 바로 알려요. 이 CPU가 잠들 때까지 모아 두었더니
+/// 바쁜 서버의 응답이 다음 틱까지 늦어져서 웹 서버가 느려졌어요(docs/LOCKING.md 7절).
+#[inline]
+pub fn tx_later() {
+    crate::e1000::doorbell();
 }
 
 /// net 태스크를 깨워요(루프백 패킷이 생겼을 때, 시스템 호출이 무언가 보냈을 때).
@@ -398,18 +513,16 @@ pub fn init() -> Result<(), &'static str> {
         (nic.mac, nic.irq)
     };
     calibrate_tsc();
+    let mut bits = [0u8; 8];
+    bits[..6].copy_from_slice(&mac);
+    MAC_BITS.store(u64::from_le_bytes(bits), Ordering::Relaxed);
+    IP_ID.store(rdtsc() as u32 & 0xffff, Ordering::Relaxed);
     *NET.lock() = Some(Stack {
         mac,
         config: Config { ip: ZERO_IP, mask: ZERO_IP, gateway: ZERO_IP, dns: ZERO_IP, how: How::None },
-        arp: arp::Arp::new(),
         icmp: icmp::Icmp::new(),
         udp: udp::Udp::new(),
-        tcp: tcp::Tcp::new(),
         dhcp: dhcp::Dhcp::new(),
-        stats: Stats::default(),
-        loopback: Vec::new(),
-        next_ip_id: 0,
-        next_socket_id: 0,
         next_port: 49152 + (rdtsc() % 1000) as u16,
         last_cleanup: 0,
     });
@@ -425,9 +538,7 @@ pub fn init() -> Result<(), &'static str> {
 }
 
 pub fn start_dhcp() {
-    if let Some(stack) = NET.lock().as_mut() {
-        dhcp::start(stack, now_ticks());
-    }
+    locked(|stack| dhcp::start(stack, now_ticks()));
     flush_tx();
 }
 
@@ -435,77 +546,96 @@ pub fn uses_irq() -> bool {
     USE_IRQ.load(Ordering::Relaxed)
 }
 
+/// 받은 패킷을 한 번에 이만큼까지 꺼내요(받기 링 락을 한 번만 잡게).
+const RX_BATCH: usize = 32;
+
 /// net 커널 태스크: 받은 패킷 처리 -> 타이머 일 -> 잠들기, 를 끝없이 반복해요.
 fn net_task(_: usize) {
-    // (15단계) net 태스크는 큰 커널 잠금 없이 돌아요. NIC, NET, 스케줄러 락만 써요.
+    // (15단계) net 태스크는 큰 커널 잠금 없이 돌아요.
     crate::smp::bkl_release_all();
     serial_println!("[net] net 태스크 시작 (인터럽트 {})", if uses_irq() { "사용" } else { "없음, 폴링" });
+    let mut last_poll = 0u64;
+    let mut last_cleanup = 0u64;
     loop {
-        // 1. 받은 패킷을 모두 처리해요. 너무 많이 몰려와도 타이머 일을 굶기지 않게 한 번에 64개까지만.
-        for _ in 0..64 {
-            let frame = NIC.lock().as_mut().and_then(|nic| nic.receive());
-            let Some(frame) = frame else { break };
-            if let Some(stack) = NET.lock().as_mut() {
-                stack.handle_frame(&frame);
+        // 1. 받은 패킷을 처리해요. 너무 많이 몰려와도 타이머 일을 굶기지 않게 한 번에 64개까지만.
+        //    (17단계) 받기 링 락은 32개씩 한 번만 잡고, TCP는 NET 락 없이 연결 락만 잡고 처리해요.
+        for _ in 0..2 {
+            let frames = NIC_RX.lock().as_mut().map(|rx| rx.receive_batch(RX_BATCH)).unwrap_or_default();
+            let n = frames.len();
+            for frame in frames {
+                handle_frame(&frame);
+            }
+            if n < RX_BATCH {
+                break;
             }
         }
-        // (16단계) 다 읽은 받기 칸을 한 번에 돌려주고, 답으로 쓴 프레임도 한 번에 보내요.
-        if let Some(nic) = NIC.lock().as_mut() {
-            nic.rx_release();
-        }
+        // (16단계) 답으로 쓴 프레임을 한 번에 보내요.
         flush_tx();
         // 2. 루프백 패킷(나에게 보낸 것)
-        let looped = NET.lock().as_mut().map(|s| core::mem::take(&mut s.loopback)).unwrap_or_default();
-        for packet in looped {
-            if let Some(stack) = NET.lock().as_mut() {
-                stack.receive_ip(None, &packet);
+        let looped = core::mem::take(&mut *LOOPBACK.lock());
+        for frame in looped {
+            receive_ip(false, &frame[14..]);
+        }
+        flush_tx();
+        // 3. 타이머 일(틱이 바뀌었을 때만: 재전송 시각은 틱 단위예요)
+        let now = now_ticks();
+        if now != last_poll {
+            last_poll = now;
+            arp::poll(now);
+            tcp::poll(now);
+            locked(|stack| stack.poll(now));
+            if now >= last_cleanup + 100 {
+                last_cleanup = now;
+                tcp::close_orphans();
             }
+            flush_tx();
         }
-        flush_tx();
-        // 3. 타이머 일
-        if let Some(stack) = NET.lock().as_mut() {
-            stack.poll(now_ticks());
-            STATUS_IP.store(wire::ip_to_u32(stack.config.ip), Ordering::Relaxed);
-        }
-        flush_tx();
         // 4. 소켓에 뭔가 왔으면 기다리던 사용자 프로세스를 깨워요(락을 다 놓은 뒤에).
-        if WAKE_USERS.swap(false, Ordering::Relaxed) {
-            scheduler::wake_net_waiters();
+        let mask = WAKE_MASK.swap(0, Ordering::Relaxed);
+        if mask != 0 {
+            scheduler::wake_net_waiters(mask);
         }
         // 5. 잠들기: 인터럽트가 오거나 시간이 되면 깨요. 인터럽트를 쓰면 0.1초, 폴링이면 한 틱(10 ms)마다.
         //    "확인하고 잠들기"는 인터럽트를 끈 채로 해야 깨우기를 놓치지 않아요(스케줄러가 해 줘요).
-        let timeout = if uses_irq() { 10 } else { 1 };
+        //    (17단계) TCP 재전송·정리 시각이 그 전이면 그때 깨요.
+        let next = tcp::next_timer();
+        let timeout = if !uses_irq() { 1 } else if next == u64::MAX { 10 } else { next.saturating_sub(now_ticks()).clamp(1, 10) };
         scheduler::wait_for_nic(now_ticks() + timeout, || {
-            let pending = NET.lock().as_ref().is_some_and(|s| !s.loopback.is_empty());
-            pending || NIC.lock().as_ref().is_some_and(|nic| nic.has_packet())
+            !LOOPBACK.lock().is_empty() || NIC_RX.lock().as_ref().is_some_and(|rx| rx.has_packet())
         });
     }
 }
 
 /// 카드의 인터럽트 처리 함수(interrupts.rs)가 불러요. 인터럽트는 꺼져 있어요.
+/// (17단계) 락 없이 ICR만 읽어요.
 pub fn on_interrupt() {
-    if let Some(nic) = NIC.lock().as_mut() {
-        nic.take_interrupt_cause(); // 읽어야 카드가 인터럽트 선을 내려요.
-    }
+    crate::e1000::take_interrupt_cause(); // 읽어야 카드가 인터럽트 선을 내려요.
 }
 
-/// 사용자 프로세스가 net 일을 기다릴 때 쓰는 도우미.
+/// 사용자 프로세스가 net 일을 기다릴 때 쓰는 도우미(NET 락 안의 것: UDP, ping, DHCP).
 /// check가 Some을 돌려주면 그 값으로 끝, 아니면 deadline(틱)까지 잠들었다가 다시 확인해요.
 /// deadline이 u64::MAX면 끝없이 기다려요(Ctrl+C로만 끝나요).
 pub fn wait_until<T>(deadline: u64, mut check: impl FnMut(&mut Stack) -> Option<Result<T, SysError>>) -> Result<T, SysError> {
+    wait_cond(deadline, || match locked(|s| check(s)) {
+        None => Some(Err(SysError::NoDevice)),
+        Some(r) => r,
+    })
+}
+
+/// (17단계) 락 없이 쓰는 기다리기 도우미(TCP는 연결 락만 잡아요). check가 알아서 필요한 락을 잡아요.
+pub fn wait_cond<T>(deadline: u64, check: impl FnMut() -> Option<Result<T, SysError>>) -> Result<T, SysError> {
+    wait_cond_mask(deadline, !0, check)
+}
+
+/// (17단계) wait_cond와 같지만, mask(key_bit들)에 해당하는 소켓에 일이 생겼을 때만 깨요.
+pub fn wait_cond_mask<T>(deadline: u64, mask: u64, mut check: impl FnMut() -> Option<Result<T, SysError>>) -> Result<T, SysError> {
     loop {
         // (15단계) 확인하기 전에 POLL_SEQ를 읽어 둬요. 확인과 잠들기 사이에 net 태스크가 다른 CPU에서
         // 일을 끝내고 깨우면 POLL_SEQ가 바뀌어 있어서 잠들지 않아요.
         let seq = crate::scheduler::poll_seq();
-        {
-            let mut guard = NET.lock();
-            let stack = guard.as_mut().ok_or(SysError::NoDevice)?;
-            let done = check(stack);
-            drop(guard);
-            flush_tx();
-            if let Some(result) = done {
-                return result;
-            }
+        let done = check();
+        if let Some(result) = done {
+            return result;
         }
         if now_ticks() >= deadline {
             return Err(SysError::TimedOut);
@@ -514,9 +644,7 @@ pub fn wait_until<T>(deadline: u64, mut check: impl FnMut(&mut Stack) -> Option<
         if crate::scheduler::signal_pending() {
             return Err(SysError::Interrupted);
         }
-        // 시스템 호출 안이라 인터럽트는 이미 꺼져 있어요. 그래서 위의 확인과 잠들기 사이에
-        // net 태스크가 끼어들 틈이 없어요.
-        scheduler::wait_for_net(deadline, seq);
+        scheduler::wait_for_net_mask(deadline, seq, mask);
     }
 }
 

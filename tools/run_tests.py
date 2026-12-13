@@ -301,7 +301,7 @@ def stage11_tests(m, check):
 
     out = m.run("cinfo") or ""
     check("C: uname says my_os, environment comes from /etc/environment",
-          "uname: my_os 16.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+          "uname: my_os 17.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -641,6 +641,11 @@ def stage13_tests(m, check):
     out = m.run("csched", timeout=300) or ""
     check("scheduler: per-CPU run queues spread busy work, stay fair, wake sleepers on time, kill and reap (csched)",
           bool(re.search(r"csched: all \d+ checks passed", out)), out)
+    # (17단계) 연결별 네트워크 잠금: 여러 CPU에서 연결 수백 개를 한꺼번에, 막히는 accept 여럿, 조용한 소켓 기다리기
+    out = m.run("cconn", timeout=600) or ""
+    check("TCP per-connection locks: 200 loopback connections from 8 threads to epoll workers on several CPUs, "
+          "blocking accept in 4 threads, no stray wakeups (cconn)",
+          bool(re.search(r"cconn: all \d+ checks passed", out)), out)
     out = m.run("lockstat") or ""
     found = re.search(r"sched: steals (\d+)", out)
     if cpus >= 2:

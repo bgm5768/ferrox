@@ -241,7 +241,8 @@ pub enum Handle {
     /// (6단계) UDP 소켓. id는 네트워크 스택 안의 소켓 번호예요.
     Udp { id: u32 },
     /// (6단계) TCP 연결. read/write로 바이트를 주고받아요.
-    Tcp { id: u32 },
+    /// (17단계) 연결 번호 대신 연결 자체를 들고 있어요(읽고 쓸 때 NET 락이 필요 없어요).
+    Tcp { conn: crate::net::tcp::ConnRef },
     /// (8단계) 파이프의 읽는 쪽과 쓰는 쪽
     PipeRead(Arc<Pipe>),
     PipeWrite(Arc<Pipe>),
@@ -324,8 +325,8 @@ impl Drop for OpenFile {
             Handle::Udp { id } => {
                 crate::net::with_stack(|stack| crate::net::udp::close(stack, *id));
             }
-            Handle::Tcp { id } => {
-                crate::net::with_stack(|stack| crate::net::tcp::close(stack, *id));
+            Handle::Tcp { conn } => {
+                crate::net::tcp::close(conn);
             }
             Handle::PipeRead(pipe) => pipe.close_reader(),
             Handle::PipeWrite(pipe) => pipe.close_writer(),
@@ -340,6 +341,9 @@ pub const MAX_FILES: usize = 64;
 
 pub struct Task {
     pub id: u64,
+    /// (17단계) 네트워크를 기다리며 잘 때, 어떤 소켓 일에 깨워 달라는지(소켓 번호 % 64 비트의 모음).
+    /// !0이면 아무 네트워크 일에나 깨워요. 잠들 때 스케줄러 락을 쥐고 적어요.
+    pub net_mask: u64,
     pub name: String,
     /// 이 태스크를 만든 태스크의 id
     pub parent: u64,
@@ -413,6 +417,7 @@ impl Task {
     fn blank(id: u64, name: &str, parent: u64, state: State, kstack: Option<KernelStack>) -> Task {
         Task {
             id,
+            net_mask: !0,
             name: String::from(name),
             parent,
             state,

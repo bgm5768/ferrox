@@ -1,4 +1,4 @@
-Welcome to my_os stage 16!
+Welcome to my_os stage 17!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -82,6 +82,14 @@ kernel log lines are limited to 10 a second per kind. Try: csched,
 csched bench, lockstat (the "sched:" lines at the end).
 If the system ever seems stuck, press F12: every task and run queue is
 printed on the serial port.
+
+New in stage 17: the network stack no longer has one big lock. Every TCP
+connection has its own lock, connections live in a 64-slot hash table,
+listening sockets have their own accept queues, and ARP, loopback and the
+card's send and receive rings are locked separately. A task waiting on a
+socket is only woken when that socket has news. Try: cconn (hundreds of
+connections from many threads on every CPU), lockstat (the "nic:" line),
+cepoll serve 9000 4 (four epoll workers sharing one listening socket).
 
 Network things to try:
   ifconfig                   address, gateway, packet counters
