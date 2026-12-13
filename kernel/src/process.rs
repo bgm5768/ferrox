@@ -182,11 +182,17 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
     let (l4, built) = build(cwd, path, args)?;
     let name = String::from(built.path.rsplit('/').next().unwrap_or("?"));
 
+    // (13단계) 스레드가 여럿인 프로세스가 exec하면 다른 스레드는 모두 사라져요(리눅스와 같아요).
+    // 그 스레드들은 옛 주소 공간을 쓰고 있으니, 옛 주소 공간은 그들이 정리될 때 돌려받아요.
+    scheduler::kill_other_threads();
+
     // 여기부터는 실패하지 않아요. 새 주소 공간으로 갈아타고 옛것을 버려요.
-    let (old_l4, closed) = scheduler::with_current(|t| {
+    let (old_l4, old_mm, closed) = scheduler::with_current(|t| {
         let user = t.user.as_mut().expect("exec on a kernel task");
         let old = user.l4;
-        *user = built.user_info(l4);
+        let new_user = built.user_info(l4);
+        let old_mm = core::mem::replace(user, new_user).mm;
+        t.clear_child_tid = 0;
         t.name = name;
         t.ignore_sigint = false;
         // (11단계) 프로그램 함수로 정해 둔 시그널 처리는 새 프로그램에 없으니 기본으로 돌려요.
@@ -204,22 +210,26 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         t.saved_mask = None;
         // (11단계) FD_CLOEXEC 번호들을 닫아요(락 밖에서 버려요).
         let mut closed = Vec::new();
-        for fd in 0..t.files.len().min(64) {
-            if t.cloexec & (1 << fd) != 0 {
-                if let Some(f) = t.files[fd].take() {
+        let mut table = t.files.lock();
+        for fd in 0..table.fds.len().min(64) {
+            if table.cloexec & (1 << fd) != 0 {
+                if let Some(f) = table.fds[fd].take() {
                     closed.push(f);
                 }
             }
         }
-        t.cloexec = 0;
-        (old, closed)
+        table.cloexec = 0;
+        drop(table);
+        (old, old_mm, closed)
     });
     drop(closed);
     unsafe { memory::switch_l4(l4) };
     // 옛 프로그램의 부동소수점/SSE 레지스터 값이 새 프로그램에 남지 않게 처음 상태로 돌려요.
     crate::task::reset_fpu();
     crate::task::write_fs_base(0);
-    let freed = memory::free_address_space(old_l4);
+    // 옛 주소 공간을 쓰는 스레드가 더 없을 때만 지금 돌려받아요(남은 것은 그 스레드들이 정리될 때).
+    let freed = if alloc::sync::Arc::strong_count(&old_mm) == 1 { memory::free_address_space(old_l4) } else { 0 };
+    drop(old_mm);
     crate::serial_println!("[proc] #{} exec {}: 진입점 {:#x}, 옛 주소 공간 프레임 {}개 반납", scheduler::current_id(), built.path, built.entry, freed);
     Ok(NewImage { entry: built.entry, stack_pointer: built.stack_pointer, arg_ptr: built.arg_ptr, arg_len: built.arg_len })
 }
@@ -238,9 +248,12 @@ struct Built {
 impl Built {
     fn user_info(&self, l4: u64) -> UserInfo {
         let mut user = UserInfo::new(l4, self.entry, self.stack_pointer, self.arg_ptr, self.arg_len, self.pages);
-        user.brk_start = self.brk_start;
-        user.brk_end = self.brk_start;
-        user.regions.push(Region { start: USER_STACK_GUARD + PAGE_SIZE, end: USER_STACK_TOP, flags: USER | WRITABLE | NO_EXECUTE, kind: Kind::Stack });
+        {
+            let mut mm = user.mm();
+            mm.brk_start = self.brk_start;
+            mm.brk_end = self.brk_start;
+            mm.regions.push(Region { start: USER_STACK_GUARD + PAGE_SIZE, end: USER_STACK_TOP, flags: USER | WRITABLE | NO_EXECUTE, kind: Kind::Stack });
+        }
         user
     }
 }

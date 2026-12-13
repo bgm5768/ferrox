@@ -86,6 +86,9 @@ pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
     if regs.cs & 3 != 3 {
         return;
     }
+    // (13단계) 프로세스 전체가 끝나는 중이면(다른 스레드가 exit_group을 불렀거나 끝내는 시그널) 여기서 끝나요.
+    scheduler::exit_if_dying();
+    let mut reset_sig = 0u64;
     let next = scheduler::with_current(|t| {
         if !t.is_user() {
             return None;
@@ -114,10 +117,7 @@ pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
                     }
                     t.sigmask = mask & !UNBLOCKABLE_BITS;
                     if act.flags & SA_RESETHAND != 0 {
-                        t.sigactions[sig as usize] = SigAction::default();
-                        if sig == scheduler::SIGINT {
-                            t.ignore_sigint = false;
-                        }
+                        reset_sig = sig;
                     }
                     let info = t.siginfo[sig as usize];
                     return Some(Next::Handle { sig, act, info, alt: t.altstack, old_mask });
@@ -125,6 +125,15 @@ pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
             }
         }
     });
+    if reset_sig != 0 {
+        // SA_RESETHAND: 한 번 처리하면 기본 동작으로. (13단계) 처리 방법은 프로세스의 스레드 모두가 같이 써요.
+        scheduler::with_group(|t| {
+            t.sigactions[reset_sig as usize] = SigAction::default();
+            if reset_sig == scheduler::SIGINT {
+                t.ignore_sigint = false;
+            }
+        });
+    }
     match next {
         None => {
             // 처리 함수 없이 끊긴 시스템 호출(막아 둔 시그널이 풀리며 사라진 경우 등)은 조용히 다시 해요.

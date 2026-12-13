@@ -123,13 +123,20 @@ pub fn find_gap(regions: &[Region], len: u64) -> Option<u64> {
 /// 그 접근이 허락된 것이면 0으로 채운 프레임을 붙이고 true. 아니면 false(진짜 잘못된 접근).
 /// write: 쓰기였나요, exec: 명령 실행이었나요.
 pub fn fault_in(address: u64, write: bool, exec: bool) -> bool {
+    // (13단계) 스레드들이 같은 주소 공간을 쓰니, "이미 붙어 있나 확인"과 "붙이기" 사이에 다른 스레드가 끼어들지 않게
+    // 인터럽트를 끈 채로 해요(CPU가 하나라 이걸로 충분해요).
+    crate::interrupts::without_interrupts(|| fault_in_locked(address, write, exec))
+}
+
+fn fault_in_locked(address: u64, write: bool, exec: bool) -> bool {
     if !(USER_START..USER_END).contains(&address) {
         return false;
     }
     let page = page_down(address);
     let found = scheduler::with_current(|t| {
         let user = t.user.as_ref()?;
-        let r = user.regions.iter().find(|r| r.start <= address && address < r.end)?;
+        let mm = user.mm();
+        let r = mm.regions.iter().find(|r| r.start <= address && address < r.end)?;
         Some((user.l4, r.flags))
     });
     let Some((l4, flags)) = found else { return false };
@@ -149,7 +156,7 @@ pub fn fault_in(address: u64, write: bool, exec: bool) -> bool {
     }
     scheduler::with_current(|t| {
         if let Some(u) = t.user.as_mut() {
-            u.pages += 1;
+            u.mm().pages += 1;
         }
     });
     true
@@ -167,7 +174,8 @@ pub fn unmap_range(l4: u64, start: u64, end: u64) -> usize {
     }
     scheduler::with_current(|t| {
         if let Some(u) = t.user.as_mut() {
-            u.pages = u.pages.saturating_sub(removed);
+            let mut mm = u.mm();
+            mm.pages = mm.pages.saturating_sub(removed);
         }
     });
     removed

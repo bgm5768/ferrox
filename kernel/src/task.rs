@@ -19,6 +19,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::AtomicUsize;
 use crate::pipe::Pipe;
 use core::arch::global_asm;
+use crate::lock::IrqLock as SpinLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -43,6 +44,9 @@ pub enum State {
     /// (12단계) poll/select: 여러 파일 번호 중 하나가 준비되기를 기다리는 중. 파이프, 키보드, 네트워크에
     /// 무슨 일이 생기면 깨어나 다시 확인해요. until이 u64::MAX면 시간 제한 없음
     WaitingForPoll { until: u64 },
+    /// (13단계) futex WAIT: 주소 공간 l4의 addr 주소를 누가 FUTEX_WAKE할 때까지(또는 until까지) 자는 중.
+    /// until이 u64::MAX면 시간 제한 없음
+    WaitingForFutex { l4: u64, addr: u64, until: u64 },
     /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
     Finished,
 }
@@ -50,18 +54,12 @@ pub enum State {
 /// 커널 태스크가 처음 실행할 함수. 인자 하나(usize)를 받아요.
 pub type Entry = fn(usize);
 
-/// 사용자 프로세스에만 있는 정보.
-pub struct UserInfo {
-    /// 이 프로세스 주소 공간의 L4 테이블(물리 주소). CR3에 넣는 값이에요.
-    pub l4: u64,
-    /// 프로그램 시작 주소(ELF의 진입점)
-    pub entry: u64,
-    /// 처음 사용자 모드로 들어갈 때의 스택 포인터
-    pub stack_pointer: u64,
-    /// 프로그램에게 넘길 인자 문자열의 주소와 길이 (사용자 스택 꼭대기에 복사해 둬요)
-    pub arg_ptr: u64,
-    pub arg_len: u64,
-    /// 이 프로세스에 매핑한 사용자 페이지 수 (ps에 보여요)
+/// (13단계) 주소 공간 하나의 "장부": 스레드들이 함께 써요.
+/// 한 프로세스의 스레드들은 같은 L4 테이블(같은 페이지들)을 쓰니, 어디까지 매핑했는지(regions),
+/// brk가 어디까지인지 같은 기록도 하나여야 해요. 그래서 Arc로 나눠 갖고, 고칠 때는 락을 잡아요.
+/// 마지막 스레드가 정리될 때(Arc가 하나만 남았을 때) 비로소 주소 공간을 돌려받아요(scheduler.rs의 reap).
+pub struct Mm {
+    /// 이 주소 공간에 매핑한 사용자 페이지 수 (ps에 보여요)
     pub pages: usize,
     /// (9단계) 사용자 힙의 끝(break). HEAP_START에서 시작해서 sbrk로 늘어나요.
     pub heap_end: u64,
@@ -71,8 +69,26 @@ pub struct UserInfo {
     /// (11단계) 리눅스 brk 시스템 호출의 힙: 프로그램 끝 바로 다음(brk_start)부터 brk_end까지
     pub brk_start: u64,
     pub brk_end: u64,
+}
+
+pub type SharedMm = Arc<SpinLock<Mm>>;
+
+/// 사용자 프로세스(스레드)에만 있는 정보.
+pub struct UserInfo {
+    /// 이 프로세스 주소 공간의 L4 테이블(물리 주소). CR3에 넣는 값이에요. 같은 프로세스의 스레드는 모두 같아요.
+    pub l4: u64,
+    /// 프로그램 시작 주소(ELF의 진입점)
+    pub entry: u64,
+    /// 처음 사용자 모드로 들어갈 때의 스택 포인터
+    pub stack_pointer: u64,
+    /// 프로그램에게 넘길 인자 문자열의 주소와 길이 (사용자 스택 꼭대기에 복사해 둬요)
+    pub arg_ptr: u64,
+    pub arg_len: u64,
+    /// (13단계) 주소 공간 장부(스레드끼리 함께 써요)
+    pub mm: SharedMm,
     /// (11단계) FS 세그먼트의 바탕 주소. C 라이브러리가 "스레드마다 따로 있는 변수"(errno 등)를 찾을 때 써요.
     /// arch_prctl로 정하고, 스케줄러가 전환할 때마다 CPU(MSR)에 넣어 줘요.
+    /// (13단계) 스레드마다 달라요(clone의 CLONE_SETTLS). 그래서 이것만은 Mm이 아니라 여기 있어요.
     pub fs_base: u64,
 }
 
@@ -80,26 +96,34 @@ impl UserInfo {
     /// 새 프로그램(spawn, exec)의 사용자 정보
     pub fn new(l4: u64, entry: u64, stack_pointer: u64, arg_ptr: u64, arg_len: u64, pages: usize) -> UserInfo {
         UserInfo {
-            l4, entry, stack_pointer, arg_ptr, arg_len, pages,
-            heap_end: crate::process::HEAP_START,
-            regions: Vec::new(),
-            brk_start: 0,
-            brk_end: 0,
+            l4, entry, stack_pointer, arg_ptr, arg_len,
+            mm: Arc::new(SpinLock::new(Mm {
+                pages,
+                heap_end: crate::process::HEAP_START,
+                regions: Vec::new(),
+                brk_start: 0,
+                brk_end: 0,
+            })),
             fs_base: 0,
         }
     }
 
-    /// (8단계) fork한 자식의 사용자 정보: 주소 공간만 새것이고 나머지는 부모와 같아요.
+    /// (8단계) fork한 자식의 사용자 정보: 주소 공간은 새것(장부도 복사본)이고 나머지는 부모와 같아요.
     pub fn forked(&self, l4: u64) -> UserInfo {
-        UserInfo {
-            l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0,
-            pages: self.pages,
-            heap_end: self.heap_end,
-            regions: self.regions.clone(),
-            brk_start: self.brk_start,
-            brk_end: self.brk_end,
-            fs_base: self.fs_base,
-        }
+        let m = self.mm.lock();
+        let copy = Mm { pages: m.pages, heap_end: m.heap_end, regions: m.regions.clone(), brk_start: m.brk_start, brk_end: m.brk_end };
+        drop(m);
+        UserInfo { l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, mm: Arc::new(SpinLock::new(copy)), fs_base: self.fs_base }
+    }
+
+    /// (13단계) 같은 프로세스의 새 스레드: 주소 공간과 장부를 그대로 함께 써요. FS 기준 주소만 따로예요.
+    pub fn thread(&self, fs_base: u64) -> UserInfo {
+        UserInfo { l4: self.l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, mm: self.mm.clone(), fs_base }
+    }
+
+    /// 장부를 잠깐 빌려요.
+    pub fn mm(&self) -> crate::lock::IrqLockGuard<'_, Mm> {
+        self.mm.lock()
     }
 }
 
@@ -241,6 +265,23 @@ pub const O_NONBLOCK: u32 = 0x800;
 
 pub type Fd = Arc<OpenFile>;
 
+/// (13단계) 파일 디스크립터 표. 스레드들은 이 표를 함께 써요(clone의 CLONE_FILES).
+/// 한 스레드가 연 파일을 다른 스레드가 바로 읽을 수 있어야 하거든요. fork한 자식은 복사본을 받아요.
+/// 주의: 칸을 비울 때 나온 Fd는 락(이 표의 락과 스케줄러 락) 밖에서 버려요(OpenFile::drop이 락을 잡을 수 있어서요).
+#[derive(Clone, Default)]
+pub struct FdTable {
+    /// 번호가 곧 이 Vec의 위치예요. (8단계) 칸마다 열린 파일을 가리키는 Arc.
+    pub fds: Vec<Option<Fd>>,
+    /// (11단계) "exec 때 닫기"(FD_CLOEXEC) 표시. 비트 n = 번호 n (0..64)
+    pub cloexec: u64,
+}
+
+pub type Files = Arc<SpinLock<FdTable>>;
+
+pub fn new_files(fds: Vec<Option<Fd>>) -> Files {
+    Arc::new(SpinLock::new(FdTable { fds, cloexec: 0 }))
+}
+
 impl OpenFile {
     pub fn new(handle: Handle) -> Fd {
         Arc::new(OpenFile { handle, offset: AtomicUsize::new(0), flags: core::sync::atomic::AtomicU32::new(0) })
@@ -297,8 +338,8 @@ pub struct Task {
     pub kstack: Option<KernelStack>,
     /// 사용자 프로세스면 Some
     pub user: Option<UserInfo>,
-    /// 파일 디스크립터 표: 번호가 곧 이 Vec의 위치예요. (8단계) 칸마다 열린 파일을 가리키는 Arc.
-    pub files: Vec<Option<Fd>>,
+    /// 파일 디스크립터 표. (13단계) 같은 프로세스의 스레드는 같은 표를 가리켜요.
+    pub files: Files,
     /// (8단계) 프로세스 그룹 번호. 셸은 파이프라인 하나(`ls | grep e`)를 한 그룹으로 묶어요.
     /// Ctrl+C는 "앞쪽(foreground) 그룹" 전체에 SIGINT를 보내요.
     pub pgid: u64,
@@ -312,8 +353,6 @@ pub struct Task {
     pub cpu_ticks: u64,
     /// (11단계) 부동소수점/SSE 레지스터 저장 자리
     pub fpu: alloc::boxed::Box<FpuState>,
-    /// (11단계) exec할 때 닫을 파일 번호들(FD_CLOEXEC). 비트 n = n번.
-    pub cloexec: u64,
     /// (11단계) 시그널 처리 방법(1~64번)과 막아 둔 시그널(rt_sigprocmask)
     pub sigactions: [SigAction; 65],
     pub sigmask: u64,
@@ -329,6 +368,19 @@ pub struct Task {
     /// (12단계) alarm/setitimer: SIGALRM을 보낼 틱(0이면 없음)과 반복 간격(틱)
     pub alarm_at: u64,
     pub alarm_interval: u64,
+    /// (13단계) 스레드 그룹 번호 = 프로세스 번호(getpid). 보통 프로세스는 자기 id와 같고,
+    /// clone(CLONE_THREAD)으로 만든 스레드는 만든 프로세스의 번호를 물려받아요. id는 스레드 번호(gettid)예요.
+    pub tgid: u64,
+    /// (13단계) set_tid_address / CLONE_CHILD_CLEARTID: 스레드가 끝날 때 이 주소의 u32를 0으로 쓰고
+    /// 그 주소를 futex로 기다리던 스레드를 깨워요. pthread_join이 이걸 기다려요.
+    pub clear_child_tid: u64,
+    /// (13단계) 프로세스 전체가 끝나는 중(exit_group, 끝내는 시그널): 다른 스레드가 이 코드로 끝내 달라고 했어요.
+    /// 잠들어 있던 시스템 호출은 시그널처럼 EINTR로 깨어나고, 사용자 모드로 돌아가기 직전에 끝나요.
+    pub exiting: Option<i64>,
+    /// exiting이 정해진 틱(너무 오래 안 끝나면 스케줄러가 대신 끝내요)
+    pub exiting_since: u64,
+    /// (13단계) futex WAKE가 깨웠으면 true (시간이 다 돼서 깬 것과 구별해요)
+    pub futex_woken: bool,
 }
 
 impl Task {
@@ -346,14 +398,13 @@ impl Task {
             rsp: 0,
             kstack,
             user: None,
-            files: Vec::new(),
+            files: new_files(Vec::new()),
             pgid: 0,
             ignore_sigint: false,
             cwd: String::from("/"),
             panel: None,
             cpu_ticks: 0,
             fpu: FpuState::initial(),
-            cloexec: 0,
             sigactions: [SigAction::default(); 65],
             sigmask: 0,
             pending: 0,
@@ -363,6 +414,11 @@ impl Task {
             sigwait: 0,
             alarm_at: 0,
             alarm_interval: 0,
+            tgid: id,
+            clear_child_tid: 0,
+            exiting: None,
+            exiting_since: 0,
+            futex_woken: false,
         }
     }
 
@@ -382,11 +438,11 @@ impl Task {
         task.user = Some(user);
         task.cwd = cwd;
         // 0, 1, 2번은 키보드와 화면으로 미리 열어 둬요(유닉스의 표준 입출력과 같아요).
-        task.files = alloc::vec![
+        task.files = new_files(alloc::vec![
             Some(OpenFile::new(Handle::Keyboard)),
             Some(OpenFile::new(Handle::Console)),
             Some(OpenFile::new(Handle::Console)),
-        ];
+        ]);
         Some(task)
     }
 
@@ -401,7 +457,7 @@ impl Task {
 
     /// 이 태스크가 그 파일을 열어 두고 있나요? (디스크 파일을 지우기 전에 확인해요)
     pub fn has_open(&self, id: crate::vfs::FileId) -> bool {
-        self.files.iter().flatten().any(|f| matches!(f.handle, Handle::File { file, .. } if file == id))
+        self.files.lock().fds.iter().flatten().any(|f| matches!(f.handle, Handle::File { file, .. } if file == id))
     }
 }
 

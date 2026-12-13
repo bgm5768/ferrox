@@ -8,6 +8,7 @@
 | `programs/*.c` | 파일 하나가 프로그램 하나예요. `programs/이름.c` → `/bin/이름` |
 | `lua/` | Lua 5.4.6 소스 그대로(lua.org 배포판과 같은 파일, 바꾼 곳 없음). `/bin/lua`가 돼요 |
 | `busybox/` | (12단계) busybox 1.36.1 실행 파일과 다시 만드는 `build.sh`. `/bin/busybox`가 돼요 (`busybox/README.md`) |
+| `pigz/` | (13단계) pigz 2.8(스레드로 나눠 압축) 실행 파일과 다시 만드는 `build.sh`. `/bin/pigz`가 돼요 (`pigz/README.md`) |
 | `prebuilt/` | 미리 빌드해 둔 결과. musl C 컴파일러가 없는 컴퓨터에서 `cargo build`하면 이걸 써요 |
 
 ## 필요한 것
@@ -48,7 +49,9 @@ sudo apt install musl-tools      # musl-gcc (Debian, Ubuntu)
 | `cudpecho [포트] [몇 번]` | (12단계) UDP 메아리 서버 |
 | `ctcpserve [포트] [몇 명]` | (12단계) `poll`로 여러 손님을 받는 TCP 서버 |
 | `busybox` | (12단계) 진짜 프로그램: `busybox wget`, `busybox nc`, `busybox httpd` ... |
+| `cthread` | (13단계) 스레드 검사 25가지: `pthread_create`/`join`, 뮤텍스, 조건 변수, `__thread`, 시간 제한, `pthread_kill`, `pthread_cancel`, 스레드에서 `fork`. `cthread exit`, `mainexit`, `crash`, `wait`, `bench N`도 있어요 |
+| `pigz` | (13단계) 진짜 pthread 프로그램: 병렬 gzip. `pigz -p 4 -k 파일` |
 
 ## 라이선스
 
-Lua는 MIT 라이선스예요(`lua/doc/readme.html` 끝). busybox는 GPL 버전 2예요(`busybox/README.md`). musl도 MIT 라이선스이고, `prebuilt/`의 파일에는 musl이 정적으로 들어 있어요.
+Lua는 MIT 라이선스예요(`lua/doc/readme.html` 끝). busybox는 GPL 버전 2예요(`busybox/README.md`). pigz와 zlib은 zlib 라이선스예요(`pigz/README.md`). musl도 MIT 라이선스이고, `prebuilt/`의 파일에는 musl이 정적으로 들어 있어요.

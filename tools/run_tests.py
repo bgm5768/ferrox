@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""12단계 자동 부팅 테스트 (8단계까지의 21개 + 9단계 패키지 관리자 + 10단계 패키지 서명 + 11단계 리눅스 C 프로그램
-+ 12단계 시그널과 소켓).
+"""13단계 자동 부팅 테스트 (8단계까지의 21개 + 9단계 패키지 관리자 + 10단계 패키지 서명 + 11단계 리눅스 C 프로그램
++ 12단계 시그널과 소켓 + 13단계 스레드).
 
 QEMU를 화면 없이 띄우고, QEMU 모니터의 sendkey로 셸에 명령을 "타이핑"한 뒤,
 시리얼 포트(커널이 화면 글자를 시리얼로도 보내요)에 찍힌 결과를 확인해요.
@@ -301,7 +301,7 @@ def stage11_tests(m, check):
 
     out = m.run("cinfo") or ""
     check("C: uname says my_os, environment comes from /etc/environment",
-          "uname: my_os 12.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+          "uname: my_os 13.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -547,6 +547,58 @@ def stage12_tests(m, check):
     check("same binary, same output on Linux and on my_os (cnettest)",
           host is not None and ours is not None and host.strip() == ours.strip(),
           "--- Linux:\n%s\n--- my_os:\n%s" % (host, ours))
+
+
+def stage13_tests(m, check):
+    """(13단계) 리눅스 프로그램의 스레드: clone, futex, TLS, pthread (musl 그대로)."""
+    before = m.run("mem") or ""
+    out = m.run("cthread", timeout=120) or ""
+    check("threads: create/join, mutex counter, condvar, TLS, blocking, timed waits, signals, cancel, fork (cthread)",
+          bool(re.search(r"cthread: all \d+ checks passed", out)), out)
+    out = m.run("cthread exit", timeout=60) or ""
+    check("threads: exit() in one thread ends the whole process (exit code 7)",
+          "thread calls exit(7)" in out and "exited with code 7" in out, out)
+    out = m.run("cthread mainexit", timeout=60) or ""
+    check("threads: main calls pthread_exit, the other thread still finishes, exit code 0",
+          "finished after main called pthread_exit" in out and "exited with code" not in out, out)
+    out = m.run("cthread crash", timeout=60) or ""
+    check("threads: a crash in one thread ends the whole process with SIGSEGV", "exited with code -11, crashed" in out, out)
+
+    start = len(m.output())
+    m.type("cthread wait\n")
+    ok = bool(m.wait_for("press Ctrl", start, 20))
+    time.sleep(0.5)
+    m.monitor("sendkey ctrl-c")
+    ok = ok and bool(m.wait_for(PROMPT, start + 5, 20))
+    time.sleep(0.3)
+    out = m.run("ps") or ""
+    check("threads: Ctrl+C stops a process with 4 running and sleeping threads", ok and "cthread" not in out, out)
+
+    # pigz: 진짜 pthread 프로그램(고치지 않음). 이 컴퓨터에서 같은 파일을 압축한 크기와 같아야 해요.
+    data = "".join("%d\n" % i for i in range(1, 60001)).encode()
+    expect = len(subprocess.run([os.path.join(ROOT, "c", "pigz", "pigz"), "-n", "-p", "4", "-c"], input=data,
+                                stdout=subprocess.PIPE, check=True).stdout)
+    m.run("seq 1 60000 > /tmp/n.txt")
+    start = len(m.output())
+    m.run("pigz -n -p 4 -k -f /tmp/n.txt", timeout=60)
+    threads = m.output()[start:].count("새 스레드")
+    out = m.run("wc -c /tmp/n.txt.gz") or ""
+    check("pigz (real pthread program, built unchanged): compresses with %d threads, same bytes as on Linux (%d)" % (threads, expect),
+          out.strip() == str(expect) and threads >= 2, "%s (threads %d)" % (out, threads))
+    out = m.run("pigz -d -c /tmp/n.txt.gz | wc -l", timeout=60) or ""
+    out2 = m.run("pigz -l /tmp/n.txt.gz") or ""
+    check("pigz -d gets the original back (60000 lines, %d bytes)" % len(data),
+          out.strip() == "60000" and str(len(data)) in out2, out + out2)
+
+    after = m.run("mem") or ""
+    def frames(text):
+        found = re.search(r"RAM frames\s+(\d+) in use", text)
+        return int(found.group(1)) if found else -1
+    def tasks(text):
+        found = re.search(r"tasks\s+(\d+)", text)
+        return int(found.group(1)) if found else -1
+    check("threads: every thread is cleaned up, no memory leaks (frames %d -> %d)" % (frames(before), frames(after)),
+          tasks(after) == tasks(before) and 0 <= frames(after) - frames(before) <= 4, before + after)
 
 
 def main():
@@ -808,6 +860,10 @@ def main():
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
+
+        # ---- (13단계) 스레드 -----------------------------------------------------------
+        stage13_tests(m, check)
+        m.screenshot("13-threads")
         m.run("sync")
     finally:
         m.quit()

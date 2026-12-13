@@ -70,6 +70,11 @@ fn main() {
     files.push(("/bin/sh".to_string(), shell));
     // (11단계) 리눅스용 C 프로그램: c/programs/*.c 와 Lua를 musl로 빌드해서 /bin에 넣어요.
     build_c_programs(&root, &out_dir, &mut files);
+    // (13단계) pigz: 스레드로 여러 조각을 한꺼번에 압축하는 진짜 pthread 프로그램. c/pigz/build.sh로 만든 파일이에요.
+    match fs::read(root.join("c/pigz/pigz")) {
+        Ok(data) => files.push(("/bin/pigz".to_string(), data)),
+        Err(_) => println!("cargo:warning=c/pigz/pigz is missing: /bin/pigz is left out (run sh c/pigz/build.sh)"),
+    }
     // (12단계) busybox: 고치지 않은 리눅스 프로그램(wget, nc, httpd). c/busybox/build.sh로 만든 파일을 그대로 넣어요.
     match fs::read(root.join("c/busybox/busybox")) {
         Ok(data) => files.push(("/bin/busybox".to_string(), data)),

@@ -292,7 +292,7 @@ pub fn sync() -> Result<(), SysError> {
 
 /// /disk를 모두 지우고 새로 포맷해요. 디스크 파일을 열어 둔 프로세스가 있으면 거절해요.
 pub fn format_disk() -> Result<(), SysError> {
-    if crate::scheduler::any_task(|t| t.files.iter().flatten().any(|h| h.is_disk_file())) {
+    if crate::scheduler::any_task(|t| t.files.lock().fds.iter().flatten().any(|h| h.is_disk_file())) {
         return Err(SysError::Busy);
     }
     let mut guard = DISK.lock();

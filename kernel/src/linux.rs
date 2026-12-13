@@ -348,7 +348,8 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::SOCKETPAIR => Err(SysError::OpNotSupp), // AF_UNIX가 아직 없어요.
 
         // 프로세스
-        nr::GETPID | nr::GETTID => Ok(scheduler::current_id()),
+        nr::GETPID => Ok(scheduler::current_tgid()),
+        nr::GETTID => Ok(scheduler::current_id()),
         nr::GETPPID => Ok(scheduler::with_current(|t| t.parent)),
         nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(0),
         nr::SETUID | nr::SETGID => if a == 0 { Ok(0) } else { Err(SysError::Perm) },
@@ -357,18 +358,20 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::GETPGID | nr::GETSID => getpgid(a),
         nr::SETPGID => syscall::sys_setpgid(a, b),
         nr::SETSID => {
-            let me = scheduler::current_id();
-            scheduler::with_current(|t| t.pgid = me);
+            let me = scheduler::current_tgid();
+            scheduler::with_group(|t| t.pgid = me);
             Ok(me)
         }
         nr::FORK | nr::VFORK => syscall::fork_with(regs, None, None),
-        nr::CLONE => sys_clone(regs, a, b, e),
+        nr::CLONE => sys_clone(regs, a, b, c, d, e),
         nr::EXECVE => sys_execve(regs, a, b, c),
-        nr::EXIT | nr::EXIT_GROUP => scheduler::exit_current((a & 0xff) as i64),
+        // (13단계) exit는 스레드 하나만, exit_group은 프로세스 전체를 끝내요.
+        nr::EXIT => scheduler::exit_thread((a & 0xff) as i64),
+        nr::EXIT_GROUP => scheduler::exit_current((a & 0xff) as i64),
         nr::WAIT4 => sys_wait4(a as i32 as i64, b, c),
         nr::KILL => sys_kill(a as i32 as i64, b),
-        nr::TKILL => sys_kill(a as i32 as i64, b),
-        nr::TGKILL => sys_kill(b as i32 as i64, c),
+        nr::TKILL => sys_tgkill(0, a, b),
+        nr::TGKILL => sys_tgkill(a as i32 as i64, b, c),
         nr::UNAME => sys_uname(a),
         nr::SYSINFO => sys_sysinfo(a),
         nr::TIMES => sys_times(a),
@@ -386,11 +389,14 @@ fn call(regs: &mut Registers) -> SysResult {
             Ok(0)
         }
         nr::ARCH_PRCTL => sys_arch_prctl(a, b),
-        nr::SET_TID_ADDRESS => Ok(scheduler::current_id()),
+        nr::SET_TID_ADDRESS => {
+            scheduler::with_current(|t| t.clear_child_tid = a);
+            Ok(scheduler::current_id())
+        }
         nr::SET_ROBUST_LIST => Ok(0),
         nr::RSEQ => Err(SysError::NoSys),
         nr::PRCTL => Ok(0),
-        nr::FUTEX => sys_futex(a, b, c),
+        nr::FUTEX => sys_futex(a, b, c, d, e, f),
         nr::GETRANDOM => sys_getrandom(a, b),
         nr::PAUSE => {
             // (12단계) 처리할 시그널이 올 때까지 자요. 처리 함수가 끝나면 EINTR(-1)을 돌려줘요.
@@ -560,7 +566,7 @@ fn chdir(path: String) -> SysResult {
     if !vfs::is_dir(vfs::lookup(&path)?)? {
         return Err(SysError::NotDir);
     }
-    scheduler::with_current(|t| t.cwd = path);
+    scheduler::with_group(|t| t.cwd = path.clone());
     Ok(0)
 }
 
@@ -651,10 +657,11 @@ pub(crate) fn set_cloexec(fd: u64, on: bool) {
         return;
     }
     scheduler::with_current(|t| {
+        let mut table = t.files.lock();
         if on {
-            t.cloexec |= 1 << fd;
+            table.cloexec |= 1 << fd;
         } else {
-            t.cloexec &= !(1 << fd);
+            table.cloexec &= !(1 << fd);
         }
     });
 }
@@ -857,7 +864,7 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
             }
             Ok(new)
         }
-        F_GETFD => Ok(scheduler::with_current(|t| (fd < 64 && t.cloexec & (1 << fd) != 0) as u64)),
+        F_GETFD => Ok(scheduler::with_current(|t| (fd < 64 && t.files.lock().cloexec & (1 << fd) != 0) as u64)),
         F_SETFD => {
             set_cloexec(fd, arg & 1 != 0);
             Ok(0)
@@ -1323,7 +1330,7 @@ fn sys_pselect6(nfds: u64, r: u64, w: u64, e: u64, timeout: u64, sig: u64) -> Sy
 /// brk(주소): 프로그램 끝 바로 뒤의 "데이터 영역 끝"을 옮겨요. musl의 malloc이 작은 메모리를 받을 때 써요.
 /// 0이나 이상한 값을 주면 지금 끝을 돌려줘요(리눅스와 같아요). 페이지는 쓸 때 붙어요.
 fn sys_brk(addr: u64) -> SysResult {
-    let (l4, start, end) = scheduler::with_current(|t| t.user.as_ref().map(|u| (u.l4, u.brk_start, u.brk_end))).ok_or(SysError::Invalid)?;
+    let (l4, start, end) = scheduler::with_current(|t| t.user.as_ref().map(|u| { let m = u.mm(); (u.l4, m.brk_start, m.brk_end) })).ok_or(SysError::Invalid)?;
     if addr < start || addr > start + process::BRK_MAX || start == 0 {
         return Ok(end);
     }
@@ -1332,7 +1339,7 @@ fn sys_brk(addr: u64) -> SysResult {
     // 늘릴 곳이 다른 것(mmap 등)과 겹치면 거절해요.
     if new_top > old_top {
         let clash = scheduler::with_current(|t| {
-            t.user.as_ref().unwrap().regions.iter().any(|r| r.kind != Kind::Brk && r.start < new_top && r.end > old_top)
+            t.user.as_ref().unwrap().mm().regions.iter().any(|r| r.kind != Kind::Brk && r.start < new_top && r.end > old_top)
         });
         if clash {
             return Ok(end);
@@ -1343,10 +1350,11 @@ fn sys_brk(addr: u64) -> SysResult {
     }
     scheduler::with_current(|t| {
         let u = t.user.as_mut().unwrap();
-        u.brk_end = addr;
-        vm::remove_range(&mut u.regions, start, start + process::BRK_MAX);
+        let mut mm = u.mm();
+        mm.brk_end = addr;
+        vm::remove_range(&mut mm.regions, start, start + process::BRK_MAX);
         if new_top > start {
-            vm::insert(&mut u.regions, Region { start, end: new_top, flags: memory::USER | memory::WRITABLE | memory::NO_EXECUTE, kind: Kind::Brk });
+            vm::insert(&mut mm.regions, Region { start, end: new_top, flags: memory::USER | memory::WRITABLE | memory::NO_EXECUTE, kind: Kind::Brk });
         }
     });
     Ok(addr)
@@ -1382,31 +1390,33 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
         }
     };
     let page_flags = vm::prot_to_flags(prot);
-    let (l4, start) = {
-        let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
-        let (l4, gap) = scheduler::with_current(|t| {
-            let u = t.user.as_ref().unwrap();
-            (u.l4, vm::find_gap(&u.regions, len))
-        });
-        if fixed {
-            if addr % PAGE_SIZE != 0 || addr < USER_START || addr.checked_add(len).map_or(true, |e| e > USER_STACK_GUARD) {
-                return Err(SysError::Invalid);
-            }
-            if flags & MAP_FIXED_NOREPLACE != 0 {
-                let used = scheduler::with_current(|t| t.user.as_ref().unwrap().regions.iter().any(|r| r.start < addr + len && r.end > addr));
-                if used {
-                    return Err(SysError::Exists);
-                }
-            }
-            vm::unmap_range(l4, addr, addr + len);
-            (l4, addr)
-        } else {
-            (l4, gap.ok_or(SysError::NoMemory)?)
+    let region = |start: u64| Region { start, end: start + len, flags: page_flags, kind: Kind::Mmap };
+    let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+    let (l4, start) = if fixed {
+        if addr % PAGE_SIZE != 0 || addr < USER_START || addr.checked_add(len).map_or(true, |e| e > USER_STACK_GUARD) {
+            return Err(SysError::Invalid);
         }
+        let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
+        if flags & MAP_FIXED_NOREPLACE != 0 {
+            let used = scheduler::with_current(|t| t.user.as_ref().unwrap().mm().regions.iter().any(|r| r.start < addr + len && r.end > addr));
+            if used {
+                return Err(SysError::Exists);
+            }
+        }
+        vm::unmap_range(l4, addr, addr + len);
+        scheduler::with_current(|t| vm::insert(&mut t.user.as_ref().unwrap().mm().regions, region(addr)));
+        (l4, addr)
+    } else {
+        // (13단계) 빈 곳 찾기와 그 자리 차지하기를 한 번에 해요. 그 사이에 다른 스레드가 같은 자리를 가져가지 않게요.
+        scheduler::with_current(|t| {
+            let u = t.user.as_ref().unwrap();
+            let mut mm = u.mm();
+            let gap = vm::find_gap(&mm.regions, len)?;
+            vm::insert(&mut mm.regions, region(gap));
+            Some((u.l4, gap))
+        })
+        .ok_or(SysError::NoMemory)?
     };
-    scheduler::with_current(|t| {
-        vm::insert(&mut t.user.as_mut().unwrap().regions, Region { start, end: start + len, flags: page_flags, kind: Kind::Mmap });
-    });
     if let Some(file) = file {
         // 파일 내용을 지금 복사해 넣어요. 페이지를 붙일 땐 쓰기 가능으로 붙였다가 끝나고 원래 권한으로 바꿔요.
         let size = vfs::size(file)? as u64;
@@ -1423,7 +1433,7 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
             }
             page += PAGE_SIZE;
         }
-        scheduler::with_current(|t| t.user.as_mut().unwrap().pages += added);
+        scheduler::with_current(|t| t.user.as_ref().unwrap().mm().pages += added);
     }
     Ok(start)
 }
@@ -1438,7 +1448,7 @@ fn sys_munmap(addr: u64, len: u64) -> SysResult {
     }
     let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
     vm::unmap_range(l4, addr, end);
-    scheduler::with_current(|t| vm::remove_range(&mut t.user.as_mut().unwrap().regions, addr, end));
+    scheduler::with_current(|t| vm::remove_range(&mut t.user.as_ref().unwrap().mm().regions, addr, end));
     Ok(0)
 }
 
@@ -1457,7 +1467,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
         memory::protect_user(l4, page, flags);
         page += PAGE_SIZE;
     }
-    scheduler::with_current(|t| vm::set_flags(&mut t.user.as_mut().unwrap().regions, addr, end, flags));
+    scheduler::with_current(|t| vm::set_flags(&mut t.user.as_ref().unwrap().mm().regions, addr, end, flags));
     Ok(0)
 }
 
@@ -1482,7 +1492,8 @@ fn sys_rt_sigaction(sig: u64, act: u64, old: u64) -> SysResult {
         let b = syscall::user_bytes(act, 32)?;
         let word = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
         let new = SigAction { handler: word(0), flags: word(1), restorer: word(2), mask: word(3) & !scheduler::UNBLOCKABLE_BITS };
-        scheduler::with_current(|t| {
+        // (13단계) 처리 방법은 프로세스 전체의 것이라 스레드 모두에 적어요.
+        scheduler::with_group(|t| {
             t.sigactions[sig as usize] = new;
             if sig == scheduler::SIGINT {
                 t.ignore_sigint = new.handler == 1;
@@ -1700,23 +1711,42 @@ fn sys_kill(pid: i64, sig: u64) -> SysResult {
 // ---------------------------------------------------------------------------
 
 const CLONE_VM: u64 = 0x100;
+const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_VFORK: u64 = 0x4000;
 const CLONE_THREAD: u64 = 0x1_0000;
 const CLONE_SETTLS: u64 = 0x8_0000;
+pub(crate) const CLONE_PARENT_SETTID: u64 = 0x10_0000;
+pub(crate) const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
+pub(crate) const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 
-/// clone: musl은 fork()와 posix_spawn()(system, popen이 써요)을 이걸로 만들어요.
-/// 스레드(CLONE_THREAD, 주소 공간을 정말로 함께 쓰기)는 아직 없어요. 그 밖에는 fork처럼 복제해요.
-/// CLONE_VM|CLONE_VFORK(posix_spawn)는 원래 "부모 메모리를 같이 쓰며 자식이 exec할 때까지 부모를 재우기"지만,
-/// copy-on-write로 복제해도 자식이 하는 일(따로 받은 스택에서 exec 하기)은 똑같이 돼요.
-fn sys_clone(regs: &Registers, flags: u64, stack: u64, tls: u64) -> SysResult {
+/// clone: musl은 fork(), posix_spawn()(system, popen이 써요), 그리고 (13단계) pthread_create를 이걸로 만들어요.
+/// 인자: clone(flags, 새 스택, parent_tid 주소, child_tid 주소, tls)
+///
+/// CLONE_THREAD가 있으면 "같은 프로세스의 새 스레드"예요: 주소 공간(CLONE_VM), 파일 표(CLONE_FILES),
+/// 시그널 처리 방법(CLONE_SIGHAND), 지금 디렉터리(CLONE_FS)를 함께 쓰고, 프로세스 번호(getpid)도 같아요.
+/// 다른 점은 스레드 번호(gettid), 스택(newsp), FS 기준 주소(tls, 스레드 지역 변수), 시그널 마스크, 커널 스택이에요.
+/// 새 스레드는 부모와 똑같은 레지스터로 syscall 바로 다음에서 시작하고 rax = 0을 받아요(fork와 같아요).
+/// musl의 __clone은 새 스택에 (시작 함수, 인자)를 미리 놓아 두고, 0을 받은 쪽이 그걸 꺼내 불러요.
+///
+/// CLONE_THREAD가 없으면 예전처럼 fork로 복제해요. CLONE_VM|CLONE_VFORK(posix_spawn)는 원래 "부모 메모리를
+/// 같이 쓰며 자식이 exec할 때까지 부모를 재우기"지만, copy-on-write로 복제해도 자식이 하는 일(따로 받은
+/// 스택에서 exec 하기)은 똑같이 돼요.
+fn sys_clone(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> SysResult {
+    let settls = if flags & CLONE_SETTLS != 0 { Some(tls) } else { None };
     if flags & CLONE_THREAD != 0 {
-        report_unknown(56 + 1000); // 스레드를 바란 것만 로그에 남겨요.
-        return Err(SysError::NoSys);
+        // 리눅스 규칙: 스레드는 시그널 처리 방법을, 시그널 처리 방법은 주소 공간을 함께 써야 해요.
+        if flags & CLONE_SIGHAND == 0 || flags & CLONE_VM == 0 || stack == 0 {
+            return Err(SysError::Invalid);
+        }
+        return syscall::clone_thread(regs, flags, stack, ptid, ctid, settls);
     }
-    let _ = CLONE_VM | CLONE_VFORK;
+    let _ = CLONE_VFORK;
     let stack = if stack != 0 { Some(stack) } else { None };
-    let tls = if flags & CLONE_SETTLS != 0 { Some(tls) } else { None };
-    syscall::fork_with(regs, stack, tls)
+    let pid = syscall::fork_with(regs, stack, settls)?;
+    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+        let _ = write_user(ptid, &(pid as u32).to_le_bytes());
+    }
+    Ok(pid)
 }
 
 fn sys_execve(regs: &mut Registers, path: u64, argv: u64, envp: u64) -> SysResult {
@@ -1764,13 +1794,13 @@ fn sys_wait4(pid: i64, status: u64, options: u64) -> SysResult {
 }
 
 fn getpgid(pid: u64) -> SysResult {
-    let me = scheduler::current_id();
+    let me = scheduler::current_tgid();
     if pid == 0 || pid == me {
         return Ok(scheduler::with_current(|t| t.pgid));
     }
     let mut found = None;
     scheduler::with_each(|t| {
-        if t.id == pid && t.is_user() {
+        if t.tgid == pid && t.is_user() {
             found = Some(t.pgid);
         }
     });
@@ -1799,15 +1829,164 @@ fn sys_arch_prctl(code: u64, addr: u64) -> SysResult {
     }
 }
 
-/// futex: 스레드가 없어서 기다릴 상대가 없어요. WAIT는 "값이 바뀌었다(EAGAIN)"로, WAKE는 "깨운 것 0개"로 답해요.
-fn sys_futex(addr: u64, op: u64, val: u64) -> SysResult {
-    match op & 0x7f {
-        0 | 9 => {
-            let now = u32::from_le_bytes(syscall::user_bytes(addr, 4)?.try_into().unwrap());
-            if now as u64 != val & 0xffff_ffff { Err(SysError::Again) } else { Err(SysError::TimedOut) }
-        }
-        _ => Ok(0),
+/// (13단계) futex(주소, op, val, timeout 또는 val2, addr2, val3): 스레드들이 "기다리기와 깨우기"를 하는 곳.
+///
+/// pthread의 뮤텍스, 조건 변수, join은 모두 사용자 메모리의 정수 하나(u32)로 만들어져 있어요. 대개는
+/// 원자 명령(lock cmpxchg)만으로 커널에 오지 않고 끝나요. 다툼이 생겼을 때만 커널에 와요.
+///   FUTEX_WAIT(0):  *addr가 아직 val이면 잠들어요. 확인과 잠들기 사이에 WAKE를 놓치지 않게 인터럽트를 끈 채로 해요.
+///                    다르면 바로 EAGAIN. 시간 제한(상대 시간 timespec)이 지나면 ETIMEDOUT, 시그널이 오면 EINTR.
+///   FUTEX_WAKE(1):  addr에서 자는 스레드를 val개까지 깨워요. 깨운 수를 돌려줘요.
+///   FUTEX_REQUEUE(3), FUTEX_CMP_REQUEUE(4): val개 깨우고 나머지 val2개는 addr2의 줄로 옮겨요.
+///   FUTEX_WAKE_OP(5): addr에서 깨우고, addr2의 값을 바꾼 뒤 조건이 맞으면 addr2에서도 깨워요.
+///   FUTEX_WAIT_BITSET(9), FUTEX_WAKE_BITSET(10): 시간 제한이 절대 시각이에요. 비트 집합은 "모두"로만 봐요.
+/// FUTEX_PRIVATE_FLAG(128)는 "이 프로세스 안에서만"이라는 뜻인데, 우리는 언제나 (주소 공간, 주소)로 구별해서 같아요.
+/// 기다리는 스레드는 주소 공간(L4)과 가상 주소로 찾아요. 같은 프로세스의 스레드는 L4가 같아요.
+fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) -> SysResult {
+    const FUTEX_CLOCK_REALTIME: u64 = 256;
+    let cmd = op & 0x7f;
+    if addr % 4 != 0 {
+        return Err(SysError::Invalid);
     }
+    let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
+    match cmd {
+        0 | 9 => {
+            if cmd == 9 && val3 as u32 == 0 {
+                return Err(SysError::Invalid);
+            }
+            let tick = 1_000_000_000 / pic::TIMER_HZ as u64;
+            let now_tick = now_tick();
+            let until = if timeout == 0 {
+                u64::MAX
+            } else {
+                let b = syscall::user_bytes(timeout, 16)?;
+                let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+                if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                    return Err(SysError::Invalid);
+                }
+                let mut ns = sec as u64 * 1_000_000_000 + nsec as u64;
+                if cmd == 9 {
+                    // WAIT_BITSET: 절대 시각(CLOCK_MONOTONIC, 또는 FUTEX_CLOCK_REALTIME이면 벽시계)
+                    let now = if op & FUTEX_CLOCK_REALTIME != 0 { crate::clock::now_ns() } else { crate::clock::uptime_ns() };
+                    ns = ns.saturating_sub(now);
+                }
+                now_tick + ns.div_ceil(tick)
+            };
+            loop {
+                // 값 확인과 잠들기를 인터럽트를 끈 채로: 그 사이에 다른 스레드가 값을 바꾸고 WAKE하면 놓치니까요.
+                let r = crate::interrupts::without_interrupts(|| -> Result<Option<bool>, SysError> {
+                    let now = u32::from_le_bytes(syscall::user_bytes(addr, 4)?.try_into().unwrap());
+                    if now as u64 != val & 0xffff_ffff {
+                        return Err(SysError::Again);
+                    }
+                    if scheduler::signal_pending() {
+                        return Err(SysError::Interrupted);
+                    }
+                    if crate::interrupts::TICKS.load(Ordering::Relaxed) >= until {
+                        return Err(SysError::TimedOut);
+                    }
+                    Ok(Some(scheduler::futex_sleep(l4, addr, until)))
+                })?;
+                if r == Some(true) {
+                    return Ok(0);
+                }
+                // 시간이 다 됐거나 시그널: 다시 돌면서 확인해요. 값이 바뀌어 있으면 EAGAIN 대신 0을 줘요
+                // (깨워 준 쪽이 값을 바꾼 뒤 WAKE했는데 우리가 먼저 시간 제한으로 깬 경우예요).
+                if scheduler::signal_pending() {
+                    return Err(SysError::Interrupted);
+                }
+                if crate::interrupts::TICKS.load(Ordering::Relaxed) >= until {
+                    return Err(SysError::TimedOut);
+                }
+                let now = u32::from_le_bytes(syscall::user_bytes(addr, 4)?.try_into().unwrap());
+                if now as u64 != val & 0xffff_ffff {
+                    return Ok(0);
+                }
+            }
+        }
+        1 | 10 => {
+            if cmd == 10 && val3 as u32 == 0 {
+                return Err(SysError::Invalid);
+            }
+            Ok(scheduler::futex_wake(l4, addr, val.min(i32::MAX as u64)))
+        }
+        3 | 4 => {
+            // val2(옮길 수)는 timeout 자리로 와요.
+            if addr2 % 4 != 0 {
+                return Err(SysError::Invalid);
+            }
+            if cmd == 4 {
+                let now = u32::from_le_bytes(syscall::user_bytes(addr, 4)?.try_into().unwrap());
+                if now != val3 as u32 {
+                    return Err(SysError::Again);
+                }
+            }
+            let (woken, moved) = scheduler::futex_requeue(l4, addr, val.min(i32::MAX as u64), addr2, timeout.min(i32::MAX as u64));
+            Ok(if cmd == 4 { woken + moved } else { woken })
+        }
+        5 => {
+            // FUTEX_WAKE_OP: val3 = (op << 28) | (cmp << 24) | (oparg << 12) | cmparg
+            if addr2 % 4 != 0 {
+                return Err(SysError::Invalid);
+            }
+            let encoded = val3 as u32;
+            let wop = (encoded >> 28) & 7;
+            let shift = (encoded >> 28) & 8 != 0;
+            let cmp = (encoded >> 24) & 15;
+            let mut oparg = (encoded >> 12) & 0xfff;
+            let cmparg = encoded & 0xfff;
+            if shift {
+                oparg = 1u32.checked_shl(oparg).unwrap_or(0);
+            }
+            let old = crate::interrupts::without_interrupts(|| -> Result<u32, SysError> {
+                let b = syscall::user_bytes_mut(addr2, 4)?;
+                let old = u32::from_le_bytes(b[..4].try_into().unwrap());
+                let new = match wop {
+                    0 => oparg,
+                    1 => old.wrapping_add(oparg),
+                    2 => old | oparg,
+                    3 => old & !oparg,
+                    4 => old ^ oparg,
+                    _ => return Err(SysError::NoSys),
+                };
+                b.copy_from_slice(&new.to_le_bytes());
+                Ok(old)
+            })?;
+            let mut woken = scheduler::futex_wake(l4, addr, val.min(i32::MAX as u64));
+            let ok = match cmp {
+                0 => old == cmparg,
+                1 => old != cmparg,
+                2 => (old as i32) < cmparg as i32,
+                3 => (old as i32) <= cmparg as i32,
+                4 => (old as i32) > cmparg as i32,
+                5 => (old as i32) >= cmparg as i32,
+                _ => return Err(SysError::NoSys),
+            };
+            if ok {
+                woken += scheduler::futex_wake(l4, addr2, timeout.min(i32::MAX as u64));
+            }
+            Ok(woken)
+        }
+        _ => {
+            // PI(우선순위 상속) 뮤텍스 등은 아직 없어요.
+            report_unknown(202);
+            Err(SysError::NoSys)
+        }
+    }
+}
+
+/// (13단계) tgkill(프로세스, 스레드, 시그널) / tkill(스레드, 시그널): 스레드 하나에게 콕 집어 보내요.
+/// (pthread_kill, pthread_cancel, raise()가 써요. musl의 raise는 tkill(gettid(), sig)이에요.)
+fn sys_tgkill(tgid: i64, tid: u64, sig: u64) -> SysResult {
+    if sig > 64 || tid == 0 || tid > i32::MAX as u64 {
+        return Err(SysError::Invalid);
+    }
+    let r = scheduler::signal_thread(tgid, tid, sig)?;
+    if r {
+        // 자기 자신(이나 자기 프로세스)에게 보냈고 기본 동작이 끝내기예요. 지금 끝내요.
+        scheduler::exit_current(-(sig as i64));
+    }
+    Ok(0)
 }
 
 fn sys_getrandom(ptr: u64, len: u64) -> SysResult {
@@ -1835,7 +2014,7 @@ fn getrlimit(resource: u64, out: u64) -> SysResult {
 
 fn sys_uname(out: u64) -> SysResult {
     let mut b = [0u8; 65 * 6];
-    let fields = ["my_os", "my_os", "12.0", "my_os stage 12 (hobby OS in Rust)", "x86_64", "(none)"];
+    let fields = ["my_os", "my_os", "13.0", "my_os stage 13 (hobby OS in Rust)", "x86_64", "(none)"];
     for (i, f) in fields.iter().enumerate() {
         b[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
     }

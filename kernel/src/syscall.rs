@@ -192,7 +192,7 @@ extern "C" fn dispatch(regs: &mut Registers) {
         nr::WAIT => scheduler::waitpid(a as i64, false)
             .map(|r| r.map_or(0, |(_, code)| code as u64))
             .map_err(|_| SysError::NoProcess),
-        nr::GETPID => Ok(scheduler::current_id()),
+        nr::GETPID => Ok(scheduler::current_tgid()),
         nr::SLEEP => {
             // 밀리초 -> 타이머 틱(10 ms). 0이 되지 않게 올림해요.
             let ms_per_tick = 1000 / pic::TIMER_HZ as u64;
@@ -326,7 +326,7 @@ fn user_path(ptr: u64, len: u64) -> Result<alloc::string::String, SysError> {
 /// 잠든 사이에 이 프로세스가 kill되면 커널 스택이 그냥 버려져서 Arc가 영영 줄지 않거든요.
 /// (그러면 파이프가 "아직 열려 있다"고 믿어서 상대가 EOF를 못 받아요.)
 pub(crate) fn file(fd: u64) -> Result<Fd, SysError> {
-    scheduler::with_current(|t| t.files.get(fd as usize).cloned().flatten()).ok_or(SysError::BadFd)
+    scheduler::with_current(|t| t.files.lock().fds.get(fd as usize).cloned().flatten()).ok_or(SysError::BadFd)
 }
 
 pub(crate) fn handle(fd: u64) -> Result<Handle, SysError> {
@@ -480,20 +480,21 @@ pub(crate) fn alloc_fd_from(open: Fd, min: usize) -> SysResult {
         return Err(SysError::Invalid);
     }
     let result = scheduler::with_current(|t| {
-        if t.files.len() < min {
-            t.files.resize(min, None);
+        let mut table = t.files.lock();
+        if table.fds.len() < min {
+            table.fds.resize(min, None);
         }
         // 비어 있는 가장 작은 번호를 줘요.
-        let fd = match t.files.iter().skip(min).position(|f| f.is_none()) {
+        let fd = match table.fds.iter().skip(min).position(|f| f.is_none()) {
             Some(free) => free + min,
-            None if t.files.len() < MAX_FILES => {
-                t.files.push(None);
-                t.files.len() - 1
+            None if table.fds.len() < MAX_FILES => {
+                table.fds.push(None);
+                table.fds.len() - 1
             }
             None => return Err(open),
         };
-        t.files[fd] = Some(open);
-        t.cloexec &= !(1u64 << fd); // (11단계) 새 번호는 "exec 때 닫기" 표시 없이 시작해요.
+        table.fds[fd] = Some(open);
+        table.cloexec &= !(1u64 << fd); // (11단계) 새 번호는 "exec 때 닫기" 표시 없이 시작해요.
         Ok(fd as u64)
     });
     result.map_err(|open| {
@@ -505,12 +506,13 @@ pub(crate) fn alloc_fd_from(open: Fd, min: usize) -> SysResult {
 /// close: 번호를 비워요. 그 열린 파일을 가리키는 번호가 더 없으면 진짜로 닫혀요(OpenFile::drop).
 /// (소켓이면 네트워크 스택에 알리고, 파이프면 상대를 깨워요.)
 pub(crate) fn sys_close(fd: u64) -> SysResult {
-    let closed = scheduler::with_current(|t| match t.files.get_mut(fd as usize) {
-        Some(slot @ Some(_)) => {
-            t.cloexec &= !(1u64 << fd);
-            Ok(slot.take().unwrap())
+    let closed = scheduler::with_current(|t| {
+        let mut table = t.files.lock();
+        let taken = table.fds.get_mut(fd as usize).and_then(|slot| slot.take());
+        if taken.is_some() && fd < 64 {
+            table.cloexec &= !(1u64 << fd);
         }
-        _ => Err(SysError::BadFd),
+        taken.ok_or(SysError::BadFd)
     })?;
     drop(closed); // 스케줄러 락을 놓은 뒤에 버려요.
     Ok(0)
@@ -547,7 +549,7 @@ fn sys_chdir(ptr: u64, len: u64) -> SysResult {
     if !vfs::is_dir(vfs::lookup(&path)?)? {
         return Err(SysError::NotDir);
     }
-    scheduler::with_current(|t| t.cwd = path);
+    scheduler::with_group(|t| t.cwd = path.clone());
     Ok(0)
 }
 
@@ -630,13 +632,14 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         if let Some(tls) = tls {
             user.fs_base = tls;
         }
-        let mut child = crate::task::Task::new_kernel(id, &parent.name, parent.id, fork_child_start, boxed)?;
+        // (13단계) 자식의 부모는 "프로세스"예요(스레드가 fork해도).
+        let mut child = crate::task::Task::new_kernel(id, &parent.name, parent.tgid, fork_child_start, boxed)?;
         child.user = Some(user);
-        child.files = parent.files.clone(); // Arc 복제: 같은 열린 파일을 가리켜요.
+        // 파일 디스크립터 표는 복사본(칸마다 Arc 복제: 같은 열린 파일을 가리켜요. cloexec 표시도 같이요).
+        child.files = alloc::sync::Arc::new(crate::lock::IrqLock::new(parent.files.lock().clone()));
         child.cwd = parent.cwd.clone();
         child.pgid = parent.pgid;
         child.ignore_sigint = parent.ignore_sigint;
-        child.cloexec = parent.cloexec;
         child.sigactions = parent.sigactions;
         child.sigmask = parent.sigmask;
         // (12단계) 기다리던 시그널과 alarm은 물려주지 않고, sigaltstack은 물려줘요(리눅스와 같아요).
@@ -658,10 +661,68 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
     }
 }
 
+/// (13단계) 같은 프로세스 안에 새 스레드를 만들어요(clone에 CLONE_THREAD). 새 스레드의 번호(tid)를 돌려줘요.
+///
+/// fork와 다른 점: 주소 공간을 복제하지 않고 같은 L4와 같은 장부(Mm)를 함께 써요. 파일 표는 CLONE_FILES면
+/// 함께 쓰고(pthread는 언제나 그래요), 아니면 복사해요. 프로세스 번호(tgid)와 부모는 만든 스레드와 같아요.
+/// 새 스레드는 newsp 스택에서, 부모와 같은 레지스터로 syscall 다음 명령부터 rax = 0을 받고 시작해요.
+pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: Option<u64>) -> SysResult {
+    use crate::linux::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID};
+    const CLONE_FILES: u64 = 0x400;
+    let mut child_regs = *regs;
+    child_regs.rax = 0;
+    child_regs.rsp = stack;
+    let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(child_regs)) as usize;
+    let mut fpu = crate::task::FpuState::initial();
+    crate::task::save_fpu(&mut fpu);
+    // 새 스레드가 돌기 전에 ptid/ctid에 번호를 적어야 해요(새 스레드가 곧바로 자기 번호를 읽을 수 있어요).
+    // 그래서 만들기와 적기를 인터럽트를 끈 채로 한 번에 해요.
+    let tid = crate::interrupts::without_interrupts(|| {
+    let tid = scheduler::add_child(|id, parent| {
+        let fs_base = tls.unwrap_or(parent.user.as_ref()?.fs_base);
+        let user = parent.user.as_ref()?.thread(fs_base);
+        let mut child = crate::task::Task::new_kernel(id, &parent.name, parent.parent, fork_child_start, boxed)?;
+        child.tgid = parent.tgid;
+        child.user = Some(user);
+        child.files = if flags & CLONE_FILES != 0 {
+            parent.files.clone()
+        } else {
+            alloc::sync::Arc::new(crate::lock::IrqLock::new(parent.files.lock().clone()))
+        };
+        child.cwd = parent.cwd.clone();
+        child.pgid = parent.pgid;
+        child.ignore_sigint = parent.ignore_sigint;
+        child.sigactions = parent.sigactions;
+        child.sigmask = parent.sigmask;
+        child.fpu = fpu;
+        if flags & CLONE_CHILD_CLEARTID != 0 {
+            child.clear_child_tid = ctid;
+        }
+        Some(child)
+    })?;
+    // 주소 공간이 같으니 어느 스레드에서 적어도 같은 곳이에요.
+    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+        let _ = crate::linux::write_user(ptid, &(tid as u32).to_le_bytes());
+    }
+    if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
+        let _ = crate::linux::write_user(ctid, &(tid as u32).to_le_bytes());
+    }
+    Some(tid)
+    });
+    let Some(tid) = tid else {
+        drop(unsafe { alloc::boxed::Box::from_raw(boxed as *mut Registers) });
+        return Err(SysError::NoMemory);
+    };
+    crate::serial_println!("[proc] 스레드: #{} 프로세스에 새 스레드 #{}", scheduler::current_tgid(), tid);
+    Ok(tid)
+}
+
 /// fork로 생긴 자식이 처음 실행하는 커널 함수. arg는 부모의 레지스터 복사본(Box)이에요.
 /// 그 값을 자기 커널 스택에 놓고, syscall_entry의 끝부분과 똑같이 꺼내서 iretq해요.
 fn fork_child_start(arg: usize) {
     let regs: Registers = *unsafe { alloc::boxed::Box::from_raw(arg as *mut Registers) };
+    // (13단계) 처음 돌기도 전에 프로세스가 끝나는 중이 됐으면(exit_group) 사용자 모드로 가지 않고 끝나요.
+    scheduler::exit_if_dying();
     unsafe {
         core::arch::asm!(
             "cli",          // iretq까지 인터럽트가 끼어들면 안 돼요(rsp를 직접 옮기니까요).
@@ -740,11 +801,12 @@ pub(crate) fn sys_dup2(old: u64, new: u64) -> SysResult {
         return Ok(new);
     }
     let replaced = scheduler::with_current(|t| {
-        if t.files.len() <= new as usize {
-            t.files.resize(new as usize + 1, None);
+        let mut table = t.files.lock();
+        if table.fds.len() <= new as usize {
+            table.fds.resize(new as usize + 1, None);
         }
-        t.cloexec &= !(1u64 << new);
-        t.files[new as usize].replace(open)
+        table.cloexec &= !(1u64 << new);
+        table.fds[new as usize].replace(open)
     });
     drop(replaced); // 원래 있던 것은 락 밖에서 닫아요.
     Ok(new)
@@ -829,12 +891,13 @@ pub(crate) fn pipe_write(fd: u64, bytes: &[u8]) -> SysResult {
 /// setpgid(pid, pgid): 프로세스를 그룹에 넣어요. pid 0은 자기 자신, pgid 0은 "pid와 같은 번호".
 /// 자기 자신이나 자기 자식만 바꿀 수 있어요.
 pub(crate) fn sys_setpgid(pid: u64, pgid: u64) -> SysResult {
-    let me = scheduler::current_id();
+    // (13단계) 프로세스 번호(tgid) 단위로 해요: 그 프로세스의 스레드 모두가 같은 그룹에 들어가요.
+    let me = scheduler::current_tgid();
     let pid = if pid == 0 { me } else { pid };
     let pgid = if pgid == 0 { pid } else { pgid };
     let mut found = false;
     scheduler::with_each(|t| {
-        if t.id == pid && t.is_user() && (t.id == me || t.parent == me) {
+        if t.tgid == pid && t.is_user() && (t.tgid == me || t.parent == me) {
             t.pgid = pgid;
             found = true;
         }
@@ -891,6 +954,7 @@ fn sys_ps(out: u64, max: u64) -> SysResult {
             crate::task::State::WaitingForChild => 10,
             crate::task::State::WaitingForPipe { .. } => 9,
             crate::task::State::WaitingForPoll { .. } => 7,
+            crate::task::State::WaitingForFutex { .. } => 2,
         };
         // (8단계) 8 = 좀비
         let state = if t.zombie { 8 } else { state };
@@ -1179,7 +1243,7 @@ fn sys_udp_bind(port: u64) -> SysResult {
     if port > 65535 {
         return Err(SysError::Invalid);
     }
-    let owner = scheduler::current_id();
+    let owner = scheduler::current_tgid();
     let id = net::with_stack(|s| udp::bind(s, port as u16, owner)).ok_or(SysError::NoDevice)??;
     alloc_fd(OpenFile::new(Handle::Udp { id })) // 실패하면 OpenFile::drop이 소켓을 닫아요.
 }
@@ -1227,7 +1291,7 @@ fn sys_tcp_connect(ip: u64, port: u64, timeout_ms: u64) -> SysResult {
     if port == 0 || port > 65535 {
         return Err(SysError::Invalid);
     }
-    let owner = scheduler::current_id();
+    let owner = scheduler::current_tgid();
     let remote = wire::u32_to_ip(ip as u32);
     let id = net::with_stack(|s| tcp::connect(s, owner, remote, port as u16)).ok_or(SysError::NoDevice)??;
     net::kick();
@@ -1333,7 +1397,7 @@ fn sys_netstat(out: u64, max: u64) -> SysResult {
 /// fork하면 다른 사용자 페이지처럼 copy-on-write로 나눠 가져요.
 fn sys_sbrk(increment: u64) -> SysResult {
     use crate::process::{HEAP_MAX, HEAP_START};
-    let (l4, old_end) = scheduler::with_current(|t| t.user.as_ref().map(|u| (u.l4, u.heap_end))).ok_or(SysError::Invalid)?;
+    let (l4, old_end) = scheduler::with_current(|t| t.user.as_ref().map(|u| (u.l4, u.mm().heap_end))).ok_or(SysError::Invalid)?;
     if increment == 0 {
         return Ok(old_end);
     }
@@ -1365,8 +1429,9 @@ fn sys_sbrk(increment: u64) -> SysResult {
     }
     scheduler::with_current(|t| {
         if let Some(u) = t.user.as_mut() {
-            u.heap_end = new_end;
-            u.pages += added;
+            let mut mm = u.mm();
+            mm.heap_end = new_end;
+            mm.pages += added;
         }
     });
     Ok(old_end)
