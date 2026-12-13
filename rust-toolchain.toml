@@ -1,0 +1,6 @@
+# 커널은 nightly(실험 기능이 들어 있는 버전) Rust가 필요해요.
+# nightly는 매일 바뀌어서 가끔 빌드가 깨지므로, 실제로 부팅을 확인한 날짜로 고정해 뒀어요.
+# 이 파일이 있으면 rustup이 알맞은 버전을 자동으로 설치해요.
+[toolchain]
+channel = "nightly-2026-12-11"
+components = ["rust-src", "llvm-tools-preview"]

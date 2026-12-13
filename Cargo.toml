@@ -1,0 +1,18 @@
+[package]
+name = "my_os"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# BIOS 부트로더: CPU를 64비트 모드로 바꾸고, 페이지 테이블을 만든 다음 우리 커널로 점프해 줘요.
+bootloader = "0.9"
+
+[package.metadata.bootimage]
+# QEMU에 넘길 추가 옵션: 시리얼 포트를 터미널로 연결해요.
+run-args = ["-serial", "stdio"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
