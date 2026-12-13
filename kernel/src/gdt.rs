@@ -155,4 +155,33 @@ pub fn init() {
 /// 안에서 잠들어 있어도 다른 프로세스의 시스템 호출이 그 스택을 덮어쓰지 않아요.
 pub fn set_kernel_stack(top: u64) {
     unsafe { (*(&raw mut TSS)).privilege_stacks[0] = top };
+    // (11단계) syscall 명령으로 들어올 때는 CPU가 스택을 바꿔 주지 않아요. 입구 어셈블리가 여기서 읽어요.
+    SYSCALL_KERNEL_STACK.store(top, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// (11단계) syscall 입구가 쓸 커널 스택 꼭대기(지금 태스크의 것)
+pub static SYSCALL_KERNEL_STACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn wrmsr(msr: u32, value: u64) {
+    unsafe { asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags)) };
+}
+
+fn rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nostack, preserves_flags)) };
+    ((hi as u64) << 32) | lo as u64
+}
+
+/// (11단계) syscall 명령을 켜요. 리눅스 프로그램은 int 0x80이 아니라 syscall 명령으로 커널을 불러요.
+///   EFER(0xC000_0080)의 SCE 비트: syscall/sysret 명령 허락
+///   STAR(0xC000_0081): 들어올 때 쓸 커널 코드 세그먼트(0x08, 스택은 +8 = 0x10)
+///   LSTAR(0xC000_0082): 들어올 곳(linux.rs의 입구 어셈블리)
+///   FMASK(0xC000_0084): 들어올 때 꺼 둘 플래그. 인터럽트(IF), 방향(DF), 한 단계 실행(TF) 등.
+///                       그래서 int 0x80처럼 시스템 호출 도중에는 인터럽트가 꺼져 있어요.
+/// 돌아갈 때는 sysret 대신 iretq를 써요(int 0x80 길과 같은 모양이라 fork, exec가 그대로 통해요).
+pub fn init_syscall(entry: u64) {
+    wrmsr(0xc000_0080, rdmsr(0xc000_0080) | 1);
+    wrmsr(0xc000_0081, (0x13u64 << 48) /* sysret용: 0x13+8 = 사용자 데이터, 0x13+16 = 사용자 코드 */ | ((KERNEL_CODE as u64) << 32));
+    wrmsr(0xc000_0082, entry);
+    wrmsr(0xc000_0084, 0x4_7700);
 }

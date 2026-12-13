@@ -1,4 +1,4 @@
-Welcome to my_os stage 10!
+Welcome to my_os stage 11!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -35,6 +35,22 @@ into the image (/etc/pkg/keys) or added by you (/disk/var/pkg/keys):
   pkg key add FILE.pub       trust one more key (compare the id first!)
   pkg key remove ID          stop trusting a key you added
 On the host: python3 tools/pkgtool.py keygen NAME makes a key pair.
+
+New in stage 11: Linux programs. The kernel now also understands the Linux
+x86_64 system call interface (the `syscall` instruction, Linux numbers), and
+loads Linux ELF programs with a Linux-style start stack (argc, argv, envp,
+auxv). So ordinary C programs written for Linux, compiled with musl libc and
+-static, run here unchanged. These came from c/ in the source tree:
+  chello a "b c"             printf and argv
+  cinfo                      getenv, uname, time, errno
+  cmem                       malloc (brk and mmap), qsort, a deep stack
+  cfile /tmp                 stdio, stat, readdir, rename (try /disk too)
+  cproc                      fork, pipe, dup2, execve, system, popen
+  ccrash                     dies on a NULL pointer; the shell survives
+  lua /home/hello.lua        the real Lua 5.4 interpreter, rebuilt
+  lua                        interactive Lua (Ctrl+D or os.exit() to leave)
+Not there yet: dynamic linking (.so files), threads, signal handlers,
+file permissions, shared memory, sockets for Linux programs.
 
 Network things to try:
   ifconfig                   address, gateway, packet counters

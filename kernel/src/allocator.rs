@@ -24,7 +24,7 @@ use core::ptr::null_mut;
 pub const HEAP_START: u64 = 0x0000_5000_0000_0000;
 /// 4단계에서는 램디스크 파일 시스템의 파일 내용도 힙에 들어가서 4 MiB로 늘렸어요.
 /// (태스크 스택은 이제 힙이 아니라 가드 페이지가 있는 따로 영역에서 받아요. kstack.rs)
-pub const HEAP_SIZE: u64 = 4 * 1024 * 1024;
+pub const HEAP_SIZE: u64 = 32 * 1024 * 1024; // (11단계) 4 MiB → 32 MiB: 램디스크에 Lua 같은 큰 C 프로그램과 그 파일이 들어가요
 
 /// 빈 조각의 머리. 빈 조각의 맨 앞 16바이트에 그대로 적혀 있어요.
 struct FreeBlock {

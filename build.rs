@@ -44,13 +44,14 @@ fn main() {
     for path in [
         "user/src", "user/Cargo.toml", "user/link.ld", "user/build.rs", "user/.cargo",
         "kernel/src", "kernel/Cargo.toml", "kernel/x86_64-my_os.json", "kernel/.cargo",
-        "rootfs",
+        "rootfs", "c",
     ] {
         println!("cargo:rerun-if-changed={}", path);
     }
     let keys_dir = env::var("MYOS_PKG_KEYS").map(PathBuf::from).unwrap_or_else(|_| root.join("keys"));
     println!("cargo:rerun-if-env-changed=MYOS_PKG_KEYS");
     println!("cargo:rerun-if-changed={}", keys_dir.display());
+    println!("cargo:rerun-if-env-changed=MYOS_CC");
 
     // --- 1. 사용자 프로그램 ----------------------------------------------------
     // 사용자 프로그램은 크기가 작은 게 좋아서 언제나 release로 빌드해요.
@@ -64,6 +65,11 @@ fn main() {
         let data = fs::read(bin_dir.join(name)).unwrap_or_else(|e| panic!("missing user program {}: {}", name, e));
         files.push((format!("/bin/{}", name), data));
     }
+    // (11단계) /bin/sh: 셸과 같은 프로그램이에요. C 프로그램의 system()과 popen()이 "/bin/sh -c 명령"을 불러요.
+    let shell = fs::read(bin_dir.join("shell")).unwrap();
+    files.push(("/bin/sh".to_string(), shell));
+    // (11단계) 리눅스용 C 프로그램: c/programs/*.c 와 Lua를 musl로 빌드해서 /bin에 넣어요.
+    build_c_programs(&root, &out_dir, &mut files);
     // (10단계) 패키지 서명을 확인할 공개 키. 공개 키(.pub)만 넣어요. 비밀 키(.secret)는 절대 넣지 않아요.
     let mut keys = 0;
     if let Ok(entries) = fs::read_dir(&keys_dir) {
@@ -165,4 +171,89 @@ fn collect_dir(dir: &Path, prefix: &str, files: &mut Vec<(String, Vec<u8>)>) {
             files.push((path, fs::read(entry.path()).unwrap()));
         }
     }
+}
+
+/// (11단계) 리눅스용 C 프로그램을 빌드해요.
+///
+/// 이 OS는 리눅스 x86_64와 같은 방식(syscall 명령, 같은 번호)으로 시스템 호출을 받아요.
+/// 그래서 리눅스용 C 컴파일러로 "정적 링크(-static)"해서 만든 프로그램이 그대로 돌아요.
+/// C 라이브러리는 musl을 써요. glibc는 정적 링크를 해도 동적 로더 흉내를 많이 내서 안 맞아요.
+///
+/// 컴파일러 찾는 순서: 환경 변수 MYOS_CC → musl-gcc → x86_64-linux-musl-gcc.
+/// 하나도 없으면 c/prebuilt/에 미리 빌드해 둔 파일을 써요(그것도 없으면 경고만 하고 건너뛰어요).
+fn build_c_programs(root: &Path, out_dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
+    let c_dir = root.join("c");
+    let prebuilt = c_dir.join("prebuilt");
+    let build_dir = out_dir.join("c-build");
+    fs::create_dir_all(&build_dir).unwrap();
+
+    // 만들 프로그램: (이름, 소스 파일들, 추가 옵션)
+    let mut jobs: Vec<(String, Vec<PathBuf>, Vec<String>)> = Vec::new();
+    let mut tests: Vec<PathBuf> = fs::read_dir(c_dir.join("programs"))
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "c").unwrap_or(false)).collect())
+        .unwrap_or_default();
+    tests.sort();
+    for path in tests {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        jobs.push((name, vec![path], vec![]));
+    }
+    let lua_src = c_dir.join("lua/src");
+    if lua_src.is_dir() {
+        let mut sources: Vec<PathBuf> = fs::read_dir(&lua_src).unwrap().flatten().map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "c").unwrap_or(false))
+            .filter(|p| p.file_name().unwrap() != "luac.c")
+            .collect();
+        sources.sort();
+        // LUA_USE_POSIX: 리눅스에서 쓰는 POSIX 함수(popen, mkstemp 등)를 써요.
+        // LUA_USE_LINUX와 달리 동적 라이브러리 읽기(dlopen)는 빼요. 이 OS에는 동적 링크가 없어요.
+        jobs.push(("lua".to_string(), sources, vec!["-DLUA_USE_POSIX".to_string(), "-lm".to_string()]));
+    }
+    if jobs.is_empty() {
+        return;
+    }
+
+    let compiler = find_c_compiler();
+    for (name, sources, extra) in jobs {
+        let output = build_dir.join(&name);
+        let data = match &compiler {
+            Some(cc) => {
+                let mut cmd = Command::new(cc);
+                // cdynamic만 일부러 동적 링크로 만들어요. 커널이 그런 프로그램을 알기 쉽게 거절하는지 보는 시험용이에요.
+                if name != "cdynamic" {
+                    cmd.arg("-static");
+                }
+                cmd.args(["-O2", "-s", "-std=gnu99", "-Wall", "-o"]).arg(&output);
+                cmd.args(&sources);
+                // -lm 같은 라이브러리 옵션은 소스 뒤에 와야 해요.
+                cmd.args(&extra);
+                let result = cmd.output().unwrap_or_else(|e| panic!("could not run the C compiler {}: {}", cc, e));
+                if !result.status.success() {
+                    panic!("building the C program {} with {} failed:\n{}", name, cc, String::from_utf8_lossy(&result.stderr));
+                }
+                fs::read(&output).unwrap()
+            }
+            None => match fs::read(prebuilt.join(&name)) {
+                Ok(data) => data,
+                Err(_) => {
+                    println!("cargo:warning=no C compiler for Linux programs (install musl-tools, or set MYOS_CC) and no c/prebuilt/{}: /bin/{} is left out", name, name);
+                    continue;
+                }
+            },
+        };
+        files.push((format!("/bin/{}", name), data));
+    }
+    if compiler.is_none() {
+        println!("cargo:warning=no musl C compiler found: using the prebuilt C programs in c/prebuilt/ (install musl-tools to build them from c/)");
+    }
+}
+
+/// musl C 컴파일러를 찾아요. 실행해 봐서 되는 첫 번째 것.
+fn find_c_compiler() -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(cc) = env::var("MYOS_CC") {
+        candidates.push(cc);
+    }
+    candidates.push("musl-gcc".to_string());
+    candidates.push("x86_64-linux-musl-gcc".to_string());
+    candidates.into_iter().find(|cc| Command::new(cc).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
 }

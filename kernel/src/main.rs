@@ -1,4 +1,4 @@
-//! my_os: 직접 만드는 OS 9단계.
+//! my_os: 직접 만드는 OS 11단계.
 //!
 //! 1단계: 부팅해서 화면에 글자 찍기.
 //! 2단계: 인터럽트(예외, 타이머, 키보드)와 페이징, 그리고 힙 메모리.
@@ -14,8 +14,13 @@
 //! 8단계: 유닉스식 프로세스. fork(copy-on-write), exec, waitpid와 좀비, 공유되는 파일 디스크립터와
 //!              dup/dup2, 파이프(pipe.rs), 프로세스 그룹과 Ctrl+C(SIGINT). 셸이 이걸로 `ls | grep e`,
 //!              `> 파일`, `&`를 만들어요.
-//! 9단계(지금): 패키지 관리자. 커널에는 사용자 힙용 sbrk 시스템 호출만 늘었어요. 나머지(pkg, 패키지 형식,
+//! 9단계: 패키지 관리자. 커널에는 사용자 힙용 sbrk 시스템 호출만 늘었어요. 나머지(pkg, 패키지 형식,
 //!              의존성 풀기, HTTP로 받기)는 모두 사용자 프로그램(user/src/bin/pkg/)과 호스트 도구(tools/pkgtool.py)예요.
+//! 10단계: 패키지 서명(Ed25519).
+//! 11단계(지금): 리눅스 프로그램 호환. 리눅스 x86_64의 시스템 호출 방식(syscall 명령, 리눅스 번호)을
+//!              linux.rs가 받아요. 리눅스용 C 프로그램을 musl로 정적 링크하면 그대로 돌아요.
+//!              그러려고 커널을 가상 주소 맨 위(0xffffffff80000000)로 옮기고, 사용자 공간을 0x10000부터 열었어요.
+//!              새 파일: linux.rs(시스템 호출), vm.rs(필요할 때 채우는 메모리 영역), clock.rs(RTC 시계), random.rs.
 //!
 //! 초기화 순서
 //!   시리얼 -> 프레임버퍼 콘솔 -> GDT/TSS -> IDT -> PIC + 인터럽트 켜기 -> 물리 메모리와 페이징 -> 힙
@@ -43,6 +48,8 @@ mod gdt;
 mod interrupts;
 mod keyboard;
 mod kstack;
+mod linux;
+mod clock;
 mod lock;
 mod memory;
 mod net;
@@ -51,11 +58,13 @@ mod pic;
 mod pipe;
 mod port;
 mod process;
+mod random;
 mod scheduler;
 mod serial;
 mod syscall;
 mod task;
 mod vfs;
+mod vm;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -92,7 +101,7 @@ entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial::init();
-    serial_println!("[my_os] 9단계 커널 시작");
+    serial_println!("[my_os] 11단계 커널 시작");
 
     // --- 0. 화면 ------------------------------------------------------------
     // 부트로더가 넘겨준 프레임버퍼를 콘솔에 알려 줘요. 이게 끝나야 println!이 화면에 보여요.
@@ -132,7 +141,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         writer.clear_screen();
     }
     console::draw_status(0);
-    println!("Hello from my_os! Stage 9: booted by {} through bootloader 0.11, now with a package manager (pkg).", firmware);
+    println!("Hello from my_os! Stage 11: booted by {} through bootloader 0.11, now running Linux C programs too.", firmware);
     match fb_info {
         Some(fb) => {
             let (cols, rows) = console::size();
@@ -145,19 +154,29 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // --- 1. 인터럽트 준비 ---------------------------------------------------
     gdt::init();
     ok("GDT with user segments (ring 3) + TSS loaded");
+    task::enable_sse();
+    linux::init();
+    ok("syscall instruction open for Linux programs (SSE on)");
     interrupts::init();
     unsafe { asm!("int3", options(nomem, nostack)) };
     ok("IDT loaded, int 0x80 open for user programs");
     pic::init();
     interrupts::enable();
     ok("PIC remapped to 32-47, timer at 100 Hz, keyboard on");
+    let now = clock::init();
+    random::seed(now);
+    serial_println!("[clock] RTC: 유닉스 시간 {}초", now);
 
     // --- 2. 물리 메모리와 페이징 ---------------------------------------------
     let physical_memory_offset = boot_info.physical_memory_offset.into_option().expect("bootloader did not map physical memory");
     unsafe { memory::init(physical_memory_offset, &boot_info.memory_regions) };
     // 사용자 공간으로 쓸 L4 칸 1번이 정말 비어 있는지 확인해요. 부트로더가 뭔가 넣어 뒀다면
     // 사용자 프로그램이 그걸 덮어쓸 테니 일찍 멈추는 게 나아요.
-    assert!(memory::user_slot_is_free(), "L4 slot 1 is already used, cannot place user space there");
+    // (11단계) 사용자 공간은 L4 칸 0번과 1번이에요. 0번 칸에는 부트로더가 남긴 제자리 매핑이 있어서 지워요.
+    // 커널 자신은 맨 위(511번 칸, 0xffff_ffff_8000_0000)에 있어요(kernel/.cargo/config.toml).
+    let cleared = memory::release_low_slot();
+    serial_println!("[memory] 부트로더가 남긴 L4 칸 {}개를 지웠어요(사용자 공간으로 써요)", cleared);
+    assert!(memory::user_slots_are_free(), "L4 slots 0 and 1 are already used, cannot place user space there");
     for slot in memory::used_kernel_slots() {
         serial_println!("[memory] 커널이 쓰는 L4 칸: {}", slot);
     }
@@ -167,7 +186,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     let highest = boot_info.memory_regions.iter().map(|r| r.end).max().unwrap_or(0);
     let (_, usable) = memory::frame_stats();
-    ok_fmt(format_args!("paging ready, {} MiB usable RAM ({} regions in the {} memory map, highest {:#x}), user space = L4 slot 1",
+    ok_fmt(format_args!("paging ready, {} MiB usable RAM ({} regions in the {} memory map, highest {:#x}), user space = L4 slots 0 and 1",
         usable / 1024 / 1024, boot_info.memory_regions.len(), firmware, highest));
 
     // --- 3. 힙과 커널 스택 영역 ----------------------------------------------
@@ -178,7 +197,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         allocator::HEAP_SIZE / 1024, *boxed + 1, numbers.iter().sum::<u64>()));
     drop((boxed, numbers));
     kstack::init().expect("kernel stack area init failed");
-    ok("kernel stacks: 16 KiB each with an unmapped guard page below");
+    ok("kernel stacks: 32 KiB each with an unmapped guard page below");
 
     // --- 4. 파일 시스템 ------------------------------------------------------
     // (7단계) initrd는 커널 안에 넣지 않고 따로 된 파일(디스크 이미지 안의 "ramdisk")이에요.
@@ -278,7 +297,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
 
-    serial_println!("[my_os] 9단계 초기화 완료. 사용자 셸을 띄워요.");
+    serial_println!("[my_os] 11단계 초기화 완료. 사용자 셸을 띄워요.");
     println!();
 
     // --- 7. 사용자 셸 --------------------------------------------------------

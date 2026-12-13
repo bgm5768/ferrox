@@ -260,8 +260,15 @@ pub fn signal(target: i64, sig: u64) -> Result<(usize, bool), SysError> {
         SIGKILL => EXIT_KILLED,
         SIGTERM => EXIT_TERMINATED,
         0 => 0, // 0번은 "있는지만 확인"
+        // (11단계) 기본 동작이 "무시"이거나 "멈추기"인 시그널(SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN,
+        // SIGTTOU, SIGURG, SIGWINCH): 우리 OS에는 멈추기가 없어서 아무 일도 안 일어나요.
+        17..=23 | 28 => 0,
+        // (11단계) 나머지 1~31번(SIGHUP, SIGQUIT, SIGABRT, SIGUSR1, SIGALRM ...)은 "끝내기"로 처리해요.
+        // 종료 코드는 -시그널 번호예요(SIGINT -2, SIGTERM -15와 같은 규칙).
+        1..=31 => -(sig as i64),
         _ => return Err(SysError::Invalid),
     };
+    let ignorable = !matches!(sig, 17..=23 | 28);
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
     let victims: Vec<u64> = s
@@ -270,6 +277,9 @@ pub fn signal(target: i64, sig: u64) -> Result<(usize, bool), SysError> {
         .filter(|t| t.state != State::Finished && t.is_user())
         .filter(|t| if target > 0 { t.id == target as u64 } else { t.pgid == target.unsigned_abs() })
         .filter(|t| !(sig == SIGINT && t.ignore_sigint))
+        // (11단계) 프로그램이 rt_sigaction으로 "무시(SIG_IGN)"로 정해 둔 시그널은 건너뛰어요(SIGKILL은 못 막아요).
+        .filter(|t| sig == SIGKILL || t.sigactions[sig as usize].handler != 1)
+        .filter(|_| ignorable)
         .map(|t| t.id)
         .collect();
     let exists = s.tasks.iter().any(|t| {
@@ -586,6 +596,16 @@ fn schedule() {
             gdt::set_kernel_stack(kstack.top());
         }
         let new_l4 = next_task.l4();
+        // (11단계) 부동소수점/SSE 레지스터와 FS 기준 주소를 바꿔 끼워요.
+        // 커널은 이 레지스터들을 쓰지 않으니(soft-float), 사용자 프로세스의 것만 챙기면 돼요.
+        if s.tasks[cur].is_user() {
+            crate::task::save_fpu(&mut s.tasks[cur].fpu);
+        }
+        let next_task = &s.tasks[next];
+        if let Some(user) = next_task.user.as_ref() {
+            crate::task::load_fpu(&next_task.fpu);
+            crate::task::write_fs_base(user.fs_base);
+        }
         let old_rsp = &mut s.tasks[cur].rsp as *mut u64;
         (old_rsp, s.tasks[next].rsp, new_l4)
     };

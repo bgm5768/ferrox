@@ -954,11 +954,22 @@ pub fn parse_u64(s: &str) -> Option<u64> {
 ///
 /// 커널은 ELF의 시작 주소(_start)로 뛰어들면서 rdi = 인자 글자의 주소, rsi = 길이를 넣어 줘요.
 /// 인자 글자는 커널이 사용자 스택 맨 위에 복사해 둔 거예요.
+///
+/// (11단계) _start는 작은 어셈블리예요. 커널은 이제 리눅스와 같은 모양으로 스택을 꾸며 주고,
+/// rsp는 argc가 있는 16의 배수 주소예요. 보통 함수는 "call로 불려서 rsp가 16의 배수 + 8"인 상태로
+/// 시작한다고 가정하니까, rsp를 16에 맞춘 뒤 call로 진짜 시작 함수(__ulib_main)를 불러요.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
+        core::arch::global_asm!(
+            ".globl _start",
+            "_start:",
+            "and rsp, -16",
+            "call __ulib_main",
+            "ud2",
+        );
         #[unsafe(no_mangle)]
-        pub extern "C" fn _start(arg_ptr: *const u8, arg_len: usize) -> ! {
+        pub extern "C" fn __ulib_main(arg_ptr: *const u8, arg_len: usize) -> ! {
             let bytes = unsafe { core::slice::from_raw_parts(arg_ptr, arg_len) };
             let args = core::str::from_utf8(bytes).unwrap_or("");
             let code = $main(args);

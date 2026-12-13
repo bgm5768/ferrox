@@ -267,6 +267,11 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u
     {
         return;
     }
+    // (11단계) 아직 안 붙인 페이지(스택이 자라는 곳, brk/mmap으로 받은 곳)를 처음 건드렸어요.
+    // 그 구역에 맞는 권한으로 새 페이지를 붙이고 돌아가면 CPU가 같은 명령을 다시 실행해요.
+    if from_user(&frame) && code & 1 == 0 && crate::vm::fault_in(address, code & 2 != 0, code & 16 != 0) {
+        return;
+    }
     if from_user(&frame) {
         use core::fmt::Write;
         let mut text = console::PanelText::new();

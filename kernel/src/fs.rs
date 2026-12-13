@@ -21,8 +21,8 @@ use alloc::vec::Vec;
 /// 이름 한 개의 최대 길이 (시스템 호출의 DirEntry에 들어가는 크기)
 pub const MAX_NAME: usize = 30;
 /// 파일 하나의 최대 크기, 파일 시스템 전체의 최대 크기. 힙(4 MiB)을 다 써 버리지 않게 막아요.
-const MAX_FILE_SIZE: usize = 256 * 1024;
-const MAX_TOTAL_SIZE: usize = 2 * 1024 * 1024;
+const MAX_FILE_SIZE: usize = 4 * 1024 * 1024; // (11단계) 256 KiB → 4 MiB
+const MAX_TOTAL_SIZE: usize = 16 * 1024 * 1024; // (11단계) 2 MiB → 16 MiB
 
 pub enum Node {
     File { data: Vec<u8> },

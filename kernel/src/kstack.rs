@@ -22,9 +22,11 @@ use crate::memory::{self, NO_EXECUTE, PAGE_SIZE, WRITABLE};
 /// 커널 스택 영역의 시작(L4 칸 192번).
 const REGION_START: u64 = 0x0000_6000_0000_0000;
 /// 스택 하나가 차지하는 칸의 크기
-const SLOT_SIZE: u64 = 32 * 1024;
-/// 실제로 매핑하는 스택 크기: 16 KiB
-pub const STACK_PAGES: u64 = 4;
+const SLOT_SIZE: u64 = 64 * 1024;
+/// 실제로 매핑하는 스택 크기: 32 KiB.
+/// (11단계) 16 KiB에서 늘렸어요. 리눅스 시스템 호출(긴 경로, stat 구조체, 프로그램 로더의 인자 표 등)이
+/// 커널 스택을 더 많이 써서, 디버그 빌드에서 16 KiB를 넘기는 일이 생겼어요(더블 폴트가 나요).
+pub const STACK_PAGES: u64 = 8;
 /// 동시에 있을 수 있는 커널 스택(= 태스크) 수
 const MAX_STACKS: usize = 64;
 

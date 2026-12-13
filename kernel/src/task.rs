@@ -62,6 +62,113 @@ pub struct UserInfo {
     pub pages: usize,
     /// (9단계) 사용자 힙의 끝(break). HEAP_START에서 시작해서 sbrk로 늘어나요.
     pub heap_end: u64,
+    /// (11단계) "쓸 때 비로소 프레임을 붙이는" 구역들: 스택, 리눅스식 brk 힙, mmap으로 받은 메모리.
+    /// 페이지 폴트가 이 안에서 나면 잘못이 아니라 "이제 필요해졌다"는 뜻이라 0으로 채운 프레임을 붙여요(vm.rs).
+    pub regions: Vec<crate::vm::Region>,
+    /// (11단계) 리눅스 brk 시스템 호출의 힙: 프로그램 끝 바로 다음(brk_start)부터 brk_end까지
+    pub brk_start: u64,
+    pub brk_end: u64,
+    /// (11단계) FS 세그먼트의 바탕 주소. C 라이브러리가 "스레드마다 따로 있는 변수"(errno 등)를 찾을 때 써요.
+    /// arch_prctl로 정하고, 스케줄러가 전환할 때마다 CPU(MSR)에 넣어 줘요.
+    pub fs_base: u64,
+}
+
+impl UserInfo {
+    /// 새 프로그램(spawn, exec)의 사용자 정보
+    pub fn new(l4: u64, entry: u64, stack_pointer: u64, arg_ptr: u64, arg_len: u64, pages: usize) -> UserInfo {
+        UserInfo {
+            l4, entry, stack_pointer, arg_ptr, arg_len, pages,
+            heap_end: crate::process::HEAP_START,
+            regions: Vec::new(),
+            brk_start: 0,
+            brk_end: 0,
+            fs_base: 0,
+        }
+    }
+
+    /// (8단계) fork한 자식의 사용자 정보: 주소 공간만 새것이고 나머지는 부모와 같아요.
+    pub fn forked(&self, l4: u64) -> UserInfo {
+        UserInfo {
+            l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0,
+            pages: self.pages,
+            heap_end: self.heap_end,
+            regions: self.regions.clone(),
+            brk_start: self.brk_start,
+            brk_end: self.brk_end,
+            fs_base: self.fs_base,
+        }
+    }
+}
+
+/// (11단계) 부동소수점(x87)과 SSE 레지스터를 저장해 두는 자리. fxsave/fxrstor 명령이 쓰는 512바이트예요.
+/// C 프로그램은 printf("%f") 같은 데서 xmm 레지스터를 써요. 커널은 쓰지 않지만(soft-float), 태스크를
+/// 바꿀 때 앞 태스크의 값을 저장하고 다음 태스크의 값을 꺼내야 서로 섞이지 않아요.
+#[repr(C, align(16))]
+#[derive(Clone)]
+pub struct FpuState(pub [u8; 512]);
+
+impl FpuState {
+    /// 막 켜진 CPU와 같은 상태: x87 제어 워드 0x037F, SSE 제어(MXCSR) 0x1F80(예외는 모두 가림)
+    pub fn initial() -> alloc::boxed::Box<FpuState> {
+        let mut area = [0u8; 512];
+        area[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        area[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        alloc::boxed::Box::new(FpuState(area))
+    }
+}
+
+/// (11단계) CPU가 SSE 명령(xmm 레지스터)을 실행하게 켜요. 부팅 때 한 번 불러요.
+/// 커널 자신은 SSE를 쓰지 않게 빌드해요(soft-float). 켜는 건 C 프로그램을 위해서예요.
+///   CR0: EM(비트 2, "부동소수점 장치 없음") 끄기, MP(비트 1) 켜기
+///   CR4: OSFXSR(비트 9, fxsave/fxrstor와 SSE 허락), OSXMMEXCPT(비트 10, SSE 예외를 19번으로)
+pub fn enable_sse() {
+    unsafe {
+        let mut cr0: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0);
+        cr0 = (cr0 & !(1 << 2)) | (1 << 1);
+        core::arch::asm!("mov cr0, {}", in(reg) cr0);
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4);
+        cr4 |= (1 << 9) | (1 << 10);
+        core::arch::asm!("mov cr4, {}", in(reg) cr4);
+        core::arch::asm!("fninit");
+    }
+}
+
+/// (11단계) FS 기준 주소 레지스터(MSR 0xC000_0100). C 라이브러리는 여기에 "스레드 정보" 주소를 넣고
+/// %fs:0 같은 주소로 읽어요(errno도 여기 있어요). 프로세스마다 다르니 태스크를 바꿀 때 바꿔 줘요.
+pub fn write_fs_base(value: u64) {
+    unsafe {
+        core::arch::asm!("wrmsr", in("ecx") 0xc000_0100u32, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags));
+    }
+}
+
+/// (11단계) 지금 CPU의 부동소수점/SSE 레지스터를 area에 저장해요.
+pub fn save_fpu(area: &mut FpuState) {
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) area.0.as_mut_ptr(), options(nostack, preserves_flags)) };
+}
+
+/// 저장해 둔 값을 CPU에 다시 넣어요.
+pub fn load_fpu(area: &FpuState) {
+    unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) area.0.as_ptr(), options(nostack, preserves_flags)) };
+}
+
+/// (11단계) exec 직후: CPU의 부동소수점/SSE 레지스터를 처음 상태로 돌려요(옛 프로그램 값이 안 남게).
+pub fn reset_fpu() {
+    let init = FpuState::initial();
+    unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) init.0.as_ptr(), options(nostack, preserves_flags)) };
+}
+
+/// (11단계) 시그널마다 프로그램이 정해 둔 처리 방법(rt_sigaction으로 받은 그대로).
+/// handler 0 = 기본 동작(SIG_DFL), 1 = 무시(SIG_IGN), 그 밖 = 프로그램의 함수 주소.
+/// 아직 프로그램 함수를 불러 주지는 못해요(README의 "아직 없는 것"). 무시(SIG_IGN)는 지켜요:
+/// SIGPIPE를 무시하면 끊긴 파이프에 쓸 때 끝나는 대신 EPIPE 오류를 받고, SIGINT를 무시하면 Ctrl+C에 안 끝나요.
+#[derive(Clone, Copy, Default)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
 }
 
 /// 열린 파일 하나가 가리키는 것.
@@ -82,6 +189,11 @@ pub enum Handle {
     /// (8단계) 파이프의 읽는 쪽과 쓰는 쪽
     PipeRead(Arc<Pipe>),
     PipeWrite(Arc<Pipe>),
+    /// (11단계) 열어 둔 디렉터리. 리눅스 프로그램은 open(디렉터리) 뒤 getdents64로 목록을 읽어요(readdir).
+    /// path는 정리된 절대 경로. 목록을 어디까지 읽었는지는 OpenFile의 offset(항목 번호)이에요.
+    Dir { file: crate::vfs::FileId, path: String },
+    /// (11단계) /dev/null: 읽으면 언제나 파일 끝, 쓰면 다 버려요.
+    Null,
 }
 
 /// (8단계) "열린 파일" 하나. 파일 디스크립터 표의 칸은 이걸 가리키는 Arc예요.
@@ -136,7 +248,8 @@ impl Drop for OpenFile {
 }
 
 /// 한 프로세스가 동시에 열 수 있는 파일 수
-pub const MAX_FILES: usize = 16;
+/// (11단계) 16 -> 64. C 프로그램은 파일을 더 많이 열기도 해요. (cloexec 비트 표가 u64라 64까지예요.)
+pub const MAX_FILES: usize = 64;
 
 pub struct Task {
     pub id: u64,
@@ -163,6 +276,13 @@ pub struct Task {
     pub panel: Option<usize>,
     /// 이 태스크가 실행 중일 때 타이머가 몇 번 울렸는지 = 대략 쓴 CPU 시간
     pub cpu_ticks: u64,
+    /// (11단계) 부동소수점/SSE 레지스터 저장 자리
+    pub fpu: alloc::boxed::Box<FpuState>,
+    /// (11단계) exec할 때 닫을 파일 번호들(FD_CLOEXEC). 비트 n = n번.
+    pub cloexec: u64,
+    /// (11단계) 시그널 처리 방법(1~64번)과 막아 둔 시그널(rt_sigprocmask)
+    pub sigactions: [SigAction; 65],
+    pub sigmask: u64,
 }
 
 impl Task {
@@ -186,6 +306,10 @@ impl Task {
             cwd: String::from("/"),
             panel: None,
             cpu_ticks: 0,
+            fpu: FpuState::initial(),
+            cloexec: 0,
+            sigactions: [SigAction::default(); 65],
+            sigmask: 0,
         }
     }
 

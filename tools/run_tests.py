@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""10단계 자동 부팅 테스트 (8단계까지의 21개 + 9단계 패키지 관리자 + 10단계 패키지 서명).
+"""11단계 자동 부팅 테스트 (8단계까지의 21개 + 9단계 패키지 관리자 + 10단계 패키지 서명 + 11단계 리눅스 C 프로그램).
 
 QEMU를 화면 없이 띄우고, QEMU 모니터의 sendkey로 셸에 명령을 "타이핑"한 뒤,
 시리얼 포트(커널이 화면 글자를 시리얼로도 보내요)에 찍힌 결과를 확인해요.
@@ -38,6 +38,7 @@ import time
 import atexit
 import codecs
 import shutil
+import glob
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -69,6 +70,8 @@ class Machine:
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.log = ""
         self.lock = threading.Lock()
+        # (11단계) 시험이 도중에 멈춰도 볼 수 있게, 받은 출력을 바로바로 파일에도 적어요.
+        self.live = open(os.path.join(ROOT, "target", "test-serial-live.log"), "w", encoding="utf-8")
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         threading.Thread(target=self._collect, daemon=True).start()
         for _ in range(600):
@@ -87,6 +90,8 @@ class Machine:
             text = self.decoder.decode(chunk)
             with self.lock:
                 self.log += text
+                self.live.write(text)
+                self.live.flush()
 
     def output(self):
         with self.lock:
@@ -263,6 +268,101 @@ def start_servers(repos):
             except OSError:
                 time.sleep(0.1)
     return ports, procs
+
+
+def c_build_dir():
+    """(11단계) build.rs가 C 프로그램을 빌드해 둔 폴더(target/.../out/c-build). 가장 최근 것."""
+    # cargo 버전에 따라 build/my_os-해시/out 이거나 build/my_os/해시/out 이에요.
+    found = glob.glob(os.path.join(ROOT, "target", "*", "build", "my_os-*", "out", "c-build"))
+    found += glob.glob(os.path.join(ROOT, "target", "*", "build", "my_os", "*", "out", "c-build"))
+    found = [d for d in found if os.path.exists(os.path.join(d, "cmem"))]
+    return max(found, key=lambda d: os.path.getmtime(os.path.join(d, "cmem"))) if found else None
+
+
+def run_on_host(program, *args):
+    """(11단계) 이미지에 들어간 바로 그 파일을 이 리눅스 컴퓨터에서도 실행해 봐요."""
+    try:
+        result = subprocess.run([program] + list(args), capture_output=True, text=True, timeout=30, cwd="/")
+        return result.stdout
+    except OSError:
+        return None
+
+
+def stage11_tests(m, check):
+    """(11단계) 리눅스 x86_64용으로 musl과 -static으로 빌드한 C 프로그램과 Lua."""
+    out = m.run('chello one "two words" three') or ""
+    check("C: musl printf and argv (quoted argument kept whole)",
+          "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
+
+    out = m.run("cinfo") or ""
+    check("C: uname says my_os, environment comes from /etc/environment",
+          "uname: my_os 11.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: real-time clock (RTC) and nanosleep",
+          "year looks right" in out and "slept about right" in out, out)
+    check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
+          "errno 2 (No such file or directory)" in out and "errno 38 (Function not implemented)" in out, out)
+
+    out = m.run("cmem", timeout=60) or ""
+    check("C: malloc via brk and mmap, realloc, qsort, 2 MiB of stack",
+          out.count(": ok") >= 2 and "contents kept" in out and "sorted" in out and "zero-filled, mapped" in out
+          and "stack): 2000" in out, out)
+
+    for where in ("/tmp", "/disk"):
+        out = m.run("cfile %s" % where) or ""
+        check("C: stdio, stat, mkdir, readdir, rename, unlink on %s" % where,
+              "read back 6 lines" in out and "regular file: yes" in out and "found both new names: yes" in out
+              and "file gone: yes" in out and "FAIL" not in out and "NO" not in out, out)
+
+    out = m.run("cproc", timeout=60) or ""
+    check("C: fork + waitpid exit code, pipe", "child exited with 42" in out and 'parent read "hello through a pipe"' in out, out)
+    check("C: dup2 + execve", "child printed 5 lines, exit 0" in out, out)
+    check("C: system() and popen() through /bin/sh -c", "system says hi" in out and "system: returned exit 0" in out
+          and "sum of seq 1 5 = 15, exit 0" in out, out)
+
+    check("C: system() with a pipeline inside", "\n3\n" in out, out)
+    out = m.run("sh -c echo hi from sh") or ""
+    check("sh -c runs one command line", out.strip() == "hi from sh", out)
+
+    out = m.run("cdynamic") or ""
+    check("a dynamically linked program is refused with a clear message", "-static" in out and "dynamic linking works" not in out, out)
+
+    out = m.run("ccrash") or ""
+    check("C: a NULL pointer write ends only that program (signal 11)", "code -11" in out, out)
+    out = m.run("echo shell still alive") or ""
+    check("C: the shell survives the crash", "shell still alive" in out, out)
+
+    out = m.run("lua /home/hello.lua", timeout=60) or ""
+    check("Lua 5.4 (real program, rebuilt unchanged): runs a script",
+          "Hello from Lua 5.4 on my_os!" in out and "1 1 2 3 5 8 13 21" in out and "brown dog fox" in out
+          and "wrote and read 3 lines" in out and "sum from seq 1 4 = 10" in out and "3.141593" in out, out)
+    out = m.run('seq 1 3 | lua -e "for l in io.lines() do print(l * 2) end"') or ""
+    check("Lua reads a pipe on stdin", out.split() == ["2", "4", "6"], out)
+
+    # Ctrl+C가 리눅스 프로그램도 멈추나요? (무한 반복)
+    start = len(m.output())
+    m.type('lua -e "while true do end"\n')
+    time.sleep(2)
+    m.monitor("sendkey ctrl-c")
+    stopped = m.wait_for(r"my_os:[^\n]*\$ ", start, 20)
+    check("Ctrl+C stops a Linux program in an endless loop", bool(stopped), m.output()[start:][-300:])
+    time.sleep(0.3)
+    m.screenshot("12-linux-c-programs")
+
+    # 같은 파일을 이 리눅스 컴퓨터에서 돌린 결과와 이 OS에서 돌린 결과가 같은가요?
+    build = c_build_dir()
+    if build is None or sys.platform != "linux":
+        check("same binary, same output on Linux and on my_os (skipped: no Linux host or no C build)", True)
+        return
+    same = True
+    detail = ""
+    for program, args in (("cmem", []), ("cfile", ["/tmp"])):
+        host = run_on_host(os.path.join(build, program), *args)
+        ours = m.run(" ".join([program] + args), timeout=60)
+        if host is None or ours is None or host.strip() != ours.strip():
+            same = False
+            detail += "%s\n--- Linux:\n%s\n--- my_os:\n%s\n" % (program, host, ours)
+    check("same binary, same output on Linux and on my_os (cmem, cfile)", same, detail)
+
 
 
 def main():
@@ -518,6 +618,9 @@ def main():
         out = m.run("pkg key remove test-main") or ""
         check("a built-in key cannot be removed at run time", "built into the OS image" in out, out)
         m.screenshot("10-key-add")
+
+        # ---- (11단계) 리눅스용 C 프로그램 ------------------------------------------
+        stage11_tests(m, check)
         m.run("sync")
     finally:
         m.quit()

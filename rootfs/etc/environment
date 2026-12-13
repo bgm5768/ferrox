@@ -1,0 +1,4 @@
+PATH=/bin:/disk/bin
+HOME=/home
+TERM=dumb
+LANG=C.UTF-8

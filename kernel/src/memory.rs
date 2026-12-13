@@ -12,7 +12,7 @@
 //!   - 커널 주소 공간: 부트로더가 만든 페이지 테이블. 커널 태스크가 써요.
 //!   - 사용자 주소 공간: 프로세스마다 하나. L4 테이블을 새로 만들고,
 //!     커널이 쓰는 L4 칸은 커널 것을 그대로 "복사"해서 같은 아래 단계 테이블을 가리키게 해요(공유).
-//!     L4 칸 1번(USER_SLOT)만 그 프로세스 전용이에요. 그래서 CR3를 바꾸면
+//!     L4 칸 0번과 1번(USER_SLOTS)만 그 프로세스 전용이에요. 그래서 CR3를 바꾸면
 //!     사용자 영역만 통째로 바뀌고, 커널 코드와 데이터는 어느 주소 공간에서나 그대로 보여요.
 //!   - 페이지 칸의 USER 비트: 이 비트가 L4부터 L1까지 "모든 단계"에서 켜져 있어야
 //!     링 3(사용자 모드) 코드가 그 페이지에 접근할 수 있어요. 커널 페이지에는 이 비트가 없어서,
@@ -43,10 +43,16 @@ pub const COPY_ON_WRITE: u64 = 1 << 9;
 /// 칸에서 다음 테이블(또는 프레임)의 물리 주소가 들어 있는 비트(12~51번).
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
-/// 사용자 공간: L4 칸 1번이 맡는 512 GiB. 사용자 프로그램은 모두 이 안에서만 살아요.
-pub const USER_SLOT: usize = 1;
-pub const USER_START: u64 = 0x0000_0080_0000_0000;
+/// 사용자 공간: L4 칸 0번과 1번이 맡는 1 TiB. 사용자 프로그램은 모두 이 안에서만 살아요.
+/// 10단계까지는 1번 칸(0x80_0000_0000부터)만 썼어요. (11단계) 리눅스용 프로그램은 보통 0x400000(0번 칸)에
+/// 올라가길 바라서, 커널을 주소 공간 맨 위(511번 칸)로 옮기고 0번 칸도 사용자에게 줬어요.
+pub const USER_SLOTS: [usize; 2] = [0, 1];
+/// 맨 아래 64 KiB는 절대 매핑하지 않아요. 널 포인터(0번지 근처)를 건드리면 반드시 페이지 폴트가 나게요.
+/// (리눅스의 mmap_min_addr와 같은 값이에요.)
+pub const USER_START: u64 = 0x0000_0000_0001_0000;
 pub const USER_END: u64 = 0x0000_0100_0000_0000;
+/// (9단계까지의) 우리 OS 프로그램이 올라가는 곳. 1번 칸의 시작이에요.
+pub const NATIVE_START: u64 = 0x0000_0080_0000_0000;
 
 /// 페이지 테이블 하나: 8바이트 칸 512개 = 딱 4 KiB.
 #[repr(align(4096))]
@@ -239,8 +245,25 @@ pub fn used_kernel_slots() -> impl Iterator<Item = usize> {
     (0..512).filter(move |&i| table.entries[i] & PRESENT != 0)
 }
 
-pub fn user_slot_is_free() -> bool {
-    table_at(kernel_l4()).entries[USER_SLOT] & PRESENT == 0
+pub fn user_slots_are_free() -> bool {
+    USER_SLOTS.iter().all(|&slot| table_at(kernel_l4()).entries[slot] & PRESENT == 0)
+}
+
+/// (11단계) 부트로더가 L4 칸 0번에 남긴 "제자리 매핑"(가상 주소 = 물리 주소)을 지워요.
+/// 부트로더는 커널로 뛰어드는 순간에 쓸 코드 한 페이지와 GDT를 이렇게 매핑해 둬요. 커널이 자기 GDT를
+/// 올린(gdt::init) 뒤에는 아무도 쓰지 않아요. 지우면 0번 칸이 비어서 사용자 공간으로 쓸 수 있어요.
+/// 지운 칸 아래의 페이지 테이블 프레임은 부트로더 몫 메모리라 그대로 둬요(몇 KiB예요).
+pub fn release_low_slot() -> usize {
+    let table = table_at(kernel_l4());
+    let mut cleared = 0;
+    for &slot in USER_SLOTS.iter() {
+        if table.entries[slot] & PRESENT != 0 {
+            table.entries[slot] = 0;
+            cleared += 1;
+        }
+    }
+    unsafe { switch_l4(current_l4()) }; // TLB를 비워요.
+    cleared
 }
 
 // ---------------------------------------------------------------------------
@@ -280,7 +303,7 @@ pub fn new_address_space() -> Option<u64> {
     let kernel = table_at(kernel_l4());
     let new = table_at(l4);
     for i in 0..512 {
-        if i != USER_SLOT {
+        if !USER_SLOTS.contains(&i) {
             new.entries[i] = kernel.entries[i] & !USER;
         }
     }
@@ -313,10 +336,12 @@ pub fn free_address_space(l4: u64) -> usize {
         free_frame(table_phys);
         freed + 1
     }
-    let user_entry = table_at(l4).entries[USER_SLOT];
     let mut freed = 0;
-    if user_entry & PRESENT != 0 {
-        freed += free_table(user_entry & ADDRESS_MASK, 3);
+    for &slot in USER_SLOTS.iter() {
+        let user_entry = table_at(l4).entries[slot];
+        if user_entry & PRESENT != 0 {
+            freed += free_table(user_entry & ADDRESS_MASK, 3);
+        }
     }
     free_frame(l4);
     freed + 1
@@ -402,41 +427,43 @@ pub fn fork_address_space(parent_l4: u64) -> Option<(u64, usize)> {
     let mut pages = 0;
     let mut failed = false;
 
-    // 사용자 칸(L4 1번) 아래를 L3 -> L2 -> L1 순으로 훑어요. 칸 번호로 가상 주소를 다시 만들어요.
-    let user_entry = table_at(parent_l4).entries[USER_SLOT];
-    if user_entry & PRESENT != 0 {
-        let l3 = table_at(user_entry & ADDRESS_MASK);
-        'outer: for i3 in 0..512 {
-            let e3 = l3.entries[i3];
-            if e3 & PRESENT == 0 {
-                continue;
-            }
-            let l2 = table_at(e3 & ADDRESS_MASK);
-            for i2 in 0..512 {
-                let e2 = l2.entries[i2];
-                if e2 & PRESENT == 0 {
+    // 사용자 칸(L4 0번, 1번) 아래를 L3 -> L2 -> L1 순으로 훑어요. 칸 번호로 가상 주소를 다시 만들어요.
+    'slots: for &slot in USER_SLOTS.iter() {
+        let user_entry = table_at(parent_l4).entries[slot];
+        if user_entry & PRESENT != 0 {
+            let l3 = table_at(user_entry & ADDRESS_MASK);
+            for i3 in 0..512 {
+                let e3 = l3.entries[i3];
+                if e3 & PRESENT == 0 {
                     continue;
                 }
-                let l1 = table_at(e2 & ADDRESS_MASK);
-                for i1 in 0..512 {
-                    let entry = &mut l1.entries[i1];
-                    if *entry & PRESENT == 0 {
+                let l2 = table_at(e3 & ADDRESS_MASK);
+                for i2 in 0..512 {
+                    let e2 = l2.entries[i2];
+                    if e2 & PRESENT == 0 {
                         continue;
                     }
-                    let page = USER_START | ((i3 as u64) << 30) | ((i2 as u64) << 21) | ((i1 as u64) << 12);
-                    // 쓰기 가능하던 페이지: 부모 쪽도 읽기 전용 + COW 표시로 바꿔요.
-                    // 읽기 전용(코드, 상수) 페이지는 원래 아무도 못 쓰니 그냥 나눠 써요.
-                    if *entry & WRITABLE != 0 {
-                        *entry = (*entry & !WRITABLE) | COPY_ON_WRITE;
+                    let l1 = table_at(e2 & ADDRESS_MASK);
+                    for i1 in 0..512 {
+                        let entry = &mut l1.entries[i1];
+                        if *entry & PRESENT == 0 {
+                            continue;
+                        }
+                        let page = ((slot as u64) << 39) | ((i3 as u64) << 30) | ((i2 as u64) << 21) | ((i1 as u64) << 12);
+                        // 쓰기 가능하던 페이지: 부모 쪽도 읽기 전용 + COW 표시로 바꿔요.
+                        // 읽기 전용(코드, 상수) 페이지는 원래 아무도 못 쓰니 그냥 나눠 써요.
+                        if *entry & WRITABLE != 0 {
+                            *entry = (*entry & !WRITABLE) | COPY_ON_WRITE;
+                        }
+                        let frame = *entry & ADDRESS_MASK;
+                        let flags = *entry & !ADDRESS_MASK & !PRESENT;
+                        if map(child_l4, page, frame, flags).is_err() {
+                            failed = true; // 페이지 테이블용 프레임이 모자라요.
+                            break 'slots;
+                        }
+                        share_frame(frame);
+                        pages += 1;
                     }
-                    let frame = *entry & ADDRESS_MASK;
-                    let flags = *entry & !ADDRESS_MASK & !PRESENT;
-                    if map(child_l4, page, frame, flags).is_err() {
-                        failed = true; // 페이지 테이블용 프레임이 모자라요.
-                        break 'outer;
-                    }
-                    share_frame(frame);
-                    pages += 1;
                 }
             }
         }
@@ -474,6 +501,55 @@ pub fn break_cow(l4: u64, address: u64) -> bool {
         *entry = old | flags;
         COW_REUSES.fetch_add(1, Ordering::Relaxed);
     }
+    flush(page);
+    true
+}
+
+/// (11단계) 매핑된 사용자 페이지의 권한(USER/WRITABLE/NO_EXECUTE). copy-on-write 페이지는 "쓰기 가능"으로 쳐요.
+pub fn page_flags(l4: u64, page: u64) -> Option<u64> {
+    let entry = *l1_entry(l4, page)?;
+    if entry & PRESENT == 0 {
+        return None;
+    }
+    let mut flags = entry & (USER | WRITABLE | NO_EXECUTE);
+    if entry & COPY_ON_WRITE != 0 {
+        flags |= WRITABLE;
+    }
+    Some(flags)
+}
+
+/// (11단계) munmap 등에서: 사용자 페이지 하나의 매핑을 지우고 프레임을 "내 몫만" 내려놔요.
+/// fork로 나눠 쓰는 프레임이면 수만 줄어요. 매핑돼 있었으면 true.
+pub fn unmap_user(l4: u64, page: u64) -> bool {
+    match unmap(l4, page) {
+        Some(frame) => {
+            release_frame(frame);
+            true
+        }
+        None => false,
+    }
+}
+
+/// (11단계) mprotect: 매핑된 사용자 페이지의 권한을 바꿔요. flags는 USER/WRITABLE/NO_EXECUTE 조합이에요.
+/// 쓰기를 허락할 때, 그 프레임을 fork로 나눠 쓰고 있으면 바로 쓰기 가능으로 만들면 안 돼요(남의 것도 바뀌니까요).
+/// 그럴 땐 copy-on-write 표시만 켜 두면, 처음 쓸 때 페이지 폴트가 나서 복사돼요.
+/// 매핑돼 있지 않으면 false. present가 아닌 페이지(PROT_NONE)는 USER 비트를 꺼서 표현해요.
+pub fn protect_user(l4: u64, page: u64, flags: u64) -> bool {
+    let Some(entry) = l1_entry(l4, page) else { return false };
+    if *entry & PRESENT == 0 {
+        return false;
+    }
+    let frame = *entry & ADDRESS_MASK;
+    let mut new = frame | PRESENT | (flags & (USER | NO_EXECUTE));
+    if flags & WRITABLE != 0 {
+        let shared = SHARED.lock().contains_key(&frame);
+        if shared {
+            new |= COPY_ON_WRITE;
+        } else {
+            new |= WRITABLE;
+        }
+    }
+    *entry = new;
     flush(page);
     true
 }

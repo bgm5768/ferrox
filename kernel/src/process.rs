@@ -10,64 +10,145 @@
 //!   1. 새 주소 공간(L4 테이블)을 만들어요. 커널 칸은 공유, 사용자 칸은 비어 있어요.
 //!   2. LOAD 항목마다 페이지를 할당해 매핑하고, 파일 내용을 복사해요.
 //!      이때 새 주소 공간은 아직 CR3에 없으니, 물리 메모리 매핑(phys_to_virt)으로 프레임에 직접 써요.
-//!   3. 사용자 스택(64 KiB)을 매핑하고, 인자 문자열을 스택 꼭대기에 복사해요.
+//!   3. 사용자 스택을 매핑하고, 인자 문자열을 스택 꼭대기에 복사해요.
 //!      스택 아래 한 페이지는 일부러 비워 둬서 가드 페이지가 돼요.
+//!      (11단계) 스택은 8 MiB까지 자랄 수 있고, 쓸 때 페이지가 붙어요(vm.rs). 스택 꼭대기는
+//!      리눅스 프로그램이 기대하는 모양(argc, argv, envp, 보조 벡터)으로 꾸며요. 아래 setup_stack 참고.
 //!   4. 태스크를 만들어 스케줄러에 넣어요. 처음 차례가 오면 enter_user_mode가 링 3으로 내려가요.
 
 use crate::{fs, vfs};
-use crate::memory::{self, NO_EXECUTE, PAGE_SIZE, USER, USER_END, USER_START, WRITABLE};
+use crate::memory::{self, NATIVE_START, NO_EXECUTE, PAGE_SIZE, USER, USER_END, USER_START, WRITABLE};
 use crate::scheduler;
 use crate::syscall::SysError;
 use crate::task::UserInfo;
+use crate::vm::{self, Kind, Region};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// 사용자 스택 꼭대기. 사용자 공간 맨 끝에서 한 페이지 아래예요.
 pub const USER_STACK_TOP: u64 = USER_END - PAGE_SIZE;
-/// 사용자 스택 크기: 16페이지 = 64 KiB
-pub const USER_STACK_PAGES: u64 = 16;
+/// (11단계) 스택이 자랄 수 있는 최대 크기: 8 MiB (리눅스의 기본값과 같아요). 처음엔 꼭대기 몇 페이지만 붙어 있고,
+/// 나머지는 프로그램이 스택을 더 쓰면 그때 붙어요. 10단계까지는 64 KiB를 처음부터 다 붙였어요.
+pub const USER_STACK_SIZE: u64 = 8 * 1024 * 1024;
 /// 스택 바로 아래의 가드 페이지 (매핑하지 않아요)
-pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE_SIZE;
+pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - USER_STACK_SIZE - PAGE_SIZE;
 
 /// (9단계) 사용자 힙이 시작하는 주소. 프로그램(0x80_0000_0000)에서 64 GiB 위라 프로그램과 겹칠 일이 없고,
 /// 스택(512 GiB 영역의 맨 꼭대기)과도 아주 멀어요. 힙은 sbrk 시스템 호출로 위쪽으로 자라요.
 ///
-///   0x80_0000_0000  프로그램 (.text .rodata .data .bss)
+///   0x40_0000       (11단계) 리눅스 프로그램 (보통의 정적 실행 파일)
+///   0x55_5560_0000  (11단계) 리눅스 프로그램 (위치 독립 실행 파일, static-pie)
+///   0x80_0000_0000  우리 OS 프로그램 (.text .rodata .data .bss)
 ///   0x90_0000_0000  힙  ->  자라는 방향 (최대 HEAP_MAX)
+///   0xa0_0000_0000  (11단계) mmap으로 받는 메모리
 ///   ...             (비어 있음)
-///   0xFF_FFFE_F000  <- 사용자 스택 (아래로 자라요)
+///   0xFF_FFFF_F000  <- 사용자 스택 (아래로 자라요, 최대 8 MiB)
 pub const HEAP_START: u64 = 0x0000_0090_0000_0000;
 /// 프로세스 하나의 힙 최대 크기: 16 MiB. 넘치게 달라고 하면 NoMemory로 거절해요.
 pub const HEAP_MAX: u64 = 16 * 1024 * 1024;
+/// (11단계) 위치 독립 실행 파일(ELF 종류 ET_DYN)을 올리는 곳. 2 MiB 경계예요.
+/// 리눅스도 이런 파일을 0x5555_5555_4000 근처에 올려요. 그 흉내예요.
+pub const PIE_BASE: u64 = 0x0000_0055_5560_0000;
+/// (11단계) 리눅스식 brk 힙의 최대 크기
+pub const BRK_MAX: u64 = 256 * 1024 * 1024;
+/// (11단계) 인자와 환경 변수를 합친 최대 크기. 넘으면 E2BIG.
+const MAX_ARG_BYTES: usize = 128 * 1024;
+
+/// (11단계) 새 프로그램에게 넘길 것들
+pub struct Args {
+    /// argv: 리눅스 프로그램이 main(argc, argv)로 받는 인자들. argv[0]은 프로그램 이름이에요.
+    pub argv: Vec<Vec<u8>>,
+    /// envp: 환경 변수들("PATH=/bin" 같은 문자열)
+    pub envp: Vec<Vec<u8>>,
+    /// 우리 OS 프로그램(ulib)이 받는 "인자 한 줄". 10단계까지와 똑같이 rdi, rsi로 넘겨요.
+    pub line: Vec<u8>,
+}
+
+impl Args {
+    /// 우리 OS 방식(인자 한 줄)에서 만들어요: 셸이 `lua -e "print(1)"`을 실행하면 line은 `-e "print(1)"`이고,
+    /// argv는 ["lua", "-e", "print(1)"]이에요. 따옴표로 묶은 것은 한 인자가 돼요(따옴표는 빠져요).
+    pub fn from_line(name: &str, line: &str) -> Args {
+        let mut argv = alloc::vec![Vec::from(name.as_bytes())];
+        argv.extend(split_words(line));
+        Args { argv, envp: default_env(), line: Vec::from(line.as_bytes()) }
+    }
+
+    /// 리눅스 방식(argv 배열)에서 만들어요. line은 argv[1..]을 빈칸으로 이어요.
+    pub fn from_argv(argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Args {
+        let mut line = Vec::new();
+        for (i, a) in argv.iter().skip(1).enumerate() {
+            if i > 0 {
+                line.push(b' ');
+            }
+            line.extend_from_slice(a);
+        }
+        Args { argv, envp, line }
+    }
+}
+
+/// 인자 한 줄을 낱말로 나눠요. 빈칸이 경계이고, "..."나 '...' 안의 빈칸은 경계가 아니에요.
+fn split_words(line: &str) -> Vec<Vec<u8>> {
+    let mut words = Vec::new();
+    let mut word = Vec::new();
+    let mut in_word = false;
+    let mut quote: Option<u8> = None;
+    for &b in line.as_bytes() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => word.push(b),
+            None if b == b'"' || b == b'\'' => {
+                quote = Some(b);
+                in_word = true;
+            }
+            None if b == b' ' || b == b'\t' => {
+                if in_word {
+                    words.push(core::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            None => {
+                word.push(b);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// (11단계) 우리 OS 셸이 띄운 프로그램이 받는 환경 변수. 램디스크의 /etc/environment에서 읽어요
+/// ("이름=값" 한 줄에 하나, #으로 시작하는 줄은 설명). 파일이 없으면 기본값을 써요.
+pub fn default_env() -> Vec<Vec<u8>> {
+    let mut env = Vec::new();
+    if let Ok(text) = vfs::read_all("/etc/environment") {
+        for line in text.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() || line[0] == b'#' || !line.contains(&b'=') {
+                continue;
+            }
+            env.push(Vec::from(line));
+        }
+    }
+    if env.is_empty() {
+        for v in ["PATH=/bin:/disk/bin", "HOME=/home", "TERM=dumb"] {
+            env.push(Vec::from(v.as_bytes()));
+        }
+    }
+    env
+}
 
 /// 프로그램 파일을 실행해요. 새 프로세스의 pid를 돌려줘요.
 /// cwd는 상대 경로를 풀 기준 디렉터리, args는 프로그램에게 넘길 인자 문자열이에요.
 pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
-    let path = fs::resolve(cwd, path);
-    let name = path.rsplit('/').next().unwrap_or("?");
-
-    let l4 = memory::new_address_space().ok_or(SysError::NoMemory)?;
-    // ELF 파일 전체를 메모리로 읽어 와요. 램디스크(/bin)든 디스크(/disk)든 vfs가 알아서 읽어요.
-    // 그래서 /disk에 복사해 둔 프로그램도 실행할 수 있어요.
-    let loaded = vfs::read_all(&path).and_then(|elf| load_elf(l4, &elf));
-    let (entry, mut pages) = match loaded {
-        Ok(v) => v,
-        Err(e) => {
-            memory::free_address_space(l4);
-            return Err(e);
-        }
-    };
-    let (stack_pointer, arg_ptr) = match setup_stack(l4, args.as_bytes()) {
-        Ok(v) => v,
-        Err(e) => {
-            memory::free_address_space(l4);
-            return Err(e);
-        }
-    };
-    pages += USER_STACK_PAGES as usize;
-
-    let user = UserInfo { l4, entry, stack_pointer, arg_ptr, arg_len: args.len() as u64, pages, heap_end: HEAP_START };
+    let resolved = fs::resolve(cwd, path);
+    let name = resolved.rsplit('/').next().unwrap_or("?");
+    let (l4, built) = build(cwd, path, Args::from_line(path, args))?;
+    let user = built.user_info(l4);
     match scheduler::add_user(name, user) {
         Some(pid) => {
-            crate::serial_println!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, path, entry, pages, l4);
+            crate::serial_println!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, resolved, built.entry, built.pages, l4);
             Ok(pid)
         }
         None => {
@@ -89,6 +170,7 @@ pub struct NewImage {
 ///
 ///   바뀌는 것: 주소 공간 전체(코드, 데이터, 스택), 이름, SIGINT 무시 설정
 ///   그대로인 것: pid, 부모, 프로세스 그룹, 지금 디렉터리, 그리고 파일 디스크립터 표 전부
+///                ((11단계) FD_CLOEXEC 표시가 있는 번호는 닫아요. 리눅스와 같아요.)
 ///
 /// 파일 디스크립터 표가 그대로라는 게 핵심이에요. 셸은 fork한 자식에서 0번, 1번을 파이프나
 /// 파일로 바꿔 놓고 exec해요. 새 프로그램(grep 등)은 아무것도 모른 채 read(0), write(1)을 하는데
@@ -96,42 +178,133 @@ pub struct NewImage {
 ///
 /// 새 주소 공간을 다 만든 다음에야 옛것을 버려요. 그래서 파일이 없거나 ELF가 잘못돼서 실패하면
 /// 옛 프로그램이 멀쩡히 남아 오류를 받아요(셸 자식이 "command not found"를 찍을 수 있어요).
-pub fn exec(cwd: &str, path: &str, args: &str) -> Result<NewImage, SysError> {
-    let path = fs::resolve(cwd, path);
-    let name = path.rsplit('/').next().unwrap_or("?");
-
-    let l4 = memory::new_address_space().ok_or(SysError::NoMemory)?;
-    let loaded = vfs::read_all(&path)
-        .and_then(|elf| load_elf(l4, &elf))
-        .and_then(|(entry, pages)| setup_stack(l4, args.as_bytes()).map(|(sp, arg)| (entry, pages, sp, arg)));
-    let (entry, pages, stack_pointer, arg_ptr) = match loaded {
-        Ok(v) => v,
-        Err(e) => {
-            memory::free_address_space(l4);
-            return Err(e);
-        }
-    };
+pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
+    let (l4, built) = build(cwd, path, args)?;
+    let name = String::from(built.path.rsplit('/').next().unwrap_or("?"));
 
     // 여기부터는 실패하지 않아요. 새 주소 공간으로 갈아타고 옛것을 버려요.
-    let old_l4 = scheduler::with_current(|t| {
+    let (old_l4, closed) = scheduler::with_current(|t| {
         let user = t.user.as_mut().expect("exec on a kernel task");
         let old = user.l4;
-        *user = UserInfo { l4, entry, stack_pointer, arg_ptr, arg_len: args.len() as u64, pages: pages + USER_STACK_PAGES as usize, heap_end: HEAP_START };
-        t.name = alloc::string::String::from(name);
+        *user = built.user_info(l4);
+        t.name = name;
         t.ignore_sigint = false;
-        old
+        // (11단계) 프로그램 함수로 정해 둔 시그널 처리는 새 프로그램에 없으니 기본으로 돌려요.
+        // "무시"는 그대로 물려줘요(유닉스 규칙: nohup이 이걸 써요).
+        for a in t.sigactions.iter_mut() {
+            if a.handler > 1 {
+                *a = crate::task::SigAction::default();
+            }
+        }
+        if t.sigactions[scheduler::SIGINT as usize].handler == 1 {
+            t.ignore_sigint = true;
+        }
+        // (11단계) FD_CLOEXEC 번호들을 닫아요(락 밖에서 버려요).
+        let mut closed = Vec::new();
+        for fd in 0..t.files.len().min(64) {
+            if t.cloexec & (1 << fd) != 0 {
+                if let Some(f) = t.files[fd].take() {
+                    closed.push(f);
+                }
+            }
+        }
+        t.cloexec = 0;
+        (old, closed)
     });
+    drop(closed);
     unsafe { memory::switch_l4(l4) };
+    // 옛 프로그램의 부동소수점/SSE 레지스터 값이 새 프로그램에 남지 않게 처음 상태로 돌려요.
+    crate::task::reset_fpu();
+    crate::task::write_fs_base(0);
     let freed = memory::free_address_space(old_l4);
-    crate::serial_println!("[proc] #{} exec {}: 진입점 {:#x}, 옛 주소 공간 프레임 {}개 반납", scheduler::current_id(), path, entry, freed);
-    Ok(NewImage { entry, stack_pointer, arg_ptr, arg_len: args.len() as u64 })
+    crate::serial_println!("[proc] #{} exec {}: 진입점 {:#x}, 옛 주소 공간 프레임 {}개 반납", scheduler::current_id(), built.path, built.entry, freed);
+    Ok(NewImage { entry: built.entry, stack_pointer: built.stack_pointer, arg_ptr: built.arg_ptr, arg_len: built.arg_len })
+}
+
+/// 새 주소 공간에 다 올려 둔 프로그램
+struct Built {
+    path: String,
+    entry: u64,
+    stack_pointer: u64,
+    arg_ptr: u64,
+    arg_len: u64,
+    pages: usize,
+    brk_start: u64,
+}
+
+impl Built {
+    fn user_info(&self, l4: u64) -> UserInfo {
+        let mut user = UserInfo::new(l4, self.entry, self.stack_pointer, self.arg_ptr, self.arg_len, self.pages);
+        user.brk_start = self.brk_start;
+        user.brk_end = self.brk_start;
+        user.regions.push(Region { start: USER_STACK_GUARD + PAGE_SIZE, end: USER_STACK_TOP, flags: USER | WRITABLE | NO_EXECUTE, kind: Kind::Stack });
+        user
+    }
+}
+
+/// 프로그램 파일을 읽어 새 주소 공간에 올리고 스택까지 꾸며요. 실패하면 만든 주소 공간은 버려요.
+fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
+    let mut resolved = fs::resolve(cwd, path);
+    let mut args = args;
+    let mut file = vfs::read_all(&resolved)?;
+    // (11단계) "#!"로 시작하는 스크립트: 첫 줄에 적힌 해석기를 대신 실행하고 스크립트 경로를 인자로 줘요.
+    //   #!/bin/lua          ->  /bin/lua 스크립트경로 인자들...
+    // 한 번만 풀어요(해석기가 또 스크립트면 거절).
+    if file.starts_with(b"#!") {
+        let first = file[2..].split(|&b| b == b'\n').next().unwrap_or(b"");
+        let first = core::str::from_utf8(first).map_err(|_| SysError::BadExec)?.trim();
+        let (interp, opt) = match first.find([' ', '\t']) {
+            Some(i) => (&first[..i], first[i..].trim()),
+            None => (first, ""),
+        };
+        if interp.is_empty() {
+            return Err(SysError::BadExec);
+        }
+        let mut argv = alloc::vec![Vec::from(interp.as_bytes())];
+        if !opt.is_empty() {
+            argv.push(Vec::from(opt.as_bytes()));
+        }
+        argv.push(Vec::from(resolved.as_bytes()));
+        argv.extend(args.argv.into_iter().skip(1));
+        args = Args::from_argv(argv, args.envp);
+        resolved = fs::resolve(cwd, interp);
+        file = vfs::read_all(&resolved)?;
+        if file.starts_with(b"#!") {
+            return Err(SysError::BadExec);
+        }
+    }
+    let l4 = memory::new_address_space().ok_or(SysError::NoMemory)?;
+    let result = load_elf(l4, &file, &resolved).and_then(|elf| {
+        drop(file);
+        let (sp, arg_ptr, stack_pages) = setup_stack(l4, &args, &resolved, &elf)?;
+        Ok(Built {
+            path: resolved.clone(),
+            entry: elf.entry,
+            stack_pointer: sp,
+            arg_ptr,
+            arg_len: args.line.len() as u64,
+            pages: elf.pages + stack_pages,
+            brk_start: elf.brk_start,
+        })
+    });
+    match result {
+        Ok(b) => Ok((l4, b)),
+        Err(e) => {
+            memory::free_address_space(l4);
+            Err(e)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // ELF 읽기
 // ---------------------------------------------------------------------------
 
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1; // 실행 가능
 const PF_W: u32 = 2; // 쓰기 가능
 
@@ -145,41 +318,82 @@ fn read_u64(b: &[u8], at: usize) -> Result<u64, SysError> {
     b.get(at..at + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
 }
 
-/// ELF 파일을 주소 공간 l4에 올려요. (진입점, 매핑한 페이지 수)를 돌려줘요.
+/// 올린 프로그램에 대해 스택(보조 벡터)에 적어 줄 것들
+struct Elf {
+    entry: u64,
+    /// 메모리에 올라간 프로그램 헤더 표의 주소, 칸 크기, 칸 수 (AT_PHDR, AT_PHENT, AT_PHNUM)
+    phdr: u64,
+    phent: u64,
+    phnum: u64,
+    /// 올린 페이지 수
+    pages: usize,
+    /// 프로그램 끝 다음 페이지 (리눅스식 brk 힙이 여기서 시작해요)
+    brk_start: u64,
+}
+
+/// ELF 파일을 주소 공간 l4에 올려요.
 /// 파일은 사용자가 만든 것일 수도 있으니 모든 숫자를 의심하고 확인해요.
-fn load_elf(l4: u64, elf: &[u8]) -> Result<(u64, usize), SysError> {
-    // ELF 헤더: 0x7f 'E' 'L' 'F', 64비트(2), 리틀 엔디언(1), 실행 파일(2), x86_64(0x3e)
+///
+/// (11단계) 두 종류를 받아요.
+///   ET_EXEC: 정해진 주소에 올려야 하는 보통의 실행 파일. 우리 OS 프로그램(0x80_0000_0000)과
+///            `musl-gcc -static`으로 만든 리눅스 프로그램(0x400000)이 이거예요.
+///   ET_DYN:  어디에 올려도 되는 위치 독립 실행 파일(`-static-pie`, Rust의 linux-musl 기본값).
+///            PIE_BASE에 올리고 모든 주소에 PIE_BASE를 더해요. 주소를 고쳐 쓰는(재배치) 일은
+///            프로그램이 시작하자마자 스스로 해요(musl의 rcrt1.o). 커널은 AT_PHDR만 정확히 알려 주면 돼요.
+/// 동적 링크 프로그램(PT_INTERP, "공유 라이브러리를 불러 줄 프로그램"이 따로 있는 것)은 아직 못 돌려요.
+fn load_elf(l4: u64, elf: &[u8], path: &str) -> Result<Elf, SysError> {
+    // ELF 헤더: 0x7f 'E' 'L' 'F', 64비트(2), 리틀 엔디언(1), 실행 파일(2) 또는 위치 독립(3), x86_64(0x3e)
     if elf.get(0..4) != Some(b"\x7fELF") || elf.get(4) != Some(&2) || elf.get(5) != Some(&1) {
         return Err(SysError::BadExec);
     }
-    if read_u16(elf, 16)? != 2 || read_u16(elf, 18)? != 0x3e {
+    let kind = read_u16(elf, 16)?;
+    if (kind != ET_EXEC && kind != ET_DYN) || read_u16(elf, 18)? != 0x3e {
         return Err(SysError::BadExec);
     }
-    let entry = read_u64(elf, 24)?;
+    let bias = if kind == ET_DYN { PIE_BASE } else { 0 };
+    let entry = read_u64(elf, 24)?.checked_add(bias).ok_or(SysError::BadExec)?;
     let ph_offset = read_u64(elf, 32)? as usize;
     let ph_size = read_u16(elf, 54)? as usize;
     let ph_count = read_u16(elf, 56)? as usize;
-    if !(USER_START..USER_STACK_GUARD).contains(&entry) {
+    if !(USER_START..USER_STACK_GUARD).contains(&entry) || ph_size < 56 || ph_count > 64 {
         return Err(SysError::BadExec);
     }
 
     let mut pages = 0;
+    let mut highest = 0;
+    let mut phdr = None;
     for i in 0..ph_count {
         let ph = ph_offset + i * ph_size;
-        if read_u32(elf, ph)? != PT_LOAD {
+        let kind = read_u32(elf, ph)?;
+        if kind == PT_INTERP {
+            // 화면과 시리얼 둘 다에 알려요(셸의 "bad ELF"만으로는 왜인지 알 수 없으니까요).
+            let text = alloc::format!("{}: dynamically linked (needs a shared-library loader /lib/ld-*.so, which my_os does not have). rebuild it with -static\n", path);
+            crate::console::console_write(text.as_bytes());
+            return Err(SysError::BadExec);
+        }
+        if kind == PT_PHDR {
+            phdr = Some(read_u64(elf, ph + 16)? + bias);
+        }
+        if kind != PT_LOAD {
             continue; // LOAD가 아닌 항목(스택 설정 정보 등)은 건너뛰어요.
         }
         let flags = read_u32(elf, ph + 4)?;
         let offset = read_u64(elf, ph + 8)? as usize;
-        let vaddr = read_u64(elf, ph + 16)?;
+        let vaddr = read_u64(elf, ph + 16)?.checked_add(bias).ok_or(SysError::BadExec)?;
         let filesz = read_u64(elf, ph + 32)?;
         let memsz = read_u64(elf, ph + 40)?;
         let end = vaddr.checked_add(memsz).ok_or(SysError::BadExec)?;
         // 사용자 공간 밖(특히 커널 쪽)에 올려 달라는 파일은 거절해요.
-        if vaddr < USER_START || end > USER_STACK_GUARD || filesz > memsz {
+        // (11단계) mmap 영역과 겹쳐도 안 돼요.
+        if vaddr < USER_START || end > vm::MMAP_BASE || filesz > memsz {
             return Err(SysError::BadExec);
         }
         let file_bytes = elf.get(offset..offset + filesz as usize).ok_or(SysError::BadExec)?;
+        // 프로그램 헤더 표가 이 구역 안에 들어 있으면, 메모리에서 그 주소를 알 수 있어요(AT_PHDR).
+        if phdr.is_none() && offset <= ph_offset && ph_offset < offset + filesz as usize {
+            phdr = Some(vaddr + (ph_offset - offset) as u64);
+        }
+        highest = highest.max(end);
 
         // 페이지 권한: 항상 USER. 쓰기 가능한 구역만 WRITABLE, 실행할 구역이 아니면 NO_EXECUTE.
         let mut page_flags = USER;
@@ -193,8 +407,15 @@ fn load_elf(l4: u64, elf: &[u8]) -> Result<(u64, usize), SysError> {
         let mut page = vaddr & !(PAGE_SIZE - 1);
         while page < end {
             // 이 페이지의 프레임: 이미 매핑돼 있으면(앞 구역과 한 페이지를 나눠 쓰면) 그걸 써요.
+            // (11단계) 그때 권한은 두 구역의 것을 합쳐요(한쪽이 쓰기면 쓰기 가능, 한쪽이 실행이면 실행 가능).
+            // C 프로그램은 "읽기만" 구역과 "읽고 쓰기" 구역이 한 페이지를 나눠 쓰는 일이 흔해요.
             let frame = match memory::translate(l4, page) {
-                Some(t) => t.physical,
+                Some(t) => {
+                    let old = memory::page_flags(l4, page).unwrap_or(USER | NO_EXECUTE);
+                    let merged = USER | ((old | page_flags) & WRITABLE) | (old & page_flags & NO_EXECUTE);
+                    memory::protect_user(l4, page, merged);
+                    t.physical & !(PAGE_SIZE - 1)
+                }
                 None => {
                     let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
                     memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
@@ -213,33 +434,142 @@ fn load_elf(l4: u64, elf: &[u8]) -> Result<(u64, usize), SysError> {
             page += PAGE_SIZE;
         }
     }
-    Ok((entry, pages))
+    if pages == 0 {
+        return Err(SysError::BadExec);
+    }
+    let _ = NATIVE_START;
+    Ok(Elf {
+        entry,
+        phdr: phdr.unwrap_or(0),
+        phent: ph_size as u64,
+        phnum: ph_count as u64,
+        pages,
+        brk_start: vm::page_up(highest),
+    })
 }
 
-/// 사용자 스택을 매핑하고 인자 문자열을 꼭대기에 놓아요. (처음 rsp, 인자 주소)를 돌려줘요.
+// ---------------------------------------------------------------------------
+// 처음 스택 꾸미기
+// ---------------------------------------------------------------------------
+
+/// 보조 벡터(auxv)의 종류 번호. 커널이 프로그램에게 "너는 이런 곳에 올라가 있어"를 알려 주는 표예요.
+const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
+const AT_FLAGS: u64 = 8;
+const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_HWCAP: u64 = 16;
+const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
+const AT_RANDOM: u64 = 25;
+const AT_EXECFN: u64 = 31;
+
+/// 사용자 스택을 매핑하고 프로그램에게 줄 것을 꼭대기에 놓아요. (처음 rsp, 인자 한 줄의 주소, 붙인 페이지 수)를 돌려줘요.
 ///
-/// 스택 모양 (높은 주소가 위)
-///   USER_STACK_TOP      --------
-///                       인자 문자열 ("hello.txt" 같은 것)
-///   arg_ptr             --------
-///                       (16바이트 정렬)
-///   rsp = 정렬 - 8      --------   <- 함수가 call로 불렸을 때와 같은 모양(호출 규약)
-///   ...
-///   USER_STACK_GUARD    가드 페이지(매핑 안 함): 스택이 넘치면 여기서 페이지 폴트
-fn setup_stack(l4: u64, args: &[u8]) -> Result<(u64, u64), SysError> {
-    let bottom = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
-    let mut top_frame = 0;
-    for i in 0..USER_STACK_PAGES {
+/// (11단계) 리눅스(System V x86_64 ABI)가 정한 모양이에요. 높은 주소가 위.
+///
+///   USER_STACK_TOP  --------
+///                   글자들: 인자 한 줄(우리 OS 프로그램용), argv 문자열, envp 문자열, 실행 파일 경로
+///                   무작위 16바이트 (AT_RANDOM: C 라이브러리가 스택 보호 값을 만들 때 써요)
+///                   (16바이트 정렬)
+///                   보조 벡터: (종류, 값) 쌍들 ... (AT_NULL, 0)
+///                   envp[0] ... envp[n-1], NULL
+///                   argv[0] ... argv[argc-1], NULL
+///   rsp ->          argc                       <- rsp가 16의 배수인 곳
+///
+/// C 프로그램의 _start는 rsp에서 argc를 읽고, 그 위의 배열들을 따라가요.
+/// 우리 OS 프로그램(ulib)은 10단계까지처럼 rdi = 인자 한 줄의 주소, rsi = 길이를 받아요.
+/// 둘 다 같은 스택을 받아서, 커널은 어느 쪽 프로그램인지 구별할 필요가 없어요.
+fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf) -> Result<(u64, u64, usize), SysError> {
+    let total: usize = args.argv.iter().chain(args.envp.iter()).map(|a| a.len() + 1 + 8).sum::<usize>() + args.line.len() + path.len();
+    if total > MAX_ARG_BYTES || args.argv.is_empty() {
+        return Err(SysError::TooBig);
+    }
+    // 커널 힙에 스택 꼭대기 모양을 먼저 만들고, 마지막에 한꺼번에 사용자 페이지로 복사해요.
+    // 위쪽(글자들)은 높은 주소부터 아래로 쌓아요.
+    let mut strings: Vec<u8> = Vec::new(); // 거꾸로 쌓지 않고, 크기를 먼저 정한 뒤 앞에서부터 채워요.
+    let mut place = |bytes: &[u8], nul: bool| -> usize {
+        let at = strings.len();
+        strings.extend_from_slice(bytes);
+        if nul {
+            strings.push(0);
+        }
+        at
+    };
+    let line_at = place(&args.line, true);
+    let argv_at: Vec<usize> = args.argv.iter().map(|a| place(a, true)).collect();
+    let envp_at: Vec<usize> = args.envp.iter().map(|e| place(e, true)).collect();
+    let execfn_at = place(path.as_bytes(), true);
+    let mut random = [0u8; 16];
+    crate::random::fill(&mut random);
+    let random_at = place(&random, false);
+
+    let strings_base = (USER_STACK_TOP - strings.len() as u64) & !0xf;
+    let addr = |at: usize| strings_base + at as u64;
+
+    let mut words: Vec<u64> = Vec::new();
+    words.push(args.argv.len() as u64);
+    words.extend(argv_at.iter().map(|&a| addr(a)));
+    words.push(0);
+    words.extend(envp_at.iter().map(|&a| addr(a)));
+    words.push(0);
+    let hwcap = unsafe { core::arch::x86_64::__cpuid(1).edx } as u64;
+    for (k, v) in [
+        (AT_PHDR, elf.phdr), (AT_PHENT, elf.phent), (AT_PHNUM, elf.phnum),
+        (AT_PAGESZ, PAGE_SIZE), (AT_BASE, 0), (AT_FLAGS, 0), (AT_ENTRY, elf.entry),
+        (AT_UID, 0), (AT_EUID, 0), (AT_GID, 0), (AT_EGID, 0),
+        (AT_HWCAP, hwcap), (AT_CLKTCK, crate::pic::TIMER_HZ as u64), (AT_SECURE, 0),
+        (AT_RANDOM, addr(random_at)), (AT_EXECFN, addr(execfn_at)), (AT_NULL, 0),
+    ] {
+        words.push(k);
+        words.push(v);
+    }
+    // rsp(argc 자리)가 16의 배수가 되게 해요.
+    let mut sp = strings_base - words.len() as u64 * 8;
+    if sp % 16 != 0 {
+        sp -= 8;
+        words.push(0); // 맨 위에 빈칸 하나 (보조 벡터 뒤라 아무도 안 봐요)
+    }
+    let sp_end = sp + words.len() as u64 * 8;
+    let _ = sp_end;
+
+    // 꼭대기부터 sp까지 덮는 페이지를 지금 붙여요. 나머지 스택은 쓸 때 붙어요(vm.rs).
+    let first_page = sp & !(PAGE_SIZE - 1);
+    let mut page = first_page;
+    let mut pages = 0;
+    while page < USER_STACK_TOP {
         let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
-        memory::map(l4, bottom + i * PAGE_SIZE, frame, USER | WRITABLE | NO_EXECUTE).map_err(|_| SysError::NoMemory)?;
-        top_frame = frame; // 마지막(가장 높은) 페이지
+        memory::map(l4, page, frame, USER | WRITABLE | NO_EXECUTE).map_err(|_| SysError::NoMemory)?;
+        pages += 1;
+        page += PAGE_SIZE;
     }
-    // 인자는 셸 한 줄(76글자)보다 짧아서 꼭대기 페이지 하나에 다 들어가요.
-    if args.len() > 256 {
-        return Err(SysError::Invalid);
+    // 새 주소 공간은 아직 CR3에 없으니, 페이지마다 물리 메모리 매핑으로 찾아 써요.
+    copy_to_user_space(l4, strings_base, &strings)?;
+    let mut word_bytes = Vec::with_capacity(words.len() * 8);
+    for w in &words {
+        word_bytes.extend_from_slice(&w.to_le_bytes());
     }
-    let arg_ptr = (USER_STACK_TOP - args.len() as u64) & !0xf;
-    let dst = memory::phys_to_virt(top_frame) + (arg_ptr - (USER_STACK_TOP - PAGE_SIZE));
-    unsafe { core::ptr::copy_nonoverlapping(args.as_ptr(), dst as *mut u8, args.len()) };
-    Ok((arg_ptr - 8, arg_ptr))
+    copy_to_user_space(l4, sp, &word_bytes)?;
+    Ok((sp, addr(line_at), pages))
+}
+
+/// 아직 CR3에 올리지 않은 주소 공간 l4의 address에 bytes를 써요(페이지 경계를 넘어도 돼요).
+fn copy_to_user_space(l4: u64, address: u64, bytes: &[u8]) -> Result<(), SysError> {
+    let mut done = 0;
+    while done < bytes.len() {
+        let at = address + done as u64;
+        let t = memory::translate(l4, at).ok_or(SysError::Fault)?;
+        let room = (PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize;
+        let n = room.min(bytes.len() - done);
+        unsafe { core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), memory::phys_to_virt(t.physical) as *mut u8, n) };
+        done += n;
+    }
+    Ok(())
 }

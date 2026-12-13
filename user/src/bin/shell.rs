@@ -31,6 +31,7 @@
 #![no_main]
 
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use ulib::{color, eprintln, print, println, Ipv4, MacFmt, ProcInfo, StrBuf};
 
 ulib::entry!(main);
@@ -40,7 +41,31 @@ const MAX_STAGES: usize = 8;
 /// 동시에 기억하는 뒤쪽 작업 수
 const MAX_JOBS: usize = 8;
 
-fn main(_args: &str) -> i64 {
+/// (11단계) `sh -c "명령"`으로 불렸는지. C 프로그램의 system()과 popen()이 이렇게 불러요.
+/// 그때는 명령 한 줄만 실행하고 끝나요. 프로세스 그룹과 키보드 주인은 건드리지 않아요(부른 프로그램의 것이니까요).
+static NESTED: AtomicBool = AtomicBool::new(false);
+/// (11단계) 마지막으로 앞쪽에서 실행한 명령의 종료 코드 (`sh -c`가 그대로 돌려줘요)
+static LAST_CODE: AtomicI64 = AtomicI64::new(0);
+
+fn main(args: &str) -> i64 {
+    if let Some(command) = args.trim_start().strip_prefix("-c") {
+        NESTED.store(true, Ordering::Relaxed);
+        let command = command.trim();
+        // 따옴표로 한 번 감싸 넘겨 오면 벗겨요: sh -c "ls /bin"
+        let command = command
+            .strip_prefix('"').and_then(|c| c.strip_suffix('"'))
+            .or_else(|| command.strip_prefix('\'').and_then(|c| c.strip_suffix('\'')))
+            .unwrap_or(command);
+        let mut shell = Shell { jobs: [const { None }; MAX_JOBS] };
+        if command.is_empty() {
+            return 0;
+        }
+        if let Some(code) = shell.run_line(command) {
+            return code;
+        }
+        ulib::flush();
+        return LAST_CODE.load(Ordering::Relaxed);
+    }
     // 셸은 자기만의 그룹을 갖고, 키보드의 주인(foreground)이 돼요.
     // Ctrl+C는 앞쪽 그룹 전체에 가는데, 셸 자신은 무시해요(셸이 죽으면 곤란하니까).
     let _ = ulib::setpgid(0, 0);
@@ -271,7 +296,9 @@ impl Shell {
                 pgid = pid; // 첫 프로세스의 번호가 그룹 번호가 돼요.
             }
             // 자식도 스스로 하지만, 누가 먼저 돌지 모르니 셸도 해 둬요(경쟁 없애기).
-            let _ = ulib::setpgid(pid, pgid);
+            if !NESTED.load(Ordering::Relaxed) {
+                let _ = ulib::setpgid(pid, pgid);
+            }
             pids[started] = pid;
             started += 1;
             // 셸이 들고 있던 파이프 끝은 이제 필요 없어요. 꼭 닫아야 해요:
@@ -306,7 +333,10 @@ impl Shell {
         }
 
         // 앞쪽 작업: 키보드와 Ctrl+C를 이 그룹에게 넘기고 다 끝날 때까지 기다려요.
-        ulib::set_foreground(pgid);
+        let nested = NESTED.load(Ordering::Relaxed);
+        if !nested {
+            ulib::set_foreground(pgid);
+        }
         let mut last_code = 0;
         for (i, &pid) in pids[..started].iter().enumerate() {
             match ulib::waitpid(pid as i64, false) {
@@ -318,6 +348,10 @@ impl Shell {
                 Ok(None) => {}
                 Err(e) => println!("wait: {}", e),
             }
+        }
+        LAST_CODE.store(last_code, Ordering::Relaxed);
+        if nested {
+            return;
         }
         ulib::set_foreground(ulib::getpid());
         if last_code != 0 && started == count {
@@ -404,7 +438,9 @@ fn redirect(file: &str, mode: u64, target: u64) -> Result<(), ()> {
 
 /// fork한 자식이 할 일: 그룹에 들어가고, 입출력을 잇고, 프로그램이 돼요. 돌아오지 않아요.
 fn child_stage(stage: &Stage, pgid: u64, prev_read: Option<u64>, next: Option<(u64, u64)>) -> ! {
-    let _ = ulib::setpgid(0, pgid); // pgid 0 = 내가 첫 단계라서 내 번호로 새 그룹
+    if !NESTED.load(Ordering::Relaxed) {
+        let _ = ulib::setpgid(0, pgid); // pgid 0 = 내가 첫 단계라서 내 번호로 새 그룹
+    }
     ulib::ignore_sigint(false); // 셸은 Ctrl+C를 무시하지만 자식은 받아야 해요.
     if let Some(r) = prev_read {
         let _ = ulib::dup2(r, 0); // 0번 = 앞 단계에서 오는 파이프
@@ -559,6 +595,8 @@ fn help() {
     println!("{}programs in /bin:{} ls [DIR], cat [FILE...], cp FROM TO, hello [ARGS], counter, bad [WHAT], forktest", color::WHITE, color::RESET);
     println!("{}packages:{} pkg update | search [WORD] | info NAME | install NAME | remove NAME | list | upgrade", color::WHITE, color::RESET);
     println!("  installed programs go to /disk/bin. the shell looks in /bin first, then /disk/bin.");
+    println!("{}Linux C programs (musl):{} chello cinfo cmem cfile cproc ccrash   lua [FILE]   (lua /home/hello.lua)", color::WHITE, color::RESET);
+    println!("  sh -c CMD runs one command line (C programs use it for system() and popen())");
 }
 
 /// kill [-INT|-TERM|-KILL|-2|-9|-15] PID 또는 %PGID(작업 전체)

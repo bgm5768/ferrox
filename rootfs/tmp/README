@@ -1,0 +1,2 @@
+Temporary files. This is the RAM disk, so they are gone after a reboot.
+(stage 11) C programs usually make their temporary files here.
