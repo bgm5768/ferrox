@@ -4,7 +4,7 @@
 //! 화면에 쓰기, 파일 열기, 프로그램 띄우기를 모두 시스템 호출로 커널에 부탁해요.
 //!
 //! 셸 안에서 바로 하는 명령(내장 명령): help, cd, pwd, echo, mkdir, rm, ps, kill, sleep,
-//! mem, clear, exit, run
+//! mem, clear, exit, run, 그리고 5단계에서 늘어난 df, sync, format, shutdown
 //! 그 밖의 단어는 프로그램 이름으로 보고 /bin/<이름>을 새 프로세스로 띄워요(ls, cat, hello ...).
 //! 줄 끝에 &를 붙이면 기다리지 않고 뒤에서 돌게 둬요.
 
@@ -79,6 +79,16 @@ fn run_line(text: &str) -> Option<i64> {
             Err(_) => println!("usage: sleep SECONDS"),
         },
         "mem" => mem(),
+        "df" => df(),
+        "sync" => match ulib::sync() {
+            Ok(()) => println!("synced: everything written so far is on the disk"),
+            Err(e) => println!("sync: {}", e),
+        },
+        "format" => format(rest),
+        "shutdown" | "poweroff" => {
+            println!("syncing the disk and powering off...");
+            ulib::shutdown();
+        }
         "clear" => print!("\x0c"),
         "exit" => return Some(rest.parse().unwrap_or(0)),
         "run" => {
@@ -94,9 +104,11 @@ fn run_line(text: &str) -> Option<i64> {
 fn help() {
     println!("{}built-in:{} help cd pwd echo mkdir rm ps kill sleep mem clear exit", color::WHITE, color::RESET);
     println!("  echo TEXT > FILE   write a file     echo TEXT >> FILE   append");
-    println!("{}programs in /bin:{} ls [DIR], cat FILE..., hello [ARGS], counter, bad [WHAT]", color::WHITE, color::RESET);
+    println!("{}disk:{} df   sync   shutdown   format yes (erases /disk)", color::WHITE, color::RESET);
+    println!("  files under /disk are saved on the disk and survive a reboot. / and /tmp are RAM.");
+    println!("{}programs in /bin:{} ls [DIR], cat FILE..., cp FROM TO, hello [ARGS], counter, bad [WHAT]", color::WHITE, color::RESET);
     println!("  add & at the end to run in the background, Ctrl+C stops the one you wait for");
-    println!("  try: ls /bin   cat /README.txt   hello & then hello   bad kernel");
+    println!("  try: echo hi > /disk/note.txt   then shutdown, boot again, cat /disk/note.txt");
 }
 
 fn report(what: &str, path: &str, result: ulib::Result<()>) {
@@ -201,4 +213,54 @@ fn mem() {
     println!("kernel heap   {} / {} KiB used", info.heap_used / 1024, info.heap_size / 1024);
     println!("RAM frames    {} in use ({} KiB) of {} MiB", info.frames_used, info.frames_used * 4, info.memory_bytes / 1024 / 1024);
     println!("tasks         {}   context switches {}", info.tasks, info.switches);
+}
+
+/// df: 파일 시스템마다 크기와 사용량. / 는 램디스크, /disk 는 디스크예요.
+fn df() {
+    println!("{}FS       MOUNT  SIZE KiB  USED KiB  FREE KiB  USE%  FILES      SAVED{}", color::WHITE, color::RESET);
+    for (name, path) in [("ramdisk", "/"), ("MyFS", "/disk")] {
+        let s = match ulib::statfs(path) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("{:8} {:6} ({})", name, path, e);
+                continue;
+            }
+        };
+        // /disk가 마운트되지 않았으면 / (램디스크)의 값이 돌아와요. 그러면 디스크가 없는 거예요.
+        if path == "/disk" && s.persistent == 0 {
+            println!("{:8} {:6} (no data disk attached)", name, path);
+            continue;
+        }
+        let free = s.total_bytes.saturating_sub(s.used_bytes);
+        let percent = if s.total_bytes == 0 { 0 } else { s.used_bytes * 100 / s.total_bytes };
+        let mut files = StrBuf::<16>::new();
+        if s.total_files == 0 {
+            let _ = write!(files, "{}", s.used_files);
+        } else {
+            let _ = write!(files, "{}/{}", s.used_files, s.total_files);
+        }
+        println!(
+            "{:8} {:6} {:>8}  {:>8}  {:>8}  {:>3}%  {:10} {}",
+            name,
+            path,
+            s.total_bytes / 1024,
+            s.used_bytes / 1024,
+            free / 1024,
+            percent,
+            files.as_str(),
+            if s.persistent != 0 { "yes" } else { "no" }
+        );
+    }
+}
+
+/// format yes: /disk를 새로 포맷해요. 실수로 지우지 않게 "yes"를 같이 쳐야 해요.
+fn format(rest: &str) {
+    if rest != "yes" {
+        println!("format erases every file under /disk. type: format yes");
+        return;
+    }
+    match ulib::format_disk() {
+        Ok(()) => println!("/disk formatted: it is empty now"),
+        Err(e) => println!("format: {}", e),
+    }
 }

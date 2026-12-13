@@ -19,10 +19,10 @@
 //! 확인 없이 "이 주소에 써 줘"를 들어주면 사용자가 커널에게 커널 메모리를 대신 망가뜨려 달라고
 //! 부탁할 수 있어요. 그래서 모든 포인터가 사용자 공간 안이고 실제로 매핑돼 있는지 먼저 봐요.
 
-use crate::fs::{self, FS};
+use crate::{fs, vfs};
 use crate::memory::{self, PAGE_SIZE, USER_END, USER_START};
 use crate::task::{Handle, MAX_FILES};
-use crate::{allocator, interrupts, keyboard, pic, process, scheduler, vga};
+use crate::{allocator, interrupts, keyboard, pic, port, process, scheduler, vga};
 use core::arch::global_asm;
 use core::sync::atomic::Ordering;
 
@@ -47,6 +47,11 @@ pub mod nr {
     pub const PANEL: u64 = 16;
     pub const UPTIME: u64 = 17;
     pub const SYSINFO: u64 = 18;
+    // 5단계에서 늘어난 것
+    pub const SYNC: u64 = 19;
+    pub const STATFS: u64 = 20;
+    pub const FORMAT: u64 = 21;
+    pub const SHUTDOWN: u64 = 22;
 }
 
 /// open의 flags 비트
@@ -60,10 +65,12 @@ const O_APPEND: u64 = 8;
 pub enum SysError {
     NotFound = 2,
     NoProcess = 3,
+    Io = 5,
     BadExec = 8,
     BadFd = 9,
     NoMemory = 12,
     Fault = 14,
+    Busy = 16,
     Exists = 17,
     NotDir = 20,
     IsDir = 21,
@@ -129,13 +136,17 @@ extern "C" fn dispatch(regs: &mut Registers) {
         }
         nr::PS => sys_ps(a, b),
         nr::KILL => sys_kill(a),
-        nr::MKDIR => with_path(a, b, |fs, path| fs.mkdir(path).map(|_| 0)),
-        nr::REMOVE => with_path(a, b, |fs, path| fs.remove(path).map(|_| 0)),
+        nr::MKDIR => user_path(a, b).and_then(|path| vfs::mkdir(&path)).map(|_| 0),
+        nr::REMOVE => user_path(a, b).and_then(|path| vfs::remove(&path)).map(|_| 0),
         nr::CHDIR => sys_chdir(a, b),
         nr::GETCWD => sys_getcwd(a, b),
         nr::PANEL => sys_panel(a, b),
         nr::UPTIME => Ok(interrupts::TICKS.load(Ordering::Relaxed) * 1000 / pic::TIMER_HZ as u64),
         nr::SYSINFO => sys_sysinfo(a),
+        nr::SYNC => vfs::sync().map(|_| 0),
+        nr::STATFS => sys_statfs(a, b, c),
+        nr::FORMAT => vfs::format_disk().map(|_| 0),
+        nr::SHUTDOWN => sys_shutdown(),
         _ => Err(SysError::NoSys),
     };
     regs.rax = match result {
@@ -208,12 +219,6 @@ fn user_path(ptr: u64, len: u64) -> Result<alloc::string::String, SysError> {
     Ok(fs::resolve(&cwd, path))
 }
 
-fn with_path(ptr: u64, len: u64, f: impl FnOnce(&mut fs::FileSystem, &str) -> SysResult) -> SysResult {
-    let path = user_path(ptr, len)?;
-    let mut guard = FS.lock();
-    f(guard.as_mut().unwrap(), &path)
-}
-
 // ---------------------------------------------------------------------------
 // 파일과 입출력
 // ---------------------------------------------------------------------------
@@ -237,8 +242,8 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
             vga::console_write(bytes);
             Ok(len)
         }
-        Handle::File { inode, offset, writable: true } => {
-            let n = FS.lock().as_mut().unwrap().write(inode, offset, bytes)?;
+        Handle::File { file, offset, writable: true } => {
+            let n = vfs::write(file, offset, bytes)?;
             set_offset(fd, offset + n);
             Ok(n as u64)
         }
@@ -264,8 +269,8 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             }
             scheduler::wait_for_key(keyboard::has_line);
         },
-        Handle::File { inode, offset, .. } => {
-            let n = FS.lock().as_ref().unwrap().read(inode, offset, buf)?;
+        Handle::File { file, offset, .. } => {
+            let n = vfs::read(file, offset, buf)?;
             set_offset(fd, offset + n);
             Ok(n as u64)
         }
@@ -276,19 +281,15 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
 fn sys_open(ptr: u64, len: u64, flags: u64) -> SysResult {
     let path = user_path(ptr, len)?;
     let writable = flags & O_WRITE != 0;
-    let inode = {
-        let mut guard = FS.lock();
-        let fs = guard.as_mut().unwrap();
-        let inode = if flags & O_CREATE != 0 { fs.create(&path)? } else { fs.lookup(&path)? };
-        if fs.is_dir(inode)? {
-            return Err(SysError::IsDir);
-        }
-        if writable && flags & O_TRUNCATE != 0 {
-            fs.truncate(inode)?;
-        }
-        inode
-    };
-    let offset = if flags & O_APPEND != 0 { FS.lock().as_ref().unwrap().size(inode)? } else { 0 };
+    // 경로가 /disk로 시작하면 디스크, 아니면 램디스크. 어느 쪽인지는 vfs가 정해요.
+    let file = if flags & O_CREATE != 0 { vfs::create(&path)? } else { vfs::lookup(&path)? };
+    if vfs::is_dir(file)? {
+        return Err(SysError::IsDir);
+    }
+    if writable && flags & O_TRUNCATE != 0 {
+        vfs::truncate(file)?;
+    }
+    let offset = if flags & O_APPEND != 0 { vfs::size(file)? } else { 0 };
     scheduler::with_current(|t| {
         // 비어 있는 가장 작은 번호를 줘요.
         let fd = match t.files.iter().position(|f| f.is_none()) {
@@ -299,7 +300,7 @@ fn sys_open(ptr: u64, len: u64, flags: u64) -> SysResult {
             }
             None => return Err(SysError::TooManyFiles),
         };
-        t.files[fd] = Some(Handle::File { inode, offset, writable });
+        t.files[fd] = Some(Handle::File { file, offset, writable });
         Ok(fd as u64)
     })
 }
@@ -329,9 +330,7 @@ fn sys_list(ptr: u64, len: u64, out: u64, max: u64) -> SysResult {
     let path = user_path(ptr, len)?;
     let size = core::mem::size_of::<DirEntry>() as u64;
     let buf = user_bytes_mut(out, max.checked_mul(size).ok_or(SysError::Fault)?)?;
-    let guard = FS.lock();
-    let fs = guard.as_ref().unwrap();
-    let entries = fs.list(fs.lookup(&path)?)?;
+    let entries = vfs::list(&path)?;
     for (i, e) in entries.iter().take(max as usize).enumerate() {
         let mut name = [0u8; fs::MAX_NAME];
         name[..e.name.len()].copy_from_slice(e.name.as_bytes());
@@ -344,12 +343,8 @@ fn sys_list(ptr: u64, len: u64, out: u64, max: u64) -> SysResult {
 
 fn sys_chdir(ptr: u64, len: u64) -> SysResult {
     let path = user_path(ptr, len)?;
-    {
-        let guard = FS.lock();
-        let fs = guard.as_ref().unwrap();
-        if !fs.is_dir(fs.lookup(&path)?)? {
-            return Err(SysError::NotDir);
-        }
+    if !vfs::is_dir(vfs::lookup(&path)?)? {
+        return Err(SysError::NotDir);
     }
     scheduler::with_current(|t| t.cwd = path);
     Ok(0)
@@ -472,4 +467,39 @@ fn sys_sysinfo(out: u64) -> SysResult {
     };
     unsafe { (buf.as_mut_ptr() as *mut SysInfo).write_unaligned(info) };
     Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// 5단계: 디스크
+// ---------------------------------------------------------------------------
+
+/// statfs(경로, 경로 길이, 결과): 그 경로가 속한 파일 시스템의 크기와 사용량(df 명령)
+fn sys_statfs(ptr: u64, len: u64, out: u64) -> SysResult {
+    let path = user_path(ptr, len)?;
+    let buf = user_bytes_mut(out, core::mem::size_of::<vfs::FsStat>() as u64)?;
+    let stat = vfs::stat(&path)?;
+    unsafe { (buf.as_mut_ptr() as *mut vfs::FsStat).write_unaligned(stat) };
+    Ok(0)
+}
+
+/// shutdown: 디스크를 깔끔하게 내리고 QEMU의 전원을 꺼요. 돌아오지 않아요(끄기에 실패하면 멈춰 있어요).
+fn sys_shutdown() -> SysResult {
+    let result = vfs::unmount_all();
+    if result.is_ok() {
+        vga::kernel_message(format_args!("disk synced and marked clean. powering off..."));
+    } else {
+        vga::kernel_message(format_args!("disk error while syncing! powering off anyway..."));
+    }
+    crate::serial_println!("[my_os] shutdown: unmount result {:?}", result);
+    unsafe {
+        // ACPI 전원 끄기. 원래는 ACPI 표를 읽어 포트와 값을 알아내야 하지만, QEMU의 PC는
+        // 0x604 포트에 0x2000을 쓰면 꺼진다고 정해져 있어요. 0xB004는 옛날 QEMU와 Bochs용이에요.
+        port::outw(0x604, 0x2000);
+        port::outw(0xB004, 0x2000);
+        core::arch::asm!("cli");
+    }
+    vga::kernel_message(format_args!("power-off did not work. it is now safe to turn off the computer."));
+    loop {
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+    }
 }

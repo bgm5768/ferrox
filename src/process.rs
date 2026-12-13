@@ -14,7 +14,7 @@
 //!      스택 아래 한 페이지는 일부러 비워 둬서 가드 페이지가 돼요.
 //!   4. 태스크를 만들어 스케줄러에 넣어요. 처음 차례가 오면 enter_user_mode가 링 3으로 내려가요.
 
-use crate::fs::{self, FS};
+use crate::{fs, vfs};
 use crate::memory::{self, NO_EXECUTE, PAGE_SIZE, USER, USER_END, USER_START, WRITABLE};
 use crate::scheduler;
 use crate::syscall::SysError;
@@ -34,12 +34,9 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
     let name = path.rsplit('/').next().unwrap_or("?");
 
     let l4 = memory::new_address_space().ok_or(SysError::NoMemory)?;
-    let loaded = {
-        // ELF를 읽는 동안 파일 시스템 락을 잡아요(인터럽트가 꺼져요). 프로그램이 작아서 금방 끝나요.
-        let guard = FS.lock();
-        let fs = guard.as_ref().unwrap();
-        fs.lookup(&path).and_then(|inode| fs.data(inode)).and_then(|elf| load_elf(l4, elf))
-    };
+    // ELF 파일 전체를 메모리로 읽어 와요. 램디스크(/bin)든 디스크(/disk)든 vfs가 알아서 읽어요.
+    // 그래서 /disk에 복사해 둔 프로그램도 실행할 수 있어요.
+    let loaded = vfs::read_all(&path).and_then(|elf| load_elf(l4, &elf));
     let (entry, mut pages) = match loaded {
         Ok(v) => v,
         Err(e) => {

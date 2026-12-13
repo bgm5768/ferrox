@@ -253,7 +253,7 @@ pub fn draw_status(ticks: u64) {
     let _ = fmt::write(
         &mut line,
         format_args!(
-            " my_os stage 4   uptime {}.{}s   tasks {}   switches {}   user mode + files",
+            " my_os stage 5   uptime {}.{}s   tasks {}   switches {}   files on disk",
             ticks / hz,
             ticks % hz / 10,
             crate::scheduler::TASK_COUNT.load(Ordering::Relaxed),

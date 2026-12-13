@@ -1,14 +1,27 @@
-The RAM disk file system
-------------------------
-Every file and directory is a node in a list kept in kernel memory.
-A directory holds (name, node number) pairs. A file holds its bytes.
+Two file systems, one tree
+--------------------------
+/        RAM disk: nodes in kernel memory, gone at reboot.
+/disk    MyFS on the ATA disk (disk.img): kept across reboots.
 
-Programs never touch these nodes. They ask the kernel:
-  open(path, flags)  -> file descriptor (a small number)
-  read(fd, buf)      -> bytes from the current position
-  write(fd, buf)     -> bytes at the current position
-  close(fd)
-  list(path, buf)    -> directory entries
-
+Programs never see the difference. They ask the kernel:
+  open(path, flags) -> fd     read(fd, buf)    write(fd, buf)
+  close(fd)                   list(path, buf)  remove(path)
 fd 0 is the keyboard, fd 1 and 2 are the screen.
-Limits: names up to 30 bytes, files up to 256 KiB, 2 MiB in total.
+
+The disk driver (ATA PIO)
+  Ports 0x1F0-0x1F7 + 0x3F6, primary bus, slave drive.
+  Pick drive, wait 400 ns, write sector count and LBA,
+  send READ (0x20) or WRITE (0x30), wait for BSY=0 DRQ=1,
+  move 256 16-bit words per sector. FLUSH (0xE7) on sync.
+
+MyFS layout (1 KiB blocks, 4 MiB disk)
+  block 0       superblock: "MYOSDISK", sizes, clean flag
+  block 1       block bitmap: 1 bit per block
+  blocks 2-33   inode table: 512 inodes of 64 bytes
+                (kind, size, 12 direct blocks, 1 indirect)
+  blocks 34-    data: file bytes, directories, indirect blocks
+  Directory entry: inode (4), name length (1), name (27).
+  Inode 1 is the root of /disk.
+
+Limits: RAM disk names 30 bytes, files 256 KiB, 2 MiB in total.
+        MyFS names 27 bytes, files 268 KiB. No cache, no journal.

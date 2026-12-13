@@ -107,6 +107,12 @@ pub fn with_current<R>(f: impl FnOnce(&mut Task) -> R) -> R {
     f(s.tasks.iter_mut().find(|t| t.id == id).unwrap())
 }
 
+/// 살아 있는 태스크 중 하나라도 f를 만족하나요? (열린 파일 확인 같은 데 써요)
+pub fn any_task(f: impl Fn(&Task) -> bool) -> bool {
+    let guard = SCHED.lock();
+    guard.as_ref().unwrap().tasks.iter().filter(|t| t.state != State::Finished).any(|t| f(t))
+}
+
 /// ps용 태스크 정보(목록을 복사해서 락을 오래 잡지 않아요)
 pub struct TaskInfo {
     pub id: u64,

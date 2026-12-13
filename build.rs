@@ -1,11 +1,15 @@
 //! 빌드 스크립트: `cargo build`/`cargo run`을 하면 커널을 컴파일하기 "전에" 먼저 실행돼요.
 //!
-//! 하는 일 두 가지:
+//! 하는 일 세 가지:
 //!   1. user/ 폴더의 사용자 프로그램들(shell, ls, cat, ...)을 따로 빌드해요.
 //!      결과물은 보통의 ELF 실행 파일이에요. 커널과 같은 타깃을 쓰지만,
 //!      링커 스크립트(user/link.ld)로 사용자 공간 주소(0x80_0000_0000)에 배치해요.
 //!   2. rootfs/ 폴더의 파일들과 사용자 프로그램을 묶어 "초기 램디스크 이미지"(initrd.img)를 만들어요.
 //!      프로그램은 /bin/ 아래에 들어가요.
+//!
+//!   3. (5단계) 데이터 디스크 이미지 disk.img가 없으면, 4 MiB짜리 빈(0으로 채운) 파일을 만들어요.
+//!      QEMU가 이걸 두 번째 디스크로 붙이고, 커널은 빈 디스크를 보면 직접 포맷해요.
+//!      이미 있으면 절대 건드리지 않아요. 그 안에 저장한 파일이 있으니까요.
 //!
 //! 커널은 `include_bytes!`로 이 이미지를 통째로 품고 있다가, 부팅할 때 램디스크
 //! 파일 시스템에 풀어 놓아요. 디스크 드라이버가 없어도 파일을 가질 수 있는 방법이에요.
@@ -20,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// 사용자 프로그램 이름. user/src/bin/<이름>.rs 가 /bin/<이름> 이 돼요.
-const PROGRAMS: &[&str] = &["shell", "ls", "cat", "hello", "counter", "bad"];
+const PROGRAMS: &[&str] = &["shell", "ls", "cat", "cp", "hello", "counter", "bad"];
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -76,7 +80,20 @@ fn main() {
     }
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("initrd.img");
     fs::write(&out, &image).expect("could not write initrd.img");
+
+    // --- 3. 데이터 디스크 이미지 ---------------------------------------------
+    // 주의: disk.img를 지운 뒤에는 이 스크립트가 다시 돌지 않을 수 있어요(위의 rerun-if-changed 목록에
+    // 없으니까요). 그때는 README의 "디스크 이미지 다시 만들기"를 보세요.
+    let disk = root.join("disk.img");
+    if !disk.exists() {
+        let file = fs::File::create(&disk).expect("could not create disk.img");
+        file.set_len(DISK_IMAGE_SIZE).expect("could not size disk.img");
+        println!("cargo:warning=created an empty data disk: {}", disk.display());
+    }
 }
+
+/// 새로 만드는 데이터 디스크 크기: 4 MiB (블록 4096개)
+const DISK_IMAGE_SIZE: u64 = 4 * 1024 * 1024;
 
 /// rootfs/ 아래 파일을 모두 모아요. 경로는 "/docs/fs.txt" 처럼 램디스크 안의 경로로 바꿔요.
 fn collect_dir(dir: &Path, prefix: &str, files: &mut Vec<(String, Vec<u8>)>) {

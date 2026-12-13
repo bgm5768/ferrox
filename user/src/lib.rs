@@ -37,6 +37,10 @@ pub mod nr {
     pub const PANEL: u64 = 16;
     pub const UPTIME: u64 = 17;
     pub const SYSINFO: u64 = 18;
+    pub const SYNC: u64 = 19;
+    pub const STATFS: u64 = 20;
+    pub const FORMAT: u64 = 21;
+    pub const SHUTDOWN: u64 = 22;
 }
 
 /// 시스템 호출 하나. rax = 번호, rdi, rsi, rdx, r10 = 인자, 돌아오면 rax = 결과.
@@ -70,10 +74,12 @@ impl Error {
         match self.0 {
             2 => "no such file or directory",
             3 => "no such process",
+            5 => "disk I/O error",
             8 => "not a program (bad ELF)",
             9 => "bad file descriptor",
             12 => "out of memory",
             14 => "bad address (the kernel refused the pointer)",
+            16 => "busy (in use)",
             17 => "already exists",
             20 => "not a directory",
             21 => "is a directory",
@@ -259,6 +265,48 @@ pub fn sysinfo() -> SysInfo {
     let mut info = SysInfo::default();
     syscall(nr::SYSINFO, &mut info as *mut SysInfo as u64, 0, 0, 0);
     info
+}
+
+// ---------------------------------------------------------------------------
+// 5단계: 디스크
+// ---------------------------------------------------------------------------
+
+/// 디스크 캐시를 비워 달라고 해요. 이게 끝나면 지금까지 쓴 내용은 디스크에 있어요.
+pub fn sync() -> Result<()> {
+    check(syscall(nr::SYNC, 0, 0, 0, 0)).map(|_| ())
+}
+
+/// 파일 시스템 크기와 사용량(커널의 FsStat과 모양이 같아야 해요)
+#[repr(C)]
+#[derive(Default)]
+pub struct FsStat {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    /// 만들 수 있는 파일 수. 0이면 제한 없음(램디스크).
+    pub total_files: u64,
+    pub used_files: u64,
+    pub block_size: u64,
+    /// 1이면 디스크(재부팅해도 남음)
+    pub persistent: u64,
+}
+
+/// path가 속한 파일 시스템의 크기와 사용량
+pub fn statfs(path: &str) -> Result<FsStat> {
+    let mut stat = FsStat::default();
+    check(syscall(nr::STATFS, path.as_ptr() as u64, path.len() as u64, &mut stat as *mut FsStat as u64, 0))?;
+    Ok(stat)
+}
+
+/// /disk를 지우고 새로 포맷해요. 디스크 파일을 열어 둔 프로세스가 있으면 Busy.
+pub fn format_disk() -> Result<()> {
+    check(syscall(nr::FORMAT, 0, 0, 0, 0)).map(|_| ())
+}
+
+/// 디스크를 깔끔하게 내리고 전원을 꺼요. 돌아오지 않아요.
+pub fn shutdown() -> ! {
+    flush();
+    syscall(nr::SHUTDOWN, 0, 0, 0, 0);
+    loop {}
 }
 
 // ---------------------------------------------------------------------------

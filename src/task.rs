@@ -58,8 +58,15 @@ pub enum Handle {
     Keyboard,
     /// 1, 2번(표준 출력, 표준 오류): 화면
     Console,
-    /// 램디스크 파일. inode는 파일 시스템 안의 번호, offset은 다음에 읽고 쓸 위치.
-    File { inode: usize, offset: usize, writable: bool },
+    /// 파일. file은 어느 파일 시스템(램디스크/디스크)의 몇 번 아이노드인지, offset은 다음에 읽고 쓸 위치.
+    File { file: crate::vfs::FileId, offset: usize, writable: bool },
+}
+
+impl Handle {
+    /// 디스크(/disk) 위의 파일을 가리키나요? (format이 확인해요)
+    pub fn is_disk_file(&self) -> bool {
+        matches!(self, Handle::File { file: crate::vfs::FileId::Disk(_), .. })
+    }
 }
 
 /// 한 프로세스가 동시에 열 수 있는 파일 수
@@ -136,6 +143,11 @@ impl Task {
 
     pub fn is_user(&self) -> bool {
         self.user.is_some()
+    }
+
+    /// 이 태스크가 그 파일을 열어 두고 있나요? (디스크 파일을 지우기 전에 확인해요)
+    pub fn has_open(&self, id: crate::vfs::FileId) -> bool {
+        self.files.iter().flatten().any(|h| matches!(h, Handle::File { file, .. } if *file == id))
     }
 }
 

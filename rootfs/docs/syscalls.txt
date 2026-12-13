@@ -5,4 +5,8 @@ rax = number, rdi rsi rdx r10 = arguments, rax = result (<0 = error)
  0 exit     1 write    2 read     3 open     4 close
  5 list     6 spawn    7 wait     8 getpid   9 sleep
 10 ps      11 kill    12 mkdir   13 remove  14 chdir
-15 getcwd  16 panel   17 uptime  18 sysinfo
+15 getcwd  16 panel   17 uptime  18 sysinfo 19 sync
+20 statfs  21 format  22 shutdown
+
+Errors: -2 no such file, -5 disk I/O error, -14 bad address,
+        -16 busy (in use), -28 no space left, ...

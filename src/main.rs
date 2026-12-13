@@ -1,14 +1,16 @@
-//! my_os: 직접 만드는 OS 4단계.
+//! my_os: 직접 만드는 OS 5단계.
 //!
 //! 1단계: 부팅해서 화면에 글자 찍기.
 //! 2단계: 인터럽트(예외, 타이머, 키보드)와 페이징, 그리고 힙 메모리.
 //! 3단계: 멀티태스킹. 태스크, 문맥 전환, 타이머로 도는 선점형 스케줄러.
-//! 4단계(지금): 사용자 공간. 링 3에서 도는 프로그램, 프로세스마다 따로 있는 주소 공간,
-//!              시스템 호출, 메모리 위의 파일 시스템, 사용자 공간 셸.
+//! 4단계: 사용자 공간. 링 3에서 도는 프로그램, 프로세스마다 따로 있는 주소 공간,
+//!        시스템 호출, 메모리 위의 파일 시스템, 사용자 공간 셸.
+//! 5단계(지금): 디스크. ATA 디스크 드라이버, 디스크 위의 파일 시스템(MyFS)을 /disk에 마운트,
+//!              재부팅해도 남는 파일, df/sync/shutdown.
 //!
 //! 초기화 순서
 //!   GDT/TSS -> IDT -> PIC + 인터럽트 켜기 -> 물리 메모리와 페이징 -> 힙 -> 커널 스택 영역
-//!   -> 파일 시스템(initrd 풀기) -> 스케줄러 -> 커널 스택 보호 페이지 시험 -> 사용자 셸 띄우기
+//!   -> 파일 시스템(initrd 풀기) -> 데이터 디스크 찾아서 /disk에 마운트 -> 스케줄러 -> 커널 스택 보호 페이지 시험 -> 사용자 셸 띄우기
 //!
 //! 4단계부터 이 파일에는 셸이 없어요. 셸은 user/src/bin/shell.rs에 있는 보통 프로그램이고,
 //! 링 3에서 돌며 시스템 호출로만 커널에 부탁해요. 커널(태스크 0번)은 셸을 띄우고,
@@ -21,6 +23,8 @@
 extern crate alloc; // 힙이 있으니 Box, Vec, String을 쓸 수 있어요.
 
 mod allocator;
+mod ata;
+mod diskfs;
 mod fs;
 mod gdt;
 mod interrupts;
@@ -35,6 +39,7 @@ mod scheduler;
 mod serial;
 mod syscall;
 mod task;
+mod vfs;
 mod vga;
 
 use alloc::boxed::Box;
@@ -54,7 +59,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     serial::init();
     WRITER.lock().clear_screen();
     vga::draw_status(0);
-    println!("Hello from my_os! Stage 4: user space and a file system.");
+    println!("Hello from my_os! Stage 5: a disk driver and files that survive a reboot.");
 
     // --- 1. 인터럽트 준비 ---------------------------------------------------
     gdt::init();
@@ -91,6 +96,32 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let (files, bytes) = fs::init(INITRD).expect("initrd is broken");
     ok_fmt(format_args!("RAM disk: {} files ({} KiB) unpacked from initrd", files, bytes / 1024));
 
+    // --- 4-2. 디스크 --------------------------------------------------------
+    // 두 번째 디스크(QEMU의 disk.img)를 찾아 /disk에 붙여요. 빈 디스크면 먼저 포맷해요.
+    // 디스크가 없어도 커널은 계속 돌아요. /disk만 없을 뿐이에요.
+    match vfs::mount_data_disk() {
+        Ok((model, bytes, info)) => {
+            ok_fmt(format_args!("ATA disk found: {}, {} KiB", model, bytes / 1024));
+            if info.formatted {
+                ok("disk was blank, formatted it as MyFS");
+            }
+            if info.was_unclean {
+                WRITER.lock().set_color(Color::Yellow, Color::Black);
+                println!("[!!] disk was not shut down cleanly last time (no 'shutdown').");
+                println!("     files written before that are kept: every write goes straight to disk.");
+                WRITER.lock().set_color(Color::LightGray, Color::Black);
+            }
+            let sb = vfs::DISK.lock().as_ref().map(|d| *d.superblock()).unwrap();
+            ok_fmt(format_args!("MyFS mounted on {}: {} blocks of 1 KiB, {} inodes, mount #{}",
+                vfs::MOUNT_POINT, sb.total_blocks, sb.inode_count, sb.mount_count));
+        }
+        Err(e) => {
+            WRITER.lock().set_color(Color::Yellow, Color::Black);
+            println!("[!!] no data disk ({:?}). files are kept in RAM only. see README.", e);
+            WRITER.lock().set_color(Color::LightGray, Color::Black);
+        }
+    }
+
     // --- 5. 멀티태스킹 -------------------------------------------------------
     scheduler::init();
     ok_fmt(format_args!("scheduler on: round robin, {} ms time slice",
@@ -105,7 +136,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         other => println!("[!!] kernel stack test ended strangely: {:?}", other),
     }
 
-    serial_println!("[my_os] 4단계 초기화 완료. 사용자 셸을 띄워요.");
+    serial_println!("[my_os] 5단계 초기화 완료. 사용자 셸을 띄워요.");
     println!();
 
     // --- 7. 사용자 셸 --------------------------------------------------------
