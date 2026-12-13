@@ -95,6 +95,8 @@ pub mod rank {
     pub const DISK: u8 = 28;
     pub const NET: u8 = 30;
     pub const SCHED: u8 = 50;
+    /// (16단계) CPU별 실행 대기열. 스케줄러 락 안에서 잡을 수 있어요. 둘을 함께 쥘 때는 try_lock만 써요(일 훔치기).
+    pub const RUNQUEUE: u8 = 51;
     // 파일 표와 주소 공간 장부는 "지금 태스크"를 찾은 다음(스케줄러 락 안에서) 잡는 곳이 많아요.
     pub const FD_TABLE: u8 = 52;
     pub const MM: u8 = 54;
@@ -106,10 +108,11 @@ pub mod rank {
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 16] {
+pub fn classes() -> [&'static LockClass; 17] {
     [
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
+        &crate::scheduler::RQ_CLASS,
         &crate::net::NET_CLASS,
         &crate::socket::SOCKET_CLASS,
         &crate::pipe::PIPE_CLASS,

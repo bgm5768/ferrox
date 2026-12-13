@@ -148,7 +148,7 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
     let user = built.user_info(l4);
     match scheduler::add_user(name, user) {
         Some(pid) => {
-            crate::serial_println!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, resolved, built.entry, built.pages, l4);
+            crate::serial_println_limited!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, resolved, built.entry, built.pages, l4);
             Ok(pid)
         }
         None => {
@@ -230,7 +230,7 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
     // 옛 주소 공간을 쓰는 스레드가 더 없을 때만 지금 돌려받아요(남은 것은 그 스레드들이 정리될 때).
     let freed = if alloc::sync::Arc::strong_count(&old_mm) == 1 { memory::free_address_space(old_l4) } else { 0 };
     drop(old_mm);
-    crate::serial_println!("[proc] #{} exec {}: 진입점 {:#x}, 옛 주소 공간 프레임 {}개 반납", scheduler::current_id(), built.path, built.entry, freed);
+    crate::serial_println_limited!("[proc] #{} exec {}: 진입점 {:#x}, 옛 주소 공간 프레임 {}개 반납", scheduler::current_id(), built.path, built.entry, freed);
     Ok(NewImage { entry: built.entry, stack_pointer: built.stack_pointer, arg_ptr: built.arg_ptr, arg_len: built.arg_len })
 }
 

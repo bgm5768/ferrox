@@ -65,3 +65,52 @@ macro_rules! serial_println {
     () => ($crate::serial::_print(format_args!("\n")));
     ($($arg:tt)*) => ($crate::serial::_print(format_args!("{}\n", format_args!($($arg)*))));
 }
+
+/// (16단계) 같은 종류의 커널 메시지를 1초에 몇 줄까지만 내보내요.
+/// 시리얼 포트는 글자 하나마다 가상 기계가 멈췄다 가는 느린 장치라, 요청마다 남기는 로그(연결이 들어왔어요,
+/// 프로세스 시작·끝 등)가 부하 시험에서 CPU 시간을 꽤 먹었어요. 넘친 줄은 세어 두었다가 한 줄로 알려요.
+pub struct LogLimit {
+    second: core::sync::atomic::AtomicU64,
+    count: core::sync::atomic::AtomicU32,
+    dropped: core::sync::atomic::AtomicU32,
+}
+
+/// 한 곳(메시지 종류)에서 1초에 내보내는 최대 줄 수
+pub const LOG_LINES_PER_SECOND: u32 = 10;
+
+impl LogLimit {
+    pub const fn new() -> LogLimit {
+        use core::sync::atomic::{AtomicU32, AtomicU64};
+        LogLimit { second: AtomicU64::new(0), count: AtomicU32::new(0), dropped: AtomicU32::new(0) }
+    }
+
+    pub fn allow(&self) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        let now = crate::interrupts::TICKS.load(Relaxed) / crate::pic::TIMER_HZ as u64;
+        let seen = self.second.load(Relaxed);
+        if seen != now && self.second.compare_exchange(seen, now, Relaxed, Relaxed).is_ok() {
+            self.count.store(0, Relaxed);
+            let dropped = self.dropped.swap(0, Relaxed);
+            if dropped > 0 {
+                _print(format_args!("[klog] (같은 종류 메시지 {}줄 생략)\n", dropped));
+            }
+        }
+        if self.count.fetch_add(1, Relaxed) < LOG_LINES_PER_SECOND {
+            true
+        } else {
+            self.dropped.fetch_add(1, Relaxed);
+            false
+        }
+    }
+}
+
+/// serial_println과 같은데, 이 자리에서 1초에 LOG_LINES_PER_SECOND줄까지만 내보내요.
+#[macro_export]
+macro_rules! serial_println_limited {
+    ($($arg:tt)*) => {{
+        static LIMIT: $crate::serial::LogLimit = $crate::serial::LogLimit::new();
+        if LIMIT.allow() {
+            $crate::serial::_print(format_args!("{}\n", format_args!($($arg)*)));
+        }
+    }};
+}

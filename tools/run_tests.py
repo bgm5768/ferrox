@@ -301,7 +301,7 @@ def stage11_tests(m, check):
 
     out = m.run("cinfo") or ""
     check("C: uname says my_os, environment comes from /etc/environment",
-          "uname: my_os 15.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+          "uname: my_os 16.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -578,7 +578,13 @@ def stage13_tests(m, check):
 
     # pigz: 진짜 pthread 프로그램(고치지 않음). 이 컴퓨터에서 같은 파일을 압축한 크기와 같아야 해요.
     data = "".join("%d\n" % i for i in range(1, 60001)).encode()
-    expect = len(subprocess.run([os.path.join(ROOT, "c", "pigz", "pigz"), "-n", "-p", "4", "-c"], input=data,
+    host_pigz = os.path.join(ROOT, "c", "pigz", "pigz")
+    if not os.access(host_pigz, os.X_OK):  # (16단계) zip에서 풀면 실행 권한이 빠질 수 있어요
+        try:
+            os.chmod(host_pigz, 0o755)
+        except OSError:
+            pass
+    expect = len(subprocess.run([host_pigz, "-n", "-p", "4", "-c"], input=data,
                                 stdout=subprocess.PIPE, check=True).stdout)
     m.run("seq 1 60000 > /tmp/n.txt")
     start = len(m.output())
@@ -631,6 +637,17 @@ def stage13_tests(m, check):
     out = m.run("cstress", timeout=600) or ""
     check("SMP stress: pipes, TCP + epoll, UDP, poll and short system calls from many processes at once (cstress)",
           bool(re.search(r"cstress: all \d+ checks passed", out)), out)
+    # (16단계) CPU별 실행 대기열: 퍼지기, 공평함, 깨우기(파이프, futex, 잠), SIGKILL, fork/exit 폭풍
+    out = m.run("csched", timeout=300) or ""
+    check("scheduler: per-CPU run queues spread busy work, stay fair, wake sleepers on time, kill and reap (csched)",
+          bool(re.search(r"csched: all \d+ checks passed", out)), out)
+    out = m.run("lockstat") or ""
+    found = re.search(r"sched: steals (\d+)", out)
+    if cpus >= 2:
+        check("scheduler: idle CPUs took work from busy ones (lockstat: steals %s)" % (found.group(1) if found else "?"),
+              bool(found) and int(found.group(1)) > 0, out)
+    else:
+        check("scheduler: one CPU never steals (lockstat)", bool(found) and int(found.group(1)) == 0, out)
     # (15단계) 잠금 순서 검사기: 지금까지 잠금을 정해진 순서와 다르게 잡은 적이 한 번도 없어야 해요.
     out = m.run("lockstat") or ""
     found = re.search(r"lock order violations (\d+)", out)

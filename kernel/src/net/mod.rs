@@ -203,6 +203,7 @@ impl Stack {
         if let Some(nic) = NIC.lock().as_mut() {
             nic.transmit(&frame);
         }
+        TX_PENDING.store(true, Ordering::Release);
     }
 
     /// 받은 이더넷 프레임 하나를 처리해요.
@@ -360,8 +361,24 @@ pub fn wake_users() {
 }
 
 /// 스택을 잠깐 빌려 f를 실행해요. 카드가 없어 스택이 없으면 None.
+/// (16단계) 그사이 보낼 프레임이 생겼으면 NET 락을 놓은 뒤 카드에 한 번에 알려요.
 pub fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
-    NET.lock().as_mut().map(f)
+    let r = NET.lock().as_mut().map(f);
+    flush_tx();
+    r
+}
+
+/// (16단계) 카드에 써 둔(아직 알리지 않은) 보내기 프레임이 있나요?
+static TX_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// (16단계) 써 둔 보내기 프레임을 카드에 알려요. NET 락 밖에서 불러요: 카드 레지스터 쓰기는 가상 기계에서
+/// 느린 일이라, NET 락을 쥔 채로 하면 다른 CPU가 그동안 NET 락을 기다려요.
+pub fn flush_tx() {
+    if TX_PENDING.load(Ordering::Relaxed) && TX_PENDING.swap(false, Ordering::Acquire) {
+        if let Some(nic) = NIC.lock().as_mut() {
+            nic.flush_tx();
+        }
+    }
 }
 
 /// net 태스크를 깨워요(루프백 패킷이 생겼을 때, 시스템 호출이 무언가 보냈을 때).
@@ -411,6 +428,7 @@ pub fn start_dhcp() {
     if let Some(stack) = NET.lock().as_mut() {
         dhcp::start(stack, now_ticks());
     }
+    flush_tx();
 }
 
 pub fn uses_irq() -> bool {
@@ -431,6 +449,11 @@ fn net_task(_: usize) {
                 stack.handle_frame(&frame);
             }
         }
+        // (16단계) 다 읽은 받기 칸을 한 번에 돌려주고, 답으로 쓴 프레임도 한 번에 보내요.
+        if let Some(nic) = NIC.lock().as_mut() {
+            nic.rx_release();
+        }
+        flush_tx();
         // 2. 루프백 패킷(나에게 보낸 것)
         let looped = NET.lock().as_mut().map(|s| core::mem::take(&mut s.loopback)).unwrap_or_default();
         for packet in looped {
@@ -438,11 +461,13 @@ fn net_task(_: usize) {
                 stack.receive_ip(None, &packet);
             }
         }
+        flush_tx();
         // 3. 타이머 일
         if let Some(stack) = NET.lock().as_mut() {
             stack.poll(now_ticks());
             STATUS_IP.store(wire::ip_to_u32(stack.config.ip), Ordering::Relaxed);
         }
+        flush_tx();
         // 4. 소켓에 뭔가 왔으면 기다리던 사용자 프로세스를 깨워요(락을 다 놓은 뒤에).
         if WAKE_USERS.swap(false, Ordering::Relaxed) {
             scheduler::wake_net_waiters();
@@ -475,7 +500,10 @@ pub fn wait_until<T>(deadline: u64, mut check: impl FnMut(&mut Stack) -> Option<
         {
             let mut guard = NET.lock();
             let stack = guard.as_mut().ok_or(SysError::NoDevice)?;
-            if let Some(result) = check(stack) {
+            let done = check(stack);
+            drop(guard);
+            flush_tx();
+            if let Some(result) = done {
                 return result;
             }
         }

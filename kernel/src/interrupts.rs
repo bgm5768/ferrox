@@ -474,6 +474,10 @@ extern "x86-interrupt" fn nic_handler(_frame: InterruptStackFrame) {
 extern "C" fn keyboard_handler(regs: &mut crate::syscall::Registers) {
     let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_KEYBOARD);
     let scancode = unsafe { crate::port::inb(0x60) };
+    // (16단계) F12: 태스크와 CPU별 실행 대기열을 시리얼로 찍어요(고장 찾기용).
+    if scancode == 0x58 {
+        scheduler::debug_dump();
+    }
     let event = keyboard::handle_scancode(scancode);
     // EOI를 먼저 보내요. Ctrl+C 처리에서 다른 태스크로 넘어갈 수 있거든요.
     pic::end_of_interrupt(KEYBOARD_VECTOR);

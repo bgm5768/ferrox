@@ -1765,6 +1765,7 @@ fn sys_alarm(secs: u64) -> u64 {
     scheduler::with_current(|t| {
         let left = if t.alarm_at > now { (t.alarm_at - now).div_ceil(hz) } else { 0 };
         t.alarm_at = if secs == 0 { 0 } else { now + secs.min(1 << 32) * hz };
+        scheduler::note_deadline(t.alarm_at);
         t.alarm_interval = 0;
         left
     })
@@ -1808,6 +1809,7 @@ fn sys_setitimer(which: u64, new: u64, old: u64) -> SysResult {
         let now = now_tick();
         scheduler::with_current(|t| {
             t.alarm_at = if value == 0 { 0 } else { now + value };
+            scheduler::note_deadline(t.alarm_at);
             t.alarm_interval = interval;
         });
     }
@@ -2140,7 +2142,7 @@ fn getrlimit(resource: u64, out: u64) -> SysResult {
 
 fn sys_uname(out: u64) -> SysResult {
     let mut b = [0u8; 65 * 6];
-    let fields = ["my_os", "my_os", "15.0", "my_os stage 15 (hobby OS in Rust, SMP)", "x86_64", "(none)"];
+    let fields = ["my_os", "my_os", "16.0", "my_os stage 16 (hobby OS in Rust, SMP)", "x86_64", "(none)"];
     for (i, f) in fields.iter().enumerate() {
         b[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
     }
@@ -2163,7 +2165,7 @@ fn sys_sysinfo(out: u64) -> SysResult {
 }
 
 fn cpu_ticks() -> u64 {
-    scheduler::with_current(|t| t.cpu_ticks)
+    scheduler::with_current(|t| t.cpu_ticks.load(core::sync::atomic::Ordering::Relaxed))
 }
 
 /// times: 이 프로세스가 CPU를 쓴 시간(틱 = 1/100초). 커널 안에서 쓴 시간은 따로 세지 않아요.

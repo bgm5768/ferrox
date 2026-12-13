@@ -243,7 +243,7 @@ impl Conn {
     }
 
     fn fail(&mut self, error: SysError, now: u64) {
-        crate::serial_println!("[tcp] {}:{} {} 상태에서 끝남: {:?}", wire::IpFmt(self.remote), self.remote_port, self.state.name(), error);
+        crate::serial_println_limited!("[tcp] {}:{} {} 상태에서 끝남: {:?}", wire::IpFmt(self.remote), self.remote_port, self.state.name(), error);
         if self.error.is_none() {
             self.error = Some(error);
         }
@@ -537,7 +537,7 @@ pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, data: &[u8]) {
         c.retransmit_at = 0;
         c.retries = 0;
         c.rto = FIRST_RTO;
-        crate::serial_println!("[tcp] {}:{} 에서 연결이 들어왔어요 (포트 {})", wire::IpFmt(c.remote), c.remote_port, c.local_port);
+        crate::serial_println_limited!("[tcp] {}:{} 에서 연결이 들어왔어요 (포트 {})", wire::IpFmt(c.remote), c.remote_port, c.local_port);
         super::wake_users(); // accept()가 기다리고 있을지도 몰라요.
         // 이 ACK에 데이터나 FIN이 같이 실려 올 수도 있어서, 아래로 이어서 처리해요.
     }
@@ -550,7 +550,7 @@ pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, data: &[u8]) {
             c.snd_wnd = window;
             c.mss = parse_mss(&data[20..header_len]).unwrap_or(536).min(OUR_MSS as usize);
             c.state = State::Established;
-            crate::serial_println!("[tcp] {}:{} 연결됨 ({}, 상대 MSS {})", wire::IpFmt(c.remote), c.remote_port, c.state.name(), c.mss);
+            crate::serial_println_limited!("[tcp] {}:{} 연결됨 ({}, 상대 MSS {})", wire::IpFmt(c.remote), c.remote_port, c.state.name(), c.mss);
             c.retransmit_at = 0;
             c.retries = 0;
             c.rto = FIRST_RTO;

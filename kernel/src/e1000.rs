@@ -131,6 +131,11 @@ pub struct E1000 {
     rx_next: usize,
     /// 다음에 쓸 보내기 칸 (= 커널이 아는 TDT)
     tx_next: usize,
+    /// (16단계) 설명서는 썼지만 아직 카드에 알리지(TDT) 않은 보내기 칸 수
+    tx_unflushed: usize,
+    /// (16단계) 다 읽었지만 아직 카드에 돌려주지(RDT) 않은 받기 칸 수, 그리고 마지막 칸
+    rx_unreleased: usize,
+    rx_last: usize,
     pub rx_packets: u64,
     pub tx_packets: u64,
     pub rx_bytes: u64,
@@ -213,9 +218,31 @@ impl E1000 {
             let d = self.rx_ring.add(i);
             write_volatile(&raw mut (*d).status, 0);
         }
-        self.write(RDT, i as u32);
+        // (16단계) RDT 레지스터 쓰기는 가상 기계에서 비싼 일이라(쓸 때마다 에뮬레이터로 빠져나가요)
+        // 칸을 바로 돌려주지 않고 모아 뒀다가 rx_release에서 한 번에 돌려줘요. 너무 많이 쌓이면 여기서 돌려줘요.
+        self.rx_last = i;
+        self.rx_unreleased += 1;
+        if self.rx_unreleased >= RX_COUNT / 4 {
+            self.rx_release();
+        }
         self.rx_next = (i + 1) % RX_COUNT;
         Some(packet)
+    }
+
+    /// (16단계) 다 읽은 받기 칸을 카드에 돌려줘요(RDT 한 번).
+    pub fn rx_release(&mut self) {
+        if self.rx_unreleased > 0 {
+            self.write(RDT, self.rx_last as u32);
+            self.rx_unreleased = 0;
+        }
+    }
+
+    /// (16단계) 써 둔 보내기 칸을 카드에 알려요(TDT 한 번). 여러 프레임을 한 번에 보내요.
+    pub fn flush_tx(&mut self) {
+        if self.tx_unflushed > 0 {
+            self.write(TDT, self.tx_next as u32);
+            self.tx_unflushed = 0;
+        }
     }
 
     /// 받을 패킷이 있나요? (태스크가 잠들기 전에 확인해요)
@@ -256,7 +283,11 @@ impl E1000 {
         self.tx_next = (i + 1) % TX_COUNT;
         // tail을 밀면 카드가 보내기 시작해요. 메모리 쓰기(설명서)가 레지스터 쓰기보다 먼저
         // 끝나야 하는데, x86은 쓰기 순서를 지켜 주고 MMIO는 캐시를 안 거치니 그대로 괜찮아요.
-        self.write(TDT, self.tx_next as u32);
+        // (16단계) tail은 바로 밀지 않고 flush_tx에서 모아서 밀어요(net::flush_tx가 락을 놓은 뒤 불러요).
+        self.tx_unflushed += 1;
+        if self.tx_unflushed >= TX_COUNT / 2 {
+            self.flush_tx();
+        }
         self.tx_packets += 1;
         self.tx_bytes += frame.len() as u64;
         true
@@ -309,6 +340,9 @@ pub fn init(devices: &[Device]) -> Result<(), InitError> {
         tx_buffers,
         rx_next: 0,
         tx_next: 0,
+        tx_unflushed: 0,
+        rx_unreleased: 0,
+        rx_last: 0,
         rx_packets: 0,
         tx_packets: 0,
         rx_bytes: 0,

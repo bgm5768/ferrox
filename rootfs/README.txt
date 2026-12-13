@@ -1,4 +1,4 @@
-Welcome to my_os stage 15!
+Welcome to my_os stage 16!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -74,6 +74,14 @@ New in stage 15: the big kernel lock is split. Pipes, sockets, epoll,
 poll/select, timers and the scheduler now run on several CPUs at once with
 their own locks. Try: lockstat (lock counts and order violations),
 cstress quick (stress test on every CPU).
+
+New in stage 16: every CPU has its own run queue. A woken task goes to an
+idle CPU (or stays near the CPU that woke it), idle CPUs steal work from
+busy ones, and switching tasks no longer takes the scheduler lock. Busy
+kernel log lines are limited to 10 a second per kind. Try: csched,
+csched bench, lockstat (the "sched:" lines at the end).
+If the system ever seems stuck, press F12: every task and run queue is
+printed on the serial port.
 
 Network things to try:
   ifconfig                   address, gateway, packet counters

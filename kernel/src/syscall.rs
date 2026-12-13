@@ -667,7 +667,7 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
     });
     match pid {
         Some(pid) => {
-            crate::serial_println!("[proc] fork: #{} -> #{}, 나눠 쓰는 사용자 페이지 {}개", scheduler::current_id(), pid, pages);
+            crate::serial_println_limited!("[proc] fork: #{} -> #{}, 나눠 쓰는 사용자 페이지 {}개", scheduler::current_id(), pid, pages);
             Ok(pid)
         }
         None => {
@@ -731,7 +731,7 @@ pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u
         drop(unsafe { alloc::boxed::Box::from_raw(boxed as *mut Registers) });
         return Err(SysError::NoMemory);
     };
-    crate::serial_println!("[proc] 스레드: #{} 프로세스에 새 스레드 #{}", scheduler::current_tgid(), tid);
+    crate::serial_println_limited!("[proc] 스레드: #{} 프로세스에 새 스레드 #{}", scheduler::current_tgid(), tid);
     Ok(tid)
 }
 
@@ -991,7 +991,8 @@ fn sys_ps(out: u64, max: u64) -> SysResult {
             state,
             is_user: t.is_user as u8,
             name_len: n as u8,
-            _pad: 0,
+            // (16단계) 마지막으로 돈(또는 줄 선) CPU
+            _pad: t.cpu as u8,
             name,
         };
         let dst = buf[i * size as usize..].as_mut_ptr() as *mut ProcInfo;
@@ -1479,11 +1480,15 @@ fn sys_lockstat(ptr: u64, len: u64, flags: u64) -> SysResult {
             c.reset();
         }
         crate::smp::reset_stats();
-        crate::scheduler::WAKE_KICKS.store(0, Ordering::Relaxed);
+        crate::scheduler::reset_stats();
         return Ok(0);
     }
     if flags & 2 != 0 {
         crate::scheduler::WAKE_KICK.store(flags & 4 != 0, Ordering::Relaxed);
+        return Ok(0);
+    }
+    if flags & 8 != 0 {
+        crate::scheduler::PLACE.store(((flags >> 8) & 0xff) as usize, Ordering::Relaxed);
         return Ok(0);
     }
     let mut out = alloc::string::String::new();
@@ -1514,6 +1519,8 @@ fn sys_lockstat(ptr: u64, len: u64, flags: u64) -> SysResult {
     for (outer, inner, n) in crate::lock::violations() {
         let _ = writeln!(out, "  {} held while taking {} ({} times)", outer, inner, n);
     }
+    // (16단계) CPU별 실행 대기열 통계
+    crate::scheduler::stats_text(&mut out);
     let bytes = out.as_bytes();
     let n = bytes.len().min(len as usize);
     user_bytes_mut(ptr, n as u64)?.copy_from_slice(&bytes[..n]);

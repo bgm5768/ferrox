@@ -362,7 +362,16 @@ pub struct Task {
     /// 화면 위쪽 칸 번호(panel 시스템 호출을 처음 부를 때 받아요)
     pub panel: Option<usize>,
     /// 이 태스크가 실행 중일 때 타이머가 몇 번 울렸는지 = 대략 쓴 CPU 시간
-    pub cpu_ticks: u64,
+    /// (16단계) 타이머가 그 CPU의 실행 대기열 락만 쥐고 늘려요. 다른 CPU의 ps가 읽으니 원자적으로 둬요.
+    pub cpu_ticks: core::sync::atomic::AtomicU64,
+    /// (16단계) 지금 어느 CPU의 스택 위에 있나요? 그 CPU로 건너갈 때 켜지고, 다른 태스크로 완전히
+    /// 건너간 뒤(finish_switch)에야 꺼져요. 켜져 있는 동안은 다른 CPU가 이 태스크를 돌리면 안 돼요.
+    pub on_cpu: core::sync::atomic::AtomicBool,
+    /// (16단계) 실행할 수 있나요(돌고 있거나 어느 CPU의 실행 대기열에 서 있음)? 잠들 때 꺼지고 깨울 때 켜져요.
+    /// 스케줄러 락과 그 CPU의 실행 대기열 락을 둘 다 쥐고 바꿔요. 그래서 둘 중 하나만 쥐어도 읽을 수 있어요.
+    pub on_rq: bool,
+    /// (16단계) 이 태스크의 CPU: 돌고 있거나 줄 서 있는 CPU, 잠들었으면 마지막으로 돈 CPU
+    pub cpu: core::sync::atomic::AtomicUsize,
     /// (11단계) 부동소수점/SSE 레지스터 저장 자리
     pub fpu: alloc::boxed::Box<FpuState>,
     /// (11단계) 시그널 처리 방법(1~64번)과 막아 둔 시그널(rt_sigprocmask)
@@ -415,7 +424,10 @@ impl Task {
             ignore_sigint: false,
             cwd: String::from("/"),
             panel: None,
-            cpu_ticks: 0,
+            cpu_ticks: core::sync::atomic::AtomicU64::new(0),
+            on_cpu: core::sync::atomic::AtomicBool::new(false),
+            on_rq: false,
+            cpu: core::sync::atomic::AtomicUsize::new(0),
             fpu: FpuState::initial(),
             sigactions: [SigAction::default(); 65],
             sigmask: 0,

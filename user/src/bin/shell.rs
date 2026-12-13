@@ -675,7 +675,7 @@ fn mem() {
 /// (15단계) lockstat: 락마다 몇 번 잡혔고 몇 번 기다렸는지, 큰 커널 잠금을 어디서 기다렸는지.
 /// `lockstat reset`은 숫자를 0으로, `lockstat kick on|off`는 깨울 때 놀던 CPU를 깨울지 바꿔요(실험용).
 fn lockstat(rest: &str) {
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 8192];
     match rest.trim() {
         "reset" => {
             ulib::lockstat(&mut buf, 1);
@@ -683,6 +683,11 @@ fn lockstat(rest: &str) {
         }
         "kick on" => { ulib::lockstat(&mut buf, 2 | 4); }
         "kick off" => { ulib::lockstat(&mut buf, 2); }
+        // (16단계) 깨운 태스크를 어느 CPU에 둘지 정하는 방법을 바꿔요(실험용, 0이 기본)
+        r if r.starts_with("place ") => {
+            let n: u64 = r[6..].trim().parse().unwrap_or(0);
+            ulib::lockstat(&mut buf, 8 | (n << 8));
+        }
         _ => {
             let n = ulib::lockstat(&mut buf, 0);
             if n > 0 {
