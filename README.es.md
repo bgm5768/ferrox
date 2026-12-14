@@ -1,0 +1,246 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Ferrox: un sistema operativo de servidor pequeño y seguro, hecho en Rust" width="100%">
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <b>Español</b>
+</p>
+
+<p align="center">
+  <img alt="Escrito en Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
+  <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
+  <img alt="Arranca con UEFI y BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
+  <img alt="137 pruebas automáticas" src="https://img.shields.io/badge/tests-137%20automated-2ea44f">
+  <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="Estado: experimental" src="https://img.shields.io/badge/status-experimental-orange">
+</p>
+
+**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. El núcleo completo tiene unas 20.000 líneas: una sola persona puede leerlo entero.
+
+```text
+$ git clone https://github.com/bgm5768/ferrox && cd ferrox
+$ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
+```
+
+<p align="center">
+  <img src="screenshots/15-stage14-smp-services.png" alt="Shell de Ferrox: el gestor de servicios con dos servidores web, una prueba con 4 CPU, direcciones aleatorias y estado de la memoria" width="88%">
+  <br>
+  <sub>El gestor de servicios mantiene dos servidores web, los hilos van 3,4 veces más rápido con 4 CPU y las direcciones cambian en cada ejecución (ASLR). Dentro del sistema, la shell todavía usa su nombre de trabajo, <code>my_os</code>.</sub>
+</p>
+
+## Por qué Ferrox
+
+| | |
+|---|---|
+| 🦀 **Núcleo con memoria segura** | Al estar escrito en Rust, el propio lenguaje descarta clases enteras de errores típicos de los núcleos en C (desbordamientos de búfer, uso tras liberar). `unsafe` solo aparece donde se toca el hardware. |
+| 🛡️ **Endurecido de serie** | W^X obligatorio: ningún programa puede mapear memoria que sea a la vez escribible y ejecutable (Linux lo permite por defecto). Además, ASLR para pila, montículo y mmap, NX, SMEP y UMIP. |
+| 🐧 **Ejecuta programas de Linux tal cual** | Unas 150 llamadas al sistema de Linux x86_64. Los programas enlazados estáticamente con musl funcionan sin cambios: BusyBox (`wget`, `nc`, `httpd`), Lua 5.4 y pigz con 4 hilos, con una salida idéntica a la de Linux. Señales, sockets, hilos y epoll funcionan. |
+| 🔏 **Paquetes firmados** | El gestor de paquetes `pkg` solo acepta repositorios firmados con claves Ed25519 en las que el sistema confía. Cada paquete se verifica con SHA-256, se rechazan los índices antiguos (protección contra la reversión) y las claves se pueden rotar. |
+| 💾 **Tus archivos se quedan** | `/disk` es un sistema de archivos real en disco. Lo que escribes ahí sigue ahí después de reiniciar, sin listas de copias de seguridad que mantener. |
+| 🔁 **Servicios que vuelven** | El gestor de servicios `svd` arranca tus servidores al iniciar, los reinicia si fallan (esperas de 1, 2, 4 … 30 s) y guarda sus registros en `/var/log`. Se controla con `svc`. |
+| ⚡ **Pensado para muchos núcleos** | SMP con colas de ejecución por CPU y robo de trabajo, bloqueos por conexión TCP y virtio-net con una cola de recepción e interrupción MSI-X por CPU. Un verificador del orden de bloqueos integrado informa de 0 infracciones bajo carga. |
+| ✅ **Probado en cada etapa** | 137 pruebas automáticas arrancan el sistema y comprueban desde la shell hasta los paquetes, la red y los hilos, en BIOS y UEFI, con 4 CPU y con 1 CPU. |
+
+## De un vistazo
+
+| | |
+|---|---|
+| Núcleo | unas 20.000 líneas de Rust |
+| Imagen de arranque | unos 9,5 MB (UEFI), 9,9 MB (BIOS) |
+| Memoria | funciona con 256 MB |
+| Programas incluidos | 25 herramientas nativas en Rust, 22 programas en C, BusyBox, Lua, pigz |
+| Red | pila TCP/IP propia, controladores virtio-net (multicola) y e1000 |
+| Servidor web | unas 9.200 peticiones/s con 4 CPU (QEMU sin KVM, red tap, 32 conexiones) |
+
+## Inicio rápido
+
+Solo necesitas **Rust** (con [rustup](https://rustup.rs)) y **QEMU**. La versión nightly exacta está fijada en `rust-toolchain.toml` y se instala sola en la primera compilación.
+
+<details open>
+<summary><b>Windows</b></summary>
+
+1. Instala Rust con `rustup-init.exe` de [rustup.rs](https://rustup.rs) y [Git for Windows](https://git-scm.com/download/win).
+2. Instala QEMU con el instalador para Windows enlazado en [qemu.org/download](https://www.qemu.org/download/#windows). El firmware UEFI viene incluido.
+3. Añade `C:\Program Files\qemu` al `PATH`, o indica a Ferrox dónde está QEMU:
+   ```bat
+   set QEMU=C:\Program Files\qemu\qemu-system-x86_64.exe
+   ```
+4. En una terminal:
+   ```bat
+   git clone https://github.com/bgm5768/ferrox
+   cd ferrox
+   cargo run
+   ```
+
+Compilar directamente en Windows es una opción nueva y todavía no se ha probado en un PC con Windows real. Si algo falla, [abre una incidencia](https://github.com/bgm5768/ferrox/issues).
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
+
+```sh
+brew install qemu          # incluye el firmware UEFI
+git clone https://github.com/bgm5768/ferrox && cd ferrox
+cargo run
+```
+También funciona en Apple silicon: QEMU emula x86_64, un poco más despacio.
+</details>
+
+<details>
+<summary><b>Linux</b></summary>
+
+```sh
+sudo apt install qemu-system-x86 ovmf        # Ubuntu, Debian
+sudo dnf install qemu-system-x86 edk2-ovmf   # Fedora
+sudo pacman -S qemu-full edk2-ovmf           # Arch
+git clone https://github.com/bgm5768/ferrox && cd ferrox
+cargo run
+```
+</details>
+
+Otras formas de arrancar:
+
+```sh
+cargo run -- bios            # arranque BIOS clásico (sin firmware UEFI)
+MYOS_SMP=1 cargo run         # una CPU en lugar de cuatro
+cargo run -- images          # muestra las rutas de las imágenes (para grabarlas en un USB)
+```
+
+### Prueba esto
+
+```text
+help                      lista de órdenes
+svc                       servicios arrancados al iniciar (web, www)
+lua /home/hello.lua       Lua 5.4 sin modificar
+busybox uname -a          BusyBox sin modificar
+cthread                   25 pruebas de hilos de Linux
+csecure addr              ejecútalo dos veces: las direcciones cambian (ASLR)
+echo hi > /disk/note.txt  sigue ahí después de reiniciar
+mem                       memoria, CPU y estadísticas de bloqueos
+shutdown                  vacía el disco y apaga
+```
+
+Mientras se ejecuta, abre <http://127.0.0.1:5581/> (servidor web con epoll) y <http://127.0.0.1:5582/> (BusyBox httpd) en tu ordenador.
+
+<details>
+<summary><b>Prueba el gestor de paquetes firmados</b></summary>
+
+Crea tu clave de firma una vez, vuelve a compilar para que la imagen confíe en ella y sirve el repositorio de ejemplo (en Windows usa `py` en lugar de `python3`):
+
+```sh
+python3 tools/pkgtool.py keygen mykey     # la clave secreta queda fuera de la carpeta del proyecto
+cargo build                               # incluye keys/mykey.pub en la imagen
+python3 tools/pkgtool.py all              # compila, indexa y firma los paquetes de ejemplo
+python3 tools/pkgtool.py serve repo       # los sirve en 127.0.0.1:8080
+```
+
+En otra terminal ejecuta `cargo run` y, dentro de Ferrox:
+
+```text
+pkg update                signature ok: signed by mykey
+pkg install motd          instala motd y sus dependencias
+motd
+```
+</details>
+
+## Galería
+
+<table>
+  <tr>
+    <td><img src="screenshots/12-stage11-linux-c-programs.png" alt="Programas en C y Lua ejecutándose sin cambios"></td>
+    <td><img src="screenshots/10-stage10-signatures.png" alt="Se rechazan repositorios sin firmar o falsificados"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Programas en C y Lua compilados para Linux, sin cambios</sub></td>
+    <td align="center"><sub>Se rechazan los repositorios sin firmar o falsificados</sub></td>
+  </tr>
+  <tr>
+    <td><img src="screenshots/19-stage18-virtio-net.png" alt="virtio-net reparte los paquetes recibidos entre 4 CPU"></td>
+    <td><img src="screenshots/01-uefi-shell.png" alt="Registro de arranque UEFI, procesos, ping y el disco"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>virtio-net reparte los paquetes recibidos entre 4 CPU</sub></td>
+    <td align="center"><sub>Arranque UEFI, procesos, ping y el disco persistente</sub></td>
+  </tr>
+</table>
+
+## Cómo encaja todo
+
+```mermaid
+flowchart TB
+  subgraph user["Espacio de usuario (anillo 3)"]
+    rust["Herramientas de Ferrox en Rust<br/>shell · pkg · svd · svc"]
+    linux["Programas de Linux estáticos<br/>BusyBox · Lua · pigz · tu código C"]
+  end
+  subgraph kernel["Núcleo de Ferrox (Rust)"]
+    abi["Llamadas de Ferrox · llamadas al sistema de Linux x86_64"]
+    core["Procesos e hilos · planificador por CPU · memoria virtual (W^X, ASLR)"]
+    io["MyFS en /disk · TCP/IP · señales · epoll · tuberías"]
+    drv["virtio-net · e1000 · ATA · teclado · framebuffer · APIC y MSI-X"]
+  end
+  rust --> abi
+  linux --> abi
+  abi --> core --> io --> drv
+```
+
+## Límites, con sinceridad
+
+Ferrox es un proyecto personal para aprender; todavía no sustituye a Linux.
+
+- **Solo se ha probado en QEMU.** El arranque desde USB en un PC real está documentado, pero no se ha comprobado en hardware real.
+- **Solo consola de texto.** Todavía no hay gráficos ni ratón.
+- **Los programas de Linux deben estar enlazados estáticamente.** Aún no hay enlace dinámico, sockets AF_UNIX, IPv6, TLS ni SSH.
+- **Sistema de archivos pequeño.** `/disk` tiene 4 MiB, archivos de hasta 268 KiB y no tiene registro por diario (journal).
+- **Todavía no hay usuarios ni permisos.** Todo se ejecuta como un solo usuario.
+- **Los fallos de página siguen tomando el gran bloqueo del núcleo,** así que los servidores que hacen muchos fork aún no escalan con más CPU.
+- Las mediciones se hicieron en QEMU sin KVM. En hardware real los números serán distintos.
+
+Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): virtio-blk, fallos de página fuera del gran bloqueo, IOAPIC, un sistema de archivos con diario, usuarios y permisos, SSH y TLS.
+
+## Construido en 18 etapas
+
+Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo desde cero. Haz clic en un commit para ver todo el código en ese momento (o usa `git checkout <commit>`). Las notas detalladas de cada etapa están en coreano en [docs/stages](docs/stages/README.md).
+
+| Etapa | Commit | Qué se añadió | Notas |
+|---|---|---|---|
+| 1 | [`070d605`](https://github.com/bgm5768/ferrox/tree/070d605558494e8026294f48614b875746fe04f0) | Arranque BIOS, salida de texto VGA, registro por puerto serie | en el commit |
+| 2 | [`ad24319`](https://github.com/bgm5768/ferrox/tree/ad243192b1acb8302afa461e4d3301961add2bc2) | Excepciones de CPU, interrupciones de temporizador y teclado, paginación y montículo del núcleo | en el commit |
+| 3 | [`46e374c`](https://github.com/bgm5768/ferrox/tree/46e374c7aba17f96ce01c13cff709d043c6a2a75) | Multitarea: pilas de tareas, cambios de contexto, planificador por temporizador | en el commit |
+| 4 | [`ec841c9`](https://github.com/bgm5768/ferrox/tree/ec841c9be1a510ac6d7e22cf729fdaf36c3dd932) | Programas en modo usuario (anillo 3) y llamadas al sistema | [etapa 4](docs/stages/stage-04.md) |
+| 5 | [`839c57c`](https://github.com/bgm5768/ferrox/tree/839c57ca58895814082c97db28c5680f254f67b3) | Controlador de disco ATA y un sistema de archivos que sobrevive a los reinicios | [etapa 5](docs/stages/stage-05.md) |
+| 6 | [`e762793`](https://github.com/bgm5768/ferrox/tree/e762793de77b2fa6e7921220711d2f86f460ef72) | Tarjeta de red e1000 y una pila TCP/IP escrita desde cero | [etapa 6](docs/stages/stage-06.md) |
+| 7 | [`16ab210`](https://github.com/bgm5768/ferrox/tree/16ab210750a3b74ccb72f7e4f8543f0b419cfb4b) | Arranque UEFI y consola sobre framebuffer de píxeles | [etapa 7](docs/stages/stage-07.md) |
+| 8 | [`303f87f`](https://github.com/bgm5768/ferrox/tree/303f87f284436d87c69fa9c924e19728b129ffec) | fork (copia en escritura), exec, waitpid, tuberías y una nueva shell | [etapa 8](docs/stages/stage-08.md) |
+| 9 | [`b37b418`](https://github.com/bgm5768/ferrox/tree/b37b418ea939a323bc69e08371bfddbf034b3753) | Gestor de paquetes: sbrk y montículo de usuario, formato `.mpk`, `pkg` | [etapa 9](docs/stages/stage-09.md) |
+| 10 | [`cc09763`](https://github.com/bgm5768/ferrox/tree/cc09763394d30778dd6aa032f59514e403d22f7e) | Firma de paquetes Ed25519, rotación de claves, protección contra la reversión | [etapa 10](docs/stages/stage-10.md) |
+| 11 | [`9005af3`](https://github.com/bgm5768/ferrox/tree/9005af3309fccfa972224e652f5e1253163188cd) | Llamadas al sistema de Linux x86_64: programas C estáticos con musl y Lua 5.4 | [etapa 11](docs/stages/stage-11.md) |
+| 12 | [`e174eae`](https://github.com/bgm5768/ferrox/tree/e174eae3d2f12f6987f8f91498b54a621194f7f9) | Señales POSIX, sockets TCP/UDP de Linux, BusyBox wget/nc/httpd | [etapa 12](docs/stages/stage-12.md) |
+| 13 | [`c1382a5`](https://github.com/bgm5768/ferrox/tree/c1382a57e47302894f0c5acf48279a25f080b9d1) | Hilos de Linux (clone, futex) y pigz 2.8 | [etapa 13](docs/stages/stage-13.md) |
+| 14 | [`11608ce`](https://github.com/bgm5768/ferrox/tree/11608ce52ff121c38f792fd460e8de0c71e6ca95) | SMP, epoll, gestor de servicios `svd`, W^X, ASLR, SMEP, UMIP | [etapa 14](docs/stages/stage-14.md) |
+| 15 | [`f45ea6b`](https://github.com/bgm5768/ferrox/tree/f45ea6b2d68c94a5e8460051ba19fb20a4fd06df) | División del gran bloqueo del núcleo, verificador del orden de bloqueos y `lockstat` | [etapa 15](docs/stages/stage-15.md) |
+| 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | Colas de ejecución por CPU y robo de trabajo | [etapa 16](docs/stages/stage-16.md) |
+| 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | Bloqueos por conexión TCP y despertares por socket | [etapa 17](docs/stages/stage-17.md) |
+| 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | virtio-net multicola, con la recepción repartida entre CPU | [etapa 18](docs/stages/stage-18.md) |
+
+Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
+
+## Comentarios
+
+Los informes de errores, preguntas e ideas son bienvenidos en [Issues](https://github.com/bgm5768/ferrox/issues). Si Ferrox te parece interesante, una ⭐ ayuda a que otros lo encuentren.
+
+## Licencia
+
+El código propio de Ferrox está bajo la [licencia MIT](LICENSE). El código de terceros que aparece abajo no está cubierto por ella y conserva su propia licencia.
+
+### Código de terceros incluido
+
+Fuentes originales sin modificar, o archivos compilados a partir de ellas:
+
+- **BusyBox 1.36.1** (`c/busybox/busybox`): GNU GPL versión 2. De dónde viene el código fuente, el archivo de configuración y cómo se compila están en `c/busybox/`.
+- **Lua 5.4.6** (`c/lua/`, `c/prebuilt/lua`): licencia MIT, Copyright © 1994–2023 Lua.org, PUC-Rio. El texto completo está al final de `c/lua/src/lua.h`.
+- **pigz 2.8 y zlib 1.3.1** (`c/pigz/pigz`): licencia zlib. Consulta `c/pigz/README.md`.
+- **Fuente tipográfica** (`kernel/src/font.rs`): consulta `kernel/src/FONT-LICENSE.txt`.

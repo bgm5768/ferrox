@@ -1,0 +1,246 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Ferrox: Rust로 만든 작고 안전한 서버용 OS" width="100%">
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> ·
+  <b>한국어</b> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="README.es.md">Español</a>
+</p>
+
+<p align="center">
+  <img alt="Rust로 작성" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
+  <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
+  <img alt="UEFI와 BIOS 부팅" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
+  <img alt="자동 테스트 137개" src="https://img.shields.io/badge/tests-137%20automated-2ea44f">
+  <a href="LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="상태: 실험 중" src="https://img.shields.io/badge/status-experimental-orange">
+</p>
+
+**Ferrox**는 Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 글자 한 줄을 찍는 부트로더에서 시작해서, 한 단계씩 쌓아 올려 지금은 CPU 여러 개를 쓰는 커널이 리눅스 프로그램을 고치지 않고 돌리고, 웹 페이지를 내주고, 죽은 서비스를 다시 살리고, 서명된 패키지만 설치해요. 커널 전체가 약 2만 줄이라 한 사람이 다 읽을 수 있어요.
+
+```text
+$ git clone https://github.com/bgm5768/ferrox && cd ferrox
+$ cargo run          # OS를 빌드해서 QEMU에서 CPU 4개로 켜요
+```
+
+<p align="center">
+  <img src="screenshots/15-stage14-smp-services.png" alt="Ferrox 셸: 서비스 관리자가 웹 서버 두 개를 돌리고, CPU 4개 벤치마크, 무작위 주소, 메모리 상태" width="88%">
+  <br>
+  <sub>서비스 관리자가 웹 서버 두 개를 돌리고, 스레드는 CPU 4개에서 3.4배 빨라지고, 실행할 때마다 주소가 바뀌어요(ASLR). OS 안의 셸은 아직 작업 이름인 <code>my_os</code>로 나와요.</sub>
+</p>
+
+## 왜 Ferrox인가요
+
+| | |
+|---|---|
+| 🦀 **메모리 안전한 커널** | 커널까지 Rust로 짜서, 버퍼 넘침이나 해제한 메모리 쓰기 같은 C 커널의 흔한 버그를 언어가 막아 줘요. `unsafe`는 하드웨어를 직접 만지는 곳에만 있어요. |
+| 🛡️ **처음부터 단단하게** | W^X를 강제해요. 쓰기와 실행을 함께 달라는 메모리는 거절해요(리눅스는 기본으로 허락해요). 여기에 스택·힙·mmap 주소 무작위화(ASLR), NX, SMEP, UMIP까지 켜져 있어요. |
+| 🐧 **리눅스 프로그램을 그대로** | 리눅스 x86_64 시스템 호출 약 150개를 받아요. musl로 정적 링크한 프로그램은 고치지 않고 돌아요: BusyBox(`wget`, `nc`, `httpd`), Lua 5.4, 스레드 4개로 도는 pigz(출력이 리눅스와 똑같아요). 시그널, 소켓, 스레드, epoll 모두 돼요. |
+| 🔏 **서명된 패키지** | 패키지 관리자 `pkg`는 시스템이 믿는 Ed25519 키로 서명한 저장소만 받아요. 패키지마다 SHA-256으로 확인하고, 옛 색인으로 되돌리는 공격을 막고, 키를 바꿀 수도 있어요. |
+| 💾 **파일이 그대로 남아요** | `/disk`는 진짜 디스크 파일 시스템이에요. 거기 쓴 파일은 재부팅해도 그대로 있고, 백업 목록을 따로 챙길 필요가 없어요. |
+| 🔁 **죽어도 다시 살아나는 서비스** | 서비스 관리자 `svd`가 부팅 때 서버를 띄우고, 죽으면 1, 2, 4 … 30초 간격으로 다시 띄우고, 로그를 `/var/log`에 남겨요. `svc`로 다뤄요. |
+| ⚡ **여러 CPU에 맞게** | CPU별 실행 대기열과 작업 훔치기, TCP 연결마다 따로인 락, CPU마다 받기 대기열과 MSI-X 인터럽트를 나눠 주는 virtio-net. 락 순서 검사기가 부하 속에서도 위반 0개를 보여 줘요. |
+| ✅ **단계마다 자동 시험** | 자동 테스트 137개가 OS를 직접 켜서 셸부터 패키지, 네트워크, 스레드까지 확인해요. BIOS와 UEFI, CPU 4개와 1개에서 모두 돌려요. |
+
+## 한눈에 보기
+
+| | |
+|---|---|
+| 커널 | Rust 약 2만 줄 |
+| 부팅 이미지 | 약 9.5 MB(UEFI), 9.9 MB(BIOS) |
+| 메모리 | 256 MB에서 돌아요 |
+| 들어 있는 프로그램 | Rust로 만든 도구 25개, C 프로그램 22개, BusyBox, Lua, pigz |
+| 네트워크 | 직접 만든 TCP/IP 스택, virtio-net(여러 대기열)과 e1000 드라이버 |
+| 웹 서버 | CPU 4개에서 초당 약 9,200 요청(KVM 없는 QEMU, tap 네트워크, 동시 접속 32개) |
+
+## 바로 써 보기
+
+**Rust**([rustup](https://rustup.rs)으로 설치)와 **QEMU**만 있으면 돼요. 정확한 nightly 버전은 `rust-toolchain.toml`에 고정돼 있어서 처음 빌드할 때 저절로 설치돼요.
+
+<details open>
+<summary><b>Windows</b></summary>
+
+1. [rustup.rs](https://rustup.rs)의 `rustup-init.exe`로 Rust를, [Git for Windows](https://git-scm.com/download/win)로 git을 설치해요.
+2. [qemu.org/download](https://www.qemu.org/download/#windows)에 연결된 Windows용 설치 프로그램으로 QEMU를 설치해요. UEFI 펌웨어도 같이 들어와요.
+3. `C:\Program Files\qemu`를 `PATH`에 넣거나, QEMU 위치를 알려 주세요.
+   ```bat
+   set QEMU=C:\Program Files\qemu\qemu-system-x86_64.exe
+   ```
+4. 터미널에서:
+   ```bat
+   git clone https://github.com/bgm5768/ferrox
+   cd ferrox
+   cargo run
+   ```
+
+Windows에서 바로 빌드하는 방법은 새로 더한 것이라 아직 진짜 Windows PC에서 시험해 보지 못했어요. 문제가 생기면 [이슈](https://github.com/bgm5768/ferrox/issues)로 알려 주세요.
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
+
+```sh
+brew install qemu          # UEFI 펌웨어가 같이 들어 있어요
+git clone https://github.com/bgm5768/ferrox && cd ferrox
+cargo run
+```
+애플 실리콘에서도 돼요. QEMU가 x86_64를 흉내 내서 조금 느려요.
+</details>
+
+<details>
+<summary><b>Linux</b></summary>
+
+```sh
+sudo apt install qemu-system-x86 ovmf        # Ubuntu, Debian
+sudo dnf install qemu-system-x86 edk2-ovmf   # Fedora
+sudo pacman -S qemu-full edk2-ovmf           # Arch
+git clone https://github.com/bgm5768/ferrox && cd ferrox
+cargo run
+```
+</details>
+
+다른 방법으로 켜기:
+
+```sh
+cargo run -- bios            # 옛 BIOS로 부팅(UEFI 펌웨어가 없어도 돼요)
+MYOS_SMP=1 cargo run         # CPU 4개 대신 1개
+cargo run -- images          # 디스크 이미지 경로 보기(USB에 쓸 때)
+```
+
+### 이것부터 쳐 보세요
+
+```text
+help                      명령 목록
+svc                       부팅 때 뜬 서비스(web, www)
+lua /home/hello.lua       고치지 않은 Lua 5.4
+busybox uname -a          고치지 않은 BusyBox
+cthread                   리눅스 스레드 시험 25개
+csecure addr              두 번 쳐 보세요. 주소가 바뀌어요(ASLR)
+echo hi > /disk/note.txt  재부팅해도 남아 있어요
+mem                       메모리, CPU, 락 통계
+shutdown                  디스크를 정리하고 꺼요
+```
+
+켜 둔 동안 내 컴퓨터에서 <http://127.0.0.1:5581/>(epoll 웹 서버)과 <http://127.0.0.1:5582/>(BusyBox httpd)을 열어 보세요.
+
+<details>
+<summary><b>서명된 패키지 관리자 써 보기</b></summary>
+
+내 서명 키를 한 번 만들고, 이미지가 그 키를 믿도록 다시 빌드한 다음, 예제 저장소를 띄워요(Windows에서는 `python3` 대신 `py`).
+
+```sh
+python3 tools/pkgtool.py keygen mykey     # 비밀 키는 프로젝트 폴더 밖에 만들어요
+cargo build                               # keys/mykey.pub가 이미지에 들어가요
+python3 tools/pkgtool.py all              # 예제 패키지를 만들고 색인을 붙이고 서명해요
+python3 tools/pkgtool.py serve repo       # 127.0.0.1:8080에서 내줘요
+```
+
+다른 터미널에서 `cargo run`을 하고, Ferrox 안에서:
+
+```text
+pkg update                signature ok: signed by mykey
+pkg install motd          motd와 필요한 패키지를 함께 설치
+motd
+```
+</details>
+
+## 화면 모음
+
+<table>
+  <tr>
+    <td><img src="screenshots/12-stage11-linux-c-programs.png" alt="고치지 않고 돌아가는 C 프로그램과 Lua"></td>
+    <td><img src="screenshots/10-stage10-signatures.png" alt="서명 없는 저장소와 위조된 저장소를 거절"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>리눅스용으로 만든 C 프로그램과 Lua가 그대로 돌아요</sub></td>
+    <td align="center"><sub>서명 없는 저장소나 위조된 저장소는 거절해요</sub></td>
+  </tr>
+  <tr>
+    <td><img src="screenshots/19-stage18-virtio-net.png" alt="virtio-net으로 받은 패킷을 CPU 4개에 나누기"></td>
+    <td><img src="screenshots/01-uefi-shell.png" alt="UEFI 부팅 기록, 프로세스, ping, 디스크"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>virtio-net이 받은 패킷을 CPU 4개에 나눠요</sub></td>
+    <td align="center"><sub>UEFI 부팅, 프로세스, ping, 재부팅해도 남는 디스크</sub></td>
+  </tr>
+</table>
+
+## 이렇게 짜여 있어요
+
+```mermaid
+flowchart TB
+  subgraph user["사용자 공간 (링 3)"]
+    rust["Rust로 만든 Ferrox 도구<br/>셸 · pkg · svd · svc"]
+    linux["정적 링크한 리눅스 프로그램<br/>BusyBox · Lua · pigz · 내 C 코드"]
+  end
+  subgraph kernel["Ferrox 커널 (Rust)"]
+    abi["Ferrox 시스템 호출 · 리눅스 x86_64 시스템 호출"]
+    core["프로세스와 스레드 · CPU별 스케줄러 · 가상 메모리 (W^X, ASLR)"]
+    io["/disk의 MyFS · TCP/IP · 시그널 · epoll · 파이프"]
+    drv["virtio-net · e1000 · ATA · 키보드 · 프레임버퍼 · APIC와 MSI-X"]
+  end
+  rust --> abi
+  linux --> abi
+  abi --> core --> io --> drv
+```
+
+## 솔직한 한계
+
+Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 대신할 수는 없어요.
+
+- **QEMU에서만 시험했어요.** 진짜 PC에서 USB로 켜는 방법은 적어 뒀지만, 진짜 하드웨어에서 확인하지는 못했어요.
+- **글자 화면뿐이에요.** 그래픽과 마우스는 아직 없어요.
+- **리눅스 프로그램은 정적 링크한 것만 돼요.** 동적 링크, AF_UNIX 소켓, IPv6, TLS, SSH는 아직이에요.
+- **파일 시스템이 작아요.** `/disk`는 4 MiB, 파일 하나는 268 KiB까지이고 저널이 없어요.
+- **사용자와 권한이 아직 없어요.** 모두 한 사용자로 돌아요.
+- **페이지 폴트는 아직 큰 커널 잠금 아래에서 처리해요.** 그래서 fork를 많이 하는 서버는 CPU를 늘려도 잘 빨라지지 않아요.
+- 성능 숫자는 KVM 없는 QEMU에서 쟀어요. 진짜 하드웨어에서는 다를 거예요.
+
+[로드맵](docs/ROADMAP.md)의 다음 차례: virtio-blk, 페이지 폴트를 큰 잠금 밖으로, IOAPIC, 저널 있는 파일 시스템, 사용자와 권한, SSH와 TLS.
+
+## 18단계로 만든 OS
+
+커밋 하나가 한 단계라서, 아무것도 없는 데서 OS가 자라는 과정을 그대로 볼 수 있어요. 커밋을 누르면 그때의 전체 코드가 보여요(`git checkout 커밋`으로도 돼요). 단계마다 자세한 설명은 [docs/stages](docs/stages/README.md)에 있어요.
+
+| 단계 | 커밋 | 내용 | 설명 |
+|---|---|---|---|
+| 1 | [`070d605`](https://github.com/bgm5768/ferrox/tree/070d605558494e8026294f48614b875746fe04f0) | BIOS 부팅과 VGA 텍스트 출력, 시리얼 로그 | 커밋 안 |
+| 2 | [`ad24319`](https://github.com/bgm5768/ferrox/tree/ad243192b1acb8302afa461e4d3301961add2bc2) | CPU 예외, 타이머·키보드 인터럽트, 페이징과 커널 힙 | 커밋 안 |
+| 3 | [`46e374c`](https://github.com/bgm5768/ferrox/tree/46e374c7aba17f96ce01c13cff709d043c6a2a75) | 멀티태스킹: 태스크 스택, 문맥 전환, 타이머 스케줄러 | 커밋 안 |
+| 4 | [`ec841c9`](https://github.com/bgm5768/ferrox/tree/ec841c9be1a510ac6d7e22cf729fdaf36c3dd932) | 사용자 모드(링 3) 프로그램과 시스템 호출 | [4단계](docs/stages/stage-04.md) |
+| 5 | [`839c57c`](https://github.com/bgm5768/ferrox/tree/839c57ca58895814082c97db28c5680f254f67b3) | ATA 디스크 드라이버와 재부팅해도 남는 파일 시스템 | [5단계](docs/stages/stage-05.md) |
+| 6 | [`e762793`](https://github.com/bgm5768/ferrox/tree/e762793de77b2fa6e7921220711d2f86f460ef72) | e1000 네트워크 카드와 직접 만든 TCP/IP 스택 | [6단계](docs/stages/stage-06.md) |
+| 7 | [`16ab210`](https://github.com/bgm5768/ferrox/tree/16ab210750a3b74ccb72f7e4f8543f0b419cfb4b) | UEFI 부팅과 픽셀 프레임버퍼 콘솔 | [7단계](docs/stages/stage-07.md) |
+| 8 | [`303f87f`](https://github.com/bgm5768/ferrox/tree/303f87f284436d87c69fa9c924e19728b129ffec) | fork(쓰기 시 복사), exec, waitpid, 파이프와 새 셸 | [8단계](docs/stages/stage-08.md) |
+| 9 | [`b37b418`](https://github.com/bgm5768/ferrox/tree/b37b418ea939a323bc69e08371bfddbf034b3753) | 패키지 관리자: sbrk와 사용자 힙, .mpk 형식, pkg 명령 | [9단계](docs/stages/stage-09.md) |
+| 10 | [`cc09763`](https://github.com/bgm5768/ferrox/tree/cc09763394d30778dd6aa032f59514e403d22f7e) | Ed25519 패키지 서명과 키 교체, 롤백 방지 | [10단계](docs/stages/stage-10.md) |
+| 11 | [`9005af3`](https://github.com/bgm5768/ferrox/tree/9005af3309fccfa972224e652f5e1253163188cd) | 리눅스 x86_64 시스템 호출 호환: musl 정적 C 프로그램과 Lua 5.4 | [11단계](docs/stages/stage-11.md) |
+| 12 | [`e174eae`](https://github.com/bgm5768/ferrox/tree/e174eae3d2f12f6987f8f91498b54a621194f7f9) | POSIX 시그널과 리눅스 TCP/UDP 소켓, busybox wget/nc/httpd | [12단계](docs/stages/stage-12.md) |
+| 13 | [`c1382a5`](https://github.com/bgm5768/ferrox/tree/c1382a57e47302894f0c5acf48279a25f080b9d1) | 리눅스 스레드(clone, futex)와 pigz 2.8 | [13단계](docs/stages/stage-13.md) |
+| 14 | [`11608ce`](https://github.com/bgm5768/ferrox/tree/11608ce52ff121c38f792fd460e8de0c71e6ca95) | SMP, epoll, 서비스 관리자 svd, W^X·ASLR·SMEP·UMIP | [14단계](docs/stages/stage-14.md) |
+| 15 | [`f45ea6b`](https://github.com/bgm5768/ferrox/tree/f45ea6b2d68c94a5e8460051ba19fb20a4fd06df) | 큰 커널 잠금(BKL) 쪼개기, 락 순서 검사기와 lockstat | [15단계](docs/stages/stage-15.md) |
+| 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | CPU별 실행 대기열과 작업 훔치기 | [16단계](docs/stages/stage-16.md) |
+| 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | TCP 연결별 네트워크 락과 소켓별 깨우기 | [17단계](docs/stages/stage-17.md) |
+| 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | virtio-net과 패킷 분산 | [18단계](docs/stages/stage-18.md) |
+
+더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
+
+## 의견 보내기
+
+버그, 질문, 아이디어 모두 [이슈](https://github.com/bgm5768/ferrox/issues)에 남겨 주세요. 재미있게 보셨다면 ⭐ 하나가 다른 사람이 찾는 데 도움이 돼요.
+
+## 라이선스
+
+Ferrox의 코드는 [MIT 라이선스](LICENSE)예요. 아래에 적은 다른 사람의 코드는 여기에 들어가지 않고, 각자의 라이선스를 그대로 따라요.
+
+### 함께 들어 있는 다른 사람의 코드
+
+고치지 않은 원래 소스나 그 소스로 만든 파일이에요.
+
+- **BusyBox 1.36.1** (`c/busybox/busybox`): GNU GPL 버전 2. 소스 위치와 설정 파일, 만드는 방법은 `c/busybox/`에 있어요.
+- **Lua 5.4.6** (`c/lua/`, `c/prebuilt/lua`): MIT 라이선스, Copyright © 1994–2023 Lua.org, PUC-Rio. 전문은 `c/lua/src/lua.h` 끝에 있어요.
+- **pigz 2.8과 zlib 1.3.1** (`c/pigz/pigz`): zlib 라이선스. 자세한 내용은 `c/pigz/README.md`에 있어요.
+- **글꼴** (`kernel/src/font.rs`): `kernel/src/FONT-LICENSE.txt`를 보세요.

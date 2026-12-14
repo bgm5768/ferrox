@@ -1,0 +1,246 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Ferrox：用 Rust 编写的小巧、内存安全的服务器操作系统" width="100%">
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <b>简体中文</b> ·
+  <a href="README.es.md">Español</a>
+</p>
+
+<p align="center">
+  <img alt="使用 Rust 编写" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
+  <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
+  <img alt="支持 UEFI 和 BIOS 启动" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
+  <img alt="137 项自动化测试" src="https://img.shields.io/badge/tests-137%20automated-2ea44f">
+  <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="状态：实验性" src="https://img.shields.io/badge/status-experimental-orange">
+</p>
+
+**Ferrox** 是一个用 Rust 从零编写的 x86_64 操作系统。它最初只是一个打印一行文字的引导程序，经过一个个阶段的积累，如今已是一个多核内核：可以不加修改地运行 Linux 程序、提供网页服务、自动重启崩溃的服务，并且只安装经过签名的软件包。整个内核约 2 万行，一个人就能读完。
+
+```text
+$ git clone https://github.com/bgm5768/ferrox && cd ferrox
+$ cargo run          # 构建系统并在 QEMU 中以 4 个 CPU 启动
+```
+
+<p align="center">
+  <img src="screenshots/15-stage14-smp-services.png" alt="Ferrox 命令行：服务管理器运行两个 Web 服务器、4 CPU 基准测试、随机化地址和内存信息" width="88%">
+  <br>
+  <sub>服务管理器运行着两个 Web 服务器，线程在 4 个 CPU 上快了 3.4 倍，每次运行地址都会变化（ASLR）。系统内的 shell 仍沿用开发代号 <code>my_os</code>。</sub>
+</p>
+
+## 为什么选择 Ferrox
+
+| | |
+|---|---|
+| 🦀 **内存安全的内核** | 内核本身用 Rust 编写，缓冲区溢出、释放后使用等 C 内核常见漏洞由语言本身挡住。`unsafe` 只出现在直接操作硬件的地方。 |
+| 🛡️ **默认加固** | 强制 W^X：程序不能映射同时可写又可执行的内存（Linux 默认允许）。另外还启用了栈、堆和 mmap 的 ASLR、NX、SMEP 和 UMIP。 |
+| 🐧 **直接运行 Linux 程序** | 支持约 150 个 Linux x86_64 系统调用。用 musl 静态链接的程序无需修改即可运行：BusyBox（`wget`、`nc`、`httpd`）、Lua 5.4，以及 4 线程运行的 pigz（输出与 Linux 完全一致）。信号、套接字、线程和 epoll 都可用。 |
+| 🔏 **签名软件包** | 包管理器 `pkg` 只接受由系统信任的 Ed25519 密钥签名的软件源。每个软件包都用 SHA-256 校验，拒绝回滚到旧索引，并支持更换密钥。 |
+| 💾 **文件不会丢** | `/disk` 是真正的磁盘文件系统。写在那里的文件重启后依然存在，无需维护备份清单。 |
+| 🔁 **崩溃后自动恢复的服务** | 服务管理器 `svd` 在启动时拉起服务器，崩溃后按 1、2、4 … 30 秒的间隔重启，并把日志保存在 `/var/log`。用 `svc` 命令管理。 |
+| ⚡ **为多核而设计** | 每个 CPU 独立的运行队列和工作窃取、按 TCP 连接划分的锁，以及为每个 CPU 分配接收队列和 MSI-X 中断的 virtio-net。内置的锁顺序检查器在负载下报告 0 次违规。 |
+| ✅ **每个阶段都有自动化测试** | 137 项自动化测试会真正启动系统，从 shell 到软件包、网络和线程逐一检查，覆盖 BIOS 和 UEFI、4 个 CPU 和 1 个 CPU。 |
+
+## 一览
+
+| | |
+|---|---|
+| 内核 | 约 2 万行 Rust |
+| 启动镜像 | 约 9.5 MB（UEFI）、9.9 MB（BIOS） |
+| 内存 | 256 MB 即可运行 |
+| 自带程序 | 25 个 Rust 原生工具、22 个 C 程序、BusyBox、Lua、pigz |
+| 网络 | 自研 TCP/IP 协议栈，virtio-net（多队列）和 e1000 驱动 |
+| Web 服务器 | 4 个 CPU 上约每秒 9,200 个请求（无 KVM 的 QEMU、tap 网络、32 个并发连接） |
+
+## 快速开始
+
+只需要 **Rust**（通过 [rustup](https://rustup.rs) 安装）和 **QEMU**。具体的 nightly 版本已在 `rust-toolchain.toml` 中固定，首次构建时会自动安装。
+
+<details open>
+<summary><b>Windows</b></summary>
+
+1. 用 [rustup.rs](https://rustup.rs) 的 `rustup-init.exe` 安装 Rust，并安装 [Git for Windows](https://git-scm.com/download/win)。
+2. 用 [qemu.org/download](https://www.qemu.org/download/#windows) 上链接的 Windows 安装程序安装 QEMU，UEFI 固件会一起装好。
+3. 把 `C:\Program Files\qemu` 加入 `PATH`，或者告诉 Ferrox QEMU 的位置：
+   ```bat
+   set QEMU=C:\Program Files\qemu\qemu-system-x86_64.exe
+   ```
+4. 在终端中：
+   ```bat
+   git clone https://github.com/bgm5768/ferrox
+   cd ferrox
+   cargo run
+   ```
+
+在 Windows 上直接构建是新加入的方式，还没有在真实的 Windows 电脑上测试过。如果遇到问题，欢迎[提交 Issue](https://github.com/bgm5768/ferrox/issues)。
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
+
+```sh
+brew install qemu          # 已包含 UEFI 固件
+git clone https://github.com/bgm5768/ferrox && cd ferrox
+cargo run
+```
+Apple 芯片的 Mac 也可以运行，QEMU 会模拟 x86_64，速度稍慢。
+</details>
+
+<details>
+<summary><b>Linux</b></summary>
+
+```sh
+sudo apt install qemu-system-x86 ovmf        # Ubuntu、Debian
+sudo dnf install qemu-system-x86 edk2-ovmf   # Fedora
+sudo pacman -S qemu-full edk2-ovmf           # Arch
+git clone https://github.com/bgm5768/ferrox && cd ferrox
+cargo run
+```
+</details>
+
+其他启动方式：
+
+```sh
+cargo run -- bios            # 传统 BIOS 启动（不需要 UEFI 固件）
+MYOS_SMP=1 cargo run         # 用 1 个 CPU 代替 4 个
+cargo run -- images          # 显示磁盘镜像路径（写入 U 盘时使用）
+```
+
+### 先试试这些
+
+```text
+help                      命令列表
+svc                       开机启动的服务（web、www）
+lua /home/hello.lua       未经修改的 Lua 5.4
+busybox uname -a          未经修改的 BusyBox
+cthread                   25 项 Linux 线程测试
+csecure addr              运行两次，地址会变化（ASLR）
+echo hi > /disk/note.txt  重启后依然存在
+mem                       内存、CPU 和锁的统计
+shutdown                  写回磁盘并关机
+```
+
+运行期间，在你的电脑上打开 <http://127.0.0.1:5581/>（epoll Web 服务器）和 <http://127.0.0.1:5582/>（BusyBox httpd）。
+
+<details>
+<summary><b>试用签名包管理器</b></summary>
+
+先生成一次自己的签名密钥，重新构建让镜像信任它，然后启动示例软件源（在 Windows 上用 `py` 代替 `python3`）：
+
+```sh
+python3 tools/pkgtool.py keygen mykey     # 私钥保存在项目文件夹之外
+cargo build                               # 把 keys/mykey.pub 打进镜像
+python3 tools/pkgtool.py all              # 构建示例软件包、生成索引并签名
+python3 tools/pkgtool.py serve repo       # 在 127.0.0.1:8080 提供服务
+```
+
+在另一个终端运行 `cargo run`，然后在 Ferrox 中：
+
+```text
+pkg update                signature ok: signed by mykey
+pkg install motd          安装 motd 及其依赖
+motd
+```
+</details>
+
+## 截图
+
+<table>
+  <tr>
+    <td><img src="screenshots/12-stage11-linux-c-programs.png" alt="未经修改运行的 C 程序和 Lua"></td>
+    <td><img src="screenshots/10-stage10-signatures.png" alt="拒绝未签名或伪造的软件源"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>为 Linux 编译的 C 程序和 Lua 原样运行</sub></td>
+    <td align="center"><sub>拒绝未签名或伪造的软件源</sub></td>
+  </tr>
+  <tr>
+    <td><img src="screenshots/19-stage18-virtio-net.png" alt="virtio-net 把收到的数据包分配到 4 个 CPU"></td>
+    <td><img src="screenshots/01-uefi-shell.png" alt="UEFI 启动日志、进程、ping 和磁盘"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>virtio-net 把收到的数据包分配到 4 个 CPU</sub></td>
+    <td align="center"><sub>UEFI 启动、进程、ping，以及重启后仍保留的磁盘</sub></td>
+  </tr>
+</table>
+
+## 整体结构
+
+```mermaid
+flowchart TB
+  subgraph user["用户空间（Ring 3）"]
+    rust["Rust 编写的 Ferrox 工具<br/>shell · pkg · svd · svc"]
+    linux["静态链接的 Linux 程序<br/>BusyBox · Lua · pigz · 你的 C 代码"]
+  end
+  subgraph kernel["Ferrox 内核（Rust）"]
+    abi["Ferrox 系统调用 · Linux x86_64 系统调用"]
+    core["进程与线程 · 每 CPU 调度器 · 虚拟内存（W^X、ASLR）"]
+    io["/disk 上的 MyFS · TCP/IP · 信号 · epoll · 管道"]
+    drv["virtio-net · e1000 · ATA · 键盘 · 帧缓冲 · APIC 与 MSI-X"]
+  end
+  rust --> abi
+  linux --> abi
+  abi --> core --> io --> drv
+```
+
+## 坦诚的局限
+
+Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
+
+- **只在 QEMU 中测试过。** 文档里写了如何从 U 盘在真实电脑上启动，但还没有在真实硬件上验证。
+- **只有文本界面。** 还没有图形界面和鼠标。
+- **Linux 程序必须静态链接。** 还不支持动态链接、AF_UNIX 套接字、IPv6、TLS 和 SSH。
+- **文件系统很小。** `/disk` 为 4 MiB，单个文件最大 268 KiB，没有日志。
+- **还没有用户和权限。** 所有程序都以同一个用户运行。
+- **缺页异常仍在大内核锁下处理，** 所以大量 fork 的服务器增加 CPU 后提升不大。
+- 性能数据是在无 KVM 的 QEMU 中测得的，真实硬件上会有所不同。
+
+[路线图](docs/ROADMAP.md) 的下一步：virtio-blk、把缺页处理移出大锁、IOAPIC、带日志的文件系统、用户与权限、SSH 和 TLS。
+
+## 分 18 个阶段构建
+
+每个阶段对应一次提交，可以看到一个操作系统如何从零长大。点击提交即可查看当时的完整源码（也可以用 `git checkout <提交>`）。每个阶段的详细说明在 [docs/stages](docs/stages/README.md)（韩语）。
+
+| 阶段 | 提交 | 新增内容 | 说明 |
+|---|---|---|---|
+| 1 | [`070d605`](https://github.com/bgm5768/ferrox/tree/070d605558494e8026294f48614b875746fe04f0) | BIOS 启动、VGA 文本输出、串口日志 | 见提交 |
+| 2 | [`ad24319`](https://github.com/bgm5768/ferrox/tree/ad243192b1acb8302afa461e4d3301961add2bc2) | CPU 异常、定时器和键盘中断、分页与内核堆 | 见提交 |
+| 3 | [`46e374c`](https://github.com/bgm5768/ferrox/tree/46e374c7aba17f96ce01c13cff709d043c6a2a75) | 多任务：任务栈、上下文切换、定时器调度 | 见提交 |
+| 4 | [`ec841c9`](https://github.com/bgm5768/ferrox/tree/ec841c9be1a510ac6d7e22cf729fdaf36c3dd932) | 用户态（Ring 3）程序与系统调用 | [阶段 4](docs/stages/stage-04.md) |
+| 5 | [`839c57c`](https://github.com/bgm5768/ferrox/tree/839c57ca58895814082c97db28c5680f254f67b3) | ATA 磁盘驱动和重启后仍保留数据的文件系统 | [阶段 5](docs/stages/stage-05.md) |
+| 6 | [`e762793`](https://github.com/bgm5768/ferrox/tree/e762793de77b2fa6e7921220711d2f86f460ef72) | e1000 网卡和自研 TCP/IP 协议栈 | [阶段 6](docs/stages/stage-06.md) |
+| 7 | [`16ab210`](https://github.com/bgm5768/ferrox/tree/16ab210750a3b74ccb72f7e4f8543f0b419cfb4b) | UEFI 启动和像素帧缓冲控制台 | [阶段 7](docs/stages/stage-07.md) |
+| 8 | [`303f87f`](https://github.com/bgm5768/ferrox/tree/303f87f284436d87c69fa9c924e19728b129ffec) | fork（写时复制）、exec、waitpid、管道和新 shell | [阶段 8](docs/stages/stage-08.md) |
+| 9 | [`b37b418`](https://github.com/bgm5768/ferrox/tree/b37b418ea939a323bc69e08371bfddbf034b3753) | 包管理器：sbrk 与用户堆、`.mpk` 格式、`pkg` | [阶段 9](docs/stages/stage-09.md) |
+| 10 | [`cc09763`](https://github.com/bgm5768/ferrox/tree/cc09763394d30778dd6aa032f59514e403d22f7e) | Ed25519 软件包签名、密钥轮换、防回滚 | [阶段 10](docs/stages/stage-10.md) |
+| 11 | [`9005af3`](https://github.com/bgm5768/ferrox/tree/9005af3309fccfa972224e652f5e1253163188cd) | Linux x86_64 系统调用兼容：musl 静态 C 程序和 Lua 5.4 | [阶段 11](docs/stages/stage-11.md) |
+| 12 | [`e174eae`](https://github.com/bgm5768/ferrox/tree/e174eae3d2f12f6987f8f91498b54a621194f7f9) | POSIX 信号、Linux TCP/UDP 套接字、BusyBox wget/nc/httpd | [阶段 12](docs/stages/stage-12.md) |
+| 13 | [`c1382a5`](https://github.com/bgm5768/ferrox/tree/c1382a57e47302894f0c5acf48279a25f080b9d1) | Linux 线程（clone、futex）和 pigz 2.8 | [阶段 13](docs/stages/stage-13.md) |
+| 14 | [`11608ce`](https://github.com/bgm5768/ferrox/tree/11608ce52ff121c38f792fd460e8de0c71e6ca95) | SMP、epoll、服务管理器 `svd`、W^X、ASLR、SMEP、UMIP | [阶段 14](docs/stages/stage-14.md) |
+| 15 | [`f45ea6b`](https://github.com/bgm5768/ferrox/tree/f45ea6b2d68c94a5e8460051ba19fb20a4fd06df) | 拆分大内核锁、锁顺序检查器和 `lockstat` | [阶段 15](docs/stages/stage-15.md) |
+| 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | 每 CPU 运行队列与工作窃取 | [阶段 16](docs/stages/stage-16.md) |
+| 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | 按 TCP 连接划分的锁和按套接字唤醒 | [阶段 17](docs/stages/stage-17.md) |
+| 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | 多队列 virtio-net，把接收分散到多个 CPU | [阶段 18](docs/stages/stage-18.md) |
+
+延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
+
+## 反馈
+
+欢迎在 [Issues](https://github.com/bgm5768/ferrox/issues) 提交 bug、问题和想法。如果你觉得 Ferrox 有意思，点个 ⭐ 能帮助更多人发现它。
+
+## 许可证
+
+Ferrox 自己的代码采用 [MIT 许可证](LICENSE)。下面列出的第三方代码不在此范围内，各自遵循原有许可证。
+
+### 包含的第三方代码
+
+未经修改的上游源码，或由其构建的文件：
+
+- **BusyBox 1.36.1**（`c/busybox/busybox`）：GNU GPL 第 2 版。源码出处、配置文件和构建方法见 `c/busybox/`。
+- **Lua 5.4.6**（`c/lua/`、`c/prebuilt/lua`）：MIT 许可证，Copyright © 1994–2023 Lua.org, PUC-Rio。全文见 `c/lua/src/lua.h` 末尾。
+- **pigz 2.8 和 zlib 1.3.1**（`c/pigz/pigz`）：zlib 许可证。详见 `c/pigz/README.md`。
+- **字体**（`kernel/src/font.rs`）：见 `kernel/src/FONT-LICENSE.txt`。

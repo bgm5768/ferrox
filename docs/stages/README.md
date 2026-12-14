@@ -1,0 +1,28 @@
+# 단계별 기록 · Stage notes
+
+[← Ferrox README](../../README.ko.md) · [English README](../../README.md)
+
+Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨는지, 잰 숫자, 그때의 한계와 다음 계획이 들어 있어요. 앞 단계의 설명은 그 단계 때 쓴 그대로라서, 파일 경로나 명령이 지금과 조금 다를 수 있어요.
+
+> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-18-stages) show the full source at that point.
+
+| 단계 | 설명 | 커밋 |
+|---|---|---|
+| 18 | [virtio-net과 패킷 나누기](stage-18.md) | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) |
+| 17 | [연결별 네트워크 락](stage-17.md) | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) |
+| 16 | [CPU별 실행 대기열](stage-16.md) | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) |
+| 15 | [커널 잠금 쪼개기](stage-15.md) | [`f45ea6b`](https://github.com/bgm5768/ferrox/tree/f45ea6b2d68c94a5e8460051ba19fb20a4fd06df) |
+| 14 | [CPU 여러 개와 실서버 준비](stage-14.md) | [`11608ce`](https://github.com/bgm5768/ferrox/tree/11608ce52ff121c38f792fd460e8de0c71e6ca95) |
+| 13 | [스레드](stage-13.md) | [`c1382a5`](https://github.com/bgm5768/ferrox/tree/c1382a57e47302894f0c5acf48279a25f080b9d1) |
+| 12 | [시그널과 소켓](stage-12.md) | [`e174eae`](https://github.com/bgm5768/ferrox/tree/e174eae3d2f12f6987f8f91498b54a621194f7f9) |
+| 11 | [리눅스 프로그램 호환](stage-11.md) | [`9005af3`](https://github.com/bgm5768/ferrox/tree/9005af3309fccfa972224e652f5e1253163188cd) |
+| 10 | [패키지 서명](stage-10.md) | [`cc09763`](https://github.com/bgm5768/ferrox/tree/cc09763394d30778dd6aa032f59514e403d22f7e) |
+| 9 | [패키지 관리자](stage-09.md) | [`b37b418`](https://github.com/bgm5768/ferrox/tree/b37b418ea939a323bc69e08371bfddbf034b3753) |
+| 8 | [fork, exec, 파이프](stage-08.md) | [`303f87f`](https://github.com/bgm5768/ferrox/tree/303f87f284436d87c69fa9c924e19728b129ffec) |
+| 7 | [UEFI와 프레임버퍼](stage-07.md) (PC에 USB로 켜기, 준비물 포함) | [`16ab210`](https://github.com/bgm5768/ferrox/tree/16ab210750a3b74ccb72f7e4f8543f0b419cfb4b) |
+| 6 | [네트워크 (e1000과 TCP/IP)](stage-06.md) | [`e762793`](https://github.com/bgm5768/ferrox/tree/e762793de77b2fa6e7921220711d2f86f460ef72) |
+| 5 | [디스크와 MyFS](stage-05.md) | [`839c57c`](https://github.com/bgm5768/ferrox/tree/839c57ca58895814082c97db28c5680f254f67b3) |
+| 4 | [사용자 모드, 시스템 호출, ELF](stage-04.md) | [`ec841c9`](https://github.com/bgm5768/ferrox/tree/ec841c9be1a510ac6d7e22cf729fdaf36c3dd932) |
+| 1~3 | 커밋 안의 README를 보세요 | [`070d605`](https://github.com/bgm5768/ferrox/tree/070d605558494e8026294f48614b875746fe04f0) · [`ad24319`](https://github.com/bgm5768/ferrox/tree/ad243192b1acb8302afa461e4d3301961add2bc2) · [`46e374c`](https://github.com/bgm5768/ferrox/tree/46e374c7aba17f96ce01c13cff709d043c6a2a75) |
+
+함께 읽기: [락 설계](../LOCKING.md) · [로드맵](../ROADMAP.md)
