@@ -770,7 +770,10 @@ pub struct NetInfo {
     /// 255면 폴링
     pub irq: u8,
     pub dhcp_state: u8,
-    _pad: [u8; 2],
+    /// (18단계) 0 없음, 1 e1000, 2 virtio-net
+    pub nic: u8,
+    /// (18단계) 받기 대기열 수
+    pub rx_queues: u8,
     pub lease_secs: u32,
     pub rx_packets: u64,
     pub tx_packets: u64,

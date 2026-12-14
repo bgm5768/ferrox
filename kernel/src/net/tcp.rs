@@ -304,6 +304,9 @@ static CONNS: AtomicUsize = AtomicUsize::new(0);
 /// 재전송 시각이 걸린 연결이 있을지도 몰라요(net 태스크가 자주 깨어야 해요).
 /// (17단계) 가장 이른 재전송·정리 시각(틱). u64::MAX면 없음, 0이면 "곧 다시 계산해 줘요".
 static NEXT_TIMER: AtomicU64 = AtomicU64::new(u64::MAX);
+/// (18단계) accept 대기열이 꽉 차서 못 들은 척한 SYN 수, 다시 보낸 조각 수(lockstat이 보여 줘요)
+pub static SYN_DROPS: AtomicU64 = AtomicU64::new(0);
+pub static RETRANSMITS: AtomicU64 = AtomicU64::new(0);
 pub static RESETS_SENT: AtomicU64 = AtomicU64::new(0);
 
 fn bucket(local_port: u16, remote: Ipv4, remote_port: u16) -> usize {
@@ -720,6 +723,7 @@ pub fn receive(src: Ipv4, dst: Ipv4, data: &[u8]) {
             let owner = {
                 let q = l.q.lock();
                 if q.closed || q.ready.len() >= q.backlog {
+                    SYN_DROPS.fetch_add(1, Ordering::Relaxed);
                     return; // 대기열이 꽉 찼어요. 못 들은 척하면 상대가 조금 뒤 다시 SYN을 보내요.
                 }
                 q.owner
@@ -998,6 +1002,7 @@ fn retransmit(c: &mut Conn, now: u64) {
     // ACK가 안 왔어요: 간격을 두 배로 늘리고, ACK 받은 곳부터 다시 보내요(go-back-N).
     c.retries += 1;
     c.retransmits += 1;
+    RETRANSMITS.fetch_add(1, Ordering::Relaxed);
     c.rto = (c.rto * 2).min(6400);
     c.retransmit_at = now + c.rto;
     let mut out = Vec::new();

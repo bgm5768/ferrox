@@ -46,6 +46,8 @@ static size_t request_len;
 static const char *expect = "";
 static long ok, failed;
 static double slowest;
+/* (18단계) 응답 시간 분포: 1 ms 칸 10000개(10초까지). */
+static long hist[10001];
 static int ep;
 
 static void start(struct conn *c) {
@@ -76,6 +78,8 @@ static void finish(struct conn *c, int good) {
         ok++;
         double dt = now() - c->start;
         if (dt > slowest) slowest = dt;
+        int ms = (int)(dt * 1000);
+        hist[ms > 10000 ? 10000 : ms]++;
     } else {
         failed++;
     }
@@ -156,5 +160,15 @@ int main(int argc, char **argv) {
     double took = now() - t0;
     printf("httpbench: %s:%d%s, %d connections, %.1f s: %ld ok (%.0f requests/s), %ld failed, slowest %.3f s\n",
            host, port, path, clients, took, ok, ok / took, failed, slowest);
+    /* 반쯤(p50), 99%(p99) 연결이 끝난 시간과 1초 넘게 걸린 연결 수 */
+    long seen = 0, over1s = 0;
+    int p50 = -1, p99 = -1;
+    for (int i = 0; i <= 10000; i++) {
+        seen += hist[i];
+        if (p50 < 0 && seen * 2 >= ok && ok) p50 = i;
+        if (p99 < 0 && seen * 100 >= ok * 99 && ok) p99 = i;
+        if (i >= 1000) over1s += hist[i];
+    }
+    printf("httpbench: latency p50 %d ms, p99 %d ms, over 1 s %ld\n", p50, p99, over1s);
     return failed == 0 && ok > 0 ? 0 : 1;
 }

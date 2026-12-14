@@ -32,7 +32,7 @@ pub const VECTOR_SPURIOUS: u8 = 0xff;
 /// 켜진 CPU 수
 pub static ONLINE: AtomicUsize = AtomicUsize::new(1);
 /// CPU 번호 -> 로컬 APIC ID
-static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+pub static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static CPU_ONLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 pub fn online() -> usize {

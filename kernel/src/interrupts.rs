@@ -396,6 +396,133 @@ unsafe extern "C" {
     fn resched_entry();
 }
 
+// (18단계) virtio-net 받기 줄 0~7의 MSI-X 인터럽트 입구. 줄 번호를 rsi에 담아 같은 처리 함수를 불러요.
+core::arch::global_asm!(
+    ".global netrx_entry_0",
+    "netrx_entry_0:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "mov esi, 0",
+    "call {netrx}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    ".global netrx_entry_1",
+    "netrx_entry_1:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "mov esi, 1",
+    "call {netrx}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    ".global netrx_entry_2",
+    "netrx_entry_2:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "mov esi, 2",
+    "call {netrx}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    ".global netrx_entry_3",
+    "netrx_entry_3:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "mov esi, 3",
+    "call {netrx}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    ".global netrx_entry_4",
+    "netrx_entry_4:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "mov esi, 4",
+    "call {netrx}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    ".global netrx_entry_5",
+    "netrx_entry_5:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "mov esi, 5",
+    "call {netrx}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    ".global netrx_entry_6",
+    "netrx_entry_6:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "mov esi, 6",
+    "call {netrx}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    ".global netrx_entry_7",
+    "netrx_entry_7:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "mov esi, 7",
+    "call {netrx}",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
+    netrx = sym netrx_handler,
+);
+
+unsafe extern "C" {
+    fn netrx_entry_0();
+    fn netrx_entry_1();
+    fn netrx_entry_2();
+    fn netrx_entry_3();
+    fn netrx_entry_4();
+    fn netrx_entry_5();
+    fn netrx_entry_6();
+    fn netrx_entry_7();
+}
+
+const NETRX_ENTRIES: [unsafe extern "C" fn(); 8] = [netrx_entry_0, netrx_entry_1, netrx_entry_2, netrx_entry_3, netrx_entry_4, netrx_entry_5, netrx_entry_6, netrx_entry_7];
+
+/// (18단계) 받기 줄 q의 MSI-X 번호(0x60 + q)에 입구를 걸어요.
+pub fn set_netrx_vector(q: usize) {
+    if q >= NETRX_ENTRIES.len() {
+        return;
+    }
+    let vector = crate::virtio_net::RX_VECTOR_BASE as usize + q;
+    without_interrupts(|| unsafe {
+        let idt = &mut *(&raw mut IDT);
+        idt[vector] = IdtEntry::new(NETRX_ENTRIES[q] as *const () as u64, 0);
+    });
+}
+
+/// (18단계) virtio-net 받기 줄의 MSI-X 인터럽트. 로컬 APIC에 바로 온 인터럽트라 PIC이 아닌 APIC에 EOI를 보내요.
+/// 이 CPU가 그 자리에서 받은 패킷을 처리하고(net::rx_irq), 깨운 태스크가 이 CPU 줄에 섰는데 놀고 있었다면 바로 넘겨요.
+extern "C" fn netrx_handler(regs: &mut crate::syscall::Registers, q: usize) {
+    crate::apic::eoi();
+    crate::net::rx_irq(q);
+    scheduler::preempt_idle();
+    crate::signal::deliver(regs, None);
+}
+
 /// (15단계) 상태 줄을 마지막으로 그린 틱
 static LAST_STATUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 

@@ -4,7 +4,7 @@
 # 출력은 /var/log/이름.log에 쌓여요. 상태는 svc, 로그는 svc log 이름.
 # 재부팅해도 남을 서비스는 /disk/etc/services에 적어요(같은 이름이면 그쪽이 이겨요).
 #
-# web: epoll 하나로 여러 연결을 받는 작은 HTTP 서버. 호스트에서 http://127.0.0.1:5581/
-web     /bin/cepoll serve 8080
+# web: epoll로 여러 연결을 받는 작은 HTTP 서버. (18단계) 일꾼은 CPU 수만큼(-1). 호스트에서 http://127.0.0.1:5581/
+web     /bin/cepoll serve 8080 -1
 # www: busybox httpd가 /www 폴더를 내줘요. 호스트에서 http://127.0.0.1:5582/
 www     /bin/busybox httpd -f -p 8081 -h /www

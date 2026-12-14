@@ -90,7 +90,7 @@ pub fn stats() -> Stats {
             block = (*block).next;
         }
     }
-    Stats { used: heap.used, size: heap.size, live: heap.live, total_allocs: heap.total_allocs, free_blocks, largest_free }
+    Stats { used: heap.used.saturating_sub(cached_bytes()), size: heap.size, live: heap.live, total_allocs: heap.total_allocs, free_blocks, largest_free }
 }
 
 /// addr을 align의 배수로 올림해요. align은 항상 2의 거듭제곱이라 비트 연산으로 돼요.
@@ -174,9 +174,147 @@ impl ListHeap {
     }
 }
 
+// ---------------------------------------------------------------------------
+// (18단계) CPU마다 작은 조각 바구니
+//
+// 위의 빈 조각 목록은 락 하나(heap)를 모든 CPU가 같이 써요. 게다가 할당과 해제가 목록을 앞에서부터
+// 훑어서 느려요. 네트워크 패킷 하나마다 Vec 몇 개를 만들고 버리니, CPU 4개가 동시에 패킷을 받으면
+// heap 락 앞에 줄이 길게 서요(17단계까지 lockstat에서 가장 많이 기다린 락).
+//
+// 그래서 2 KiB 이하 작은 조각은 크기 반(16, 32, ... 2048바이트, 2의 거듭제곱)마다 CPU별 바구니에
+// 모아 둬요. 바구니는 그 CPU만 만지고, 만지는 동안 인터럽트를 꺼서(인터럽트 처리기도 할당해요)
+// 락이 필요 없어요. 바구니가 비면 큰 목록에서 한꺼번에 16개를 받아 오고, 64개를 넘으면 절반을 돌려줘요.
+// 리눅스의 슬랩 할당기가 CPU마다 두는 캐시와 같은 생각이에요.
+// ---------------------------------------------------------------------------
+
+use crate::smp::MAX_CPUS;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+const CLASSES: usize = 8; // 16 B .. 2 KiB
+const SMALLEST_SHIFT: u32 = 4;
+const REFILL: usize = 16;
+const CACHE_MAX: usize = 64;
+
+struct Node {
+    next: *mut Node,
+}
+
+#[derive(Clone, Copy)]
+struct Bin {
+    head: *mut Node,
+    count: usize,
+}
+
+struct CpuCache {
+    bins: [Bin; CLASSES],
+}
+
+struct Caches(UnsafeCell<[CpuCache; MAX_CPUS]>);
+// 각 CPU는 자기 칸만, 인터럽트를 끈 채로 만져요.
+unsafe impl Sync for Caches {}
+
+static CACHES: Caches = Caches(UnsafeCell::new(
+    [const { CpuCache { bins: [Bin { head: null_mut(), count: 0 }; CLASSES] } }; MAX_CPUS],
+));
+/// CPU들이 모두 자기 GDT를 갖춘 뒤에 켜요(그 전에는 CPU 번호를 믿을 수 없어요).
+static CACHES_ON: AtomicBool = AtomicBool::new(false);
+/// 바구니에 들어 있는 바이트(통계용. 힙의 "사용 중"에서 빼서 보여 줘요).
+static CACHED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// 바구니에서 바로 나간 할당 수 / 큰 목록까지 간 수
+pub static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+pub fn enable_cpu_caches() {
+    CACHES_ON.store(true, Ordering::Release);
+}
+
+pub fn cached_bytes() -> u64 {
+    CACHED_BYTES.load(Ordering::Relaxed)
+}
+
+/// 바구니 번호. 2 KiB를 넘거나 16바이트보다 큰 정렬이 필요하면 None(큰 목록으로 가요).
+/// 작은 조각은 바구니를 켜기 전에도 늘 반 크기(2의 거듭제곱)로 잘라요. 그래야 켜기 전에 받은 조각이
+/// 켠 뒤에 바구니로 돌아와도 크기가 맞아요.
+fn class_of(layout: Layout) -> Option<usize> {
+    if layout.align() as u64 > UNIT || layout.size() > 2048 {
+        return None;
+    }
+    let size = (layout.size() as u64).max(UNIT);
+    let shift = 64 - (size - 1).leading_zeros();
+    Some((shift - SMALLEST_SHIFT) as usize)
+}
+
+fn class_size(class: usize) -> u64 {
+    1 << (class as u32 + SMALLEST_SHIFT)
+}
+
+/// 인터럽트를 끄고 이 CPU의 바구니를 빌려줘요. 돌려받으면 원래대로 켜요.
+struct IrqOff(bool);
+impl IrqOff {
+    fn new() -> IrqOff {
+        let was = crate::lock::interrupts_enabled();
+        unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+        IrqOff(was)
+    }
+}
+impl Drop for IrqOff {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+        }
+    }
+}
+
+/// 인터럽트가 꺼진 동안만 불러요.
+unsafe fn my_cache() -> &'static mut CpuCache {
+    unsafe { &mut (*CACHES.0.get())[crate::smp::cpu_id()] }
+}
+
 unsafe impl GlobalAlloc for Locked {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let (size, align) = fit(layout);
+        let class = class_of(layout);
+        if let (Some(class), true) = (class, CACHES_ON.load(Ordering::Relaxed)) {
+            let _off = IrqOff::new();
+            let bin = unsafe { &mut my_cache().bins[class] };
+            if !bin.head.is_null() {
+                let node = bin.head;
+                bin.head = unsafe { (*node).next };
+                bin.count -= 1;
+                CACHED_BYTES.fetch_sub(class_size(class), Ordering::Relaxed);
+                CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return node as *mut u8;
+            }
+            // 바구니가 비었어요. 큰 목록에서 한꺼번에 받아 와요(인터럽트는 계속 꺼져 있어서 CPU가 안 바뀌어요).
+            CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            let size = class_size(class);
+            let mut heap = self.0.lock();
+            let first = unsafe { heap.take(size, UNIT) };
+            if first.is_null() {
+                return first;
+            }
+            let mut got = 1u64;
+            for _ in 1..REFILL {
+                let p = unsafe { heap.take(size, UNIT) };
+                if p.is_null() {
+                    break;
+                }
+                let node = p as *mut Node;
+                unsafe { node.write(Node { next: bin.head }) };
+                bin.head = node;
+                bin.count += 1;
+                got += 1;
+            }
+            heap.used += size * got;
+            heap.live += got as usize;
+            heap.total_allocs += got as usize;
+            CACHED_BYTES.fetch_add(size * (got - 1), Ordering::Relaxed);
+            return first;
+        }
+        let (size, align) = match class {
+            Some(class) => (class_size(class), UNIT),
+            None => fit(layout),
+        };
         let mut heap = self.0.lock();
         let ptr = unsafe { heap.take(size, align) };
         if !ptr.is_null() {
@@ -188,7 +326,35 @@ unsafe impl GlobalAlloc for Locked {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let (size, _) = fit(layout);
+        let class = class_of(layout);
+        if let (Some(class), true) = (class, CACHES_ON.load(Ordering::Relaxed)) {
+            let _off = IrqOff::new();
+            let bin = unsafe { &mut my_cache().bins[class] };
+            let node = ptr as *mut Node;
+            unsafe { node.write(Node { next: bin.head }) };
+            bin.head = node;
+            bin.count += 1;
+            let size = class_size(class);
+            CACHED_BYTES.fetch_add(size, Ordering::Relaxed);
+            if bin.count > CACHE_MAX {
+                // 너무 많이 모였어요. 절반을 큰 목록에 돌려줘요.
+                let mut heap = self.0.lock();
+                for _ in 0..CACHE_MAX / 2 {
+                    let n = bin.head;
+                    bin.head = unsafe { (*n).next };
+                    bin.count -= 1;
+                    unsafe { heap.insert_free(n as u64, size) };
+                    heap.used -= size;
+                    heap.live -= 1;
+                }
+                CACHED_BYTES.fetch_sub(size * (CACHE_MAX / 2) as u64, Ordering::Relaxed);
+            }
+            return;
+        }
+        let size = match class {
+            Some(class) => class_size(class),
+            None => fit(layout).0,
+        };
         let mut heap = self.0.lock();
         unsafe { heap.insert_free(ptr as u64, size) };
         heap.used -= size;

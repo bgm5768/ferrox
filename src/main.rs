@@ -12,7 +12,11 @@
 //!
 //! OS 두 대를 동시에 켤 때 쓰는 환경 변수 (README의 "OS 두 대끼리 ping"):
 //!   MYOS_DISK=a.img     데이터 디스크 파일 (기본 disk.img). 두 대가 같은 디스크를 열 수는 없어요.
-//!   MYOS_NET="..."      QEMU 네트워크 인자를 통째로 바꿔요 (기본: 사용자 네트워크 + e1000)
+//!   MYOS_NET="..."      QEMU 네트워크 인자를 통째로 바꿔요 (기본: 사용자 네트워크 + virtio-net)
+//!
+//! (18단계) 네트워크 카드 고르기:
+//!   MYOS_NIC=virtio     virtio-net (기본). 가상 기계용 카드라 QEMU로 빠져나가는 일이 적어요.
+//!   MYOS_NIC=e1000      17단계까지 쓰던 인텔 e1000 흉내 카드
 
 use std::env;
 use std::fs;
@@ -98,13 +102,18 @@ fn main() {
     cmd.args(["-m", "256M"]);
     // 시리얼 포트를 이 터미널로 연결해요.
     cmd.args(["-serial", "stdio"]);
-    // e1000 네트워크 카드와 QEMU의 사용자 모드 네트워크(10.0.2.0/24). 호스트의 UDP 5555를 OS의 7번(에코)으로 전달해요.
+    // 네트워크 카드(18단계부터 기본 virtio-net, MYOS_NIC=e1000이면 e1000)와 QEMU의 사용자 모드 네트워크(10.0.2.0/24).
+    // 호스트의 UDP 5555를 OS의 7번(에코)으로, TCP 5577/5580/5581/5582를 OS의 7777/80/8080/8081로 전달해요.
     match env::var("MYOS_NET") {
         Ok(net) => {
             cmd.args(net.split_whitespace());
         }
         Err(_) => {
-            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7,hostfwd=tcp::5577-:7777,hostfwd=tcp::5580-:80,hostfwd=tcp::5581-:8080,hostfwd=tcp::5582-:8081", "-device", "e1000,netdev=net0"]);
+            let device = match env::var("MYOS_NIC").as_deref() {
+                Ok("e1000") => "e1000,netdev=net0",
+                _ => "virtio-net-pci,netdev=net0",
+            };
+            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7,hostfwd=tcp::5577-:7777,hostfwd=tcp::5580-:80,hostfwd=tcp::5581-:8080,hostfwd=tcp::5582-:8081", "-device", device]);
         }
     }
     // (14단계) CPU 수: MYOS_SMP(기본 4). 인자에 -smp가 있으면 그것을 따라요.

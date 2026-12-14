@@ -50,7 +50,8 @@ static int listen_on(int port) {
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
     a.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(s, (struct sockaddr *)&a, sizeof a) < 0 || listen(s, 16) < 0) {
+    /* (18단계) 대기열 16 -> 128. 동시 연결이 32개면 16칸은 모자라서 SYN을 버리고 1초씩 기다리게 돼요. */
+    if (bind(s, (struct sockaddr *)&a, sizeof a) < 0 || listen(s, 128) < 0) {
         perror("bind/listen");
         exit(1);
     }
@@ -236,9 +237,12 @@ static int tests(void) {
 
 /* (17단계) 일꾼 하나: 자기 epoll 하나로 같은 듣는 소켓을 나눠 받아요(nginx의 worker처럼).
  * 듣는 소켓은 막히지 않게(O_NONBLOCK) 해서 다른 일꾼이 먼저 받아 가면 EAGAIN만 받고 넘어가요. */
-static int serve_worker(int ls, int id) {
+static int serve_worker(int ls, int id, int life) {
     int ep = epoll_create1(0);
     add(ep, ls, EPOLLIN, (unsigned long)ls);
+    /* (18단계) 첫 일꾼(부모)이 끝나면 파이프의 쓰는 끝이 닫혀서 여기로 HUP이 와요. 그러면 다른 일꾼도 끝나요.
+     * 서비스 관리자가 web을 다시 띄울 때 옛 일꾼이 포트를 붙잡고 있지 않게요. */
+    if (life >= 0) add(ep, life, EPOLLIN, (unsigned long)life);
     long served = 0;
     struct epoll_event ev[32];
     for (;;) {
@@ -250,6 +254,7 @@ static int serve_worker(int ls, int id) {
         }
         for (int i = 0; i < n; i++) {
             int fd = (int)ev[i].data.u64;
+            if (fd == life) _exit(0);
             if (fd == ls) {
                 /* 쌓인 연결을 한 번에 다 받아요 */
                 for (;;) {
@@ -292,11 +297,17 @@ static int serve(int port, int workers) {
     if (workers == 1) printf("cepoll: serving HTTP on port %d with one epoll\n", port);
     else printf("cepoll: serving HTTP on port %d with %d workers, one epoll each\n", port, workers);
     fflush(stdout);
+    int life[2] = {-1, -1};
+    if (workers > 1 && pipe(life) < 0) life[0] = life[1] = -1;
     for (int w = 1; w < workers; w++) {
         pid_t pid = fork();
-        if (pid == 0) _exit(serve_worker(ls, w));
+        if (pid == 0) {
+            close(life[1]);
+            _exit(serve_worker(ls, w, life[0]));
+        }
     }
-    return serve_worker(ls, 0);
+    if (life[0] >= 0) close(life[0]);
+    return serve_worker(ls, 0, -1);
 }
 
 int main(int argc, char **argv) {

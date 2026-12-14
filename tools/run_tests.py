@@ -301,7 +301,7 @@ def stage11_tests(m, check):
 
     out = m.run("cinfo") or ""
     check("C: uname says my_os, environment comes from /etc/environment",
-          "uname: my_os 17.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+          "uname: my_os 18.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -712,6 +712,140 @@ def stage13_tests(m, check):
 
 
 
+def http_bench(url_host, port, clients, seconds, expect):
+    """(18단계) 동시 연결 부하: gcc가 있으면 tools/httpbench.c(빠름), 없으면 tools/loadtest.py. (ok, failed, 글)"""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import bench
+    hb = bench.build_httpbench()
+    (rate, failed), text = bench.http_load(hb, port, clients, seconds, expect, url_host)
+    done = re.search(r"(\d+) ok", text)
+    return (int(done.group(1)) if done else 0), failed, text
+
+
+def rx_by_cpu(text):
+    """lockstat의 "rx by cpu: a b c d (mode M, queues N -> cpu x y)" 줄을 ([개수...], [대기열마다 CPU...])로"""
+    # 다른 CPU의 커널 로그("[proc] fork: ...")가 줄 가운데에 끼어들 수 있어서 먼저 그런 조각을 지워요.
+    text = re.sub(r"\[[a-z0-9-]+\] [^\n]*\n\s*", " ", text)
+    text = re.sub(r" +", " ", text)
+    found = re.search(r"rx by cpu:([\d ]+)\(mode \d+(?:, queues \d+ -> cpu([\d ]+))?\)", text)
+    if not found:
+        return [], []
+    counts = [int(x) for x in found.group(1).split()]
+    queue_cpus = [int(x) for x in (found.group(2) or "").split()]
+    return counts, queue_cpus
+
+
+def stage18_tests(m, check):
+    """(18단계) virtio-net: 카드가 켜졌는지, 받기 줄 인터럽트(MSI-X)가 정해진 CPU에서 처리되는지, 동시 연결,
+    CPU별 힙 바구니, 일꾼 여러 개짜리 웹 서버."""
+    boot = m.output()
+    cpus = re.search(r"SMP: (\d+) CPU\(s\) online", boot)
+    cpus = int(cpus.group(1)) if cpus else 1
+    check("virtio-net: the card starts with MSI-X and its receive queue interrupt goes to a CPU (boot log)",
+          bool(re.search(r"virtio-net NIC: MAC [0-9a-f:]+, 1 queue pair\(s\) of \d+ .*MSI-X on", boot))
+          and bool(re.search(r"virtio-net: 1 RX queue interrupt\(s\) via MSI-X, handled on CPU \d", boot)),
+          "\n".join(l for l in boot.split("\n") if "virtio" in l))
+    out = (m.run("ifconfig") or "") + (m.run("lspci") or "")
+    check("virtio-net: ifconfig shows the card and MSI-X, lspci names it",
+          "virtio-net (1 queue)" in out and "MSI-X" in out and "(virtio-net)" in out, out)
+
+    m.run("lockstat reset")
+    ok, failed, text = http_bench("127.0.0.1", FWD_WEB, 32, 4, "hello from my_os")
+    check("virtio-net: 32 host connections at once for 4 s against the web server, no failures (%d requests)" % ok,
+          ok > 200 and failed == 0, text)
+    out = m.run("lockstat") or ""
+    counts, queue_cpus = rx_by_cpu(out)
+    irqs = re.search(r"nic: virtio-net, interrupts (\d+)", out)
+    total = sum(counts)
+    target = queue_cpus[0] if queue_cpus else 0
+    on_target = counts[target] if target < len(counts) else 0
+    how = "in the queue's interrupt" if cpus >= 2 else "in batches by the net task (one CPU)"
+    check("virtio-net: received packets were handled %s on CPU %d (%d of %d, %s interrupts)" % (
+          how, target, on_target, total, irqs.group(1) if irqs else "?"),
+          bool(irqs) and int(irqs.group(1)) > 0 and total > 1000 and on_target * 2 > total, out)
+    heap = re.search(r"heap: per-cpu cache hits (\d+), misses (\d+)", out)
+    check("kernel heap: small allocations come from per-CPU caches (%s hits, %s misses)" % (
+          heap.group(1) if heap else "?", heap.group(2) if heap else "?"),
+          bool(heap) and int(heap.group(1)) > 10 * int(heap.group(2)), out)
+    out = m.run("svc log web") or ""
+    want = "with %d workers" % cpus if cpus >= 2 else "with one epoll"
+    check("web server: one epoll worker per CPU (%s)" % want, want in out, out)
+    out = m.run("lockstat") or ""
+    found = re.search(r"lock order violations (\d+)", out)
+    check("lock order checker: still no violations after the virtio-net load (lockstat)",
+          bool(found) and int(found.group(1)) == 0, out)
+    return cpus
+
+
+def stage18_other_nics(mode, check, cpus):
+    """(18단계) 다른 카드로 한 번씩 더 켜 봐요: e1000(17단계까지의 카드)과, 할 수 있으면 대기열 4개짜리 tap."""
+    disk = os.path.join(ROOT, "target", "test-disk18.img")
+    with open(disk, "wb") as f:
+        f.truncate(4 * 1024 * 1024)
+
+    os.environ["MYOS_NIC"] = "e1000"
+    m = Machine(mode, disk)
+    try:
+        up = m.wait_for(PROMPT, 0, 90) and m.wait_for(r"TCP 포트 8081", 0, 30)
+        boot = m.output()
+        out = (m.run("ifconfig") or "") if up else ""
+        check("e1000 still works: MYOS_NIC=e1000 boots, gets DHCP, ifconfig shows e1000",
+              bool(up) and "e1000 NIC: MAC" in boot and "DHCP: 10.0.2.15" in boot and "  e1000  MAC" in out,
+              boot[-1500:] + out)
+        ok, failed, text = http_bench("127.0.0.1", FWD_WEB, 32, 3, "hello from my_os") if up else (0, -1, "")
+        check("e1000 still works: 32 host connections for 3 s, no failures (%d requests)" % ok,
+              ok > 100 and failed == 0, text)
+        # 부하가 끝나면 net 태스크는 잠들어야 해요. (18단계 중에 찾은 버그: 받기 줄 "남음" 표시가 안 지워져서
+        # net 태스크가 쉬지 않고 돌며 CPU를 먹었어요. 그러면 받기 링 락을 2초에 수백만 번 잡아요.)
+        idle = ""
+        if up:
+            time.sleep(1)
+            m.run("lockstat reset")
+            time.sleep(2)
+            idle = m.run("lockstat") or ""
+        mm = re.search(r"^nic-rx\s+(\d+)", idle, re.M)
+        taken = int(mm.group(1)) if mm else -1
+        check("e1000: net task sleeps when the network is idle (receive ring lock taken %d times in 2 s)" % taken,
+              0 <= taken < 2000, idle)
+    finally:
+        m.quit()
+        os.environ.pop("MYOS_NIC", None)
+
+    can_tap = (cpus >= 2 and hasattr(os, "geteuid") and os.geteuid() == 0 and os.path.exists("/dev/net/tun")
+               and shutil.which("ip") is not None)
+    if not can_tap:
+        print("  [skip] virtio-net multiqueue over tap (needs root on Linux and 2+ CPUs)")
+        return
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import tapnet
+    queues = min(cpus, 4)
+    tapnet.up(queues)
+    dhcp = tapnet.Dhcp()
+    dhcp.start()
+    os.environ["MYOS_NET"] = tapnet.qemu_args(queues)
+    m = Machine(mode, disk)
+    try:
+        up = m.wait_for(PROMPT, 0, 90) and m.wait_for(r"TCP 포트 8081", 0, 30)
+        boot = m.output()
+        check("virtio-net multiqueue: %d queue pairs over tap, one MSI-X interrupt per queue on different CPUs" % queues,
+              bool(up) and "%d queue pair(s)" % queues in boot
+              and bool(re.search(r"virtio-net: %d RX queue interrupt\(s\) via MSI-X" % queues, boot)),
+              "\n".join(l for l in boot.split("\n") if "virtio" in l or "DHCP" in l))
+        m.run("lockstat reset")
+        ok, failed, text = http_bench(tapnet.GUEST_IP, 8080, 32, 4, "hello from my_os") if up else (0, -1, "")
+        out = m.run("lockstat") or ""
+        counts, queue_cpus = rx_by_cpu(out)
+        used = sum(1 for c in counts if c > 0)
+        check("virtio-net multiqueue: 32 connections, no failures, packets handled on %d CPUs (%s)" % (
+              used, " ".join(str(c) for c in counts)),
+              ok > 200 and failed == 0 and used >= queues, text + out)
+    finally:
+        m.quit()
+        os.environ.pop("MYOS_NET", None)
+        dhcp.stop()
+        tapnet.down()
+
+
 def main():
     argv = sys.argv[1:]
     shots = None
@@ -753,6 +887,7 @@ def main():
         time.sleep(0.2)
         return machine.output()[start:].replace("\r", "")
 
+    cpus = 1
     m = Machine(mode, disk, shots)
     try:
         # (14단계) 부팅 때 svd가 서비스를 띄우며 남기는 커널 메시지가 프롬프트 뒤에 붙을 수 있어요.
@@ -976,6 +1111,9 @@ def main():
         # ---- (13단계) 스레드 -----------------------------------------------------------
         stage13_tests(m, check)
         m.screenshot("13-threads")
+
+        # ---- (18단계) virtio-net ------------------------------------------------------
+        cpus = stage18_tests(m, check)
         m.run("sync")
     finally:
         m.quit()
@@ -1011,6 +1149,9 @@ def main():
         m.quit()
         for p in servers:
             p.terminate()
+
+    # ---- (18단계) e1000으로도, 대기열 여러 개로도 ------------------------------------------
+    stage18_other_nics(mode, check, cpus)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

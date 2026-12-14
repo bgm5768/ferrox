@@ -43,6 +43,9 @@ mod ata;
 mod console;
 mod diskfs;
 mod e1000;
+mod nic;
+mod virtio;
+mod virtio_net;
 mod epoll;
 mod font;
 mod fs;
@@ -249,12 +252,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // 카드가 없어도 커널은 계속 돌아요. 네트워크 명령만 "장치 없음"이라고 답해요.
     let devices = pci::scan();
     ok_fmt(format_args!("PCI: {} devices found", devices.len()));
-    let nic_result = e1000::init(&devices);
+    // (18단계) virtio-net이 있으면 그것을, 없으면 e1000을 써요(nic.rs).
+    let nic_result = nic::init(&devices);
     *pci::DEVICES.lock() = devices;
     match nic_result {
-        Ok(()) => {
-            let (mac, irq) = e1000::NIC.lock().as_ref().map(|n| (n.mac, n.irq)).unwrap();
-            ok_fmt(format_args!("e1000 NIC: MAC {}, IRQ {}, 128 RX + 64 TX DMA descriptors", net::wire::MacFmt(mac), irq));
+        Ok(line) => {
+            ok_fmt(format_args!("{}", line));
         }
         Err(e) => {
             WRITER.lock().set_color(Color::Yellow, Color::Black);
@@ -280,7 +283,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // --- 6-2. 네트워크 스택 (6단계) ------------------------------------------
     // 스택을 만들고 net 태스크를 띄워 DHCP를 시작해요. 주소를 받을 때까지 5초쯤 기다려 보고,
     // 못 받아도 셸은 띄워요(나중에 dhcp나 ifconfig 명령으로 다시 할 수 있어요).
-    if e1000::NIC.lock().is_some() {
+    if nic::present() {
         match net::init() {
             Ok(()) => {
                 for _ in 0..50 {
@@ -311,14 +314,26 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             net::calibrate_tsc();
             apic::calibrate();
             let cpus = smp::start_aps(&boot_info.memory_regions, rsdp, smp::MAX_CPUS);
+            // (18단계) 모든 CPU가 자기 GDT를 갖췄으니(CPU 번호를 믿을 수 있어요) CPU별 힙 바구니를 켜요.
+            allocator::enable_cpu_caches();
             ok_fmt(format_args!("SMP: {} CPU(s) online (local APIC at {:#x}, AP timer {} counts per 10 ms tick)",
                 cpus, physical, apic::count_per_tick()));
+            // (18단계) 로컬 APIC가 켜졌으니 virtio-net 받기 줄 인터럽트(MSI-X)를 CPU들에게 나눠 줘요.
+            if virtio_net::present() {
+                net::start_msix();
+                ok_fmt(format_args!("virtio-net: {} RX queue interrupt(s) via MSI-X, handled on CPU {}",
+                    virtio_net::pairs(),
+                    (0..virtio_net::pairs()).map(|q| alloc::format!("{}", virtio_net::RX_CPU[q].load(core::sync::atomic::Ordering::Relaxed))).collect::<alloc::vec::Vec<_>>().join(",")));
+            }
         }
-        Err(e) => println!("[!!] no local APIC ({}), running on one CPU", e),
+        Err(e) => {
+            println!("[!!] no local APIC ({}), running on one CPU", e);
+            allocator::enable_cpu_caches();
+        }
     }
     ok_fmt(format_args!("hardening: {}", security::summary()));
 
-    serial_println!("[my_os] 14단계 초기화 완료. 사용자 셸을 띄워요.");
+    serial_println!("[my_os] 18단계 초기화 완료. 사용자 셸을 띄워요.");
     println!();
 
     // (14단계) 서비스 관리자: /etc/services에 적힌 서버들을 띄우고 지켜봐요(죽으면 다시 띄움).

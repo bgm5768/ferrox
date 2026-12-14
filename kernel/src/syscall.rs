@@ -1111,7 +1111,10 @@ struct NetInfo {
     irq: u8,
     /// 0 꺼짐, 1 OFFER 기다림, 2 ACK 기다림, 3 주소 받음, 4 실패
     dhcp_state: u8,
-    _pad: [u8; 2],
+    /// (18단계) 카드 종류: 0 없음, 1 e1000, 2 virtio-net
+    nic: u8,
+    /// (18단계) 받기 대기열 수
+    rx_queues: u8,
     lease_secs: u32,
     rx_packets: u64,
     tx_packets: u64,
@@ -1128,12 +1131,13 @@ struct NetInfo {
 
 fn sys_net_info(out: u64) -> SysResult {
     let buf = user_bytes_mut(out, core::mem::size_of::<NetInfo>() as u64)?;
-    let (link_up, irq, tx_packets, tx_bytes, tx_dropped) = {
-        let nic = crate::e1000::NIC.lock();
-        let nic = nic.as_ref().ok_or(SysError::NoDevice)?;
-        (nic.link_up(), nic.irq, nic.tx_packets, nic.tx_bytes, nic.tx_dropped)
-    };
-    let (rx_packets, rx_bytes) = crate::e1000::NIC_RX.lock().as_ref().map_or((0, 0), |rx| (rx.rx_packets, rx.rx_bytes));
+    if !crate::nic::present() {
+        return Err(SysError::NoDevice);
+    }
+    let link_up = crate::nic::link_up();
+    // (18단계) virtio-net은 MSI-X라 옛 IRQ 번호가 없어요: 받기 줄의 인터럽트 번호(0x60)를 보여 줘요.
+    let irq = crate::nic::legacy_irq().unwrap_or(crate::virtio_net::RX_VECTOR_BASE);
+    let (tx_packets, tx_bytes, tx_dropped, rx_packets, rx_bytes) = crate::nic::counters();
     let st = |c: &core::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
     let info = net::with_stack(|s| NetInfo {
         mac: s.mac,
@@ -1145,14 +1149,15 @@ fn sys_net_info(out: u64) -> SysResult {
         dns: wire::ip_to_u32(s.config.dns),
         irq: if net::uses_irq() { irq } else { 255 },
         dhcp_state: s.dhcp.state as u8,
-        _pad: [0; 2],
+        nic: crate::nic::kind() as u8,
+        rx_queues: crate::nic::rx_queues() as u8,
         lease_secs: s.dhcp.lease_secs,
         rx_packets,
         tx_packets,
         rx_bytes,
         tx_bytes,
         tx_dropped,
-        interrupts: crate::e1000::INTERRUPTS.load(Ordering::Relaxed),
+        interrupts: crate::nic::total_interrupts(),
         arp_in: st(&net::STATS.arp_in),
         icmp_in: st(&net::STATS.icmp_in),
         udp_in: st(&net::STATS.udp_in),
@@ -1492,7 +1497,10 @@ fn sys_lockstat(ptr: u64, len: u64, flags: u64) -> SysResult {
         }
         crate::smp::reset_stats();
         crate::scheduler::reset_stats();
-        crate::e1000::reset_stats();
+        crate::nic::reset_stats();
+        for c in crate::net::RX_BY_CPU.iter() {
+            c.store(0, Ordering::Relaxed);
+        }
         return Ok(0);
     }
     if flags & 2 != 0 {
@@ -1501,6 +1509,15 @@ fn sys_lockstat(ptr: u64, len: u64, flags: u64) -> SysResult {
     }
     if flags & 8 != 0 {
         crate::scheduler::PLACE.store(((flags >> 8) & 0xff) as usize, Ordering::Relaxed);
+        return Ok(0);
+    }
+    // (18단계) 받기 처리 방법(0 net 태스크, 1 인터럽트 받은 CPU)과 받기 줄을 맡을 CPU(실험용)
+    if flags & 16 != 0 {
+        crate::net::RX_MODE.store(((flags >> 8) & 0xff) as u8, Ordering::Relaxed);
+        return Ok(0);
+    }
+    if flags & 32 != 0 {
+        crate::net::set_rx_cpu(((flags >> 8) & 0xff) as usize, ((flags >> 16) & 0xff) as usize);
         return Ok(0);
     }
     let mut out = alloc::string::String::new();
@@ -1530,13 +1547,32 @@ fn sys_lockstat(ptr: u64, len: u64, flags: u64) -> SysResult {
     );
     // (17단계) 네트워크 카드 알림 횟수: 도어벨(TDT 쓰기)과 인터럽트는 QEMU로 빠져나가는 비싼 일
     {
-        let (irqs, bells, txp, rxp) = crate::e1000::stats();
+        let (irqs, bells, txp, rxp) = crate::nic::stats();
         let _ = writeln!(
             out,
-            "nic: interrupts {}, tx doorbells {}, tx packets {}, rx packets {}",
-            irqs, bells, txp, rxp
+            "nic: {}, interrupts {}, tx doorbells {}, tx packets {}, rx packets {}",
+            crate::nic::name(), irqs, bells, txp, rxp
         );
+        // (18단계) 받은 패킷을 어느 CPU가 처리했는지, 받기 줄마다 인터럽트가 어느 CPU로 가는지
+        let n = crate::smp::online().max(1);
+        let _ = write!(out, "rx by cpu:");
+        for c in 0..n {
+            let _ = write!(out, " {}", crate::net::RX_BY_CPU[c].load(Ordering::Relaxed));
+        }
+        let _ = write!(out, " (mode {}", crate::net::RX_MODE.load(Ordering::Relaxed));
+        if crate::virtio_net::present() {
+            let _ = write!(out, ", queues {} -> cpu", crate::virtio_net::pairs());
+            for q in 0..crate::virtio_net::pairs() {
+                let _ = write!(out, " {}", crate::virtio_net::RX_CPU[q].load(Ordering::Relaxed));
+            }
+        }
+        let _ = writeln!(out, ")");
+        let _ = writeln!(out, "tcp: syn dropped (accept queue full) {}, retransmits {}",
+            crate::net::tcp::SYN_DROPS.load(Ordering::Relaxed), crate::net::tcp::RETRANSMITS.load(Ordering::Relaxed));
     }
+    let _ = writeln!(out, "heap: per-cpu cache hits {}, misses {}, cached {} KiB",
+        crate::allocator::CACHE_HITS.load(Ordering::Relaxed), crate::allocator::CACHE_MISSES.load(Ordering::Relaxed),
+        crate::allocator::cached_bytes() / 1024);
     for (outer, inner, n) in crate::lock::violations() {
         let _ = writeln!(out, "  {} held while taking {} ({} times)", outer, inner, n);
     }

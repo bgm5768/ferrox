@@ -30,7 +30,7 @@ pub mod tcp;
 pub mod udp;
 pub mod wire;
 
-use crate::e1000::{NIC, NIC_RX};
+use crate::nic;
 use crate::interrupts::TICKS;
 use crate::lock::IrqLock;
 use crate::syscall::SysError;
@@ -293,13 +293,7 @@ fn send_ready_frame(dst: Mac, ethertype: u16, frame: &mut [u8]) {
     frame[0..6].copy_from_slice(&dst);
     frame[6..12].copy_from_slice(&mac());
     frame[12..14].copy_from_slice(&ethertype.to_be_bytes());
-    let ring_now = match NIC.lock().as_mut() {
-        Some(nic) => nic.transmit(frame).1,
-        None => false,
-    };
-    if ring_now {
-        crate::e1000::doorbell();
-    }
+    nic::transmit(frame);
 }
 
 /// 받은 이더넷 프레임 하나를 처리해요.
@@ -486,14 +480,14 @@ pub fn present() -> bool {
 /// 느린 일이라, 락을 쥔 채로 하면 다른 CPU가 그동안 그 락을 기다려요.
 /// (17단계) 카드 락도 잡지 않아요(e1000::doorbell). 알릴 것이 없으면 원자 변수 두 개만 보고 끝나요.
 pub fn flush_tx() {
-    crate::e1000::doorbell();
+    nic::doorbell();
 }
 
 /// (17단계) 시스템 호출 쪽에서 패킷을 링에 넣은 뒤 불러요. 바로 알려요. 이 CPU가 잠들 때까지 모아 두었더니
 /// 바쁜 서버의 응답이 다음 틱까지 늦어져서 웹 서버가 느려졌어요(docs/LOCKING.md 7절).
 #[inline]
 pub fn tx_later() {
-    crate::e1000::doorbell();
+    nic::doorbell();
 }
 
 /// net 태스크를 깨워요(루프백 패킷이 생겼을 때, 시스템 호출이 무언가 보냈을 때).
@@ -507,11 +501,7 @@ pub fn kick() {
 
 /// 카드를 찾았으면 스택을 만들고, net 태스크를 띄우고, DHCP를 시작해요.
 pub fn init() -> Result<(), &'static str> {
-    let (mac, irq) = {
-        let guard = NIC.lock();
-        let nic = guard.as_ref().ok_or("no network card")?;
-        (nic.mac, nic.irq)
-    };
+    let mac = nic::mac().ok_or("no network card")?;
     calibrate_tsc();
     let mut bits = [0u8; 8];
     bits[..6].copy_from_slice(&mac);
@@ -526,8 +516,9 @@ pub fn init() -> Result<(), &'static str> {
         next_port: 49152 + (rdtsc() % 1000) as u16,
         last_cleanup: 0,
     });
-    // PCI 펌웨어가 정해 준 IRQ가 있으면 인터럽트를 써요. 없으면(0xFF) 폴링해요.
-    if irq < 16 {
+    // e1000: PCI 펌웨어가 정해 준 IRQ가 있으면 인터럽트를 써요. 없으면(0xFF) 폴링해요.
+    // (18단계) virtio-net: 로컬 APIC를 켠 뒤(CPU를 다 깨운 뒤) start_msix가 MSI-X를 켜요. 그때까지는 폴링해요.
+    if let Some(irq) = nic::legacy_irq() {
         crate::interrupts::set_nic_irq(irq);
         USE_IRQ.store(true, Ordering::Relaxed);
     }
@@ -557,16 +548,18 @@ fn net_task(_: usize) {
     let mut last_poll = 0u64;
     let mut last_cleanup = 0u64;
     loop {
-        // 1. 받은 패킷을 처리해요. 너무 많이 몰려와도 타이머 일을 굶기지 않게 한 번에 64개까지만.
+        // 1. 받은 패킷을 처리해요. 너무 많이 몰려와도 타이머 일을 굶기지 않게 한 줄에 한 번에 64개까지만.
         //    (17단계) 받기 링 락은 32개씩 한 번만 잡고, TCP는 NET 락 없이 연결 락만 잡고 처리해요.
-        for _ in 0..2 {
-            let frames = NIC_RX.lock().as_mut().map(|rx| rx.receive_batch(RX_BATCH)).unwrap_or_default();
-            let n = frames.len();
-            for frame in frames {
-                handle_frame(&frame);
-            }
-            if n < RX_BATCH {
-                break;
+        //    (18단계) virtio-net은 보통 인터럽트를 받은 CPU가 처리하고(rx_irq), net 태스크는 그 CPU가 다 못 한
+        //    줄(RX_PENDING)과 인터럽트가 아직 없을 때(부팅 중)만 처리해요.
+        for q in 0..nic::rx_queues() {
+            // 먼저 RX_PENDING을 지워야 해요. (e1000처럼 net 태스크가 늘 비우는 경우에도 안 지우면 이 표시가 남아
+            // 아래 "잠들기" 조건이 늘 참이 되고, net 태스크가 잠들지 않고 계속 돌아요.)
+            let pending = RX_PENDING[q].swap(false, Ordering::AcqRel);
+            if pending || task_handles_rx() {
+                if rx_drain(q, 2 * RX_BATCH) {
+                    RX_PENDING[q].store(true, Ordering::Release);
+                }
             }
         }
         // (16단계) 답으로 쓴 프레임을 한 번에 보내요.
@@ -601,7 +594,8 @@ fn net_task(_: usize) {
         let next = tcp::next_timer();
         let timeout = if !uses_irq() { 1 } else if next == u64::MAX { 10 } else { next.saturating_sub(now_ticks()).clamp(1, 10) };
         scheduler::wait_for_nic(now_ticks() + timeout, || {
-            !LOOPBACK.lock().is_empty() || NIC_RX.lock().as_ref().is_some_and(|rx| rx.has_packet())
+            !LOOPBACK.lock().is_empty()
+                || (0..nic::rx_queues()).any(|q| RX_PENDING[q].load(Ordering::Acquire) || (task_handles_rx() && nic::has_packet(q)))
         });
     }
 }
@@ -610,6 +604,118 @@ fn net_task(_: usize) {
 /// (17단계) 락 없이 ICR만 읽어요.
 pub fn on_interrupt() {
     crate::e1000::take_interrupt_cause(); // 읽어야 카드가 인터럽트 선을 내려요.
+}
+
+// ---------------------------------------------------------------------------
+// (18단계) 받기 줄 비우기: 인터럽트를 받은 CPU가 그 자리에서
+// ---------------------------------------------------------------------------
+
+/// 받기 줄마다: 지금 누가 비우고 있나요? 한 줄은 한 번에 한 곳(CPU 하나)만 비워서 패킷 순서가 지켜져요.
+static RX_BUSY: [AtomicBool; crate::virtio_net::MAX_PAIRS] = [const { AtomicBool::new(false) }; crate::virtio_net::MAX_PAIRS];
+/// 비우는 중에 또 인터럽트가 왔어요(비우던 쪽이 놓은 뒤 한 번 더 봐요).
+static RX_AGAIN: [AtomicBool; crate::virtio_net::MAX_PAIRS] = [const { AtomicBool::new(false) }; crate::virtio_net::MAX_PAIRS];
+/// 인터럽트 안에서 다 못 비운 줄: net 태스크가 이어서 비워요.
+static RX_PENDING: [AtomicBool; crate::virtio_net::MAX_PAIRS] = [const { AtomicBool::new(false) }; crate::virtio_net::MAX_PAIRS];
+/// (18단계) 받은 패킷을 처리한 CPU별 개수(lockstat의 "rx by cpu", 시험이 봐요)
+pub static RX_BY_CPU: [AtomicU64; crate::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+/// 받기 처리 방법(`lockstat rx task|irq`). 0: net 태스크가 모아서 처리(17단계처럼, CPU 1개일 때 기본), 1: 인터럽트를 받은 CPU가 그 자리에서 처리(CPU 2개 이상일 때 기본)
+pub static RX_MODE: AtomicU8 = AtomicU8::new(1);
+
+/// net 태스크가 받기 줄을 직접 봐야 하나요? (e1000, 인터럽트 전(부팅 중), 또는 RX_MODE 0)
+fn task_handles_rx() -> bool {
+    !crate::virtio_net::present() || !MSIX_ON.load(Ordering::Relaxed) || RX_MODE.load(Ordering::Relaxed) == 0
+}
+
+static MSIX_ON: AtomicBool = AtomicBool::new(false);
+
+/// 받기 줄 q를 budget개까지 비우고 처리해요. 다 비웠으면 인터럽트를 다시 켜요(virtio). 남았으면 true.
+fn rx_drain(q: usize, budget: usize) -> bool {
+    let cpu = crate::smp::cpu_id();
+    let mut more = false;
+    loop {
+        if RX_BUSY[q].swap(true, Ordering::Acquire) {
+            // 다른 곳이 비우는 중: 그쪽이 놓을 때 한 번 더 보게 해요.
+            RX_AGAIN[q].store(true, Ordering::Release);
+            return false;
+        }
+        RX_AGAIN[q].store(false, Ordering::Relaxed);
+        let mut done = 0;
+        loop {
+            let frames = nic::receive_batch(q, RX_BATCH);
+            let n = frames.len();
+            for frame in frames {
+                handle_frame(&frame);
+            }
+            done += n;
+            RX_BY_CPU[cpu].fetch_add(n as u64, Ordering::Relaxed);
+            if n < RX_BATCH {
+                // 비었어요: 다음 패킷에 인터럽트를 달라고 하고, 그사이 왔으면 계속 비워요.
+                if nic::rx_arm(q) {
+                    continue;
+                }
+                break;
+            }
+            if done >= budget {
+                more = true;
+                break;
+            }
+        }
+        RX_BUSY[q].store(false, Ordering::Release);
+        if more || !RX_AGAIN[q].swap(false, Ordering::AcqRel) {
+            return more;
+        }
+    }
+}
+
+/// (18단계) CPU가 다 켜진 뒤 main이 불러요: virtio-net 받기 줄 인터럽트(MSI-X)를 CPU들에 나눠 줘요.
+/// 줄 q는 CPU (q + 1) % n에게. CPU 0은 타이머와 키보드를 맡고 있어서 짝이 하나뿐이면 CPU 1이 받아요.
+pub fn start_msix() {
+    if !crate::virtio_net::present() || !crate::virtio_net::MSIX.load(Ordering::Relaxed) {
+        return;
+    }
+    let n = crate::smp::online().max(1);
+    if n == 1 {
+        // CPU가 하나뿐이면 인터럽트 안에서 패킷마다 처리하는 것보다, 인터럽트는 net 태스크만 깨우고 net 태스크가
+        // 모아서 한 번에 처리하는 편이 훨씬 빨라요(tap에서 웹 서버 약 4,000 -> 7,900 req/s). 나눌 CPU가 없으니까요.
+        RX_MODE.store(0, Ordering::Relaxed);
+    }
+    for q in 0..crate::virtio_net::pairs() {
+        crate::interrupts::set_netrx_vector(q);
+        crate::virtio_net::set_rx_cpu(q, (q + 1) % n);
+    }
+    USE_IRQ.store(true, Ordering::Relaxed);
+    MSIX_ON.store(true, Ordering::Release);
+    kick();
+}
+
+/// 받기 줄 q를 cpu에게 맡겨요(`lockstat rxcpu Q CPU`, 실험용).
+pub fn set_rx_cpu(q: usize, cpu: usize) {
+    if cpu < crate::smp::online() {
+        crate::virtio_net::set_rx_cpu(q, cpu);
+    }
+}
+
+/// 받기 줄 q의 MSI-X 인터럽트(interrupts.rs가 EOI를 보낸 뒤 불러요). 인터럽트는 꺼져 있어요.
+pub fn rx_irq(q: usize) {
+    crate::virtio_net::INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    if RX_MODE.load(Ordering::Relaxed) == 0 {
+        RX_PENDING[q].store(true, Ordering::Release);
+        kick();
+        return;
+    }
+    let cpu = crate::smp::cpu_id();
+    scheduler::IN_NET_IRQ[cpu].store(true, Ordering::Relaxed);
+    if rx_drain(q, 4 * RX_BATCH) {
+        // 너무 많이 왔어요: 나머지는 net 태스크가(이 CPU가 사용자 일을 너무 오래 못 하지 않게).
+        RX_PENDING[q].store(true, Ordering::Release);
+        kick();
+    }
+    flush_tx();
+    let mask = WAKE_MASK.swap(0, Ordering::Relaxed);
+    if mask != 0 {
+        scheduler::wake_net_waiters(mask);
+    }
+    scheduler::IN_NET_IRQ[cpu].store(false, Ordering::Relaxed);
 }
 
 /// 사용자 프로세스가 net 일을 기다릴 때 쓰는 도우미(NET 락 안의 것: UDP, ping, DHCP).

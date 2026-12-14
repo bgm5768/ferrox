@@ -213,3 +213,4 @@ pub fn madt_cpus(rsdp: u64) -> Result<Vec<u32>, &'static str> {
     }
     Err("no MADT")
 }
+

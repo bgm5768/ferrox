@@ -2158,7 +2158,7 @@ fn getrlimit(resource: u64, out: u64) -> SysResult {
 
 fn sys_uname(out: u64) -> SysResult {
     let mut b = [0u8; 65 * 6];
-    let fields = ["my_os", "my_os", "17.0", "my_os stage 17 (hobby OS in Rust, SMP)", "x86_64", "(none)"];
+    let fields = ["my_os", "my_os", "18.0", "my_os stage 18 (hobby OS in Rust, SMP, virtio-net)", "x86_64", "(none)"];
     for (i, f) in fields.iter().enumerate() {
         b[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
     }

@@ -674,6 +674,7 @@ fn mem() {
 
 /// (15단계) lockstat: 락마다 몇 번 잡혔고 몇 번 기다렸는지, 큰 커널 잠금을 어디서 기다렸는지.
 /// `lockstat reset`은 숫자를 0으로, `lockstat kick on|off`는 깨울 때 놀던 CPU를 깨울지 바꿔요(실험용).
+/// (18단계) `lockstat rx irq|task`, `lockstat rxcpu Q CPU`: 받은 패킷을 어디서 처리할지 바꿔요(실험용).
 fn lockstat(rest: &str) {
     let mut buf = [0u8; 8192];
     match rest.trim() {
@@ -687,6 +688,15 @@ fn lockstat(rest: &str) {
         r if r.starts_with("place ") => {
             let n: u64 = r[6..].trim().parse().unwrap_or(0);
             ulib::lockstat(&mut buf, 8 | (n << 8));
+        }
+        // (18단계) 받은 패킷을 어디서 처리할지: irq(대기열 인터럽트 안, 기본) 또는 task(net 태스크 하나)
+        "rx irq" => { ulib::lockstat(&mut buf, 16 | (1 << 8)); }
+        "rx task" => { ulib::lockstat(&mut buf, 16); }
+        // (18단계) lockstat rxcpu Q CPU: 받기 대기열 Q의 인터럽트를 CPU에게 보내요
+        r if r.starts_with("rxcpu ") => {
+            let mut it = r[6..].split_whitespace().map(|x| x.parse::<u64>().unwrap_or(0));
+            let (q, cpu) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+            ulib::lockstat(&mut buf, 32 | (q << 8) | (cpu << 16));
         }
         _ => {
             let n = ulib::lockstat(&mut buf, 0);
@@ -789,13 +799,31 @@ fn ifconfig(rest: &str) {
         4 => "failed",
         _ => "off",
     };
+    // (18단계) 카드 이름과, virtio-net이면 받기 대기열 수(대기열마다 MSI-X 인터럽트가 따로 있어요)
+    let mut card = StrBuf::<32>::new();
+    match info.nic {
+        2 => {
+            let _ = write!(card, "virtio-net ({} queue{})", info.rx_queues, if info.rx_queues == 1 { "" } else { "s" });
+        }
+        _ => {
+            let _ = write!(card, "e1000");
+        }
+    }
+    let irq = if info.irq == 255 {
+        StrBuf::<16>::from_str("polling")
+    } else if info.nic == 2 {
+        StrBuf::<16>::from_str("MSI-X")
+    } else {
+        irq_text(info.irq)
+    };
     println!(
-        "{}eth0{}  e1000  MAC {}  link {}  {}",
+        "{}eth0{}  {}  MAC {}  link {}  {}",
         color::WHITE,
         color::RESET,
+        card.as_str(),
         MacFmt(info.mac),
         if info.link_up != 0 { "up" } else { "DOWN" },
-        if info.irq == 255 { StrBuf::<16>::from_str("polling") } else { irq_text(info.irq) }.as_str()
+        irq.as_str()
     );
     println!(
         "      inet {}  mask {}  gateway {}  dns {}",
@@ -862,6 +890,7 @@ fn lspci() {
         };
         let name = match (d.vendor, d.device) {
             (0x8086, 0x100e) => " (Intel 82540EM e1000)",
+            (0x1af4, 0x1000) | (0x1af4, 0x1041) => " (virtio-net)",
             (0x8086, 0x1237) => " (Intel 440FX)",
             (0x8086, 0x7000) => " (Intel PIIX3)",
             (0x8086, 0x7010) => " (Intel PIIX3 IDE)",

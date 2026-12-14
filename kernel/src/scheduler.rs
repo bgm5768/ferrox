@@ -186,6 +186,9 @@ static CUR_PTR: [AtomicPtr<Task>; MAX_CPUS] = [const { AtomicPtr::new(core::ptr:
 static QLEN: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 /// 지금 idle 태스크가 돌고 있나요(놀고 있나요)?
 static IDLE_NOW: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// (18단계) 이 CPU가 지금 받기 인터럽트 안에서 패킷을 처리하는 중인가요? 그때 깨운 태스크는 "깨운 쪽 CPU가
+/// 곧 잠드니 여기 두자"(PLACE 1)가 맞지 않아요: 인터럽트에 끼어든 태스크는 잠들지 않거든요.
+pub static IN_NET_IRQ: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// 태스크를 바꾸는 중: 방금 비켜 준 태스크. 건너간 쪽(finish_switch)이 그 태스크의 on_cpu를 꺼요.
 static SWITCH_PREV: [AtomicPtr<Task>; MAX_CPUS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
 /// 켜진 CPU 칸 수(가장 큰 CPU 번호 + 1)
@@ -286,7 +289,7 @@ fn select_cpu(prev: usize, me: usize) -> usize {
         return prev;
     }
     let mode = PLACE.load(Ordering::Relaxed);
-    if mode == 1 && !IDLE_NOW[me].load(Ordering::Relaxed) && QLEN[me].load(Ordering::Relaxed) == 0 {
+    if mode == 1 && !IDLE_NOW[me].load(Ordering::Relaxed) && QLEN[me].load(Ordering::Relaxed) == 0 && !IN_NET_IRQ[me].load(Ordering::Relaxed) {
         return me;
     }
     if mode == 2 {
@@ -594,7 +597,7 @@ fn tick_current(cpu: usize) {
 
 /// (14단계) AP의 타이머 틱: 이 CPU에서 도는 태스크의 시간 조각만 세요.
 pub fn on_cpu_tick() {
-    crate::e1000::doorbell();
+    crate::nic::doorbell();
     tick_current(cpu_id());
 }
 
@@ -1631,7 +1634,7 @@ fn state_deadline(state: State) -> Option<u64> {
 
 /// 타이머 인터럽트 처리 함수가 CPU 0에서 매번 불러요(인터럽트는 꺼져 있어요).
 pub fn on_timer_tick(now: u64) {
-    crate::e1000::doorbell();
+    crate::nic::doorbell();
     if now >= NEXT_DUE.load(Ordering::SeqCst) {
         timed_events(now);
     }
@@ -1701,7 +1704,7 @@ fn schedule() {
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
     // (17단계) 이 CPU가 쌓아 둔 보낼 패킷을 카드에 알려요. 시스템 호출마다 알리지 않고 태스크가 잠들거나
     // 바뀔 때 한 번에 알려서, QEMU로 빠져나가는 비싼 TDT 쓰기를 줄여요.
-    crate::e1000::doorbell();
+    crate::nic::doorbell();
     // 1. 끝난 태스크를 치워요(어느 CPU 위에도, 어느 줄에도 없는 것만). 목록에서 빼는 것만 락 안에서 하고,
     //    주소 공간과 열린 파일 정리는 락 밖에서 해요(오래 걸리고, 파이프를 닫으면 스케줄러 락을 또 잡거든요).
     if MAYBE_DEAD.load(Ordering::Relaxed) {
