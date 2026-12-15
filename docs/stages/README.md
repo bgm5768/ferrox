@@ -8,7 +8,7 @@ Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
-| 19 | [리눅스 기본 명령어 전부](stage-19.md) | [`0000000`](https://github.com/bgm5768/ferrox/tree/0000000000000000000000000000000000000000) |
+| 19 | [리눅스 기본 명령어 전부](stage-19.md) | [`e1177a9`](https://github.com/bgm5768/ferrox/tree/e1177a91da892aaabf7a9913ff4a3ea95ab20040) |
 | 18 | [virtio-net과 패킷 나누기](stage-18.md) | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) |
 | 17 | [연결별 네트워크 락](stage-17.md) | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) |
 | 16 | [CPU별 실행 대기열](stage-16.md) | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) |

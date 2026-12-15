@@ -228,7 +228,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | Colas de ejecución por CPU y robo de trabajo | [etapa 16](docs/stages/stage-16.md) |
 | 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | Bloqueos por conexión TCP y despertares por socket | [etapa 17](docs/stages/stage-17.md) |
 | 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | virtio-net multicola, con la recepción repartida entre CPU | [etapa 18](docs/stages/stage-18.md) |
-| 19 | [`0000000`](https://github.com/bgm5768/ferrox/tree/0000000000000000000000000000000000000000) | Órdenes básicas de Linux: BusyBox y ash, tty, permisos, enlaces, `/proc` | [etapa 19](docs/stages/stage-19.md) |
+| 19 | [`e1177a9`](https://github.com/bgm5768/ferrox/tree/e1177a91da892aaabf7a9913ff4a3ea95ab20040) | Órdenes básicas de Linux: BusyBox y ash, tty, permisos, enlaces, `/proc` | [etapa 19](docs/stages/stage-19.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 
