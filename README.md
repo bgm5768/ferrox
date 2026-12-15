@@ -202,7 +202,7 @@ Ferrox is a learning and hobby project, not a Linux replacement yet.
 - **Page faults still take the big kernel lock,** so fork-heavy servers do not scale with CPUs yet.
 - Benchmarks were measured in QEMU without KVM. Real hardware will differ.
 
-Next on the [roadmap](docs/ROADMAP.md): virtio-blk, page faults outside the big lock, IOAPIC, a journal for the file system, pseudo-terminals and AF_UNIX, login and setuid, SSH and TLS.
+Next on the [roadmap](docs/ROADMAP.md): pseudo-terminals and AF_UNIX, login and setuid, Korean and other non-English text on screen, dynamic linking, more ported programs (bash, nano, curl, git, Python), SSH and TLS, then virtio-blk with a journal, page faults outside the big lock, IOAPIC and real hardware.
 
 ## Built in 19 stages
 

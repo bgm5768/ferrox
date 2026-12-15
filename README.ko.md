@@ -202,7 +202,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 - **페이지 폴트는 아직 큰 커널 잠금 아래에서 처리해요.** 그래서 fork를 많이 하는 서버는 CPU를 늘려도 잘 빨라지지 않아요.
 - 성능 숫자는 KVM 없는 QEMU에서 쟀어요. 진짜 하드웨어에서는 다를 거예요.
 
-[로드맵](docs/ROADMAP.md)의 다음 차례: virtio-blk, 페이지 폴트를 큰 잠금 밖으로, IOAPIC, 파일 시스템 저널, 가상 터미널과 AF_UNIX, 로그인과 setuid, SSH와 TLS.
+[로드맵](docs/ROADMAP.md)의 다음 차례: 가상 터미널과 AF_UNIX, 로그인과 setuid, 화면에 한글 보이기, 동적 링크, 프로그램 더 옮기기(bash, nano, curl, git, Python), SSH와 TLS, 그다음 virtio-blk와 저널, 페이지 폴트를 큰 잠금 밖으로, IOAPIC, 진짜 하드웨어.
 
 ## 19단계로 만든 OS
 

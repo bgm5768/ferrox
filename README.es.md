@@ -202,7 +202,7 @@ Ferrox es un proyecto personal para aprender; todavía no sustituye a Linux.
 - **Los fallos de página siguen tomando el gran bloqueo del núcleo,** así que los servidores que hacen muchos fork aún no escalan con más CPU.
 - Las mediciones se hicieron en QEMU sin KVM. En hardware real los números serán distintos.
 
-Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): virtio-blk, fallos de página fuera del gran bloqueo, IOAPIC, un diario para el sistema de archivos, pseudoterminales y AF_UNIX, inicio de sesión y setuid, SSH y TLS.
+Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): pseudoterminales y AF_UNIX, inicio de sesión y setuid, texto coreano y otros caracteres no ingleses en pantalla, enlazado dinámico, más programas portados (bash, nano, curl, git, Python), SSH y TLS, y después virtio-blk con diario, fallos de página fuera del gran bloqueo, IOAPIC y hardware real.
 
 ## Construido en 19 etapas
 

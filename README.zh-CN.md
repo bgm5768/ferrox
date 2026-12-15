@@ -202,7 +202,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 - **缺页异常仍在大内核锁下处理，** 所以大量 fork 的服务器增加 CPU 后提升不大。
 - 性能数据是在无 KVM 的 QEMU 中测得的，真实硬件上会有所不同。
 
-[路线图](docs/ROADMAP.md) 的下一步：virtio-blk、把缺页处理移出大锁、IOAPIC、文件系统日志、伪终端与 AF_UNIX、登录与 setuid、SSH 和 TLS。
+[路线图](docs/ROADMAP.md) 的下一步：伪终端与 AF_UNIX、登录与 setuid、屏幕显示韩文等非英文字符、动态链接、移植更多程序（bash、nano、curl、git、Python）、SSH 和 TLS，然后是 virtio-blk 与文件系统日志、把缺页处理移出大锁、IOAPIC、真机。
 
 ## 分 19 个阶段构建
 
