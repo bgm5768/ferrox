@@ -34,6 +34,11 @@ pub static PIPE_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("pip
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// (20단계) 파이프처럼 기다리고 깨우는 다른 것(pty, AF_UNIX 소켓)도 같은 번호 공간에서 번호를 받아요.
+pub fn new_wait_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct Pipe {
     /// 기다리기/깨우기에 쓰는 번호
     pub id: u64,

@@ -35,6 +35,8 @@ pub enum Kind {
     Dir(Vec<(String, usize)>),
     Symlink(String),
     Fifo,
+    /// (20단계) AF_UNIX 소켓 이름(bind가 만들어요)
+    Sock,
 }
 
 pub struct Inode {
@@ -195,6 +197,7 @@ impl Inode {
             Kind::Dir(_) => S_IFDIR,
             Kind::Symlink(_) => S_IFLNK,
             Kind::Fifo => S_IFIFO,
+            Kind::Sock => crate::vfs::S_IFSOCK,
         }
     }
 
@@ -203,7 +206,7 @@ impl Inode {
             Kind::File(d) => d.len(),
             Kind::Dir(e) => (e.len() + 2) * 32,
             Kind::Symlink(t) => t.len(),
-            Kind::Fifo => 0,
+            Kind::Fifo | Kind::Sock => 0,
         }
     }
 }
@@ -300,6 +303,11 @@ impl FileSystem {
 
     pub fn mkfifo(&mut self, dir: usize, name: &str, perm: u32, uid: u32, gid: u32) -> Result<usize, SysError> {
         self.insert(dir, name, Inode::new(Kind::Fifo, perm, uid, gid, Time::now()))
+    }
+
+    /// (20단계) AF_UNIX 소켓의 이름
+    pub fn mksock(&mut self, dir: usize, name: &str, perm: u32, uid: u32, gid: u32) -> Result<usize, SysError> {
+        self.insert(dir, name, Inode::new(Kind::Sock, perm, uid, gid, Time::now()))
     }
 
     pub fn symlink(&mut self, dir: usize, name: &str, target: &str, uid: u32, gid: u32) -> Result<usize, SysError> {

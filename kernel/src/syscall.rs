@@ -149,6 +149,9 @@ pub enum SysError {
     TooManyLinks = 31,
     Loop = 40,
     TextBusy = 26,
+    // 20단계: AF_UNIX
+    NxIo = 6,
+    ProtoType = 91,
 }
 
 pub(crate) type SysResult = Result<u64, SysError>;
@@ -370,6 +373,16 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
             drop(open);
             crate::tty::user_write(bytes)
         }
+        // (20단계) 가상 터미널: 하인 쪽은 터미널에 쓰기, 주인 쪽은 키보드로 치기
+        Handle::PtySlave(t) => {
+            let nonblock = open.nonblocking();
+            drop(open);
+            t.user_write(bytes, nonblock)
+        }
+        Handle::PtyMaster(t) => {
+            drop(open);
+            t.master_write(bytes)
+        }
         Handle::File { file, writable: true } => {
             // (19단계) O_APPEND로 열었으면 언제나 파일 끝에 붙여 써요(>> 와 로그 파일).
             let append = open.flags.load(Ordering::Relaxed) & 0x400 != 0;
@@ -413,6 +426,16 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             let nonblock = open.nonblocking();
             drop(open);
             crate::tty::read(buf, nonblock)
+        }
+        Handle::PtySlave(t) => {
+            let nonblock = open.nonblocking();
+            drop(open);
+            t.read(buf, nonblock)
+        }
+        Handle::PtyMaster(t) => {
+            let nonblock = open.nonblocking();
+            drop(open);
+            t.master_read(buf, nonblock)
         }
         Handle::File { file, .. } => {
             let offset = open.offset.load(Ordering::Relaxed);
@@ -649,6 +672,7 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         // (19단계) 사용자, 세션, 실행 정보도 물려받아요.
         child.cred = parent.cred.clone();
         child.sid = parent.sid;
+        child.ctty = parent.ctty.clone();
         child.cmdline = parent.cmdline.clone();
         child.exe = parent.exe.clone();
         child.nice = parent.nice;
@@ -707,6 +731,7 @@ pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u
         // (19단계) 사용자, 세션, 실행 정보도 물려받아요.
         child.cred = parent.cred.clone();
         child.sid = parent.sid;
+        child.ctty = parent.ctty.clone();
         child.cmdline = parent.cmdline.clone();
         child.exe = parent.exe.clone();
         child.nice = parent.nice;
@@ -937,6 +962,8 @@ fn sys_fd_kind(fd: u64) -> SysResult {
         Ok(Handle::PipeRead(_) | Handle::PipeWrite(_)) => 4,
         Ok(Handle::Udp { .. } | Handle::Tcp { .. } | Handle::Socket(_)) => 5,
         Ok(Handle::Epoll(_)) => 6,
+        Ok(Handle::PtySlave(_)) => 2,
+        Ok(Handle::PtyMaster(_)) => 4,
     })
 }
 

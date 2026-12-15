@@ -494,6 +494,24 @@ pub fn mkfifo(path: &str, perm: u32) -> Result<(), SysError> {
     }
 }
 
+/// (20단계) AF_UNIX bind: 소켓 이름을 만들어요. 이미 있으면 EADDRINUSE(리눅스와 같아요).
+pub fn mksock(path: &str, perm: u32) -> Result<FileId, SysError> {
+    let c = cred();
+    let (dir, name) = walk_parent(path)?;
+    may_create(dir, &c)?;
+    let perm = perm & 0o7777 & !c.umask;
+    let gid = new_gid(dir, &c);
+    let r = match dir {
+        FileId::Ram(d) => ram(|r| r.mksock(d, &name, perm, c.euid, gid)).map(FileId::Ram),
+        FileId::Disk(d) => disk(|x| x.mknod(d, &name, S_IFSOCK | perm, c.euid, gid)).map(FileId::Disk),
+        _ => Err(SysError::Access),
+    };
+    match r {
+        Err(SysError::Exists) => Err(SysError::AddrInUse),
+        r => r,
+    }
+}
+
 pub fn symlink(target: &str, path: &str) -> Result<(), SysError> {
     let c = cred();
     if target.is_empty() {
@@ -742,7 +760,22 @@ pub fn setattr(id: FileId, attr: &SetAttr) -> Result<(), SysError> {
     match id {
         FileId::Ram(i) => ram(|r| r.setattr(i, attr)),
         FileId::Disk(i) => disk(|d| d.setattr(i, attr)),
-        FileId::Dev(_) => Ok(()), // 장치의 권한이나 시각을 바꾸는 건 조용히 받아 줘요.
+        // (20단계) /dev/pts/N은 주인과 권한을 기억해요(login, grantpt). 다른 장치는 조용히 받아 줘요.
+        FileId::Dev(d) => {
+            if let Some(t) = dev_pty(d) {
+                use core::sync::atomic::Ordering::SeqCst;
+                if let Some(m) = attr.mode {
+                    t.mode.store(m & 0o7777, SeqCst);
+                }
+                if let Some(u) = attr.uid {
+                    t.owner.store(u, SeqCst);
+                }
+                if let Some(g) = attr.gid {
+                    t.group.store(g, SeqCst);
+                }
+            }
+            Ok(())
+        }
         FileId::Proc(_) => Err(SysError::Perm),
     }
 }
@@ -1027,10 +1060,15 @@ pub const DEV_HDB: u16 = 10;
 pub const DEV_PTS: u16 = 11;
 pub const DEV_SHM: u16 = 12;
 pub const DEV_TTYS0: u16 = 13;
+/// (20단계) /dev/ptmx(새 가상 터미널)와 /dev/pts/N(번호 = DEV_PTS_BASE + N)
+pub const DEV_PTMX: u16 = 14;
+pub const DEV_PTS_BASE: u16 = 0x4000;
 const DEV_STDIN: u16 = 20;
 const DEV_STDOUT: u16 = 21;
 const DEV_STDERR: u16 = 22;
 const DEV_FD: u16 = 23;
+/// (20단계) /dev/log -> /run/log: syslog 소켓. /dev에는 새 파일을 못 만들어서, systemd처럼 /run을 가리켜요.
+const DEV_LOG: u16 = 24;
 
 /// (번호, 이름, 종류와 권한, 장치 번호)
 const DEV_TABLE: &[(u16, &str, u32, u64)] = &[
@@ -1046,11 +1084,13 @@ const DEV_TABLE: &[(u16, &str, u32, u64)] = &[
     (DEV_TTYS0, "ttyS0", S_IFCHR | 0o660, 0x440),
     (DEV_HDB, "hdb", S_IFBLK | 0o660, 0x340),
     (DEV_PTS, "pts", S_IFDIR | 0o755, 0),
+    (DEV_PTMX, "ptmx", S_IFCHR | 0o666, 0x502),
     (DEV_SHM, "shm", S_IFDIR | 0o1777, 0),
     (DEV_STDIN, "stdin", S_IFLNK | 0o777, 0),
     (DEV_STDOUT, "stdout", S_IFLNK | 0o777, 0),
     (DEV_STDERR, "stderr", S_IFLNK | 0o777, 0),
     (DEV_FD, "fd", S_IFLNK | 0o777, 0),
+    (DEV_LOG, "log", S_IFLNK | 0o777, 0),
 ];
 
 /// 터미널 장치인가요? (열면 키보드+화면 핸들이 돼요)
@@ -1058,7 +1098,26 @@ pub fn dev_is_tty(d: u16) -> bool {
     matches!(d, DEV_TTY | DEV_CONSOLE | DEV_TTY1 | DEV_TTYS0)
 }
 
+/// (20단계) /dev/pts/N이면 그 pty
+pub fn dev_pty(d: u16) -> Option<alloc::sync::Arc<crate::tty::Terminal>> {
+    if d >= DEV_PTS_BASE {
+        crate::pty::get((d - DEV_PTS_BASE) as usize)
+    } else {
+        None
+    }
+}
+
 fn dev_lookup(dir: u16, name: &str) -> Result<u16, SysError> {
+    if dir == DEV_PTS {
+        if name == "ptmx" {
+            return Ok(DEV_PTMX);
+        }
+        let n: usize = name.parse().map_err(|_| SysError::NotFound)?;
+        return match crate::pty::get(n) {
+            Some(_) => Ok(DEV_PTS_BASE + n as u16),
+            None => Err(SysError::NotFound),
+        };
+    }
     if dir != DEV_ROOT {
         return Err(if dir == DEV_PTS || dir == DEV_SHM { SysError::NotFound } else { SysError::NotDir });
     }
@@ -1067,6 +1126,25 @@ fn dev_lookup(dir: u16, name: &str) -> Result<u16, SysError> {
 
 fn dev_meta(d: u16) -> Result<Meta, SysError> {
     let boot = crate::procfs::boot_time();
+    if d >= DEV_PTS_BASE {
+        let t = dev_pty(d).ok_or(SysError::NotFound)?;
+        let n = (d - DEV_PTS_BASE) as u64;
+        return Ok(Meta {
+            mode: S_IFCHR | t.mode.load(core::sync::atomic::Ordering::SeqCst),
+            uid: t.owner.load(core::sync::atomic::Ordering::SeqCst),
+            gid: t.group.load(core::sync::atomic::Ordering::SeqCst),
+            nlink: 1,
+            size: 0,
+            atime: boot,
+            mtime: boot,
+            ctime: boot,
+            rdev: (136 << 8) | (n & 0xff) | ((n & !0xff) << 12),
+            blocks: 0,
+            blksize: 4096,
+            ino: 3 + n,
+            dev: DEV_DEV + 1,
+        });
+    }
     let (mode, rdev) = if d == DEV_ROOT {
         (S_IFDIR | 0o755, 0)
     } else {
@@ -1101,7 +1179,15 @@ fn dev_readdir(d: u16) -> Result<Vec<DirEnt>, SysError> {
             .iter()
             .map(|e| DirEnt { name: String::from(e.1), ino: 1000 + e.0 as u64, mode: e.2 & S_IFMT })
             .collect()),
-        DEV_PTS | DEV_SHM => Ok(Vec::new()),
+        DEV_PTS => {
+            let mut v: Vec<DirEnt> = crate::pty::list()
+                .into_iter()
+                .map(|n| DirEnt { name: alloc::format!("{}", n), ino: 3 + n as u64, mode: S_IFCHR })
+                .collect();
+            v.insert(0, DirEnt { name: String::from("ptmx"), ino: 2, mode: S_IFCHR });
+            Ok(v)
+        }
+        DEV_SHM => Ok(Vec::new()),
         _ => Err(SysError::NotDir),
     }
 }
@@ -1112,6 +1198,7 @@ fn dev_readlink(d: u16) -> Result<String, SysError> {
         DEV_STDOUT => Ok(String::from("/proc/self/fd/1")),
         DEV_STDERR => Ok(String::from("/proc/self/fd/2")),
         DEV_FD => Ok(String::from("/proc/self/fd")),
+        DEV_LOG => Ok(String::from("/run/log")),
         _ => Err(SysError::Invalid),
     }
 }

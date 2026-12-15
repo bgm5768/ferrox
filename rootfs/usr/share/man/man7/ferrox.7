@@ -1,0 +1,140 @@
+.TH FERROX 7 2026-12-15 "Ferrox 20" "Ferrox Manual"
+.SH NAME
+ferrox \- a hobby operating system written in Rust
+.SH DESCRIPTION
+Ferrox is a small x86_64 kernel written from scratch in Rust.
+It speaks the Linux system call interface, so ordinary Linux programs,
+built with musl and linked statically, run on it without changes:
+BusyBox, bash, nano, mandoc (this
+.BR man ),
+sudo, Lua and pigz.
+.PP
+It boots with BIOS or UEFI, uses every CPU it is given (SMP), drives
+e1000 and virtio-net network cards, and keeps files on a RAM disk
+(/) and on a small disk (/disk).
+.SH LOGGING IN
+The kernel starts
+.BR login (1)
+on the console.
+There are two accounts:
+.TP
+.B root
+password
+.BR ferrox .
+The administrator. Its home is /root.
+.TP
+.B user
+password
+.BR user .
+An ordinary user in the
+.B wheel
+group, so it may use
+.BR sudo (8).
+Its home is /home/user.
+.PP
+Both log in to
+.BR bash (1).
+Change a password with
+.BR passwd .
+When the shell exits, the login prompt comes back.
+.SH BECOMING ROOT
+.TP
+.B su -
+start a root login shell (asks for root's password).
+.TP
+.B su - user
+switch to user (root needs no password).
+.TP
+.BI sudo " command"
+run one command as root. It asks for
+.I your
+password and remembers it for a few minutes.
+Who may do what is in /etc/sudoers; edit it with
+.BR visudo (8).
+Every sudo command is written to /var/log/sudo.log.
+.PP
+Programs marked set-user-ID (mode 4755, like /usr/bin/sudo and
+/bin/busybox) run with their owner's rights.
+.SH EDITING AND READING
+.TP
+.BI nano " file"
+a friendly editor. Ctrl+O saves, Ctrl+X quits, Ctrl+G shows help.
+.TP
+.BI vi " file"
+BusyBox's vi.
+.TP
+.BI man " page"
+read a manual page:
+.BR "man bash" ,
+.BR "man nano" ,
+.BR "man sudo" ,
+.BR "man sudoers" ,
+.BR "man ferrox" .
+.B apropos
+.I word
+searches their one-line descriptions.
+.SH TERMINALS
+Besides the console, the kernel has pseudo terminals:
+.B /dev/ptmx
+makes a new pair and the program on the other side sees
+.BR /dev/pts/N .
+.B sudo
+runs each command in one,
+.B script
+records a session in one, and a future ssh server will use them too.
+Local programs can also talk over AF_UNIX sockets
+.RB ( socketpair ,
+named sockets in the file system, abstract names, passing open files
+with SCM_RIGHTS, SO_PEERCRED).
+.SH FERROX COMMANDS
+.TP
+.B lockstat
+kernel lock statistics.
+.TP
+.B mem
+memory and copy-on-write counters.
+.TP
+.B svc
+the service manager's services (svd starts them at boot).
+.TP
+.B pkg
+the signed package manager.
+.TP
+.B fsh
+the old Ferrox shell from earlier stages.
+.SH TESTS
+Programs that check the kernel and print a summary:
+.BR cpty ,
+.BR cunix ,
+.BR cthread ,
+.BR csignal ,
+.BR cepoll ,
+.BR csmp ,
+.BR cstress .
+.SH FILES
+.TP
+.B /etc/passwd, /etc/shadow, /etc/group
+accounts, password hashes (SHA-512), groups.
+.TP
+.B /etc/sudoers
+sudo's rules (mode 0440).
+.TP
+.B /etc/profile
+read by login shells.
+.TP
+.B /disk
+a file system on the virtual disk that survives reboots.
+.TP
+.B /README.txt
+notes for every stage.
+.SH LIMITS
+No ssh yet (planned for the next stage), no dynamic linking, no IPv6,
+no mounting of new file systems, and the console font has no Korean
+characters.
+.SH SEE ALSO
+.BR bash (1),
+.BR nano (1),
+.BR man (1),
+.BR sudo (8),
+.BR sudoers (5),
+.BR visudo (8)

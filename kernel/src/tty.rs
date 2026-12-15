@@ -15,7 +15,7 @@ use crate::scheduler;
 use crate::syscall::{SysError, SysResult};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 // c_iflag
 const INLCR: u32 = 0o100;
@@ -137,17 +137,488 @@ struct Tty {
     winsize: (u16, u16),
 }
 
-static TTY: IrqLock<Tty> = IrqLock::new(Tty {
-    termios: Termios::default(),
-    edit: Vec::new(),
-    ready: VecDeque::new(),
-    lnext: false,
-    winsize: (0, 0),
-});
+/// (20단계) 콘솔이 아니라는 뜻의 번호
+pub const CONSOLE_INDEX: u32 = u32::MAX;
+/// (20단계) pty에서 프로그램이 쓴 글자가 주인(master) 쪽에 이만큼까지 쌓여요.
+const PTY_BUF: usize = 65536;
 
-/// 출력 처리 플래그(OPOST, ONLCR ...)는 쓰기마다 보니까, 락 없이 읽게 따로 둬요.
-static OFLAG: AtomicU32 = AtomicU32::new(OPOST | ONLCR);
-static LFLAG: AtomicU32 = AtomicU32::new(ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN);
+/// (20단계) 터미널 하나. 19단계까지는 화면+키보드 콘솔 하나뿐이라 전역 변수였어요.
+/// 이제 가상 터미널(pty)마다 하나씩 있어요. 줄 규칙(termios, 한 줄 편집, 메아리)은 모두 같고,
+/// 다른 것은 두 가지예요.
+///   - 글자가 어디서 오나요: 콘솔은 키보드, pty는 주인 쪽(/dev/ptmx)이 write한 바이트
+///   - 글자가 어디로 가나요: 콘솔은 화면, pty는 주인 쪽이 read할 버퍼(out)
+pub struct Terminal {
+    /// pty 번호(/dev/pts/N). 콘솔은 CONSOLE_INDEX.
+    pub index: u32,
+    inner: IrqLock<Tty>,
+    /// 출력 처리 플래그(OPOST, ONLCR ...)는 쓰기마다 보니까, 락 없이 읽게 따로 둬요.
+    oflag: AtomicU32,
+    lflag: AtomicU32,
+    /// 기다리기/깨우기 번호(파이프와 같은 방식, pty만)
+    pub id: u64,
+    /// 앞쪽 프로세스 그룹과 이 터미널을 제어 터미널로 가진 세션(pty만. 콘솔은 scheduler::foreground)
+    fg: AtomicU64,
+    pub sid: AtomicU64,
+    /// pty: 프로그램이 쓴(OPOST를 거친) 바이트. 주인 쪽이 read로 가져가요.
+    out: IrqLock<VecDeque<u8>>,
+    pub master_open: AtomicBool,
+    /// pty: 하인(slave, /dev/pts/N) 쪽을 연 수와, 한 번이라도 열렸는지
+    pub slaves: AtomicU32,
+    pub slave_seen: AtomicBool,
+    /// unlockpt 전에는 하인 쪽을 열 수 없어요(TIOCSPTLCK).
+    pub locked: AtomicBool,
+    /// /dev/pts/N의 주인과 권한(grantpt, login의 fchown)
+    pub owner: AtomicU32,
+    pub group: AtomicU32,
+    pub mode: AtomicU32,
+}
+
+const DEFAULT_LFLAG: u32 = ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN;
+
+impl Terminal {
+    pub const fn new(index: u32, id: u64) -> Terminal {
+        Terminal {
+            index,
+            inner: IrqLock::new(Tty { termios: Termios::default(), edit: Vec::new(), ready: VecDeque::new(), lnext: false, winsize: (0, 0) }),
+            oflag: AtomicU32::new(OPOST | ONLCR),
+            lflag: AtomicU32::new(DEFAULT_LFLAG),
+            id,
+            fg: AtomicU64::new(0),
+            sid: AtomicU64::new(0),
+            out: IrqLock::new(VecDeque::new()),
+            master_open: AtomicBool::new(true),
+            slaves: AtomicU32::new(0),
+            slave_seen: AtomicBool::new(false),
+            locked: AtomicBool::new(true),
+            owner: AtomicU32::new(0),
+            group: AtomicU32::new(5),
+            mode: AtomicU32::new(0o620),
+        }
+    }
+
+    pub fn is_console(&self) -> bool {
+        self.index == CONSOLE_INDEX
+    }
+
+    /// 주인 쪽이 닫혔나요?(행업) 그러면 하인 쪽 읽기는 파일 끝, 쓰기는 EIO예요.
+    pub fn hung_up(&self) -> bool {
+        !self.is_console() && !self.master_open.load(Ordering::SeqCst)
+    }
+
+    pub fn foreground(&self) -> u64 {
+        if self.is_console() { scheduler::foreground() } else { self.fg.load(Ordering::SeqCst) }
+    }
+
+    pub fn set_foreground(&self, pgid: u64) {
+        if self.is_console() {
+            scheduler::set_foreground(pgid);
+        } else {
+            self.fg.store(pgid, Ordering::SeqCst);
+        }
+    }
+
+    /// 읽을 것이 생겼어요: 기다리던 쪽을 깨워요.
+    pub fn wake(&self) {
+        if self.is_console() {
+            scheduler::wake_key_waiters();
+        } else {
+            scheduler::wake_pipe_waiters(self.id);
+        }
+    }
+
+    /// 바이트들이 들어왔어요(키보드, pty 주인 쪽의 write, TIOCSTI, 화면의 위치 보고).
+    /// 메아리는 락을 놓은 뒤에 찍어요.
+    pub fn receive(&self, bytes: &[u8]) -> Outcome {
+        let mut out = Outcome::default();
+        let mut echo: Vec<u8> = Vec::new();
+        {
+            let mut tty = self.inner.lock();
+            for &b in bytes {
+                input_byte(&mut tty, b, &mut echo, &mut out);
+            }
+        }
+        if !echo.is_empty() {
+            self.write(&echo);
+        }
+        out
+    }
+
+    /// 지금 읽을 것이 있나요? (poll, select, 잠들기 전 확인)
+    pub fn readable(&self) -> bool {
+        !self.inner.lock().ready.is_empty()
+    }
+
+    /// 읽을 수 있는 바이트 수(FIONREAD)
+    pub fn pending(&self) -> usize {
+        self.inner.lock().ready.iter().filter(|&&v| v != MARK).count()
+    }
+
+    /// ready에서 buf만큼 꺼내요. canonical이면 한 줄(또는 MARK)까지만.
+    fn take(&self, buf: &mut [u8]) -> Option<usize> {
+        let mut tty = self.inner.lock();
+        if tty.ready.is_empty() {
+            return None;
+        }
+        let canon = tty.termios.lflag & ICANON != 0;
+        let mut n = 0;
+        while n < buf.len() {
+            let Some(&v) = tty.ready.front() else { break };
+            if v == MARK {
+                if n == 0 || canon {
+                    tty.ready.pop_front();
+                }
+                break;
+            }
+            tty.ready.pop_front();
+            buf[n] = v as u8;
+            n += 1;
+            if canon && v == b'\n' as u16 {
+                break;
+            }
+        }
+        Some(n)
+    }
+
+    /// 이 터미널이 지금 프로세스의 제어 터미널인가요? (콘솔은 제어 터미널이 따로 없는 프로세스 모두의 것)
+    fn is_my_ctty(&self) -> bool {
+        scheduler::with_current(|t| match &t.ctty {
+            Some(c) => core::ptr::eq(&**c, self),
+            None => self.is_console(),
+        })
+    }
+
+    /// 뒤쪽 작업이 터미널을 쓰면 안 될 때: 그 그룹에 시그널을 보내고 EINTR(멈췄다가 다시 움직이면 시스템 호출을
+    /// 다시 해요). 그 시그널을 무시하거나 막아 두었으면 EIO. 앞쪽이면 Ok.
+    /// (20단계) 제어 터미널이 아닌 터미널에는 작업 제어를 하지 않아요(리눅스와 같아요).
+    fn job_check(&self, sig: u64) -> Result<(), SysError> {
+        let fg = self.foreground();
+        let me = scheduler::with_current(|t| t.pgid);
+        if fg == 0 || me == fg || !self.is_my_ctty() {
+            return Ok(());
+        }
+        let ignored = scheduler::with_current(|t| {
+            scheduler::disposition(t, sig) == scheduler::Disposition::Ignore || t.sigmask & scheduler::sig_bit(sig) != 0
+        });
+        if ignored {
+            return Err(SysError::Io);
+        }
+        let _ = scheduler::signal(-(me as i64), sig);
+        Err(SysError::Interrupted)
+    }
+
+    /// read(터미널): 앞쪽 그룹만. ICANON이면 한 줄이 완성될 때까지, 아니면 VMIN/VTIME대로 기다려요.
+    pub fn read(&self, buf: &mut [u8], nonblock: bool) -> SysResult {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.job_check(scheduler::SIGTTIN)?;
+        let (canon, vmin, vtime) = {
+            let t = self.inner.lock().termios;
+            (t.lflag & ICANON != 0, t.cc[VMIN], t.cc[VTIME])
+        };
+        // VMIN = 0, VTIME > 0: VTIME x 0.1초까지 한 글자를 기다려요. VMIN = VTIME = 0: 기다리지 않아요.
+        let deadline = if !canon && vmin == 0 {
+            Some(crate::clock::uptime_ns() + vtime as u64 * 100_000_000)
+        } else {
+            None
+        };
+        loop {
+            let seq = scheduler::poll_seq();
+            if let Some(n) = self.take(buf) {
+                if !self.is_console() {
+                    // 입력 자리가 생겼어요(주인 쪽이 기다릴 수도 있어요).
+                    scheduler::wake_pipe_waiters(self.id);
+                }
+                return Ok(n as u64);
+            }
+            if self.hung_up() {
+                return Ok(0);
+            }
+            if nonblock {
+                return Err(SysError::Again);
+            }
+            if let Some(d) = deadline {
+                if crate::clock::uptime_ns() >= d {
+                    return Ok(0);
+                }
+                if scheduler::signal_pending() {
+                    return Err(SysError::Interrupted);
+                }
+                scheduler::sleep(1);
+                continue;
+            }
+            if scheduler::signal_pending() {
+                return Err(SysError::Interrupted);
+            }
+            if self.is_console() {
+                scheduler::wait_for_key(console_readable);
+            } else {
+                scheduler::wait_for_pipe(self.id, seq);
+            }
+            // 자는 사이에 뒤쪽으로 밀려났을 수도 있어요.
+            self.job_check(scheduler::SIGTTIN)?;
+        }
+    }
+
+    /// OPOST|ONLCR이면 \n을 \r\n으로 바꿔요.
+    fn post(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let oflag = self.oflag.load(Ordering::Relaxed);
+        if oflag & OPOST != 0 && oflag & (ONLCR | OCRNL) != 0 && bytes.iter().any(|&b| b == b'\n' || b == b'\r') {
+            let mut v = Vec::with_capacity(bytes.len() + 16);
+            for &b in bytes {
+                match b {
+                    b'\n' if oflag & ONLCR != 0 => v.extend_from_slice(b"\r\n"),
+                    b'\r' if oflag & OCRNL != 0 => v.push(b'\n'),
+                    _ => v.push(b),
+                }
+            }
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    /// 터미널에 찍어요(메아리, 커널). pty는 자리가 없으면 버려요(기다리지 않아요).
+    pub fn write(&self, bytes: &[u8]) {
+        let converted = self.post(bytes);
+        let bytes = converted.as_deref().unwrap_or(bytes);
+        if self.is_console() {
+            let reply = crate::console::console_write(bytes);
+            // 화면이 "커서 위치를 알려 줘"(ESC [ 6 n)에 답한 것은 입력으로 들어가요.
+            if !reply.is_empty() {
+                let o = self.receive(&reply);
+                if o.wake {
+                    scheduler::wake_key_waiters();
+                }
+            }
+        } else {
+            {
+                let mut out = self.out.lock();
+                let room = PTY_BUF.saturating_sub(out.len());
+                out.extend(&bytes[..bytes.len().min(room)]);
+            }
+            scheduler::wake_pipe_waiters(self.id);
+        }
+    }
+
+    /// write 시스템 호출: TOSTOP이 켜져 있으면 뒤쪽 작업의 쓰기는 SIGTTOU로 멈춰요.
+    /// (20단계) pty는 주인 쪽 버퍼에 자리가 날 때까지 기다리며 다 넣어요. 주인 쪽이 닫혔으면 EIO.
+    pub fn user_write(&self, bytes: &[u8], nonblock: bool) -> SysResult {
+        if self.lflag.load(Ordering::Relaxed) & TOSTOP != 0 {
+            self.job_check(scheduler::SIGTTOU)?;
+        }
+        if self.is_console() {
+            self.write(bytes);
+            return Ok(bytes.len() as u64);
+        }
+        if self.hung_up() {
+            return Err(SysError::Io);
+        }
+        let converted = self.post(bytes);
+        let data = converted.as_deref().unwrap_or(bytes);
+        let mut done = 0;
+        while done < data.len() {
+            let seq = scheduler::poll_seq();
+            let n = {
+                let mut out = self.out.lock();
+                let room = PTY_BUF.saturating_sub(out.len());
+                let n = room.min(data.len() - done);
+                out.extend(&data[done..done + n]);
+                n
+            };
+            if n > 0 {
+                done += n;
+                scheduler::wake_pipe_waiters(self.id);
+                continue;
+            }
+            if self.hung_up() {
+                return Err(SysError::Io);
+            }
+            if nonblock || scheduler::signal_pending() {
+                if done > 0 {
+                    break;
+                }
+                return Err(if nonblock { SysError::Again } else { SysError::Interrupted });
+            }
+            scheduler::wait_for_pipe(self.id, seq);
+        }
+        Ok(bytes.len() as u64)
+    }
+
+    // ---- pty 주인 쪽 ----
+
+    /// 주인 쪽 read: 프로그램이 쓴 글자. 하인 쪽이 모두 닫혔으면 EIO(script, sudo가 이걸로 끝을 알아요).
+    pub fn master_read(&self, buf: &mut [u8], nonblock: bool) -> SysResult {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let seq = scheduler::poll_seq();
+            let n = {
+                let mut out = self.out.lock();
+                let n = buf.len().min(out.len());
+                for (dst, src) in buf.iter_mut().zip(out.drain(..n)) {
+                    *dst = src;
+                }
+                n
+            };
+            if n > 0 {
+                scheduler::wake_pipe_waiters(self.id);
+                return Ok(n as u64);
+            }
+            if self.slave_seen.load(Ordering::SeqCst) && self.slaves.load(Ordering::SeqCst) == 0 {
+                return Err(SysError::Io);
+            }
+            if nonblock {
+                return Err(SysError::Again);
+            }
+            if scheduler::signal_pending() {
+                return Err(SysError::Interrupted);
+            }
+            scheduler::wait_for_pipe(self.id, seq);
+        }
+    }
+
+    /// 주인 쪽 write: 키보드에서 친 것처럼 줄 규칙에 넣어요. Ctrl+C는 이 터미널의 앞쪽 그룹에 시그널.
+    pub fn master_write(&self, bytes: &[u8]) -> SysResult {
+        let o = self.receive(bytes);
+        if o.wake {
+            self.wake();
+        }
+        if let Some(sig) = o.signal {
+            self.wake();
+            let fg = self.foreground();
+            if fg != 0 {
+                let _ = scheduler::signal(-(fg as i64), sig);
+            }
+        }
+        Ok(bytes.len() as u64)
+    }
+
+    /// 주인 쪽이 읽을 바이트 수(FIONREAD)
+    pub fn master_pending(&self) -> usize {
+        self.out.lock().len()
+    }
+
+    /// (poll) 주인 쪽: (읽을 것이 있나, 하인 쪽이 모두 닫혔나)
+    pub fn master_poll(&self) -> (bool, bool) {
+        let data = !self.out.lock().is_empty();
+        (data, self.slave_seen.load(Ordering::SeqCst) && self.slaves.load(Ordering::SeqCst) == 0)
+    }
+
+    // ---- ioctl ----
+
+    pub fn termios(&self) -> Termios {
+        self.inner.lock().termios
+    }
+
+    /// tcsetattr. flush면 아직 안 읽은 입력을 버려요(TCSETSF).
+    /// ICANON을 끄면 편집 중이던 줄은 바로 읽을 수 있게 넘겨요(리눅스와 같아요).
+    pub fn set_termios(&self, t: Termios, flush: bool) -> Result<(), SysError> {
+        // 뒤쪽 작업이 터미널 설정을 바꾸려 하면 SIGTTOU(무시하면 그냥 바꿔요).
+        match self.job_check(scheduler::SIGTTOU) {
+            Ok(()) | Err(SysError::Io) => {}
+            Err(e) => return Err(e),
+        }
+        self.set_termios_raw(t, flush);
+        Ok(())
+    }
+
+    /// 작업 제어 확인 없이(pty 주인 쪽이 바꿀 때)
+    pub fn set_termios_raw(&self, t: Termios, flush: bool) {
+        let wake = {
+            let mut tty = self.inner.lock();
+            if flush {
+                tty.ready.clear();
+                tty.edit.clear();
+            }
+            let was_canon = tty.termios.lflag & ICANON != 0;
+            tty.termios = t;
+            self.oflag.store(t.oflag, Ordering::Relaxed);
+            self.lflag.store(t.lflag, Ordering::Relaxed);
+            if was_canon && t.lflag & ICANON == 0 && !tty.edit.is_empty() {
+                let line = core::mem::take(&mut tty.edit);
+                for b in line {
+                    push_ready(&mut tty, b as u16);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if wake {
+            self.wake();
+        }
+    }
+
+    /// TCFLSH: 0 = 입력 버리기, 1 = 출력 버리기, 2 = 둘 다
+    pub fn flush(&self, which: u64) -> Result<(), SysError> {
+        if which > 2 {
+            return Err(SysError::Invalid);
+        }
+        if which != 1 {
+            let mut tty = self.inner.lock();
+            tty.ready.clear();
+            tty.edit.clear();
+        }
+        if which != 0 && !self.is_console() {
+            self.out.lock().clear();
+            scheduler::wake_pipe_waiters(self.id);
+        }
+        Ok(())
+    }
+
+    /// 창 크기(줄, 칸). 콘솔은 화면에서 상태 표시줄과 태스크 칸을 뺀 글 영역이에요. pty는 정해 준 값(처음엔 24x80).
+    pub fn winsize(&self) -> (u16, u16) {
+        let set = self.inner.lock().winsize;
+        if set.0 != 0 && set.1 != 0 {
+            return set;
+        }
+        if !self.is_console() {
+            return (24, 80);
+        }
+        let (cols, rows) = crate::console::term_size();
+        (rows as u16, cols as u16)
+    }
+
+    pub fn set_winsize(&self, rows: u16, cols: u16) {
+        let changed = {
+            let mut tty = self.inner.lock();
+            let changed = tty.winsize != (rows, cols);
+            tty.winsize = (rows, cols);
+            changed
+        };
+        // 앞쪽 그룹에 창 크기가 바뀌었다고 알려요(SIGWINCH).
+        let fg = self.foreground();
+        if fg != 0 && (changed || self.is_console()) {
+            let _ = scheduler::signal(-(fg as i64), 28);
+        }
+    }
+
+    /// (20단계) 주인 쪽이 닫혔어요(행업): 이 터미널을 쓰던 세션에 SIGHUP과 SIGCONT를 보내요.
+    pub fn hangup(&self) {
+        self.master_open.store(false, Ordering::SeqCst);
+        let fg = self.fg.load(Ordering::SeqCst);
+        let sid = self.sid.load(Ordering::SeqCst);
+        if fg != 0 {
+            let _ = scheduler::signal(-(fg as i64), 1);
+            let _ = scheduler::signal(-(fg as i64), 18);
+        }
+        if sid != 0 && sid != fg {
+            let _ = scheduler::signal(sid as i64, 1);
+            let _ = scheduler::signal(sid as i64, 18);
+        }
+        self.wake();
+        scheduler::wake_pipe_waiters(self.id);
+    }
+}
+
+/// 화면과 키보드 콘솔(/dev/tty1, /dev/console)
+pub static CONSOLE: Terminal = Terminal::new(CONSOLE_INDEX, 0);
+
+fn console_readable() -> bool {
+    CONSOLE.readable()
+}
 
 /// 키보드 입력 하나를 처리한 결과: 깨울 일이 있나요, 보낼 시그널이 있나요?
 #[derive(Default)]
@@ -156,20 +627,9 @@ pub struct Outcome {
     pub signal: Option<u64>,
 }
 
-/// 키보드(또는 TIOCSTI, 화면의 위치 보고)가 바이트들을 넣어요. 메아리는 락을 놓은 뒤에 찍어요.
+/// 키보드(또는 TIOCSTI, 화면의 위치 보고)가 바이트들을 넣어요.
 pub fn receive(bytes: &[u8]) -> Outcome {
-    let mut out = Outcome::default();
-    let mut echo: Vec<u8> = Vec::new();
-    {
-        let mut tty = TTY.lock();
-        for &b in bytes {
-            input_byte(&mut tty, b, &mut echo, &mut out);
-        }
-    }
-    if !echo.is_empty() {
-        write(&echo);
-    }
-    out
+    CONSOLE.receive(bytes)
 }
 
 fn echo_char(t: &Termios, c: u8, echo: &mut Vec<u8>) {
@@ -344,216 +804,27 @@ fn input_byte(tty: &mut Tty, mut c: u8, echo: &mut Vec<u8>, out: &mut Outcome) {
 }
 
 // ---------------------------------------------------------------------------
-// 읽기
+// 콘솔용 (19단계 함수 이름 그대로)
 // ---------------------------------------------------------------------------
 
-/// 지금 읽을 것이 있나요? (poll, select, 잠들기 전 확인)
 pub fn readable() -> bool {
-    !TTY.lock().ready.is_empty()
+    CONSOLE.readable()
 }
 
-/// 읽을 수 있는 바이트 수(FIONREAD)
 pub fn pending() -> usize {
-    TTY.lock().ready.iter().filter(|&&v| v != MARK).count()
+    CONSOLE.pending()
 }
 
-/// ready에서 buf만큼 꺼내요. canonical이면 한 줄(또는 MARK)까지만.
-fn take(buf: &mut [u8]) -> Option<usize> {
-    let mut tty = TTY.lock();
-    if tty.ready.is_empty() {
-        return None;
-    }
-    let canon = tty.termios.lflag & ICANON != 0;
-    let mut n = 0;
-    while n < buf.len() {
-        let Some(&v) = tty.ready.front() else { break };
-        if v == MARK {
-            if n == 0 || canon {
-                tty.ready.pop_front();
-            }
-            break;
-        }
-        tty.ready.pop_front();
-        buf[n] = v as u8;
-        n += 1;
-        if canon && v == b'\n' as u16 {
-            break;
-        }
-    }
-    Some(n)
-}
-
-/// 뒤쪽 작업이 터미널을 쓰면 안 될 때: 그 그룹에 시그널을 보내고 EINTR(멈췄다가 다시 움직이면 시스템 호출을
-/// 다시 해요). 그 시그널을 무시하거나 막아 두었으면 EIO. 앞쪽이면 Ok.
-fn job_check(sig: u64) -> Result<(), SysError> {
-    let fg = scheduler::foreground();
-    let me = scheduler::with_current(|t| t.pgid);
-    if fg == 0 || me == fg {
-        return Ok(());
-    }
-    let ignored = scheduler::with_current(|t| {
-        scheduler::disposition(t, sig) == scheduler::Disposition::Ignore || t.sigmask & scheduler::sig_bit(sig) != 0
-    });
-    if ignored {
-        return Err(SysError::Io);
-    }
-    let _ = scheduler::signal(-(me as i64), sig);
-    Err(SysError::Interrupted)
-}
-
-/// read(터미널): 앞쪽 그룹만. ICANON이면 한 줄이 완성될 때까지, 아니면 VMIN/VTIME대로 기다려요.
 pub fn read(buf: &mut [u8], nonblock: bool) -> SysResult {
-    if buf.is_empty() {
-        return Ok(0);
-    }
-    job_check(scheduler::SIGTTIN)?;
-    let (canon, vmin, vtime) = {
-        let t = TTY.lock().termios;
-        (t.lflag & ICANON != 0, t.cc[VMIN], t.cc[VTIME])
-    };
-    // VMIN = 0, VTIME > 0: VTIME x 0.1초까지 한 글자를 기다려요. VMIN = VTIME = 0: 기다리지 않아요.
-    let deadline = if !canon && vmin == 0 {
-        Some(crate::clock::uptime_ns() + vtime as u64 * 100_000_000)
-    } else {
-        None
-    };
-    loop {
-        if let Some(n) = take(buf) {
-            return Ok(n as u64);
-        }
-        if nonblock {
-            return Err(SysError::Again);
-        }
-        if let Some(d) = deadline {
-            if crate::clock::uptime_ns() >= d {
-                return Ok(0);
-            }
-            if scheduler::signal_pending() {
-                return Err(SysError::Interrupted);
-            }
-            scheduler::sleep(1);
-            continue;
-        }
-        if scheduler::signal_pending() {
-            return Err(SysError::Interrupted);
-        }
-        scheduler::wait_for_key(readable);
-        // 자는 사이에 뒤쪽으로 밀려났을 수도 있어요.
-        job_check(scheduler::SIGTTIN)?;
-    }
+    CONSOLE.read(buf, nonblock)
 }
 
-// ---------------------------------------------------------------------------
-// 쓰기
-// ---------------------------------------------------------------------------
-
-/// 프로그램이 터미널에 쓰는 글자. OPOST|ONLCR이면 \n을 \r\n으로 바꿔 찍어요.
 pub fn write(bytes: &[u8]) {
-    let oflag = OFLAG.load(Ordering::Relaxed);
-    let reply = if oflag & OPOST != 0 && oflag & (ONLCR | OCRNL) != 0 && bytes.iter().any(|&b| b == b'\n' || b == b'\r') {
-        let mut v = Vec::with_capacity(bytes.len() + 16);
-        for &b in bytes {
-            match b {
-                b'\n' if oflag & ONLCR != 0 => v.extend_from_slice(b"\r\n"),
-                b'\r' if oflag & OCRNL != 0 => v.push(b'\n'),
-                _ => v.push(b),
-            }
-        }
-        crate::console::console_write(&v)
-    } else {
-        crate::console::console_write(bytes)
-    };
-    // 화면이 "커서 위치를 알려 줘"(ESC [ 6 n)에 답한 것은 입력으로 들어가요.
-    if !reply.is_empty() {
-        let o = receive(&reply);
-        if o.wake {
-            scheduler::wake_key_waiters();
-        }
-    }
+    CONSOLE.write(bytes)
 }
 
-/// write 시스템 호출: TOSTOP이 켜져 있으면 뒤쪽 작업의 쓰기는 SIGTTOU로 멈춰요.
 pub fn user_write(bytes: &[u8]) -> SysResult {
-    if LFLAG.load(Ordering::Relaxed) & TOSTOP != 0 {
-        job_check(scheduler::SIGTTOU)?;
-    }
-    write(bytes);
-    Ok(bytes.len() as u64)
-}
-
-// ---------------------------------------------------------------------------
-// ioctl
-// ---------------------------------------------------------------------------
-
-pub fn termios() -> Termios {
-    TTY.lock().termios
-}
-
-/// tcsetattr. flush면 아직 안 읽은 입력을 버려요(TCSETSF).
-/// ICANON을 끄면 편집 중이던 줄은 바로 읽을 수 있게 넘겨요(리눅스와 같아요).
-pub fn set_termios(t: Termios, flush: bool) -> Result<(), SysError> {
-    // 뒤쪽 작업이 터미널 설정을 바꾸려 하면 SIGTTOU(무시하면 그냥 바꿔요).
-    match job_check(scheduler::SIGTTOU) {
-        Ok(()) | Err(SysError::Io) => {}
-        Err(e) => return Err(e),
-    }
-    let wake = {
-        let mut tty = TTY.lock();
-        if flush {
-            tty.ready.clear();
-            tty.edit.clear();
-        }
-        let was_canon = tty.termios.lflag & ICANON != 0;
-        tty.termios = t;
-        OFLAG.store(t.oflag, Ordering::Relaxed);
-        LFLAG.store(t.lflag, Ordering::Relaxed);
-        if was_canon && t.lflag & ICANON == 0 && !tty.edit.is_empty() {
-            let line = core::mem::take(&mut tty.edit);
-            for b in line {
-                push_ready(&mut tty, b as u16);
-            }
-            true
-        } else {
-            false
-        }
-    };
-    if wake {
-        scheduler::wake_key_waiters();
-    }
-    Ok(())
-}
-
-/// TCFLSH: 0 = 입력 버리기, 1 = 출력(바로 찍으니 할 일 없음), 2 = 둘 다
-pub fn flush(which: u64) -> Result<(), SysError> {
-    match which {
-        0 | 2 => {
-            let mut tty = TTY.lock();
-            tty.ready.clear();
-            tty.edit.clear();
-            Ok(())
-        }
-        1 => Ok(()),
-        _ => Err(SysError::Invalid),
-    }
-}
-
-/// 창 크기(줄, 칸). 화면에서 상태 표시줄과 태스크 칸을 뺀 글 영역이에요.
-pub fn winsize() -> (u16, u16) {
-    let set = TTY.lock().winsize;
-    if set.0 != 0 && set.1 != 0 {
-        return set;
-    }
-    let (cols, rows) = crate::console::term_size();
-    (rows as u16, cols as u16)
-}
-
-pub fn set_winsize(rows: u16, cols: u16) {
-    TTY.lock().winsize = (rows, cols);
-    // 앞쪽 그룹에 창 크기가 바뀌었다고 알려요(SIGWINCH).
-    let fg = scheduler::foreground();
-    if fg != 0 {
-        let _ = scheduler::signal(-(fg as i64), 28);
-    }
+    CONSOLE.user_write(bytes, false)
 }
 
 /// Ctrl+C 같은 시그널을 앞쪽 그룹에 보내요(키보드 인터럽트가 불러요).
@@ -567,4 +838,57 @@ pub fn signal_foreground(sig: u64) -> bool {
         Ok(r) => r.current_terminated,
         Err(_) => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// (20단계) 제어 터미널
+// ---------------------------------------------------------------------------
+
+/// 이 터미널을 지금 프로세스(세션 대장)의 제어 터미널로 삼아요. 앞쪽 그룹은 대장의 그룹이 돼요.
+pub fn set_ctty(t: &alloc::sync::Arc<Terminal>) {
+    let (sid, pgid) = scheduler::with_current(|x| (x.sid, x.pgid));
+    t.sid.store(sid, Ordering::SeqCst);
+    t.fg.store(pgid, Ordering::SeqCst);
+    let t = t.clone();
+    scheduler::with_group(move |x| x.ctty = Some(t.clone()));
+}
+
+/// O_NOCTTY 없이 하인 쪽을 열었어요: 제어 터미널이 없는 세션 대장이고, 다른 세션이 쓰지 않는 pty면 잡아요.
+pub fn maybe_acquire(t: &alloc::sync::Arc<Terminal>) {
+    let me = scheduler::current_tgid();
+    let leader = scheduler::with_current(|x| x.sid == me && x.ctty.is_none());
+    if leader && t.sid.load(Ordering::SeqCst) == 0 {
+        set_ctty(t);
+    }
+}
+
+/// TIOCSCTTY: 세션 대장만. 다른 세션이 쓰고 있으면 root가 force(arg 1)로만 빼앗을 수 있어요.
+pub fn ioctl_sctty(t: &alloc::sync::Arc<Terminal>, force: bool) -> Result<(), SysError> {
+    let me = scheduler::current_tgid();
+    let (sid, has) = scheduler::with_current(|x| (x.sid, x.ctty.as_ref().map(|c| alloc::sync::Arc::ptr_eq(c, t))));
+    if has == Some(true) {
+        return Ok(());
+    }
+    if sid != me || has.is_some() {
+        return Err(SysError::Perm);
+    }
+    let other = t.sid.load(Ordering::SeqCst);
+    if other != 0 && other != me && !(force && crate::vfs::cred().euid == 0) {
+        return Err(SysError::Perm);
+    }
+    set_ctty(t);
+    Ok(())
+}
+
+/// TIOCNOTTY: 제어 터미널을 놓아요. 세션 대장이 놓으면 그 터미널은 세션이 없어져요.
+pub fn ioctl_notty() {
+    let me = scheduler::current_tgid();
+    let (sid, ctty) = scheduler::with_current(|x| (x.sid, x.ctty.clone()));
+    if let Some(t) = ctty {
+        if sid == me {
+            t.sid.store(0, Ordering::SeqCst);
+            t.fg.store(0, Ordering::SeqCst);
+        }
+    }
+    scheduler::with_group(|x| x.ctty = None);
 }

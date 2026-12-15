@@ -85,6 +85,8 @@ fn fd_id(fd: i64) -> Result<FileId, SysError> {
         Handle::File { file, .. } | Handle::Dir { file, .. } => Ok(file),
         Handle::Keyboard | Handle::Console => Ok(FileId::Dev(vfs::DEV_TTY1)),
         Handle::Null => Ok(FileId::Dev(vfs::DEV_NULL)),
+        Handle::PtySlave(t) => Ok(FileId::Dev(vfs::DEV_PTS_BASE + t.index as u16)),
+        Handle::PtyMaster(_) => Ok(FileId::Dev(vfs::DEV_PTMX)),
         _ => Err(SysError::BadFd),
     }
 }
@@ -124,6 +126,9 @@ pub fn handle_meta(h: &Handle) -> Result<Meta, SysError> {
         Handle::File { file, .. } | Handle::Dir { file, .. } => vfs::meta(*file),
         Handle::Keyboard | Handle::Console => vfs::meta(FileId::Dev(vfs::DEV_TTY1)),
         Handle::Null => vfs::meta(FileId::Dev(vfs::DEV_NULL)),
+        // (20단계) 하인 쪽은 /dev/pts/N과 같은 stat(ttyname이 둘을 견줘요). 주인 쪽은 /dev/ptmx.
+        Handle::PtySlave(t) => vfs::meta(FileId::Dev(vfs::DEV_PTS_BASE + t.index as u16)).or_else(|_| Ok(simple_meta(S_IFCHR | 0o620, 3 + t.index as u64, vfs::DEV_DEV + 1, 0x8800 + t.index as u64, 0, 5))),
+        Handle::PtyMaster(_) => vfs::meta(FileId::Dev(vfs::DEV_PTMX)),
         Handle::PipeRead(p) | Handle::PipeWrite(p) => Ok(simple_meta(S_IFIFO | 0o600, p.id, 9, 0, 0, 0)),
         Handle::Udp { .. } | Handle::Tcp { .. } => Ok(simple_meta(S_IFSOCK | 0o777, 1, 8, 0, 0, 0)),
         Handle::Socket(s) => Ok(simple_meta(S_IFSOCK | 0o777, Arc::as_ptr(s) as u64 & 0xffff_ffff, 8, 0, 0, 0)),
@@ -232,7 +237,7 @@ pub fn sys_fstatfs(fd: u64, out: u64) -> SysResult {
 /// 이름 있는 파이프(FIFO): 같은 아이노드를 연 프로세스들이 같은 파이프를 나눠 써요.
 static FIFOS: crate::lock::IrqLock<BTreeMap<u64, Arc<crate::pipe::Pipe>>> = crate::lock::IrqLock::new(BTreeMap::new());
 
-fn fifo_key(id: FileId) -> u64 {
+pub(crate) fn fifo_key(id: FileId) -> u64 {
     match id {
         FileId::Ram(i) => i as u64,
         FileId::Disk(i) => (1 << 40) | i as u64,
@@ -332,8 +337,29 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
             Handle::Dir { file, path: vfs::canonical(&path).unwrap_or(path.clone()) }
         }
         S_IFIFO => open_fifo(file, writable),
+        // (20단계) 소켓 이름은 open으로 열 수 없어요(connect로 이어요).
+        S_IFSOCK => return Err(SysError::NxIo),
         S_IFCHR => match file {
+            // (20단계) /dev/tty는 제어 터미널(pty일 수도 있어요). /dev/ptmx는 새 가상 터미널.
+            FileId::Dev(vfs::DEV_TTY) => match scheduler::with_current(|t| t.ctty.clone()) {
+                Some(t) if !t.hung_up() => {
+                    crate::pty::slave_opened(&t);
+                    Handle::PtySlave(t)
+                }
+                Some(_) => return Err(SysError::Io),
+                None => Handle::Console,
+            },
             FileId::Dev(d) if vfs::dev_is_tty(d) => Handle::Console,
+            FileId::Dev(vfs::DEV_PTMX) => Handle::PtyMaster(crate::pty::open_master()?),
+            FileId::Dev(d) if d >= vfs::DEV_PTS_BASE => {
+                let t = vfs::dev_pty(d).ok_or(SysError::Io)?;
+                crate::pty::open_slave(&t)?;
+                // 제어 터미널이 없는 세션 대장이 O_NOCTTY 없이 열면, 이게 그 세션의 제어 터미널이 돼요.
+                if flags & O_NOCTTY == 0 {
+                    crate::tty::maybe_acquire(&t);
+                }
+                Handle::PtySlave(t)
+            }
             FileId::Dev(vfs::DEV_NULL) => Handle::Null,
             _ => Handle::File { file, writable },
         },

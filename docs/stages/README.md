@@ -4,7 +4,7 @@
 
 Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨는지, 잰 숫자, 그때의 한계와 다음 계획이 들어 있어요. 앞 단계의 설명은 그 단계 때 쓴 그대로라서, 파일 경로나 명령이 지금과 조금 다를 수 있어요.
 
-> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-19-stages) show the full source at that point.
+> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-20-stages) show the full source at that point.
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|

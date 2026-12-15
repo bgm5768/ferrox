@@ -1,0 +1,12 @@
+# /etc/sudoers: sudo가 누구에게 무엇을 허락할지 적는 파일이에요.
+# 고칠 때는 visudo를 쓰세요(문법을 확인한 뒤 저장해요).
+Defaults env_reset
+Defaults secure_path="/bin:/sbin:/usr/bin:/usr/sbin"
+Defaults !syslog
+Defaults logfile=/var/log/sudo.log
+Defaults lecture=never
+Defaults passprompt="[sudo] password for %p: "
+
+root    ALL=(ALL:ALL) ALL
+# wheel 그룹(기본 사용자 user가 들어 있어요)은 비밀번호를 넣고 무엇이든 root로 할 수 있어요.
+%wheel  ALL=(ALL:ALL) ALL

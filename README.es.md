@@ -14,12 +14,12 @@
   <img alt="Escrito en Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Arranca con UEFI y BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="176 pruebas automáticas" src="https://img.shields.io/badge/tests-176%20automated-2ea44f">
+  <img alt="199 pruebas automáticas" src="https://img.shields.io/badge/tests-199%20automated-2ea44f">
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Estado: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. Desde la etapa 19 te recibe una shell al estilo de Linux: la ash de BusyBox, con historial y autocompletado con Tab, y las órdenes de siempre como `ls -al`, `vi`, `less`, `top`, `grep`, `tar` y `ping`. El núcleo completo tiene unas 27.000 líneas: una sola persona puede leerlo entero.
+**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. Desde la etapa 20 te recibe como un Linux: una pantalla de inicio de sesión, GNU bash de verdad, `sudo` y `su`, `nano` y `man`, además de las unas 400 órdenes de BusyBox de siempre, como `ls -al`, `vi`, `top`, `grep`, `tar` y `ping`. El núcleo completo tiene unas 28.500 líneas: una sola persona puede leerlo entero.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -27,7 +27,7 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 ```
 
 <p align="center">
-  <img src="screenshots/20-stage19-shell.png" alt="Shell de Ferrox: ls -al, uname -a e history en ash" width="88%">
+  <img src="screenshots/21-stage20-sudo.png" alt="Ferrox: inicio de sesión como user y después sudo id, sudo tty y su - en bash" width="88%">
   <br>
   <sub>Arranca directamente en una shell de root: <code>ls -al</code>, <code>uname -a</code> e <code>history</code> funcionan como en Linux, con BusyBox sin modificar sobre el propio núcleo de Ferrox.</sub>
 </p>
@@ -43,7 +43,7 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 | 💾 **Tus archivos se quedan** | `/disk` es un sistema de archivos real en disco. Lo que escribes ahí sigue ahí después de reiniciar, sin listas de copias de seguridad que mantener. |
 | 🔁 **Servicios que vuelven** | El gestor de servicios `svd` arranca tus servidores al iniciar, los reinicia si fallan (esperas de 1, 2, 4 … 30 s) y guarda sus registros en `/var/log`. Se controla con `svc`. |
 | ⚡ **Pensado para muchos núcleos** | SMP con colas de ejecución por CPU y robo de trabajo, bloqueos por conexión TCP y virtio-net con una cola de recepción e interrupción MSI-X por CPU. Un verificador del orden de bloqueos integrado informa de 0 infracciones bajo carga. |
-| ✅ **Probado en cada etapa** | 176 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS y UEFI, con 4 CPU y con 1 CPU. |
+| ✅ **Probado en cada etapa** | 199 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS y UEFI, con 4 CPU y con 1 CPU. |
 
 ## De un vistazo
 
@@ -52,7 +52,7 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 | Núcleo | unas 27.000 líneas de Rust |
 | Imagen de arranque | unos 11,6 MB (UEFI), 12 MB (BIOS) |
 | Memoria | funciona con 256 MB |
-| Programas incluidos | BusyBox (unas 400 órdenes, shell ash), 25 herramientas nativas en Rust, 22 programas en C, Lua, pigz |
+| Programas incluidos | bash, sudo, nano, man (mandoc), BusyBox (unas 400 órdenes), 25 herramientas nativas en Rust, 24 programas en C, Lua, pigz |
 | Red | pila TCP/IP propia, controladores virtio-net (multicola) y e1000 |
 | Servidor web | unas 9.200 peticiones/s con 4 CPU (QEMU sin KVM, red tap, 32 conexiones) |
 
@@ -113,6 +113,10 @@ cargo run -- images          # muestra las rutas de las imágenes (para grabarla
 ### Prueba esto
 
 ```text
+ferrox login: root        contraseña ferrox (o user / user)
+sudo id                   como user: una orden como root
+nano notes.txt            Ctrl+O guarda, Ctrl+X sale
+man bash                  páginas de manual, q para salir (y man ferrox)
 ls -al /etc               las órdenes de Linux de siempre (BusyBox)
 vi hello.txt              i para escribir, Esc, :wq para guardar
 top                       lista de procesos, q para salir
@@ -176,12 +180,12 @@ motd
 flowchart TB
   subgraph user["Espacio de usuario (anillo 3)"]
     rust["Herramientas de Ferrox en Rust<br/>fsh · pkg · svd · svc"]
-    linux["Programas de Linux estáticos<br/>BusyBox (ash, ls, vi, top …) · Lua · pigz · tu código C"]
+    linux["Programas de Linux estáticos<br/>bash · sudo · nano · man · BusyBox · Lua · pigz · tu código C"]
   end
   subgraph kernel["Núcleo de Ferrox (Rust)"]
     abi["Llamadas de Ferrox · llamadas al sistema de Linux x86_64"]
     core["Procesos e hilos · planificador por CPU · memoria virtual (W^X, ASLR)"]
-    io["VFS · MyFS v2 en /disk · /proc · tty · TCP/IP · señales · epoll · tuberías"]
+    io["VFS · MyFS v2 en /disk · /proc · tty y pty · TCP/IP · AF_UNIX · señales · epoll"]
     drv["virtio-net · e1000 · ATA · teclado · framebuffer · APIC y MSI-X"]
   end
   rust --> abi
@@ -195,16 +199,16 @@ Ferrox es un proyecto personal para aprender; todavía no sustituye a Linux.
 
 - **Solo se ha probado en QEMU.** El arranque desde USB en un PC real está documentado, pero no se ha comprobado en hardware real.
 - **Solo consola de texto.** Todavía no hay gráficos ni ratón.
-- **Los programas de Linux deben estar enlazados estáticamente.** Aún no hay enlace dinámico, sockets AF_UNIX, pseudoterminales, IPv6, TLS ni SSH.
-- **BusyBox, no GNU.** La shell es ash, no bash, y pueden faltar opciones poco comunes de las herramientas GNU. Todavía no hay `man`, `nano`, `sudo` ni `curl`.
+- **Los programas de Linux deben estar enlazados estáticamente.** Aún no hay enlace dinámico, IPv6, TLS ni SSH.
+- **BusyBox, no GNU coreutils.** bash, nano, man y sudo son los de verdad, pero `ls`, `grep` y compañía son los de BusyBox, así que pueden faltar opciones poco comunes de GNU. Todavía no hay `curl`, `git` ni Python.
 - **Todavía sin diario (journal).** `/disk` (MyFS v2) admite archivos de hasta 4 GiB, pero un corte de luz en mitad de una escritura puede dejarlo inconsistente.
-- **Usuarios y permisos básicos.** Se respetan propietarios y permisos de archivos y `su` funciona desde root, pero aún no hay pantalla de inicio de sesión ni setuid, y los servicios se ejecutan como root.
+- **Una sola consola.** Solo se puede iniciar sesión en la pantalla de QEMU (todavía sin SSH ni una segunda terminal), las contraseñas por defecto son públicas y los servicios aún se ejecutan como root.
 - **Los fallos de página siguen tomando el gran bloqueo del núcleo,** así que los servidores que hacen muchos fork aún no escalan con más CPU.
 - Las mediciones se hicieron en QEMU sin KVM. En hardware real los números serán distintos.
 
-Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): pseudoterminales y AF_UNIX, inicio de sesión y setuid, texto coreano y otros caracteres no ingleses en pantalla, enlazado dinámico, más programas portados (bash, nano, curl, git, Python), SSH y TLS, y después virtio-blk con diario, fallos de página fuera del gran bloqueo, IOAPIC y hardware real.
+Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): SSH y TLS, un usuario por servicio e inicio de sesión por puerto serie, texto coreano y otros caracteres no ingleses en pantalla, enlazado dinámico, más programas portados (curl, git, Python), y después virtio-blk con diario, fallos de página fuera del gran bloqueo, IOAPIC y hardware real.
 
-## Construido en 19 etapas
+## Construido en 20 etapas
 
 Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo desde cero. Haz clic en un commit para ver todo el código en ese momento (o usa `git checkout <commit>`). Las notas detalladas de cada etapa están en coreano en [docs/stages](docs/stages/README.md).
 
@@ -246,5 +250,7 @@ Fuentes originales sin modificar, o archivos compilados a partir de ellas:
 
 - **BusyBox 1.36.1** (`c/busybox/busybox`): GNU GPL versión 2. De dónde viene el código fuente, el archivo de configuración y cómo se compila están en `c/busybox/`.
 - **Lua 5.4.6** (`c/lua/`, `c/prebuilt/lua`): licencia MIT, Copyright © 1994–2023 Lua.org, PUC-Rio. El texto completo está al final de `c/lua/src/lua.h`.
+- **GNU bash 5.3 y GNU nano 9.3** (`c/ports/bin/`): GNU GPL versión 3 o posterior. nano incluye ncurses 6.5 (MIT/X11). De dónde vienen las fuentes y cómo se compilan está en `c/ports/`.
+- **mandoc 1.14.6 y sudo 1.9.17p2** (`c/ports/bin/`): licencia ISC (partes BSD y zlib). mandoc incluye zlib 1.3.1. Consulta `c/ports/README.md`.
 - **pigz 2.8 y zlib 1.3.1** (`c/pigz/pigz`): licencia zlib. Consulta `c/pigz/README.md`.
 - **Fuente tipográfica** (`kernel/src/font.rs`): consulta `kernel/src/FONT-LICENSE.txt`.

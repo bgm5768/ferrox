@@ -153,8 +153,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "19.0-ferrox";
-pub const VERSION_TEXT: &str = "#19 SMP Ferrox stage 19 (hobby OS in Rust)";
+pub const RELEASE: &str = "20.0-ferrox";
+pub const VERSION_TEXT: &str = "#20 SMP Ferrox stage 20 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -292,6 +292,8 @@ pub fn describe_fd(f: &crate::task::OpenFile) -> String {
     use crate::task::Handle;
     match &f.handle {
         Handle::Keyboard | Handle::Console => String::from("/dev/tty1"),
+        Handle::PtySlave(t) => alloc::format!("/dev/pts/{}", t.index),
+        Handle::PtyMaster(_) => String::from("/dev/ptmx"),
         Handle::Null => String::from("/dev/null"),
         Handle::File { .. } => {
             if f.path.is_empty() {

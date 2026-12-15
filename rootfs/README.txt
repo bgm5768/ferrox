@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 19!
+Welcome to Ferrox stage 20!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -116,6 +116,27 @@ The old Ferrox shell is still there as fsh (fsh -c "mem"), and its own
 commands lockstat, mem, format, dhcp and lspci run from ash too.
 Still missing: man pages, nano, real bash, IPv6, AF_UNIX sockets,
 mounting new file systems, who/last (no login records).
+
+New in stage 20: logging in, root, su, sudo, bash, nano and man.
+Ferrox now starts with a login prompt. The accounts are
+  root   password ferrox      (the administrator, home /root)
+  user   password user        (in the wheel group, so it may use sudo)
+Both log in to real GNU bash 5.3. Try:
+  su -                       become root (asks for root's password)
+  sudo id                    run one command as root (asks for YOUR password)
+  sudo -l                    what you may run; rules are in /etc/sudoers
+  visudo                     edit /etc/sudoers safely
+  passwd                     change your password (SHA-512 in /etc/shadow)
+  nano notes.txt             edit a file: Ctrl+O saves, Ctrl+X quits
+  man bash                   read a manual page (q quits); man ferrox
+  apropos editor             search the manual pages
+  exit                       log out; the login prompt comes back
+Underneath: set-user-ID programs (sudo and busybox are mode 4755), pseudo
+terminals (/dev/ptmx, /dev/pts/N; sudo runs each command in one, so does
+script), and AF_UNIX sockets (socketpair, named and abstract sockets,
+passing open files, SO_PEERCRED; syslogd and logger use /dev/log).
+The test programs cpty and cunix check them. Still missing: ssh (next),
+dynamic linking, IPv6, mounting new file systems.
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

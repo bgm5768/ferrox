@@ -257,6 +257,9 @@ pub enum Handle {
     Socket(Arc<crate::socket::Socket>),
     /// (14단계) epoll 등록 목록
     Epoll(Arc<crate::epoll::Epoll>),
+    /// (20단계) 가상 터미널의 주인 쪽(/dev/ptmx)과 하인 쪽(/dev/pts/N)
+    PtyMaster(Arc<crate::tty::Terminal>),
+    PtySlave(Arc<crate::tty::Terminal>),
 }
 
 /// (8단계) "열린 파일" 하나. 파일 디스크립터 표의 칸은 이걸 가리키는 Arc예요.
@@ -344,6 +347,8 @@ impl Drop for OpenFile {
             Handle::PipeRead(pipe) => pipe.close_reader(),
             Handle::PipeWrite(pipe) => pipe.close_writer(),
             Handle::File { file, .. } | Handle::Dir { file, .. } => crate::vfs::closed(*file),
+            Handle::PtyMaster(t) => crate::pty::master_closed(t),
+            Handle::PtySlave(t) => crate::pty::slave_closed(t),
             _ => {}
         }
     }
@@ -424,6 +429,8 @@ pub struct Task {
     pub cred: crate::vfs::Cred,
     /// (19단계) 세션 번호(setsid). 로그인 셸이 세션을 만들어요.
     pub sid: u64,
+    /// (20단계) 제어 터미널. None이면 콘솔(제어 터미널을 따로 잡지 않은 프로세스는 모두 콘솔을 써요).
+    pub ctty: Option<Arc<crate::tty::Terminal>>,
     /// (19단계) 실행할 때의 인자들(널 문자로 구분) = /proc/<pid>/cmdline. ps가 보여 줘요.
     pub cmdline: Vec<u8>,
     /// (19단계) 실행 파일 경로 = /proc/<pid>/exe
@@ -480,6 +487,7 @@ impl Task {
             futex_woken: false,
             cred: crate::vfs::Cred::root(),
             sid: 0,
+            ctty: None,
             cmdline: Vec::new(),
             exe: String::new(),
             start_ns: crate::clock::uptime_ns(),

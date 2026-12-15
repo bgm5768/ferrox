@@ -115,10 +115,52 @@ fn main() {
     for (path, data) in files.drain(..) {
         entries.insert(path, file(0o755, data));
     }
+    // (20단계) bash, nano, man(mandoc), sudo: c/ports/build.sh로 만든 고치지 않은 프로그램이에요.
+    // sudo는 setuid root(4755)라야 다른 사람 권한으로 명령을 돌릴 수 있어요.
+    let ports = root.join("c/ports/bin");
+    let mut have_ports = 0;
+    for (name, path, mode) in [("bash", "/bin/bash", 0o755), ("nano", "/usr/bin/nano", 0o755), ("mandoc", "/usr/bin/mandoc", 0o755),
+                               ("sudo", "/usr/bin/sudo", 0o4755), ("visudo", "/usr/sbin/visudo", 0o755)] {
+        match fs::read(ports.join(name)) {
+            Ok(data) => {
+                entries.insert(path.to_string(), file(mode, data));
+                have_ports += 1;
+            }
+            Err(_) => println!("cargo:warning=c/ports/bin/{} is missing: {} is left out (run sh c/ports/build.sh)", name, path),
+        }
+    }
+    if entries.contains_key("/usr/bin/mandoc") {
+        // mandoc은 불린 이름을 보고 man/apropos/whatis/makewhatis처럼 동작해요.
+        for link in ["/usr/bin/man", "/usr/bin/apropos", "/usr/bin/whatis", "/usr/sbin/makewhatis"] {
+            entries.insert(link.to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/usr/bin/mandoc".to_vec() });
+        }
+    }
+    if entries.contains_key("/bin/bash") {
+        entries.insert("/usr/bin/bash".to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/bin/bash".to_vec() });
+    }
+    // 설명서: c/ports/man의 페이지(bash.1, sudo.8, ...)와 rootfs의 Ferrox 설명서를 /usr/share/man/manN에 넣어요.
+    if let Ok(dir) = fs::read_dir(root.join("c/ports/man")) {
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(sec) = name.rsplit('.').next().filter(|s| s.len() == 1) {
+                entries.insert(format!("/usr/share/man/man{}/{}", sec, name), file(0o644, fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    let _ = have_ports;
+    // man이 찾는 목록(mandoc.db)을 미리 만들어 둬요. 없으면 apropos가 비고 man이 "makewhatis를 돌리라"고 해요.
+    if let Some(db) = make_mandoc_db(&ports.join("mandoc"), &out_dir, &entries) {
+        entries.insert("/usr/share/man/mandoc.db".to_string(), file(0o644, db));
+    }
+    // sudoers는 root만 읽을 수 있어야 sudo가 받아들여요.
+    if let Some(e) = entries.get_mut("/etc/sudoers") {
+        e.mode = S_IFREG | 0o440;
+    }
     // (12단계, 19단계) busybox: 고치지 않은 리눅스 명령 모음. c/busybox/build.sh로 만든 파일을 그대로 넣어요.
     match fs::read(root.join("c/busybox/busybox")) {
         Ok(data) => {
-            entries.insert("/bin/busybox".to_string(), file(0o755, data));
+            // (20단계) setuid root: su, passwd, login만 root 권한을 쓰고, 나머지 명령은 busybox가 스스로 권한을 내려놓아요.
+            entries.insert("/bin/busybox".to_string(), file(0o4755, data));
             let list = fs::read_to_string(root.join("c/busybox/applets.txt")).unwrap_or_default();
             // 같은 이름의 진짜 프로그램(예: 우리 /bin/svc)이 있으면 그쪽이 이기도록 링크를 만들지 않아요.
             let real: Vec<String> = entries.iter()
@@ -128,7 +170,7 @@ fn main() {
             for line in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
                 let path = format!("/{}", line.trim_start_matches('/'));
                 let name = path.rsplit('/').next().unwrap();
-                if real.iter().any(|r| r == name) || FSH_COMMANDS.contains(&name) {
+                if real.iter().any(|r| r == name) || FSH_COMMANDS.contains(&name) || entries.contains_key(&path) {
                     continue;
                 }
                 entries.insert(path, Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/bin/busybox".to_vec() });
@@ -142,7 +184,8 @@ fn main() {
     }
     // 폴더: 일반 사용자 user(1000)의 집, 그 밖의 표준 폴더
     for (dir, mode, uid) in [("/home/user", 0o755, 1000), ("/usr/local/bin", 0o755, 0), ("/var/run", 0o755, 0),
-                             ("/run", 0o755, 0), ("/etc/profile.d", 0o755, 0), ("/opt", 0o755, 0), ("/srv", 0o755, 0)] {
+                             ("/run", 0o755, 0), ("/etc/profile.d", 0o755, 0), ("/opt", 0o755, 0), ("/srv", 0o755, 0),
+                             ("/var/db/sudo", 0o700, 0), ("/var/db/sudo/lectured", 0o700, 0), ("/usr/share/man", 0o755, 0)] {
         entries.insert(dir.to_string(), Entry { mode: S_IFDIR | mode, uid, gid: uid, data: Vec::new() });
     }
     // (10단계) 패키지 서명을 확인할 공개 키. 공개 키(.pub)만 넣어요. 비밀 키(.secret)는 절대 넣지 않아요.
@@ -333,4 +376,29 @@ fn find_c_compiler() -> Option<String> {
     candidates.push("musl-gcc".to_string());
     candidates.push("x86_64-linux-musl-gcc".to_string());
     candidates.into_iter().find(|cc| Command::new(cc).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+}
+
+/// (20단계) 빌드하는 컴퓨터에서 mandoc을 makewhatis라는 이름으로 돌려 mandoc.db를 만들어요.
+/// mandoc은 정적 리눅스 프로그램이라 리눅스에서만 돌아요. 안 되면 None(OS 안에서 makewhatis를 치면 돼요).
+#[cfg(unix)]
+fn make_mandoc_db(mandoc: &std::path::Path, out_dir: &std::path::Path, entries: &BTreeMap<String, Entry>) -> Option<Vec<u8>> {
+    use std::os::unix::process::CommandExt;
+    let dir = out_dir.join("man");
+    let _ = fs::remove_dir_all(&dir);
+    for (path, e) in entries.iter().filter(|(p, _)| p.starts_with("/usr/share/man/man")) {
+        let dst = dir.join(path.trim_start_matches("/usr/share/man/"));
+        fs::create_dir_all(dst.parent()?).ok()?;
+        fs::write(&dst, &e.data).ok()?;
+    }
+    let ok = std::process::Command::new(mandoc).arg0("makewhatis").arg(&dir).status().ok()?.success();
+    if !ok {
+        println!("cargo:warning=makewhatis failed: /usr/share/man/mandoc.db is left out");
+        return None;
+    }
+    fs::read(dir.join("mandoc.db")).ok()
+}
+
+#[cfg(not(unix))]
+fn make_mandoc_db(_: &std::path::Path, _: &std::path::Path, _: &BTreeMap<String, Entry>) -> Option<Vec<u8>> {
+    None
 }

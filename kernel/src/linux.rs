@@ -23,6 +23,7 @@ use crate::linuxfs as lfs;
 use crate::vm::{self, Kind, Region};
 use crate::{console, fs, pic};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::sync::atomic::Ordering;
@@ -305,6 +306,10 @@ fn needs_bkl(number: u64, regs: &Registers) -> bool {
         return true;
     }
     match number {
+        // (20단계) AF_UNIX 소켓은 큰 커널 잠금 안에서 돌아요(파일 이름, 파일 번호 건네기).
+        nr::BIND | nr::LISTEN | nr::ACCEPT | nr::ACCEPT4 | nr::CONNECT | nr::SENDTO | nr::RECVFROM
+        | nr::SENDMSG | nr::RECVMSG | nr::SHUTDOWN | nr::SETSOCKOPT | nr::GETSOCKOPT | nr::GETSOCKNAME
+        | nr::GETPEERNAME if is_unix_socket(regs.rdi) => true,
         nr::SOCKET | nr::BIND | nr::LISTEN | nr::ACCEPT | nr::ACCEPT4 | nr::CONNECT | nr::SENDTO | nr::RECVFROM
         | nr::SENDMSG | nr::RECVMSG | nr::SHUTDOWN | nr::SETSOCKOPT | nr::GETSOCKOPT | nr::GETSOCKNAME
         | nr::GETPEERNAME | nr::SOCKETPAIR | nr::EPOLL_CREATE | nr::EPOLL_CREATE1 | nr::EPOLL_CTL | nr::EPOLL_WAIT
@@ -316,8 +321,17 @@ fn needs_bkl(number: u64, regs: &Registers) -> bool {
     }
 }
 
+/// (20단계) 이 번호가 AF_UNIX 소켓인가요?
+fn is_unix_socket(fd: u64) -> bool {
+    syscall::file(fd).is_ok_and(|f| matches!(&f.handle, Handle::Socket(s) if s.ux.is_some()))
+}
+
 /// 이 번호가 소켓·파이프·epoll·/dev/null처럼 자기 락으로 지키는 것인가요?
+/// (20단계) AF_UNIX 소켓은 아니에요(닫을 때 건네받은 파일들을 버리니까요).
 fn fd_has_own_lock(fd: u64) -> bool {
+    if is_unix_socket(fd) {
+        return false;
+    }
     syscall::file(fd).is_ok_and(|f| {
         matches!(
             f.handle,
@@ -468,7 +482,7 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::GETPEERNAME => socket::sys_getpeername(a, b, c),
         nr::SETSOCKOPT => socket::sys_setsockopt(a, b, c, d, e),
         nr::GETSOCKOPT => socket::sys_getsockopt(a, b, c, d, e),
-        nr::SOCKETPAIR => Err(SysError::OpNotSupp), // AF_UNIX가 아직 없어요.
+        nr::SOCKETPAIR => socket::sys_socketpair(a, b, c, d), // (20단계) AF_UNIX
 
         // 프로세스
         nr::GETPID => Ok(scheduler::current_tgid()),
@@ -502,6 +516,7 @@ fn call(regs: &mut Registers) -> SysResult {
             scheduler::with_group(|t| {
                 t.pgid = me;
                 t.sid = me;
+                t.ctty = None; // (20단계) 새 세션에는 제어 터미널이 없어요.
             });
             Ok(me)
         }
@@ -947,14 +962,78 @@ const KDGETMODE: u64 = 0x4b3b;
 const FIONREAD: u64 = 0x541b;
 const FIONBIO: u64 = 0x5421;
 
+/// (20단계) ioctl이 다룰 터미널: 콘솔이거나 pty
+enum TermRef {
+    Console,
+    Pty(Arc<crate::tty::Terminal>),
+}
+
+impl TermRef {
+    fn get(&self) -> &crate::tty::Terminal {
+        match self {
+            TermRef::Console => &crate::tty::CONSOLE,
+            TermRef::Pty(t) => t,
+        }
+    }
+}
+
+const TIOCGPTN: u64 = 0x80045430;
+const TIOCSPTLCK: u64 = 0x40045431;
+const TIOCGPTLCK: u64 = 0x80045439;
+const TIOCGPTPEER: u64 = 0x5441;
+const TIOCPKT: u64 = 0x5420;
+const TIOCEXCL: u64 = 0x540c;
+const TIOCNXCL: u64 = 0x540d;
+const TIOCVHANGUP: u64 = 0x5437;
+
 fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
+    // 리눅스는 요청 번호를 32비트(unsigned int)로 봐요. musl의 ioctl()은 int로 받아서 넘기므로
+    // 0x8000_0000 이상인 번호(TIOCGPTN 같은 "읽기" 요청)는 위 32비트가 1로 채워져 와요. 그걸 잘라 내요.
+    let request = request & 0xffff_ffff;
     let h = syscall::handle(fd)?;
-    let tty = matches!(h, Handle::Keyboard | Handle::Console);
+    let term = match &h {
+        Handle::Keyboard | Handle::Console => Some(TermRef::Console),
+        Handle::PtySlave(t) | Handle::PtyMaster(t) => Some(TermRef::Pty(t.clone())),
+        _ => None,
+    };
+    let master = matches!(h, Handle::PtyMaster(_));
+    let tty = term.is_some();
+    let t = term.as_ref().map(|r| r.get());
     match request {
+        // (20단계) 주인 쪽만: 번호, 잠금, 하인 쪽 열기
+        TIOCGPTN if master => {
+            write_user(arg, &t.unwrap().index.to_le_bytes())?;
+            Ok(0)
+        }
+        TIOCSPTLCK if master => {
+            let v = u32::from_le_bytes(syscall::user_bytes(arg, 4)?.try_into().unwrap());
+            t.unwrap().locked.store(v != 0, core::sync::atomic::Ordering::SeqCst);
+            Ok(0)
+        }
+        TIOCGPTLCK if master => {
+            let v = t.unwrap().locked.load(core::sync::atomic::Ordering::SeqCst) as u32;
+            write_user(arg, &v.to_le_bytes())?;
+            Ok(0)
+        }
+        TIOCGPTPEER if master => {
+            let Some(TermRef::Pty(p)) = &term else { return Err(SysError::NotTty) };
+            crate::pty::open_slave(p)?;
+            let open = crate::task::OpenFile::new(Handle::PtySlave(p.clone()));
+            open.flags.store((arg & crate::task::O_NONBLOCK as u64) as u32, core::sync::atomic::Ordering::Relaxed);
+            let nfd = syscall::alloc_fd(open)?;
+            if arg & 0x8_0000 != 0 {
+                set_cloexec(nfd, true);
+            }
+            Ok(nfd)
+        }
+        TIOCPKT if master => {
+            let v = u32::from_le_bytes(syscall::user_bytes(arg, 4)?.try_into().unwrap());
+            if v != 0 { Err(SysError::Invalid) } else { Ok(0) }
+        }
         // isatty()는 이걸로 "터미널인가"를 봐요. 터미널이면 printf가 줄마다 내보내고, 아니면 모아서 내보내요.
         // (19단계) 진짜 터미널 설정: vi, less, ash의 줄 편집기가 글자 하나씩 읽기(raw)로 바꿔요.
         TIOCGWINSZ if tty => {
-            let (rows, cols) = crate::tty::winsize();
+            let (rows, cols) = t.unwrap().winsize();
             let mut b = [0u8; 8];
             b[0..2].copy_from_slice(&rows.to_le_bytes());
             b[2..4].copy_from_slice(&cols.to_le_bytes());
@@ -963,52 +1042,79 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
         }
         TIOCSWINSZ if tty => {
             let b = syscall::user_bytes(arg, 8)?;
-            crate::tty::set_winsize(u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]));
+            t.unwrap().set_winsize(u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]));
             Ok(0)
         }
         TCGETS if tty => {
-            write_user(arg, &crate::tty::termios().to_bytes())?;
+            write_user(arg, &t.unwrap().termios().to_bytes())?;
             Ok(0)
         }
         TCSETS | TCSETSW | TCSETSF if tty => {
-            let t = crate::tty::Termios::from_bytes(syscall::user_bytes(arg, 36)?);
-            crate::tty::set_termios(t, request == TCSETSF)?;
+            let nt = crate::tty::Termios::from_bytes(syscall::user_bytes(arg, 36)?);
+            if master {
+                t.unwrap().set_termios_raw(nt, request == TCSETSF);
+            } else {
+                t.unwrap().set_termios(nt, request == TCSETSF)?;
+            }
             Ok(0)
         }
-        TCFLSH if tty => crate::tty::flush(arg).map(|_| 0),
-        TCSBRK | TCSBRKP | TCXONC if tty => Ok(0),
+        TCFLSH if tty => t.unwrap().flush(arg).map(|_| 0),
+        TCSBRK | TCSBRKP | TCXONC | TIOCEXCL | TIOCNXCL if tty => Ok(0),
         TIOCOUTQ if tty => {
             write_user(arg, &0u32.to_le_bytes())?;
             Ok(0)
         }
         // 키를 친 것처럼 넣기(루트만)
-        TIOCSTI if tty => {
+        TIOCSTI if tty && !master => {
             if vfs::cred().euid != 0 {
                 return Err(SysError::Perm);
             }
             let c = syscall::user_bytes(arg, 1)?[0];
-            if crate::tty::receive(&[c]).wake {
-                scheduler::wake_key_waiters();
+            let t = t.unwrap();
+            if t.receive(&[c]).wake {
+                t.wake();
             }
             Ok(0)
         }
-        TIOCSCTTY | TIOCNOTTY if tty => Ok(0),
+        TIOCSCTTY if tty && !master => match &term {
+            Some(TermRef::Pty(p)) => crate::tty::ioctl_sctty(p, arg == 1).map(|_| 0),
+            _ => {
+                scheduler::with_group(|x| x.ctty = None);
+                Ok(0)
+            }
+        },
+        TIOCNOTTY if tty && !master => {
+            crate::tty::ioctl_notty();
+            Ok(0)
+        }
+        TIOCVHANGUP if tty && !master => {
+            if vfs::cred().euid != 0 {
+                return Err(SysError::Perm);
+            }
+            Ok(0)
+        }
         TIOCGSID if tty => {
-            let sid = scheduler::with_current(|t| t.sid);
+            let sid = match &term {
+                Some(TermRef::Pty(p)) => p.sid.load(core::sync::atomic::Ordering::SeqCst),
+                _ => scheduler::with_current(|t| t.sid),
+            };
+            if sid == 0 {
+                return Err(SysError::NotTty);
+            }
             write_user(arg, &(sid as u32).to_le_bytes())?;
             Ok(0)
         }
-        KDGKBTYPE if tty => {
+        KDGKBTYPE if tty && !matches!(term, Some(TermRef::Pty(_))) => {
             write_user(arg, &[2u8])?; // KB_101
             Ok(0)
         }
-        KDGETMODE if tty => {
+        KDGETMODE if tty && !matches!(term, Some(TermRef::Pty(_))) => {
             write_user(arg, &0u32.to_le_bytes())?; // KD_TEXT
             Ok(0)
         }
         TIOCGPGRP if tty => {
             // 정해진 앞쪽 그룹이 없으면 부른 프로세스의 그룹을 알려 줘요(셸이 작업 제어를 켤 수 있게).
-            let fg = match scheduler::foreground() {
+            let fg = match t.unwrap().foreground() {
                 0 => scheduler::with_current(|t| t.pgid),
                 fg => fg,
             };
@@ -1020,7 +1126,15 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
             if pgid <= 0 {
                 return Err(SysError::Invalid);
             }
-            scheduler::set_foreground(pgid as u64);
+            let t = t.unwrap();
+            if !master && !t.is_console() {
+                // 제어 터미널이고, 같은 세션의 그룹이어야 해요.
+                let mine = scheduler::with_current(|x| x.ctty.as_ref().is_some_and(|c| core::ptr::eq(&**c, t)));
+                if !mine {
+                    return Err(SysError::NotTty);
+                }
+            }
+            t.set_foreground(pgid as u64);
             Ok(0)
         }
         // (12단계) 지금 바로 읽을 수 있는 바이트 수
@@ -1029,6 +1143,8 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
                 Handle::Socket(sock) => crate::socket::pending(sock),
                 Handle::PipeRead(p) => p.len(),
                 Handle::Keyboard | Handle::Console => crate::tty::pending(),
+                Handle::PtySlave(t) => t.pending(),
+                Handle::PtyMaster(t) => t.master_pending(),
                 _ => 0,
             };
             write_user(arg, &(n as u32).to_le_bytes())?;
@@ -1082,6 +1198,16 @@ pub(crate) fn fd_revents(fd: u64, events: u16) -> u16 {
             POLLOUT | if crate::tty::readable() || background { POLLIN } else { 0 }
         }
         Handle::File { .. } | Handle::Dir { .. } | Handle::Null => POLLIN | POLLOUT,
+        // (20단계) 가상 터미널
+        Handle::PtySlave(t) => {
+            let fg = t.foreground();
+            let background = fg != 0 && scheduler::with_current(|x| x.pgid) != fg;
+            if t.hung_up() { POLLIN | POLLHUP } else { POLLOUT | if t.readable() || background { POLLIN } else { 0 } }
+        }
+        Handle::PtyMaster(t) => {
+            let (data, closed) = t.master_poll();
+            POLLOUT | if data { POLLIN } else { 0 } | if closed { POLLHUP } else { 0 }
+        }
         Handle::PipeRead(p) => {
             let (data, _, _, writer_closed) = p.poll_state();
             (if data || writer_closed { POLLIN } else { 0 }) | if writer_closed { POLLHUP } else { 0 }

@@ -67,6 +67,8 @@ mod netif;
 mod pci;
 mod pic;
 mod pipe;
+mod pty;
+mod unix;
 mod port;
 mod process;
 mod random;
@@ -350,7 +352,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     ok_fmt(format_args!("hardening: {}", security::summary()));
 
-    serial_println!("[my_os] 19단계 초기화 완료. 사용자 셸을 띄워요.");
+    serial_println!("[my_os] 20단계 초기화 완료. 로그인 화면을 띄워요.");
     println!();
 
     // (14단계) 서비스 관리자: /etc/services에 적힌 서버들을 띄우고 지켜봐요(죽으면 다시 띄움).
@@ -362,11 +364,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     // --- 7. 사용자 셸 --------------------------------------------------------
-    // (19단계) 로그인 셸은 busybox의 ash예요(/bin/sh -l: /etc/profile을 읽어요). root로, /root에서 시작해요.
-    // 셸이 세션과 프로세스 그룹을 이끌고(setsid), 터미널의 앞쪽 그룹이 돼요. 그래야 작업 제어(Ctrl+Z, fg, bg)가 돼요.
-    // ash가 없으면 예전 셸(fsh)을 띄워요.
+    // (20단계) 먼저 로그인 화면(busybox의 login)을 띄워요. 이름과 비밀번호를 /etc/passwd, /etc/shadow와 맞춰 보고,
+    // 맞으면 그 사람의 uid로 바꾼 뒤 로그인 셸(/etc/passwd에 적힌 bash)을 띄워요. 셸이 끝나면 다시 로그인 화면이에요.
+    // (19단계) login이 없으면 busybox의 ash(/bin/sh -l)를 root로 바로 띄우고, 그것도 없으면 예전 셸(fsh)이에요.
+    // 이 프로그램이 세션과 프로세스 그룹을 이끌고(setsid), 터미널의 앞쪽 그룹이 돼요. 그래야 작업 제어(Ctrl+Z, fg, bg)가 돼요.
     loop {
-        let (path, args) = if vfs::lookup("/bin/busybox").is_ok() && vfs::lookup("/bin/sh").is_ok() {
+        let (path, args) = if vfs::lookup("/bin/login").is_ok() && vfs::lookup("/etc/passwd").is_ok() {
+            ("/bin/login", "")
+        } else if vfs::lookup("/bin/busybox").is_ok() && vfs::lookup("/bin/sh").is_ok() {
             ("/bin/sh", "-l")
         } else {
             ("/bin/fsh", "")
@@ -385,7 +390,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 let code = scheduler::wait(pid).unwrap_or(0);
                 scheduler::set_foreground(0);
                 WRITER.lock().set_color(Color::Yellow, Color::Black);
-                println!("[kernel] shell exited (code {}), starting a new one", code);
+                if path != "/bin/login" {
+                    println!("[kernel] shell exited (code {}), starting a new one", code);
+                }
                 WRITER.lock().set_color(Color::LightGray, Color::Black);
             }
             Err(e) => panic!("cannot start {}: {:?}", path, e),

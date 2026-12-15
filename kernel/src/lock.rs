@@ -91,6 +91,9 @@ pub static OTHER: LockClass = LockClass::new("other", 0);
 pub mod rank {
     pub const EPOLL: u8 = 10;
     pub const SOCKET: u8 = 20;
+    /// (20단계) AF_UNIX 소켓 하나, 그리고 이름 장부(둘을 함께 쥐지 않아요)
+    pub const UNIX: u8 = 21;
+    pub const UNIX_NAMES: u8 = 22;
     pub const PIPE: u8 = 25;
     pub const DISK: u8 = 28;
     pub const NET: u8 = 30;
@@ -123,13 +126,15 @@ pub mod rank {
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 26] {
+pub fn classes() -> [&'static LockClass; 28] {
     [
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
         &crate::scheduler::RQ_CLASS,
         &crate::net::NET_CLASS,
         &crate::socket::SOCKET_CLASS,
+        &crate::unix::UNIX_CLASS,
+        &crate::unix::UNIX_NAMES_CLASS,
         &crate::pipe::PIPE_CLASS,
         &crate::epoll::EPOLL_CLASS,
         &crate::task::FD_CLASS,

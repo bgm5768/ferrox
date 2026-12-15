@@ -14,12 +14,12 @@
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Boots with UEFI and BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="176 automated tests" src="https://img.shields.io/badge/tests-176%20automated-2ea44f">
+  <img alt="199 automated tests" src="https://img.shields.io/badge/tests-199%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** is an x86_64 operating system written from scratch in Rust. It started as a bootloader printing one line of text and grew, one stage at a time, into a multi-core kernel that runs unmodified Linux programs, serves web pages, restarts crashed services and installs only signed packages. Since stage 19 it greets you with a Linux-style shell: BusyBox's ash with history and tab completion, and the usual commands such as `ls -al`, `vi`, `less`, `top`, `grep`, `tar` and `ping`. The whole kernel is about 27,000 lines, small enough for one person to read.
+**Ferrox** is an x86_64 operating system written from scratch in Rust. It started as a bootloader printing one line of text and grew, one stage at a time, into a multi-core kernel that runs unmodified Linux programs, serves web pages, restarts crashed services and installs only signed packages. Since stage 20 it greets you like a Linux box: a login prompt, real GNU bash, `sudo` and `su`, `nano` and `man`, on top of BusyBox's 400 everyday commands such as `ls -al`, `vi`, `top`, `grep`, `tar` and `ping`. The whole kernel is about 28,500 lines, small enough for one person to read.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -27,9 +27,9 @@ $ cargo run          # builds the OS and boots it in QEMU with 4 CPUs
 ```
 
 <p align="center">
-  <img src="screenshots/20-stage19-shell.png" alt="Ferrox shell: ls -al, uname -a and history in the ash login shell" width="88%">
+  <img src="screenshots/21-stage20-sudo.png" alt="Ferrox: logging in as user, then sudo id, sudo tty and su - in bash" width="88%">
   <br>
-  <sub>Booted straight into a root shell: <code>ls -al</code>, <code>uname -a</code> and <code>history</code> work as on Linux, with BusyBox running unmodified on Ferrox's own kernel.</sub>
+  <sub>Log in as <code>user</code>, then <code>sudo</code> and <code>su -</code> become root, as on Linux. bash, sudo and BusyBox run unmodified on Ferrox's own kernel, sudo inside a pseudo-terminal.</sub>
 </p>
 
 ## Why Ferrox
@@ -38,21 +38,21 @@ $ cargo run          # builds the OS and boots it in QEMU with 4 CPUs
 |---|---|
 | 🦀 **Memory-safe kernel** | Written in Rust, so whole classes of C kernel bugs (buffer overflows, use-after-free) are ruled out by the language. `unsafe` stays where the hardware is touched. |
 | 🛡️ **Hardened by default** | W^X is enforced: a program cannot map memory that is both writable and executable (Linux allows that by default). Plus ASLR for stack, heap and mmap, NX, SMEP and UMIP. |
-| 🐧 **Runs Linux programs unchanged** | About 180 Linux x86_64 system calls. Statically linked musl programs run as they are: BusyBox with about 400 commands is the default userland, plus Lua 5.4 and pigz on 4 threads with output identical to Linux. A real tty (termios, job control), file permissions and owners, symlinks, `/proc` and `/dev` make `vi`, `top`, `ps` and friends feel at home. |
+| 🐧 **Runs Linux programs unchanged** | About 180 Linux x86_64 system calls. Statically linked musl programs run as they are: GNU bash 5.3, sudo, nano, mandoc and BusyBox with about 400 commands, plus Lua 5.4 and pigz on 4 threads with output identical to Linux. A real tty and pseudo-terminals, AF_UNIX sockets, setuid, file permissions and owners, `/proc` and `/dev` make `vi`, `top`, `ps` and friends feel at home. |
 | 🔏 **Signed packages** | The `pkg` package manager accepts only repositories signed with Ed25519 keys the system trusts. Every package is pinned by SHA-256, old indexes are refused (rollback protection), and keys can be rotated. |
 | 💾 **Your files stay** | `/disk` is a real on-disk file system. What you write there is still there after a reboot, with no backup lists to maintain. |
 | 🔁 **Services that come back** | The service manager `svd` starts your servers at boot, restarts them if they crash (1, 2, 4 … 30 s backoff) and keeps their logs in `/var/log`. Control it with `svc`. |
 | ⚡ **Built for many cores** | SMP with per-CPU run queues and work stealing, per-connection TCP locks, and virtio-net with one receive queue and MSI-X interrupt per CPU. A built-in lock-order checker reports 0 violations under load. |
-| ✅ **Tested at every step** | 176 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS and UEFI, with 4 CPUs and 1 CPU. |
+| ✅ **Tested at every step** | 199 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS and UEFI, with 4 CPUs and 1 CPU. |
 
 ## At a glance
 
 | | |
 |---|---|
-| Kernel | about 27,000 lines of Rust |
+| Kernel | about 28,500 lines of Rust |
 | Boot image | about 11.6 MB (UEFI), 12 MB (BIOS) |
 | Memory | runs in 256 MB |
-| Programs included | BusyBox (about 400 commands, ash shell), 25 native Rust tools, 22 C programs, Lua, pigz |
+| Programs included | bash, sudo, nano, man (mandoc), BusyBox (about 400 commands), 25 native Rust tools, 24 C programs, Lua, pigz |
 | Network | own TCP/IP stack, virtio-net (multi-queue) and e1000 drivers |
 | Web server | about 9,200 requests/s on 4 CPUs (QEMU without KVM, tap network, 32 connections) |
 
@@ -113,6 +113,10 @@ cargo run -- images          # print the disk image paths, e.g. to write to a US
 ### Things to try
 
 ```text
+ferrox login: root        password ferrox (or user / user)
+sudo id                   as user: run one command as root
+nano notes.txt            Ctrl+O saves, Ctrl+X quits
+man bash                  manual pages, q to quit (man ferrox too)
 ls -al /etc               the usual Linux commands (BusyBox)
 vi hello.txt              i to type, Esc, then :wq to save
 top                       live process list, q to quit
@@ -176,12 +180,12 @@ motd
 flowchart TB
   subgraph user["User space (ring 3)"]
     rust["Ferrox tools in Rust<br/>fsh · pkg · svd · svc"]
-    linux["Static Linux programs<br/>BusyBox (ash, ls, vi, top …) · Lua · pigz · your C code"]
+    linux["Static Linux programs<br/>bash · sudo · nano · man · BusyBox · Lua · pigz · your C code"]
   end
   subgraph kernel["Ferrox kernel (Rust)"]
     abi["Ferrox system calls · Linux x86_64 system calls"]
     core["Processes and threads · per-CPU scheduler · virtual memory (W^X, ASLR)"]
-    io["VFS · MyFS v2 on /disk · /proc · tty · TCP/IP · signals · epoll · pipes"]
+    io["VFS · MyFS v2 on /disk · /proc · tty and pty · TCP/IP · AF_UNIX · signals · epoll"]
     drv["virtio-net · e1000 · ATA · keyboard · framebuffer · APIC and MSI-X"]
   end
   rust --> abi
@@ -195,16 +199,16 @@ Ferrox is a learning and hobby project, not a Linux replacement yet.
 
 - **Tested in QEMU only.** USB boot on a real PC is documented but has not been checked on real hardware.
 - **Text console only.** No graphics or mouse yet.
-- **Linux programs must be statically linked.** No dynamic linking, AF_UNIX sockets, pseudo-terminals, IPv6, TLS or SSH yet.
-- **BusyBox, not GNU.** The shell is ash, not bash, and some rarer options of GNU tools are missing. No `man`, `nano`, `sudo` or `curl` yet.
+- **Linux programs must be statically linked.** No dynamic linking, IPv6, TLS or SSH yet.
+- **BusyBox, not GNU coreutils.** bash, nano, man and sudo are the real ones, but `ls`, `grep` and friends are BusyBox's, so some rarer GNU options are missing. No `curl`, `git` or Python yet.
 - **No journal yet.** `/disk` (MyFS v2) holds files up to 4 GiB, but a power cut in the middle of a write can leave it inconsistent.
-- **Users and permissions are basic.** File owners and modes are enforced and `su` works from root, but there is no login prompt and no setuid yet, and services run as root.
+- **One console.** You log in on the QEMU screen only (no SSH or second terminal yet), the default passwords are public, and services still run as root.
 - **Page faults still take the big kernel lock,** so fork-heavy servers do not scale with CPUs yet.
 - Benchmarks were measured in QEMU without KVM. Real hardware will differ.
 
-Next on the [roadmap](docs/ROADMAP.md): pseudo-terminals and AF_UNIX, login and setuid, Korean and other non-English text on screen, dynamic linking, more ported programs (bash, nano, curl, git, Python), SSH and TLS, then virtio-blk with a journal, page faults outside the big lock, IOAPIC and real hardware.
+Next on the [roadmap](docs/ROADMAP.md): SSH and TLS, per-service users and serial login, Korean and other non-English text on screen, dynamic linking, more ported programs (curl, git, Python), then virtio-blk with a journal, page faults outside the big lock, IOAPIC and real hardware.
 
-## Built in 19 stages
+## Built in 20 stages
 
 Every stage is one commit, so you can watch an OS grow from nothing. Click a commit to see the full source at that point (or `git checkout <commit>`). Detailed notes for each stage are in Korean in [docs/stages](docs/stages/README.md).
 
@@ -247,4 +251,6 @@ Unmodified upstream sources, or files built from them:
 - **BusyBox 1.36.1** (`c/busybox/busybox`): GNU GPL version 2. Where the source comes from, the config file and how it is built are in `c/busybox/`.
 - **Lua 5.4.6** (`c/lua/`, `c/prebuilt/lua`): MIT License, Copyright © 1994–2023 Lua.org, PUC-Rio. The full text is at the end of `c/lua/src/lua.h`.
 - **pigz 2.8 and zlib 1.3.1** (`c/pigz/pigz`): zlib License. See `c/pigz/README.md`.
+- **GNU bash 5.3 and GNU nano 9.3** (`c/ports/bin/`): GNU GPL version 3 or later. nano includes ncurses 6.5 (MIT/X11). Sources and how they are built are in `c/ports/`.
+- **mandoc 1.14.6 and sudo 1.9.17p2** (`c/ports/bin/`): ISC License (parts BSD and zlib). mandoc includes zlib 1.3.1. See `c/ports/README.md`.
 - **Font** (`kernel/src/font.rs`): see `kernel/src/FONT-LICENSE.txt`.

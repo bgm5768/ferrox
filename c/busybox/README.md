@@ -14,7 +14,11 @@ defconfig에서 바꾼 것(`busybox.config`):
 - `TC` 끔: musl 헤더로는 빌드되지 않아요.
 - `ASH_SLEEP` 끔: `sleep`이 셸 내장이 아니라 따로 도는 프로그램이 되게(작업 제어 시험용).
 - `FEATURE_EDITING_VI` 켬: `set -o vi`로 vi식 줄 편집.
-- `BASH_IS_ASH` 켬: `bash`라는 이름으로도 ash가 돌아요(진짜 bash는 아니에요).
+- `BASH_IS_ASH` 켬: `bash`라는 이름으로도 ash가 돌아요. (20단계부터는 진짜 bash가 `/bin/bash`에 있어서 이 링크는 만들지 않아요.)
+- (20단계) `FEATURE_DEFAULT_PASSWD_ALGO="sha512"`: `passwd`가 SHA-512로 저장해요.
+
+(20단계) `/bin/busybox`는 **setuid root(4755)**예요. busybox는 스스로 판단해서 `su`, `passwd`, `login`처럼 root 권한이 필요한 명령만
+그 권한을 쓰고, 나머지 명령(`ls`, `cat` ...)은 시작하자마자 권한을 내려놓아요(`FEATURE_SUID`). `/etc/busybox.conf`는 없어도 돼요.
 - `httpd`의 기본 인증 켬: 1.36.1에서 CGI만 켜고 인증을 끄면 `/`를 물을 때 `index.html` 대신 404가 나와요(리눅스에서도 같아요).
 
 ```

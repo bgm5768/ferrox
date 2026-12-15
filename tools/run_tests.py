@@ -133,6 +133,31 @@ class Machine:
             else:
                 self.monitor("sendkey " + KEYS.get(ch, ch))
 
+    def login(self, user="root", password="ferrox", start=0, timeout=90):
+        """(20단계) 로그인 화면에서 이름과 비밀번호를 쳐요. 셸 프롬프트가 나오면 True예요."""
+        if not self.wait_for(r"login: ", start, timeout):
+            return False
+        time.sleep(0.5)
+        at = len(self.output())
+        self.type(user + "\n")
+        if not self.wait_for(r"Password: ", at, 20):
+            return False
+        time.sleep(0.3)
+        at = len(self.output())
+        self.type(password + "\n")
+        return bool(self.wait_for(r"(# |\$ )", at, 30))
+
+    def boot(self, timeout=90):
+        """(20단계) 켜진 뒤 root로 로그인하고, 예전 시험들이 기대하는 ash(/bin/sh -l)로 바꿔요."""
+        if not self.login("root", "ferrox", 0, timeout):
+            return False
+        time.sleep(0.5)
+        at = len(self.output())
+        self.type("exec /bin/sh -l\n")
+        ok = bool(self.wait_for(PROMPT, at + 10, 20))
+        time.sleep(0.5)
+        return ok
+
     def quiet(self):
         """(19단계) 셸이 친 글자를 되돌려 찍지 않게 해요(stty -echo). 그러면 ash가 줄 편집 없이 한 줄씩 읽어서,
         시리얼에는 명령의 출력과 프롬프트만 남아요. 처음 run 때 한 번만 해요."""
@@ -319,8 +344,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (19.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 19.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (20.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 20.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -824,7 +849,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 19.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 20.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -943,6 +968,113 @@ def stage19_tests(m, check):
     check("the shell is fine after the screen programs", "quiet again" in out, out)
 
 
+
+# ---- (20단계) 가상 터미널, AF_UNIX, 로그인, su, sudo, bash, nano, man ---------------------------
+def stage20_tests(m, check):
+    """(20단계) pty와 AF_UNIX 위에서 고치지 않은 bash, sudo, nano, man이 도는지 봐요. 마지막에 로그인 화면도 봐요."""
+
+    def ok(name, cmd, want, timeout=30, absent=()):
+        out = m.run(cmd, timeout=timeout) or ""
+        good = all((bool(re.search(w[3:], out)) if w.startswith("re:") else w in out) for w in want)
+        good = good and all(w not in out for w in absent)
+        check(name, good, out)
+        return out
+
+    def answer(command, question, reply, timeout=30):
+        """질문(비밀번호)하는 명령: 치고, 질문이 나오면 reply를 쳐요."""
+        start = len(m.output())
+        m.type(command + "\n")
+        if not m.wait_for(re.escape(question), start, timeout):
+            return m.output()[start:]
+        time.sleep(0.5)
+        m.type(reply + "\n")
+        m.wait_for(PROMPT, start + len(command), timeout)
+        time.sleep(0.3)
+        return m.output()[start:].replace("\r", "")
+
+    # 커널 시험 프로그램
+    ok("pty: cpty (posix_openpt, openpty, line editing, Ctrl+C, SIGHUP, raw mode)", "cpty", ["cpty: all 20 checks passed"], 60)
+    ok("AF_UNIX: cunix (socketpair, named and abstract sockets, SCM_RIGHTS, SO_PEERCRED)", "cunix", ["re:cunix: all \\d+ checks passed"], 60)
+    ok("pty: busybox script runs a command in /dev/pts/N", "script -q -c 'tty; echo inside' /tmp/ts.log >/dev/null; cat /tmp/ts.log",
+       ["re:/dev/pts/\\d+", "inside"])
+    ok("AF_UNIX: busybox logger sends to syslogd over /dev/log",
+       "syslogd -n -O /tmp/sys.log & sleep 1; logger -t stage20 hello-unix; sleep 1; kill $!; wait; ls -l /dev/log; grep -c hello-unix /tmp/sys.log",
+       ["/dev/log -> /run/log", "re:(^|\\n)1\\n"])
+
+    # bash
+    ok("bash: arrays, arithmetic, [[ ]] and version",
+       "bash -c 'echo v=$BASH_VERSION; a=(1 2 3); echo n=${#a[@]} $((6*7)); [[ abc == a* ]] && echo glob; declare -A h; h[x]=y; echo h=${h[x]}'",
+       ["v=5.3", "n=3 42", "glob", "h=y"])
+    ok("bash: functions, here-strings, process substitution", "bash -c 'f() { echo \"f:$1\"; }; f hi; read w <<< word; echo $w; wc -l < <(seq 4)'",
+       ["f:hi", "\nword\n", "\n4"])
+    ok("bash is the login shell in /etc/passwd", "grep -E '^(root|user):' /etc/passwd | cut -d: -f7", ["/bin/bash\n/bin/bash"])
+
+    # 권한: setuid, su, sudo
+    ok("setuid: sudo and busybox are mode 4755, sudoers 0440, shadow 0600",
+       "stat -c '%a %U %n' /usr/bin/sudo /bin/busybox /etc/sudoers /etc/shadow",
+       ["4755 root /usr/bin/sudo", "4755 root /bin/busybox", "440 root /etc/sudoers", "600 root /etc/shadow"])
+    ok("setuid: passwd hashes are SHA-512", "grep -E '^(root|user):' /etc/shadow | cut -c1-8", ["root:$6$", "user:$6$"])
+    ok("su: root switches to user without a password", "su - user -c 'id; pwd'", ["uid=1000(user)", "/home/user"])
+    out = answer("su user -c 'su -c id root'", "Password: ", "ferrox")
+    check("su: user becomes root with root's password", "uid=0(root)" in out, out)
+    out = answer("su user -c 'su -c id root'", "Password: ", "wrong-password")
+    check("su: a wrong password is refused", "incorrect password" in out and "uid=0(root)" not in out, out)
+    out = answer("su user -c 'sudo -k; sudo id; sudo tty'", "[sudo] password for user: ", "user")
+    check("sudo: user runs id as root after typing their own password", "uid=0(root)" in out, out)
+    check("sudo: the command runs in its own pseudo terminal", bool(re.search(r"/dev/pts/\d+", out)), out)
+    ok("sudo: sudo -l lists the wheel rule", "su user -c 'sudo -n -l' | tail -n 2", ["(ALL : ALL) ALL"])
+    ok("sudo: the command is written to /var/log/sudo.log", "cat /var/log/sudo.log", ["user : TTY=", "COMMAND=/usr/bin/id"])
+    ok("sudo: without a password nothing runs", "su user -c 'sudo -k; sudo -n true; echo rc=$?' 2>&1", ["password is required", "rc=1"])
+    ok("sudo: someone outside wheel is refused", "adduser -D eve 2>/dev/null; su eve -c 'sudo -n true' 2>&1",
+       ["re:(not in the sudoers|password is required|may not run sudo)"])
+    ok("visudo -c checks /etc/sudoers", "visudo -c", ["parsed OK"])
+
+    # nano: 새 파일에 쓰고 저장하고 끝내요.
+    start = len(m.output())
+    m.type("nano /tmp/nano.txt\n")
+    shown = m.wait_for(r"GNU nano 9\.3", start, 20)
+    time.sleep(1)
+    m.type("written in nano")
+    time.sleep(0.5)
+    m.monitor("sendkey ctrl-o")
+    m.wait_for(r"File Name to Write", start, 10)
+    time.sleep(0.5)
+    m.type("\n")
+    time.sleep(1)
+    m.monitor("sendkey ctrl-x")
+    m.wait_for(PROMPT, start + 10, 15)
+    time.sleep(0.5)
+    m.screenshot("20-nano")
+    out = m.run("cat /tmp/nano.txt") or ""
+    check("nano: open, type, Ctrl+O saves, Ctrl+X quits", bool(shown) and "written in nano" in out, out)
+
+    # man
+    ok("man: man -w finds bash, sudo and ferrox", "man -w bash sudo ferrox",
+       ["/usr/share/man/man1/bash.1", "/usr/share/man/man8/sudo.8", "/usr/share/man/man7/ferrox.7"], absent=["outdated"])
+    ok("man: pages are formatted (man ferrox, man sudoers)", "MANPAGER=cat man ferrox | sed 's/.\\x08//g' | head -n 4; man sudoers | grep -c sudoers",
+       ["FERROX(7)", "ferrox - a hobby operating system", "re:\\n\\d{2,}\\n"])
+    ok("man: apropos searches the index", "apropos editor", ["nano(1)"])
+
+    # 로그인 화면: 셸을 끝내면 다시 나와요. 틀린 비밀번호는 거절, 맞으면 bash.
+    start = len(m.output())
+    m.type("exit\n")
+    m.wait_for(r"login: ", start, 30)
+    time.sleep(0.5)
+    m.type("root\n")
+    m.wait_for(r"Password: ", start, 20)
+    time.sleep(0.3)
+    m.type("not-the-password\n")
+    refused = m.wait_for(r"Login incorrect", start, 20)
+    check("login: a wrong password is refused", bool(refused), m.output()[start:])
+    logged = m.login("root", "ferrox", start + 10, 30)
+    m.screenshot("21-login")
+    out = m.run("echo $0 $BASH_VERSION; id -un; pwd") or ""
+    check("login: root with password ferrox gets a bash login shell in /root", bool(logged) and "-bash 5.3" in out and "\nroot\n/root" in out, out)
+    start = len(m.output())
+    m.type("exec /bin/sh -l\n")
+    m.wait_for(PROMPT, start + 10, 20)
+    time.sleep(0.5)
+
 def stage18_tests(m, check):
     """(18단계) virtio-net: 카드가 켜졌는지, 받기 줄 인터럽트(MSI-X)가 정해진 CPU에서 처리되는지, 동시 연결,
     CPU별 힙 바구니, 일꾼 여러 개짜리 웹 서버."""
@@ -995,7 +1127,7 @@ def stage18_other_nics(mode, check, cpus):
     os.environ["MYOS_NIC"] = "e1000"
     m = Machine(mode, disk)
     try:
-        up = m.wait_for(PROMPT, 0, 90) and m.wait_for(r"TCP 포트 8081", 0, 30)
+        up = m.boot() and m.wait_for(r"TCP 포트 8081", 0, 30)
         boot = m.output()
         out = (m.run("fsh -c ifconfig") or "") if up else ""
         check("e1000 still works: MYOS_NIC=e1000 boots, gets DHCP, ifconfig shows e1000",
@@ -1034,7 +1166,7 @@ def stage18_other_nics(mode, check, cpus):
     os.environ["MYOS_NET"] = tapnet.qemu_args(queues)
     m = Machine(mode, disk)
     try:
-        up = m.wait_for(PROMPT, 0, 90) and m.wait_for(r"TCP 포트 8081", 0, 30)
+        up = m.boot() and m.wait_for(r"TCP 포트 8081", 0, 30)
         boot = m.output()
         check("virtio-net multiqueue: %d queue pairs over tap, one MSI-X interrupt per queue on different CPUs" % queues,
               bool(up) and "%d queue pair(s)" % queues in boot
@@ -1100,7 +1232,7 @@ def main():
     m = Machine(mode, disk, shots)
     try:
         # (14단계) 부팅 때 svd가 서비스를 띄우며 남기는 커널 메시지가 프롬프트 뒤에 붙을 수 있어요.
-        if not m.wait_for(PROMPT, 0, 90) or not m.wait_for(r"TCP 포트 8081", 0, 30):
+        if not m.boot() or not m.wait_for(r"TCP 포트 8081", 0, 30):
             print("the shell prompt never appeared. serial output:\n" + m.output()[-2000:])
             sys.exit(1)
         print("booted (%s). running commands:" % mode)
@@ -1325,6 +1457,9 @@ def main():
         # ---- (19단계) 리눅스 기본 명령어 ------------------------------------------------
         stage19_tests(m, check)
 
+        # ---- (20단계) 가상 터미널, 로그인, su, sudo, bash, nano, man ----------------------------------
+        stage20_tests(m, check)
+
         # ---- (18단계) virtio-net ------------------------------------------------------
         cpus = stage18_tests(m, check)
         m.run("sync")
@@ -1335,7 +1470,7 @@ def main():
     # 디스크에 쓴 파일이 다시 켜도 남아 있나요?
     m = Machine(mode, disk, shots)
     try:
-        m.wait_for(PROMPT, 0, 90)
+        m.boot()
         out = m.run("cat /disk/nums.txt | wc -l") or ""
         check("stage 5: /disk file survives a reboot", out.strip() == "5", out)
         out = m.run("pkg list") or ""
