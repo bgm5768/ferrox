@@ -14,12 +14,12 @@
   <img alt="使用 Rust 编写" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="支持 UEFI 和 BIOS 启动" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="137 项自动化测试" src="https://img.shields.io/badge/tests-137%20automated-2ea44f">
+  <img alt="176 项自动化测试" src="https://img.shields.io/badge/tests-176%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状态：实验性" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** 是一个用 Rust 从零编写的 x86_64 操作系统。它最初只是一个打印一行文字的引导程序，经过一个个阶段的积累，如今已是一个多核内核：可以不加修改地运行 Linux 程序、提供网页服务、自动重启崩溃的服务，并且只安装经过签名的软件包。整个内核约 2 万行，一个人就能读完。
+**Ferrox** 是一个用 Rust 从零编写的 x86_64 操作系统。它最初只是一个打印一行文字的引导程序，经过一个个阶段的积累，如今已是一个多核内核：可以不加修改地运行 Linux 程序、提供网页服务、自动重启崩溃的服务，并且只安装经过签名的软件包。从阶段 19 开始，开机就是一个和 Linux 一样的 shell：BusyBox 的 ash（命令历史、Tab 补全），以及 `ls -al`、`vi`、`less`、`top`、`grep`、`tar`、`ping` 等常用命令都能照常使用。整个内核约 2.7 万行，一个人就能读完。
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -27,9 +27,9 @@ $ cargo run          # 构建系统并在 QEMU 中以 4 个 CPU 启动
 ```
 
 <p align="center">
-  <img src="screenshots/15-stage14-smp-services.png" alt="Ferrox 命令行：服务管理器运行两个 Web 服务器、4 CPU 基准测试、随机化地址和内存信息" width="88%">
+  <img src="screenshots/20-stage19-shell.png" alt="Ferrox 命令行：在 ash 中运行 ls -al、uname -a 和 history" width="88%">
   <br>
-  <sub>服务管理器运行着两个 Web 服务器，线程在 4 个 CPU 上快了 3.4 倍，每次运行地址都会变化（ASLR）。系统内的 shell 仍沿用开发代号 <code>my_os</code>。</sub>
+  <sub>开机直接进入 root 的 shell：<code>ls -al</code>、<code>uname -a</code> 和 <code>history</code> 的用法与 Linux 相同，未经修改的 BusyBox 运行在 Ferrox 自己的内核上。</sub>
 </p>
 
 ## 为什么选择 Ferrox
@@ -38,21 +38,21 @@ $ cargo run          # 构建系统并在 QEMU 中以 4 个 CPU 启动
 |---|---|
 | 🦀 **内存安全的内核** | 内核本身用 Rust 编写，缓冲区溢出、释放后使用等 C 内核常见漏洞由语言本身挡住。`unsafe` 只出现在直接操作硬件的地方。 |
 | 🛡️ **默认加固** | 强制 W^X：程序不能映射同时可写又可执行的内存（Linux 默认允许）。另外还启用了栈、堆和 mmap 的 ASLR、NX、SMEP 和 UMIP。 |
-| 🐧 **直接运行 Linux 程序** | 支持约 150 个 Linux x86_64 系统调用。用 musl 静态链接的程序无需修改即可运行：BusyBox（`wget`、`nc`、`httpd`）、Lua 5.4，以及 4 线程运行的 pigz（输出与 Linux 完全一致）。信号、套接字、线程和 epoll 都可用。 |
+| 🐧 **直接运行 Linux 程序** | 支持约 180 个 Linux x86_64 系统调用。用 musl 静态链接的程序无需修改即可运行：包含约 400 个命令的 BusyBox 是默认的用户空间，另外还有 Lua 5.4 和 4 线程运行的 pigz（输出与 Linux 完全一致）。真正的 tty（termios、作业控制）、文件属主和权限、符号链接、`/proc` 和 `/dev`，让 `vi`、`top`、`ps` 等命令用起来和 Linux 一样。 |
 | 🔏 **签名软件包** | 包管理器 `pkg` 只接受由系统信任的 Ed25519 密钥签名的软件源。每个软件包都用 SHA-256 校验，拒绝回滚到旧索引，并支持更换密钥。 |
 | 💾 **文件不会丢** | `/disk` 是真正的磁盘文件系统。写在那里的文件重启后依然存在，无需维护备份清单。 |
 | 🔁 **崩溃后自动恢复的服务** | 服务管理器 `svd` 在启动时拉起服务器，崩溃后按 1、2、4 … 30 秒的间隔重启，并把日志保存在 `/var/log`。用 `svc` 命令管理。 |
 | ⚡ **为多核而设计** | 每个 CPU 独立的运行队列和工作窃取、按 TCP 连接划分的锁，以及为每个 CPU 分配接收队列和 MSI-X 中断的 virtio-net。内置的锁顺序检查器在负载下报告 0 次违规。 |
-| ✅ **每个阶段都有自动化测试** | 137 项自动化测试会真正启动系统，从 shell 到软件包、网络和线程逐一检查，覆盖 BIOS 和 UEFI、4 个 CPU 和 1 个 CPU。 |
+| ✅ **每个阶段都有自动化测试** | 176 项自动化测试会真正启动系统，从 shell 命令和按键到软件包、网络和线程逐一检查，覆盖 BIOS 和 UEFI、4 个 CPU 和 1 个 CPU。 |
 
 ## 一览
 
 | | |
 |---|---|
-| 内核 | 约 2 万行 Rust |
-| 启动镜像 | 约 9.5 MB（UEFI）、9.9 MB（BIOS） |
+| 内核 | 约 2.7 万行 Rust |
+| 启动镜像 | 约 11.6 MB（UEFI）、12 MB（BIOS） |
 | 内存 | 256 MB 即可运行 |
-| 自带程序 | 25 个 Rust 原生工具、22 个 C 程序、BusyBox、Lua、pigz |
+| 自带程序 | BusyBox（约 400 个命令、ash shell）、25 个 Rust 原生工具、22 个 C 程序、Lua、pigz |
 | 网络 | 自研 TCP/IP 协议栈，virtio-net（多队列）和 e1000 驱动 |
 | Web 服务器 | 4 个 CPU 上约每秒 9,200 个请求（无 KVM 的 QEMU、tap 网络、32 个并发连接） |
 
@@ -113,15 +113,17 @@ cargo run -- images          # 显示磁盘镜像路径（写入 U 盘时使用�
 ### 先试试这些
 
 ```text
-help                      命令列表
+ls -al /etc               常用的 Linux 命令（BusyBox）
+vi hello.txt              按 i 输入，Esc，:wq 保存
+top                       进程列表，按 q 退出
+history                   上箭头、Tab、Ctrl+Z、jobs、fg 也都能用
+ping -c 3 10.0.2.2        经由 Ferrox 自己的 TCP/IP 到主机
 svc                       开机启动的服务（web、www）
 lua /home/hello.lua       未经修改的 Lua 5.4
-busybox uname -a          未经修改的 BusyBox
 cthread                   25 项 Linux 线程测试
-csecure addr              运行两次，地址会变化（ASLR）
 echo hi > /disk/note.txt  重启后依然存在
-mem                       内存、CPU 和锁的统计
-shutdown                  写回磁盘并关机
+lockstat                  Ferrox 的锁和 CPU 统计
+poweroff                  关机
 ```
 
 运行期间，在你的电脑上打开 <http://127.0.0.1:5581/>（epoll Web 服务器）和 <http://127.0.0.1:5582/>（BusyBox httpd）。
@@ -173,13 +175,13 @@ motd
 ```mermaid
 flowchart TB
   subgraph user["用户空间（Ring 3）"]
-    rust["Rust 编写的 Ferrox 工具<br/>shell · pkg · svd · svc"]
-    linux["静态链接的 Linux 程序<br/>BusyBox · Lua · pigz · 你的 C 代码"]
+    rust["Rust 编写的 Ferrox 工具<br/>fsh · pkg · svd · svc"]
+    linux["静态链接的 Linux 程序<br/>BusyBox（ash、ls、vi、top …）· Lua · pigz · 你的 C 代码"]
   end
   subgraph kernel["Ferrox 内核（Rust）"]
     abi["Ferrox 系统调用 · Linux x86_64 系统调用"]
     core["进程与线程 · 每 CPU 调度器 · 虚拟内存（W^X、ASLR）"]
-    io["/disk 上的 MyFS · TCP/IP · 信号 · epoll · 管道"]
+    io["VFS · /disk 上的 MyFS v2 · /proc · tty · TCP/IP · 信号 · epoll · 管道"]
     drv["virtio-net · e1000 · ATA · 键盘 · 帧缓冲 · APIC 与 MSI-X"]
   end
   rust --> abi
@@ -193,15 +195,16 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 
 - **只在 QEMU 中测试过。** 文档里写了如何从 U 盘在真实电脑上启动，但还没有在真实硬件上验证。
 - **只有文本界面。** 还没有图形界面和鼠标。
-- **Linux 程序必须静态链接。** 还不支持动态链接、AF_UNIX 套接字、IPv6、TLS 和 SSH。
-- **文件系统很小。** `/disk` 为 4 MiB，单个文件最大 268 KiB，没有日志。
-- **还没有用户和权限。** 所有程序都以同一个用户运行。
+- **Linux 程序必须静态链接。** 还不支持动态链接、AF_UNIX 套接字、伪终端（pty）、IPv6、TLS 和 SSH。
+- **是 BusyBox，不是 GNU。** shell 是 ash 而不是 bash，GNU 命令的一些少见选项可能没有。还没有 `man`、`nano`、`sudo` 和 `curl`。
+- **还没有日志（journal）。** `/disk`（MyFS v2）单个文件最大 4 GiB，但写入途中断电可能留下不一致。
+- **用户和权限只有基础功能。** 会检查文件属主和权限，root 可以用 `su` 切换用户，但还没有登录界面和 setuid，服务都以 root 运行。
 - **缺页异常仍在大内核锁下处理，** 所以大量 fork 的服务器增加 CPU 后提升不大。
 - 性能数据是在无 KVM 的 QEMU 中测得的，真实硬件上会有所不同。
 
-[路线图](docs/ROADMAP.md) 的下一步：virtio-blk、把缺页处理移出大锁、IOAPIC、带日志的文件系统、用户与权限、SSH 和 TLS。
+[路线图](docs/ROADMAP.md) 的下一步：virtio-blk、把缺页处理移出大锁、IOAPIC、文件系统日志、伪终端与 AF_UNIX、登录与 setuid、SSH 和 TLS。
 
-## 分 18 个阶段构建
+## 分 19 个阶段构建
 
 每个阶段对应一次提交，可以看到一个操作系统如何从零长大。点击提交即可查看当时的完整源码（也可以用 `git checkout <提交>`）。每个阶段的详细说明在 [docs/stages](docs/stages/README.md)（韩语）。
 
@@ -225,6 +228,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | 每 CPU 运行队列与工作窃取 | [阶段 16](docs/stages/stage-16.md) |
 | 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | 按 TCP 连接划分的锁和按套接字唤醒 | [阶段 17](docs/stages/stage-17.md) |
 | 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | 多队列 virtio-net，把接收分散到多个 CPU | [阶段 18](docs/stages/stage-18.md) |
+| 19 | [`0000000`](https://github.com/bgm5768/ferrox/tree/0000000000000000000000000000000000000000) | Linux 基本命令：BusyBox 与 ash、tty、权限、链接、`/proc` | [阶段 19](docs/stages/stage-19.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 

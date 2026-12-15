@@ -1,4 +1,7 @@
-PATH=/bin:/disk/bin
-HOME=/home
-TERM=dumb
+PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin
+HOME=/root
+USER=root
+LOGNAME=root
+SHELL=/bin/sh
+TERM=linux
 LANG=C.UTF-8

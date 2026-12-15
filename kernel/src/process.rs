@@ -148,6 +148,13 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
     let user = built.user_info(l4);
     match scheduler::add_user(name, user) {
         Some(pid) => {
+            scheduler::with_each(|t| {
+                if t.id == pid {
+                    t.cred = built.cred.clone();
+                    t.cmdline = built.cmdline.clone();
+                    t.exe = built.exe.clone();
+                }
+            });
             crate::serial_println_limited!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, resolved, built.entry, built.pages, l4);
             Ok(pid)
         }
@@ -194,6 +201,9 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         let old_mm = core::mem::replace(user, new_user).mm;
         t.clear_child_tid = 0;
         t.name = name;
+        t.cred = built.cred.clone();
+        t.cmdline = built.cmdline.clone();
+        t.exe = built.exe.clone();
         t.ignore_sigint = false;
         // (11단계) 프로그램 함수로 정해 둔 시그널 처리는 새 프로그램에 없으니 기본으로 돌려요.
         // "무시"는 그대로 물려줘요(유닉스 규칙: nohup이 이걸 써요).
@@ -237,6 +247,10 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
 /// 새 주소 공간에 다 올려 둔 프로그램
 struct Built {
     path: String,
+    /// (19단계) exec 뒤의 자격(setuid/setgid 비트 반영), /proc/<pid>/cmdline과 exe
+    cred: crate::vfs::Cred,
+    cmdline: Vec<u8>,
+    exe: String,
     entry: u64,
     stack_pointer: u64,
     arg_ptr: u64,
@@ -264,6 +278,9 @@ impl Built {
 fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
     let mut resolved = fs::resolve(cwd, path);
     let mut args = args;
+    // (19단계) 실행 권한(x 비트)과 setuid/setgid. 스크립트는 스크립트 파일의 비트를 봐요.
+    let cred = crate::linuxfs::exec_cred(&resolved)?;
+    let exe = vfs::canonical(&resolved).unwrap_or(resolved.clone());
     let mut file = vfs::read_all(&resolved)?;
     // (11단계) "#!"로 시작하는 스크립트: 첫 줄에 적힌 해석기를 대신 실행하고 스크립트 경로를 인자로 줘요.
     //   #!/bin/lua          ->  /bin/lua 스크립트경로 인자들...
@@ -286,10 +303,16 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         argv.extend(args.argv.into_iter().skip(1));
         args = Args::from_argv(argv, args.envp);
         resolved = fs::resolve(cwd, interp);
+        crate::linuxfs::exec_cred(&resolved)?;
         file = vfs::read_all(&resolved)?;
         if file.starts_with(b"#!") {
             return Err(SysError::BadExec);
         }
+    }
+    let mut cmdline = Vec::new();
+    for a in args.argv.iter() {
+        cmdline.extend_from_slice(a);
+        cmdline.push(0);
     }
     let l4 = memory::new_address_space().ok_or(SysError::NoMemory)?;
     let result = load_elf(l4, &file, &resolved).and_then(|elf| {
@@ -297,6 +320,9 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         let (sp, arg_ptr, stack_pages) = setup_stack(l4, &args, &resolved, &elf)?;
         Ok(Built {
             path: resolved.clone(),
+            cred,
+            cmdline,
+            exe,
             entry: elf.entry,
             stack_pointer: sp,
             arg_ptr,

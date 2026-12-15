@@ -758,3 +758,105 @@ pub fn wait_cond_mask<T>(deadline: u64, mask: u64, mut check: impl FnMut() -> Op
 pub fn deadline_from_ms(ms: u64) -> u64 {
     if ms == 0 { u64::MAX } else { now_ticks() + ms_to_ticks(ms) }
 }
+
+// ---------------------------------------------------------------------------
+// (19단계) /proc/net/* 글. busybox의 netstat, route, arp, ifconfig가 읽어요.
+// ---------------------------------------------------------------------------
+
+fn hex_ip(ip: Ipv4) -> alloc::string::String {
+    alloc::format!("{:02X}{:02X}{:02X}{:02X}", ip[3], ip[2], ip[1], ip[0])
+}
+
+/// kind: 0=dev 1=route 2=tcp 3=udp 4=arp 5=unix
+pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
+    use core::fmt::Write;
+    match kind {
+        0 => {
+            s.push_str("Inter-|   Receive                                                |  Transmit\n");
+            s.push_str(" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+            let _ = writeln!(s, "    lo: {:8} {:7} 0 0 0 0 0 0 {:8} {:7} 0 0 0 0 0 0", 0, 0, 0, 0);
+            if present() {
+                let (tp, tb, td, rp, rb) = crate::nic::counters();
+                let drop = STATS.dropped.load(Ordering::Relaxed);
+                let _ = writeln!(s, "  eth0: {:8} {:7} 0 {} 0 0 0 0 {:8} {:7} 0 {} 0 0 0 0", rb, rp, drop, tb, tp, td);
+            }
+        }
+        1 => {
+            s.push_str("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+            let c = config();
+            if present() && c.configured() {
+                let mut net = [0u8; 4];
+                for i in 0..4 {
+                    net[i] = c.ip[i] & c.mask[i];
+                }
+                if c.gateway != ZERO_IP {
+                    let _ = writeln!(s, "eth0\t00000000\t{}\t0003\t0\t0\t0\t00000000\t0\t0\t0", hex_ip(c.gateway));
+                }
+                let _ = writeln!(s, "eth0\t{}\t00000000\t0001\t0\t0\t0\t{}\t0\t0\t0", hex_ip(net), hex_ip(c.mask));
+            }
+        }
+        2 => {
+            s.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+            let mut n = 0;
+            for (id, port) in tcp::listeners() {
+                let _ = writeln!(s, "{:4}: 00000000:{:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {}", n, port, id);
+                n += 1;
+            }
+            let mut lines = alloc::vec::Vec::new();
+            tcp::for_each(|c| {
+                let st = match c.state {
+                    tcp::State::Established => 1,
+                    tcp::State::SynSent => 2,
+                    tcp::State::SynReceived => 3,
+                    tcp::State::FinWait1 => 4,
+                    tcp::State::FinWait2 => 5,
+                    tcp::State::Closed => 7,
+                    tcp::State::CloseWait => 8,
+                    tcp::State::LastAck => 9,
+                };
+                lines.push((c.local_ip, c.local_port, c.remote, c.remote_port, st, c.recv_buf.len(), c.id));
+            });
+            for (lip, lp, rip, rp, st, rx, id) in lines {
+                let _ = writeln!(
+                    s,
+                    "{:4}: {}:{:04X} {}:{:04X} {:02X} 00000000:{:08X} 00:00000000 00000000     0        0 {}",
+                    n, hex_ip(lip), lp, hex_ip(rip), rp, st, rx, id
+                );
+                n += 1;
+            }
+        }
+        3 => {
+            s.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
+            let list: alloc::vec::Vec<(u32, u16, u64)> = with_stack(|st| st.udp.sockets.iter().map(|x| (x.id, x.port, x.dropped)).collect()).unwrap_or_default();
+            for (n, (id, port, dropped)) in list.into_iter().enumerate() {
+                let _ = writeln!(s, "{:4}: 00000000:{:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 {} 2 0000000000000000 {}", n, port, id, dropped);
+            }
+        }
+        4 => {
+            s.push_str("IP address       HW type     Flags       HW address            Mask     Device\n");
+            let list: alloc::vec::Vec<(Ipv4, Mac)> = arp::with(|a| a.entries.iter().map(|e| (e.ip, e.mac)).collect());
+            for (ip, m) in list {
+                let ips = alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+                let _ = writeln!(
+                    s,
+                    "{:<16} 0x1         0x2         {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}     *        eth0",
+                    ips, m[0], m[1], m[2], m[3], m[4], m[5]
+                );
+            }
+        }
+        // (19단계) IPv6는 없어요: 머리줄만(netstat이 파일을 찾아요). raw는 ping 같은 raw ICMP 소켓.
+        6 | 7 | 9 => {
+            s.push_str("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+        }
+        8 => {
+            s.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
+            let list: alloc::vec::Vec<u32> = with_stack(|st| st.icmp.raw.iter().map(|r| r.id).collect()).unwrap_or_default();
+            for (n, id) in list.into_iter().enumerate() {
+                let _ = writeln!(s, "{:4}: 00000000:0001 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 {} 2 0000000000000000 0", n, id);
+            }
+        }
+        _ => {
+            s.push_str("Num       RefCount Protocol Flags    Type St Inode Path\n");
+        }
+    }
+}

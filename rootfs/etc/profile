@@ -1,0 +1,19 @@
+# /etc/profile: 로그인 셸(ash)이 처음에 읽어요.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin
+export TERM=${TERM:-linux}
+export PAGER=less
+export EDITOR=vi
+export HISTFILE=$HOME/.ash_history
+export HISTSIZE=500
+if [ "$(id -u)" = 0 ]; then
+    PS1='\u@\h:\w# '
+else
+    PS1='\u@\h:\w$ '
+fi
+export PS1
+alias ll='ls -alF'
+alias la='ls -A'
+alias l='ls -CF'
+[ -f /etc/motd ] && cat /etc/motd
+for f in /etc/profile.d/*.sh; do [ -r "$f" ] && . "$f"; done
+unset f

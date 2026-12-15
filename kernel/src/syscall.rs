@@ -143,6 +143,12 @@ pub enum SysError {
     IsConn = 106,
     Already = 114,
     InProgress = 115,
+    // 19단계: 파일 시스템
+    FileTooBig = 27,
+    ReadOnly = 30,
+    TooManyLinks = 31,
+    Loop = 40,
+    TextBusy = 26,
 }
 
 pub(crate) type SysResult = Result<u64, SysError>;
@@ -208,7 +214,7 @@ extern "C" fn dispatch(regs: &mut Registers) {
         }
         nr::PS => sys_ps(a, b),
         nr::KILL => sys_kill(a as i64, b),
-        nr::MKDIR => user_path(a, b).and_then(|path| vfs::mkdir(&path)).map(|_| 0),
+        nr::MKDIR => user_path(a, b).and_then(|path| vfs::mkdir(&path, 0o755)).map(|_| 0),
         nr::REMOVE => user_path(a, b).and_then(|path| vfs::remove(&path)).map(|_| 0),
         nr::CHDIR => sys_chdir(a, b),
         nr::GETCWD => sys_getcwd(a, b),
@@ -360,12 +366,14 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
     let bytes = user_bytes(ptr, len)?;
     let open = file(fd)?;
     match open.handle.clone() {
-        Handle::Console => {
-            console::console_write(bytes);
-            Ok(len)
+        Handle::Console | Handle::Keyboard => {
+            drop(open);
+            crate::tty::user_write(bytes)
         }
         Handle::File { file, writable: true } => {
-            let offset = open.offset.load(Ordering::Relaxed);
+            // (19단계) O_APPEND로 열었으면 언제나 파일 끝에 붙여 써요(>> 와 로그 파일).
+            let append = open.flags.load(Ordering::Relaxed) & 0x400 != 0;
+            let offset = if append { vfs::size(file)? } else { open.offset.load(Ordering::Relaxed) };
             drop(open); // 디스크 쓰기 중에 인터럽트가 잠깐 켜져요. Arc를 쥐고 있지 않아요.
             let n = vfs::write(file, offset, bytes)?;
             if let Ok(open) = self::file(fd) {
@@ -401,9 +409,10 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
     let open = file(fd)?;
     let handle = open.handle.clone();
     match handle {
-        Handle::Keyboard => {
+        Handle::Keyboard | Handle::Console => {
+            let nonblock = open.nonblocking();
             drop(open);
-            keyboard_read(buf)
+            crate::tty::read(buf, nonblock)
         }
         Handle::File { file, .. } => {
             let offset = open.offset.load(Ordering::Relaxed);
@@ -419,7 +428,7 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             drop(open);
             pipe_read(fd, buf)
         }
-        Handle::Console | Handle::PipeWrite(_) | Handle::Epoll(_) => Err(SysError::BadFd),
+        Handle::PipeWrite(_) | Handle::Epoll(_) => Err(SysError::BadFd),
         Handle::Dir { .. } => Err(SysError::IsDir),
         Handle::Null => Ok(0),
         Handle::Socket(sock) => {
@@ -438,44 +447,17 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
     }
 }
 
-/// 키보드에서 한 줄 읽기. 한 줄이 완성될 때까지 잠들어요.
+/// 터미널에서 읽기. (19단계) 줄 규칙(ICANON, VMIN ...)은 tty.rs가 termios대로 해요.
 pub(crate) fn keyboard_read(buf: &mut [u8]) -> SysResult {
-    loop {
-        // (8단계) 키보드는 앞쪽(foreground) 그룹만 읽을 수 있어요. 뒤에서 도는 작업이 읽으면
-        // 셸이 받을 줄을 가로채니까, 바로 "파일 끝"(0)을 줘요. (유닉스는 그 작업을 멈춰 세워요.)
-        let fg = scheduler::foreground();
-        if fg != 0 && scheduler::with_current(|t| t.pgid) != fg {
-            return Ok(0);
-        }
-        // 한 줄이 완성될 때까지 잠들어요. 그동안 다른 프로세스가 CPU를 써요.
-        // 줄 편집(글자 찍기, 백스페이스)은 키보드 인터럽트가 커널 안에서 해 줘요.
-        if let Some(line) = keyboard::take_line() {
-            // (8단계) 빈 줄에서 Ctrl+D = 입력 끝. `wc`처럼 끝까지 읽는 프로그램을 키보드로 끝낼 때 써요.
-            if line.is_eof() {
-                return Ok(0);
-            }
-            let text = line.as_str().as_bytes();
-            let n = text.len().min(buf.len());
-            buf[..n].copy_from_slice(&text[..n]);
-            if n < buf.len() {
-                buf[n] = b'\n';
-                return Ok(n as u64 + 1);
-            }
-            return Ok(n as u64);
-        }
-        // (12단계) 처리할 시그널이 왔으면 기다리기를 그만두고 EINTR로 돌아가요.
-        if scheduler::signal_pending() {
-            return Err(SysError::Interrupted);
-        }
-        scheduler::wait_for_key(keyboard::has_line);
-    }
+    crate::tty::read(buf, false)
 }
 
 fn sys_open(ptr: u64, len: u64, flags: u64) -> SysResult {
     let path = user_path(ptr, len)?;
     let writable = flags & O_WRITE != 0;
     // 경로가 /disk로 시작하면 디스크, 아니면 램디스크. 어느 쪽인지는 vfs가 정해요.
-    let file = if flags & O_CREATE != 0 { vfs::create(&path)? } else { vfs::lookup(&path)? };
+    let perm = if flags & 16 != 0 { 0o755 } else { 0o644 };
+    let file = if flags & O_CREATE != 0 { match vfs::create(&path, perm) { Ok(f) => f, Err(SysError::Exists) => vfs::lookup(&path)?, Err(e) => return Err(e) } } else { vfs::lookup(&path)? };
     if vfs::is_dir(file)? {
         return Err(SysError::IsDir);
     }
@@ -483,7 +465,11 @@ fn sys_open(ptr: u64, len: u64, flags: u64) -> SysResult {
         vfs::truncate(file)?;
     }
     let offset = if flags & O_APPEND != 0 { vfs::size(file)? } else { 0 };
-    alloc_fd(OpenFile::with_offset(Handle::File { file, writable }, offset))
+    let open = OpenFile::with_offset(Handle::File { file, writable }, offset);
+    if flags & O_APPEND != 0 {
+        open.flags.store(0x400, Ordering::Relaxed);
+    }
+    alloc_fd(open)
 }
 
 /// 비어 있는 가장 작은 파일 번호에 열린 파일을 넣어요.
@@ -542,8 +528,11 @@ struct DirEntry {
     size: u64,
     is_dir: u8,
     name_len: u8,
-    name: [u8; fs::MAX_NAME],
+    name: [u8; LIST_NAME],
 }
+
+/// 우리 OS 프로그램(ulib)이 아는 이름 칸 크기. (19단계) 이름은 255바이트까지 되지만 이 옛 호출은 30바이트까지만 보여 줘요.
+const LIST_NAME: usize = 30;
 
 /// list(경로, 경로 길이, 결과 배열, 배열 칸 수): 항목을 배열에 채우고 전체 항목 수를 돌려줘요.
 /// 배열이 모자라면 앞에서부터 들어가는 만큼만 채워요.
@@ -553,9 +542,10 @@ fn sys_list(ptr: u64, len: u64, out: u64, max: u64) -> SysResult {
     let buf = user_bytes_mut(out, max.checked_mul(size).ok_or(SysError::Fault)?)?;
     let entries = vfs::list(&path)?;
     for (i, e) in entries.iter().take(max as usize).enumerate() {
-        let mut name = [0u8; fs::MAX_NAME];
-        name[..e.name.len()].copy_from_slice(e.name.as_bytes());
-        let entry = DirEntry { size: e.size as u64, is_dir: e.is_dir as u8, name_len: e.name.len() as u8, name };
+        let mut name = [0u8; LIST_NAME];
+        let n = e.name.len().min(LIST_NAME);
+        name[..n].copy_from_slice(&e.name.as_bytes()[..n]);
+        let entry = DirEntry { size: e.size as u64, is_dir: e.is_dir as u8, name_len: n as u8, name };
         let dst = buf[i * size as usize..].as_mut_ptr() as *mut DirEntry;
         unsafe { dst.write_unaligned(entry) };
     }
@@ -564,11 +554,7 @@ fn sys_list(ptr: u64, len: u64, out: u64, max: u64) -> SysResult {
 
 fn sys_chdir(ptr: u64, len: u64) -> SysResult {
     let path = user_path(ptr, len)?;
-    if !vfs::is_dir(vfs::lookup(&path)?)? {
-        return Err(SysError::NotDir);
-    }
-    scheduler::with_group(|t| t.cwd = path.clone());
-    Ok(0)
+    crate::linuxfs::chdir(&path)
 }
 
 fn sys_getcwd(ptr: u64, len: u64) -> SysResult {
@@ -660,6 +646,12 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         child.ignore_sigint = parent.ignore_sigint;
         child.sigactions = parent.sigactions;
         child.sigmask = parent.sigmask;
+        // (19단계) 사용자, 세션, 실행 정보도 물려받아요.
+        child.cred = parent.cred.clone();
+        child.sid = parent.sid;
+        child.cmdline = parent.cmdline.clone();
+        child.exe = parent.exe.clone();
+        child.nice = parent.nice;
         // (12단계) 기다리던 시그널과 alarm은 물려주지 않고, sigaltstack은 물려줘요(리눅스와 같아요).
         child.altstack = parent.altstack;
         child.fpu = fpu;
@@ -712,6 +704,12 @@ pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u
         child.ignore_sigint = parent.ignore_sigint;
         child.sigactions = parent.sigactions;
         child.sigmask = parent.sigmask;
+        // (19단계) 사용자, 세션, 실행 정보도 물려받아요.
+        child.cred = parent.cred.clone();
+        child.sid = parent.sid;
+        child.cmdline = parent.cmdline.clone();
+        child.exe = parent.exe.clone();
+        child.nice = parent.nice;
         child.fpu = fpu;
         if flags & CLONE_CHILD_CLEARTID != 0 {
             child.clear_child_tid = ctid;
@@ -979,6 +977,7 @@ fn sys_ps(out: u64, max: u64) -> SysResult {
             crate::task::State::WaitingForPipe { .. } => 9,
             crate::task::State::WaitingForPoll { .. } => 7,
             crate::task::State::WaitingForFutex { .. } => 2,
+            crate::task::State::Stopped => 11,
         };
         // (8단계) 8 = 좀비
         let state = if t.zombie { 8 } else { state };
@@ -1069,6 +1068,11 @@ fn sys_statfs(ptr: u64, len: u64, out: u64) -> SysResult {
 
 /// shutdown: 디스크를 깔끔하게 내리고 QEMU의 전원을 꺼요. 돌아오지 않아요(끄기에 실패하면 멈춰 있어요).
 fn sys_shutdown() -> SysResult {
+    power_off(false)
+}
+
+/// (19단계) 디스크를 깨끗이 내리고 끄거나(reboot=false) 다시 켜요(reboot=true).
+pub(crate) fn power_off(reboot: bool) -> SysResult {
     let result = vfs::unmount_all();
     if result.is_ok() {
         console::kernel_message(format_args!("disk synced and marked clean. powering off..."));
@@ -1076,6 +1080,14 @@ fn sys_shutdown() -> SysResult {
         console::kernel_message(format_args!("disk error while syncing! powering off anyway..."));
     }
     crate::serial_println!("[my_os] shutdown: unmount result {:?}", result);
+    if reboot {
+        console::kernel_message(format_args!("rebooting..."));
+        unsafe {
+            // 키보드 컨트롤러로 CPU를 다시 시작해요(PC의 오래된 방법). 안 되면 0xCF9 리셋 레지스터.
+            port::outb(0x64, 0xFE);
+            port::outb(0xCF9, 0x06);
+        }
+    }
     unsafe {
         // ACPI 전원 끄기. 원래는 ACPI 표를 읽어 포트와 값을 알아내야 하지만, QEMU의 PC는
         // 0x604 포트에 0x2000을 쓰면 꺼진다고 정해져 있어요. 0xB004는 옛날 QEMU와 Bochs용이에요.

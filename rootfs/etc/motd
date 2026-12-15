@@ -1,0 +1,5 @@
+
+  Ferrox 19 - a hobby OS written in Rust.
+  Most Linux commands work: ls -al, vi, less, top, grep, tar, wget, ...
+  Ferrox notes: cat /README.txt   All commands: busybox --list
+

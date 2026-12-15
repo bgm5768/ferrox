@@ -25,7 +25,16 @@ pub fn read_file(path: &str) -> Result<Vec<u8>> {
 
 /// 파일을 (없으면 만들고) 내용 전체를 바꿔 써요. 디스크가 차서 일부만 써지면 "no space left"예요.
 pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
-    let fd = open(path, O_WRITE | O_CREATE | O_TRUNCATE)?;
+    write_file_flags(path, data, 0)
+}
+
+/// (19단계) 실행 파일로 만들어요(rwxr-xr-x).
+pub fn write_exec_file(path: &str, data: &[u8]) -> Result<()> {
+    write_file_flags(path, data, crate::O_EXEC)
+}
+
+fn write_file_flags(path: &str, data: &[u8], extra: u64) -> Result<()> {
+    let fd = open(path, O_WRITE | O_CREATE | O_TRUNCATE | extra)?;
     let mut done = 0;
     let result = loop {
         if done == data.len() {

@@ -14,12 +14,12 @@
   <img alt="Rust로 작성" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI와 BIOS 부팅" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="자동 테스트 137개" src="https://img.shields.io/badge/tests-137%20automated-2ea44f">
+  <img alt="자동 테스트 176개" src="https://img.shields.io/badge/tests-176%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="상태: 실험 중" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox**는 Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 글자 한 줄을 찍는 부트로더에서 시작해서, 한 단계씩 쌓아 올려 지금은 CPU 여러 개를 쓰는 커널이 리눅스 프로그램을 고치지 않고 돌리고, 웹 페이지를 내주고, 죽은 서비스를 다시 살리고, 서명된 패키지만 설치해요. 커널 전체가 약 2만 줄이라 한 사람이 다 읽을 수 있어요.
+**Ferrox**는 Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 글자 한 줄을 찍는 부트로더에서 시작해서, 한 단계씩 쌓아 올려 지금은 CPU 여러 개를 쓰는 커널이 리눅스 프로그램을 고치지 않고 돌리고, 웹 페이지를 내주고, 죽은 서비스를 다시 살리고, 서명된 패키지만 설치해요. 19단계부터는 켜면 리눅스와 같은 셸이 맞아요. BusyBox의 ash(기록, Tab 자동 완성)와 `ls -al`, `vi`, `less`, `top`, `grep`, `tar`, `ping` 같은 늘 쓰던 명령이 그대로 돼요. 커널 전체가 약 2만 7천 줄이라 한 사람이 다 읽을 수 있어요.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -27,9 +27,9 @@ $ cargo run          # OS를 빌드해서 QEMU에서 CPU 4개로 켜요
 ```
 
 <p align="center">
-  <img src="screenshots/15-stage14-smp-services.png" alt="Ferrox 셸: 서비스 관리자가 웹 서버 두 개를 돌리고, CPU 4개 벤치마크, 무작위 주소, 메모리 상태" width="88%">
+  <img src="screenshots/20-stage19-shell.png" alt="Ferrox 셸: ash에서 ls -al, uname -a, history" width="88%">
   <br>
-  <sub>서비스 관리자가 웹 서버 두 개를 돌리고, 스레드는 CPU 4개에서 3.4배 빨라지고, 실행할 때마다 주소가 바뀌어요(ASLR). OS 안의 셸은 아직 작업 이름인 <code>my_os</code>로 나와요.</sub>
+  <sub>켜면 바로 root 셸이에요. <code>ls -al</code>, <code>uname -a</code>, <code>history</code>가 리눅스처럼 돼요. BusyBox를 고치지 않고 Ferrox의 커널 위에서 돌려요.</sub>
 </p>
 
 ## 왜 Ferrox인가요
@@ -38,21 +38,21 @@ $ cargo run          # OS를 빌드해서 QEMU에서 CPU 4개로 켜요
 |---|---|
 | 🦀 **메모리 안전한 커널** | 커널까지 Rust로 짜서, 버퍼 넘침이나 해제한 메모리 쓰기 같은 C 커널의 흔한 버그를 언어가 막아 줘요. `unsafe`는 하드웨어를 직접 만지는 곳에만 있어요. |
 | 🛡️ **처음부터 단단하게** | W^X를 강제해요. 쓰기와 실행을 함께 달라는 메모리는 거절해요(리눅스는 기본으로 허락해요). 여기에 스택·힙·mmap 주소 무작위화(ASLR), NX, SMEP, UMIP까지 켜져 있어요. |
-| 🐧 **리눅스 프로그램을 그대로** | 리눅스 x86_64 시스템 호출 약 150개를 받아요. musl로 정적 링크한 프로그램은 고치지 않고 돌아요: BusyBox(`wget`, `nc`, `httpd`), Lua 5.4, 스레드 4개로 도는 pigz(출력이 리눅스와 똑같아요). 시그널, 소켓, 스레드, epoll 모두 돼요. |
+| 🐧 **리눅스 프로그램을 그대로** | 리눅스 x86_64 시스템 호출 약 180개를 받아요. musl로 정적 링크한 프로그램은 고치지 않고 돌아요: 명령 400개쯤이 든 BusyBox가 기본 명령이고, Lua 5.4, 스레드 4개로 도는 pigz(출력이 리눅스와 똑같아요)도 있어요. 진짜 tty(termios, 작업 제어), 파일 주인과 권한, 심볼릭 링크, `/proc`, `/dev`가 있어서 `vi`, `top`, `ps`도 리눅스처럼 써요. |
 | 🔏 **서명된 패키지** | 패키지 관리자 `pkg`는 시스템이 믿는 Ed25519 키로 서명한 저장소만 받아요. 패키지마다 SHA-256으로 확인하고, 옛 색인으로 되돌리는 공격을 막고, 키를 바꿀 수도 있어요. |
 | 💾 **파일이 그대로 남아요** | `/disk`는 진짜 디스크 파일 시스템이에요. 거기 쓴 파일은 재부팅해도 그대로 있고, 백업 목록을 따로 챙길 필요가 없어요. |
 | 🔁 **죽어도 다시 살아나는 서비스** | 서비스 관리자 `svd`가 부팅 때 서버를 띄우고, 죽으면 1, 2, 4 … 30초 간격으로 다시 띄우고, 로그를 `/var/log`에 남겨요. `svc`로 다뤄요. |
 | ⚡ **여러 CPU에 맞게** | CPU별 실행 대기열과 작업 훔치기, TCP 연결마다 따로인 락, CPU마다 받기 대기열과 MSI-X 인터럽트를 나눠 주는 virtio-net. 락 순서 검사기가 부하 속에서도 위반 0개를 보여 줘요. |
-| ✅ **단계마다 자동 시험** | 자동 테스트 137개가 OS를 직접 켜서 셸부터 패키지, 네트워크, 스레드까지 확인해요. BIOS와 UEFI, CPU 4개와 1개에서 모두 돌려요. |
+| ✅ **단계마다 자동 시험** | 자동 테스트 176개가 OS를 직접 켜서 셸 명령과 키 입력부터 패키지, 네트워크, 스레드까지 확인해요. BIOS와 UEFI, CPU 4개와 1개에서 모두 돌려요. |
 
 ## 한눈에 보기
 
 | | |
 |---|---|
-| 커널 | Rust 약 2만 줄 |
-| 부팅 이미지 | 약 9.5 MB(UEFI), 9.9 MB(BIOS) |
+| 커널 | Rust 약 2만 7천 줄 |
+| 부팅 이미지 | 약 11.6 MB(UEFI), 12 MB(BIOS) |
 | 메모리 | 256 MB에서 돌아요 |
-| 들어 있는 프로그램 | Rust로 만든 도구 25개, C 프로그램 22개, BusyBox, Lua, pigz |
+| 들어 있는 프로그램 | BusyBox(명령 400개쯤, ash 셸), Rust로 만든 도구 25개, C 프로그램 22개, Lua, pigz |
 | 네트워크 | 직접 만든 TCP/IP 스택, virtio-net(여러 대기열)과 e1000 드라이버 |
 | 웹 서버 | CPU 4개에서 초당 약 9,200 요청(KVM 없는 QEMU, tap 네트워크, 동시 접속 32개) |
 
@@ -113,15 +113,17 @@ cargo run -- images          # 디스크 이미지 경로 보기(USB에 쓸 때)
 ### 이것부터 쳐 보세요
 
 ```text
-help                      명령 목록
+ls -al /etc               늘 쓰던 리눅스 명령(BusyBox)
+vi hello.txt              i로 쓰고 Esc, :wq로 저장
+top                       프로세스 목록, q로 끝
+history                   위 화살표, Tab, Ctrl+Z, jobs, fg도 돼요
+ping -c 3 10.0.2.2        Ferrox의 TCP/IP로 호스트까지
 svc                       부팅 때 뜬 서비스(web, www)
 lua /home/hello.lua       고치지 않은 Lua 5.4
-busybox uname -a          고치지 않은 BusyBox
 cthread                   리눅스 스레드 시험 25개
-csecure addr              두 번 쳐 보세요. 주소가 바뀌어요(ASLR)
 echo hi > /disk/note.txt  재부팅해도 남아 있어요
-mem                       메모리, CPU, 락 통계
-shutdown                  디스크를 정리하고 꺼요
+lockstat                  Ferrox의 락과 CPU 통계
+poweroff                  꺼요
 ```
 
 켜 둔 동안 내 컴퓨터에서 <http://127.0.0.1:5581/>(epoll 웹 서버)과 <http://127.0.0.1:5582/>(BusyBox httpd)을 열어 보세요.
@@ -173,13 +175,13 @@ motd
 ```mermaid
 flowchart TB
   subgraph user["사용자 공간 (링 3)"]
-    rust["Rust로 만든 Ferrox 도구<br/>셸 · pkg · svd · svc"]
-    linux["정적 링크한 리눅스 프로그램<br/>BusyBox · Lua · pigz · 내 C 코드"]
+    rust["Rust로 만든 Ferrox 도구<br/>fsh · pkg · svd · svc"]
+    linux["정적 링크한 리눅스 프로그램<br/>BusyBox(ash, ls, vi, top …) · Lua · pigz · 내 C 코드"]
   end
   subgraph kernel["Ferrox 커널 (Rust)"]
     abi["Ferrox 시스템 호출 · 리눅스 x86_64 시스템 호출"]
     core["프로세스와 스레드 · CPU별 스케줄러 · 가상 메모리 (W^X, ASLR)"]
-    io["/disk의 MyFS · TCP/IP · 시그널 · epoll · 파이프"]
+    io["VFS · /disk의 MyFS v2 · /proc · tty · TCP/IP · 시그널 · epoll · 파이프"]
     drv["virtio-net · e1000 · ATA · 키보드 · 프레임버퍼 · APIC와 MSI-X"]
   end
   rust --> abi
@@ -193,15 +195,16 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 
 - **QEMU에서만 시험했어요.** 진짜 PC에서 USB로 켜는 방법은 적어 뒀지만, 진짜 하드웨어에서 확인하지는 못했어요.
 - **글자 화면뿐이에요.** 그래픽과 마우스는 아직 없어요.
-- **리눅스 프로그램은 정적 링크한 것만 돼요.** 동적 링크, AF_UNIX 소켓, IPv6, TLS, SSH는 아직이에요.
-- **파일 시스템이 작아요.** `/disk`는 4 MiB, 파일 하나는 268 KiB까지이고 저널이 없어요.
-- **사용자와 권한이 아직 없어요.** 모두 한 사용자로 돌아요.
+- **리눅스 프로그램은 정적 링크한 것만 돼요.** 동적 링크, AF_UNIX 소켓, 가상 터미널(pty), IPv6, TLS, SSH는 아직이에요.
+- **GNU가 아니라 BusyBox예요.** 셸은 bash가 아니라 ash이고, GNU 명령의 드문 옵션은 없을 수 있어요. `man`, `nano`, `sudo`, `curl`은 아직 없어요.
+- **저널이 아직 없어요.** `/disk`(MyFS 버전 2)는 파일 하나 4 GiB까지 되지만, 쓰는 도중에 전원이 나가면 어긋날 수 있어요.
+- **사용자와 권한은 기본만 있어요.** 파일 주인과 권한을 따지고 root에서 `su`로 바꿀 수 있지만, 로그인 화면과 setuid는 아직 없고 서비스는 root로 돌아요.
 - **페이지 폴트는 아직 큰 커널 잠금 아래에서 처리해요.** 그래서 fork를 많이 하는 서버는 CPU를 늘려도 잘 빨라지지 않아요.
 - 성능 숫자는 KVM 없는 QEMU에서 쟀어요. 진짜 하드웨어에서는 다를 거예요.
 
-[로드맵](docs/ROADMAP.md)의 다음 차례: virtio-blk, 페이지 폴트를 큰 잠금 밖으로, IOAPIC, 저널 있는 파일 시스템, 사용자와 권한, SSH와 TLS.
+[로드맵](docs/ROADMAP.md)의 다음 차례: virtio-blk, 페이지 폴트를 큰 잠금 밖으로, IOAPIC, 파일 시스템 저널, 가상 터미널과 AF_UNIX, 로그인과 setuid, SSH와 TLS.
 
-## 18단계로 만든 OS
+## 19단계로 만든 OS
 
 커밋 하나가 한 단계라서, 아무것도 없는 데서 OS가 자라는 과정을 그대로 볼 수 있어요. 커밋을 누르면 그때의 전체 코드가 보여요(`git checkout 커밋`으로도 돼요). 단계마다 자세한 설명은 [docs/stages](docs/stages/README.md)에 있어요.
 
@@ -225,6 +228,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | CPU별 실행 대기열과 작업 훔치기 | [16단계](docs/stages/stage-16.md) |
 | 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | TCP 연결별 네트워크 락과 소켓별 깨우기 | [17단계](docs/stages/stage-17.md) |
 | 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | virtio-net과 패킷 분산 | [18단계](docs/stages/stage-18.md) |
+| 19 | [`0000000`](https://github.com/bgm5768/ferrox/tree/0000000000000000000000000000000000000000) | 리눅스 기본 명령어: BusyBox와 ash, tty, 권한, 링크, /proc | [19단계](docs/stages/stage-19.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

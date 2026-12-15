@@ -1,4 +1,4 @@
-Welcome to my_os stage 17!
+Welcome to Ferrox stage 19!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -91,18 +91,44 @@ socket is only woken when that socket has news. Try: cconn (hundreds of
 connections from many threads on every CPU), lockstat (the "nic:" line),
 cepoll serve 9000 4 (four epoll workers sharing one listening socket).
 
+New in stage 18: virtio-net. The kernel drives QEMU's paravirtual network
+card with several send/receive queue pairs and an MSI-X interrupt per
+receive queue, so network work spreads over the CPUs. Try: fsh -c ifconfig
+(card, queues, interrupts), lockstat rx.
+
+New in stage 19: the usual Linux commands. You log in to ash (BusyBox's
+shell) as root. It has history (Up arrow, history), Tab completion, line
+editing, job control (Ctrl+Z, jobs, fg, bg), $PATH, quoting, pipes, 2>,
+&&, || and scripts. /bin, /sbin, /usr/bin hold BusyBox's 400 commands:
+  files    ls -al, cp -r, mv, rm -r, mkdir -p, ln -s, find, stat, du, df,
+           chmod, chown, tar, gzip, md5sum, sha256sum, dd
+  text     cat, less, more, head, tail -f, grep -E, sed, awk, cut, sort,
+           uniq, tr, wc, diff, xargs, tee, vi
+  system   ps, top, pstree, free, uptime, uname -a, kill, dmesg, mount,
+           env, date, sleep, which, whoami, id, hostname, clear, history
+  network  ping, ifconfig, ip, route, netstat, wget, nc, nslookup, arp
+  users    su, adduser, passwd, id   (root and user; password: none)
+  power    poweroff, reboot, shutdown -h now
+The kernel now has a real terminal (termios: raw mode, Ctrl+C/Z, window
+size), file owners and permission bits, symbolic and hard links, real
+timestamps, /proc and /dev, and /disk files up to many megabytes.
+The old Ferrox shell is still there as fsh (fsh -c "mem"), and its own
+commands lockstat, mem, format, dhcp and lspci run from ash too.
+Still missing: man pages, nano, real bash, IPv6, AF_UNIX sockets,
+mounting new file systems, who/last (no login records).
+
 Network things to try:
-  ifconfig                   address, gateway, packet counters
-  ping 10.0.2.2              ping the QEMU gateway (= the host)
-  arp                        IP -> MAC cache
-  udpecho &                  then on the host: send UDP to 127.0.0.1:5555
-  http 10.0.2.2 8000 /       needs a web server on the host, port 8000
+  ifconfig                   address and packet counters (ip addr also works)
+  ping -c 3 10.0.2.2         ping the QEMU gateway (= the host)
+  route -n                   the routing table (ip route also works)
+  netstat -tln               listening TCP ports
+  wget -O - http://10.0.2.2:8000/   needs a web server on the host
   lspci                      PCI devices
 
 Disk things to try:
   echo hi > /disk/note.txt   write a file on the disk
-  df                         sizes of the RAM disk and of /disk
-  shutdown                   sync the disk and power off
+  df -h                      sizes of the RAM disk and of /disk
+  poweroff                   sync the disk and power off
   (boot again)  cat /disk/note.txt   it is still there
   cp /bin/hello /disk/hello  then run it: /disk/hello
   cat /docs/fs.txt           how both file systems work

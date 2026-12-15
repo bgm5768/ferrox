@@ -42,8 +42,12 @@ pub struct Pipe {
 
 struct Inner {
     buffer: VecDeque<u8>,
-    reader_open: bool,
-    writer_open: bool,
+    /// (19단계) 읽는 쪽/쓰는 쪽을 연 수. 이름 있는 파이프(FIFO)는 여러 번 열 수 있어요.
+    readers: u32,
+    writers: u32,
+    /// 쓰는 쪽/읽는 쪽이 한 번이라도 열렸나요? (FIFO를 읽으려고 먼저 연 쪽은 쓰는 쪽이 올 때까지 기다려요.)
+    had_writer: bool,
+    had_reader: bool,
 }
 
 /// 읽기나 쓰기를 한 번 해 본 결과
@@ -60,8 +64,38 @@ impl Pipe {
     pub fn new() -> Pipe {
         Pipe {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            inner: IrqLock::named(&PIPE_CLASS, Inner { buffer: VecDeque::with_capacity(PIPE_SIZE), reader_open: true, writer_open: true }),
+            inner: IrqLock::named(&PIPE_CLASS, Inner { buffer: VecDeque::with_capacity(PIPE_SIZE), readers: 1, writers: 1, had_writer: true, had_reader: true }),
         }
+    }
+
+    /// (19단계) 이름 있는 파이프(mkfifo): 아직 아무도 열지 않았어요.
+    pub fn new_fifo() -> Pipe {
+        Pipe {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            inner: IrqLock::named(&PIPE_CLASS, Inner { buffer: VecDeque::with_capacity(PIPE_SIZE), readers: 0, writers: 0, had_writer: false, had_reader: false }),
+        }
+    }
+
+    pub fn open_reader(&self) {
+        let mut p = self.inner.lock();
+        p.readers += 1;
+        p.had_reader = true;
+        drop(p);
+        scheduler::wake_pipe_waiters(self.id);
+    }
+
+    pub fn open_writer(&self) {
+        let mut p = self.inner.lock();
+        p.writers += 1;
+        p.had_writer = true;
+        drop(p);
+        scheduler::wake_pipe_waiters(self.id);
+    }
+
+    /// 읽는 쪽도 쓰는 쪽도 열려 있지 않나요? (FIFO를 다시 처음 상태로 돌릴 때 봐요)
+    pub fn unused(&self) -> bool {
+        let p = self.inner.lock();
+        p.readers == 0 && p.writers == 0
     }
 
     /// 버퍼에서 꺼내 buf에 담아요.
@@ -69,7 +103,7 @@ impl Pipe {
         let n = {
             let mut p = self.inner.lock();
             if p.buffer.is_empty() {
-                return if p.writer_open { Progress::WouldBlock } else { Progress::Done(0) };
+                return if p.writers > 0 || !p.had_writer { Progress::WouldBlock } else { Progress::Done(0) };
             }
             let n = buf.len().min(p.buffer.len());
             for (dst, src) in buf.iter_mut().zip(p.buffer.drain(..n)) {
@@ -86,7 +120,10 @@ impl Pipe {
     pub fn try_write(&self, bytes: &[u8]) -> Progress {
         let n = {
             let mut p = self.inner.lock();
-            if !p.reader_open {
+            if !p.had_reader {
+                return Progress::WouldBlock;
+            }
+            if p.readers == 0 {
                 return Progress::Broken;
             }
             let room = PIPE_SIZE - p.buffer.len();
@@ -105,7 +142,7 @@ impl Pipe {
     /// (12단계) poll/select용: (읽을 게 있나/파일 끝, 쓸 자리가 있나, 읽는 쪽이 닫혔나, 쓰는 쪽이 닫혔나)
     pub fn poll_state(&self) -> (bool, bool, bool, bool) {
         let p = self.inner.lock();
-        (!p.buffer.is_empty(), p.buffer.len() < PIPE_SIZE, !p.reader_open, !p.writer_open)
+        (!p.buffer.is_empty(), p.buffer.len() < PIPE_SIZE, p.had_reader && p.readers == 0, p.had_writer && p.writers == 0)
     }
 
     /// (12단계) 지금 쌓여 있는 바이트 수(FIONREAD)
@@ -114,12 +151,16 @@ impl Pipe {
     }
 
     pub fn close_reader(&self) {
-        self.inner.lock().reader_open = false;
+        let mut p = self.inner.lock();
+        p.readers = p.readers.saturating_sub(1);
+        drop(p);
         scheduler::wake_pipe_waiters(self.id);
     }
 
     pub fn close_writer(&self) {
-        self.inner.lock().writer_open = false;
+        let mut p = self.inner.lock();
+        p.writers = p.writers.saturating_sub(1);
+        drop(p);
         scheduler::wake_pipe_waiters(self.id);
     }
 }

@@ -27,7 +27,7 @@ const UEFI_IMAGE: &str = env!("UEFI_IMAGE");
 const BIOS_IMAGE: &str = env!("BIOS_IMAGE");
 
 /// 데이터 디스크(5단계부터) 크기: 4 MiB
-const DISK_IMAGE_SIZE: u64 = 4 * 1024 * 1024;
+const DISK_IMAGE_SIZE: u64 = 64 * 1024 * 1024; // (19단계) 4 MiB → 64 MiB
 
 /// OVMF 펌웨어가 흔히 설치되는 곳: (코드 파일, 변수 파일)
 /// 코드 파일은 펌웨어 프로그램이고, 변수 파일은 부팅 순서 같은 설정을 저장하는 작은 저장소예요.
@@ -69,6 +69,14 @@ fn main() {
         let file = fs::File::create(&disk).expect("disk.img를 만들 수 없어요");
         file.set_len(DISK_IMAGE_SIZE).expect("disk.img 크기를 정할 수 없어요");
         eprintln!("[run] 빈 데이터 디스크를 만들었어요: {}", disk.display());
+    } else if fs::metadata(&disk).map(|m| m.len() < DISK_IMAGE_SIZE).unwrap_or(false) {
+        // (19단계) 옛 4 MiB 디스크는 64 MiB로 늘려요. 뒤에 0만 붙어서 안의 파일은 그대로예요.
+        // OS가 옛 형식(버전 1)을 보면 처음 마운트할 때 새 형식으로 옮겨 담아요.
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&disk) {
+            if file.set_len(DISK_IMAGE_SIZE).is_ok() {
+                eprintln!("[run] 데이터 디스크를 64 MiB로 늘렸어요: {}", disk.display());
+            }
+        }
     }
 
     let qemu = env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into());
@@ -99,7 +107,7 @@ fn main() {
     cmd.arg("-drive").arg(format!("format=raw,file={},index=0,media=disk,snapshot=on", image));
     // 데이터 디스크: IDE 1번 자리(주 버스 슬레이브). 커널의 ATA 드라이버가 여기서 찾아요.
     cmd.arg("-drive").arg(format!("file={},format=raw,index=1,media=disk", disk.display()));
-    cmd.args(["-m", "256M"]);
+    cmd.args(["-m", "512M"]);
     // 시리얼 포트를 이 터미널로 연결해요.
     cmd.args(["-serial", "stdio"]);
     // 네트워크 카드(18단계부터 기본 virtio-net, MYOS_NIC=e1000이면 e1000)와 QEMU의 사용자 모드 네트워크(10.0.2.0/24).

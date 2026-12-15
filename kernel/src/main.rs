@@ -42,6 +42,9 @@ mod apic;
 mod ata;
 mod console;
 mod diskfs;
+mod diskfs1;
+mod klog;
+mod procfs;
 mod e1000;
 mod nic;
 mod virtio;
@@ -52,12 +55,15 @@ mod fs;
 mod gdt;
 mod interrupts;
 mod keyboard;
+mod tty;
 mod kstack;
 mod linux;
+mod linuxfs;
 mod clock;
 mod lock;
 mod memory;
 mod net;
+mod netif;
 mod pci;
 mod pic;
 mod pipe;
@@ -218,6 +224,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         None => panic!("the bootloader did not load a ramdisk (initrd). build the image with `cargo run` in the project folder"),
     };
     let (files, bytes) = fs::init(ramdisk).expect("initrd is broken");
+    vfs::mount_virtual();
+    clock::mark_tsc();
     ok_fmt(format_args!("RAM disk: {} files ({} KiB) unpacked from the initrd the bootloader loaded at {:#x}",
         files, bytes / 1024, ramdisk.as_ptr() as u64));
 
@@ -236,8 +244,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 println!("     files written before that are kept: every write goes straight to disk.");
                 WRITER.lock().set_color(Color::LightGray, Color::Black);
             }
+            if let Some((files, dirs)) = info.migrated {
+                ok_fmt(format_args!("old MyFS v1 disk converted to v2: {} files, {} folders kept", files, dirs));
+            }
+            if info.orphans > 0 {
+                ok_fmt(format_args!("freed {} deleted-but-open files left from last time", info.orphans));
+            }
             let sb = vfs::DISK.lock().as_ref().map(|d| *d.superblock()).unwrap();
-            ok_fmt(format_args!("MyFS mounted on {}: {} blocks of 1 KiB, {} inodes, mount #{}",
+            ok_fmt(format_args!("MyFS v2 mounted on {}: {} blocks of 4 KiB, {} inodes, mount #{}",
                 vfs::MOUNT_POINT, sb.total_blocks, sb.inode_count, sb.mount_count));
         }
         Err(e) => {
@@ -279,6 +293,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Some(scheduler::EXIT_FAULT) => ok("kernel stack overflow caught by guard page, kernel survived"),
         other => println!("[!!] kernel stack test ended strangely: {:?}", other),
     }
+
+    // (19단계) /proc/loadavg를 5초마다 셈하는 커널 태스크
+    let _ = scheduler::spawn_kernel("loadavg", procfs::loadavg_task, 0);
 
     // --- 6-2. 네트워크 스택 (6단계) ------------------------------------------
     // 스택을 만들고 net 태스크를 띄워 DHCP를 시작해요. 주소를 받을 때까지 5초쯤 기다려 보고,
@@ -333,7 +350,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     ok_fmt(format_args!("hardening: {}", security::summary()));
 
-    serial_println!("[my_os] 18단계 초기화 완료. 사용자 셸을 띄워요.");
+    serial_println!("[my_os] 19단계 초기화 완료. 사용자 셸을 띄워요.");
     println!();
 
     // (14단계) 서비스 관리자: /etc/services에 적힌 서버들을 띄우고 지켜봐요(죽으면 다시 띄움).
@@ -345,16 +362,33 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     // --- 7. 사용자 셸 --------------------------------------------------------
-    // 이제부터 커널 태스크 0번은 셸을 띄우고 기다리기만 해요.
+    // (19단계) 로그인 셸은 busybox의 ash예요(/bin/sh -l: /etc/profile을 읽어요). root로, /root에서 시작해요.
+    // 셸이 세션과 프로세스 그룹을 이끌고(setsid), 터미널의 앞쪽 그룹이 돼요. 그래야 작업 제어(Ctrl+Z, fg, bg)가 돼요.
+    // ash가 없으면 예전 셸(fsh)을 띄워요.
     loop {
-        match process::spawn("/", "/bin/shell", "") {
+        let (path, args) = if vfs::lookup("/bin/busybox").is_ok() && vfs::lookup("/bin/sh").is_ok() {
+            ("/bin/sh", "-l")
+        } else {
+            ("/bin/fsh", "")
+        };
+        let home = if vfs::lookup("/root").and_then(vfs::is_dir).unwrap_or(false) { "/root" } else { "/" };
+        match process::spawn(home, path, args) {
             Ok(pid) => {
+                scheduler::with_each(|t| {
+                    if t.id == pid {
+                        t.pgid = pid;
+                        t.sid = pid;
+                        t.cwd = alloc::string::String::from(home);
+                    }
+                });
+                scheduler::set_foreground(pid);
                 let code = scheduler::wait(pid).unwrap_or(0);
+                scheduler::set_foreground(0);
                 WRITER.lock().set_color(Color::Yellow, Color::Black);
                 println!("[kernel] shell exited (code {}), starting a new one", code);
                 WRITER.lock().set_color(Color::LightGray, Color::Black);
             }
-            Err(e) => panic!("cannot start /bin/shell: {:?}", e),
+            Err(e) => panic!("cannot start {}: {:?}", path, e),
         }
     }
 }

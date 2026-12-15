@@ -57,6 +57,8 @@ pub fn write_raw(byte: u8) {
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
+    // (19단계) 커널 메시지는 dmesg로도 볼 수 있게 커널 기록(klog)에도 남겨요.
+    crate::klog::push_fmt(args);
     SERIAL.lock().write_fmt(args).unwrap();
 }
 

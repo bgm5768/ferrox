@@ -47,6 +47,8 @@ pub enum State {
     /// (13단계) futex WAIT: 주소 공간 l4의 addr 주소를 누가 FUTEX_WAKE할 때까지(또는 until까지) 자는 중.
     /// until이 u64::MAX면 시간 제한 없음
     WaitingForFutex { l4: u64, addr: u64, until: u64 },
+    /// (19단계) 멈춤(SIGSTOP, SIGTSTP = Ctrl+Z). SIGCONT가 올 때까지 차례를 받지 않아요.
+    Stopped,
     /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
     Finished,
 }
@@ -267,6 +269,8 @@ pub enum Handle {
 ///     파이프의 쓰는 쪽이 진짜로 닫혀야 읽는 쪽이 "파일 끝(EOF)"을 받을 수 있어서 이게 중요해요.
 pub struct OpenFile {
     pub handle: Handle,
+    /// (19단계) 열 때 쓴 경로(/proc/<pid>/fd/<n>이 보여 줘요). 파일이 아니면 비어 있어요.
+    pub path: String,
     /// 파일이면 다음에 읽고 쓸 위치
     pub offset: AtomicUsize,
     /// (12단계) 열린 파일의 상태 플래그(fcntl F_GETFL/F_SETFL). 지금은 O_NONBLOCK(0x800)만 봐요.
@@ -297,11 +301,20 @@ pub fn new_files(fds: Vec<Option<Fd>>) -> Files {
 
 impl OpenFile {
     pub fn new(handle: Handle) -> Fd {
-        Arc::new(OpenFile { handle, offset: AtomicUsize::new(0), flags: core::sync::atomic::AtomicU32::new(0) })
+        Self::with_path(handle, 0, String::new())
     }
 
     pub fn with_offset(handle: Handle, offset: usize) -> Fd {
-        Arc::new(OpenFile { handle, offset: AtomicUsize::new(offset), flags: core::sync::atomic::AtomicU32::new(0) })
+        Self::with_path(handle, offset, String::new())
+    }
+
+    /// (19단계) 경로를 기억하는 열린 파일. 파일이면 vfs에 "열렸어요"를 알려서, 열린 채 지운 파일이
+    /// 닫힐 때까지 남게 해요.
+    pub fn with_path(handle: Handle, offset: usize, path: String) -> Fd {
+        if let Handle::File { file, .. } | Handle::Dir { file, .. } = &handle {
+            crate::vfs::opened(*file);
+        }
+        Arc::new(OpenFile { handle, path, offset: AtomicUsize::new(offset), flags: core::sync::atomic::AtomicU32::new(0) })
     }
 
     /// (12단계) O_NONBLOCK이 켜져 있나요?
@@ -330,6 +343,7 @@ impl Drop for OpenFile {
             }
             Handle::PipeRead(pipe) => pipe.close_reader(),
             Handle::PipeWrite(pipe) => pipe.close_writer(),
+            Handle::File { file, .. } | Handle::Dir { file, .. } => crate::vfs::closed(*file),
             _ => {}
         }
     }
@@ -406,6 +420,22 @@ pub struct Task {
     pub exiting_since: u64,
     /// (13단계) futex WAKE가 깨웠으면 true (시간이 다 돼서 깬 것과 구별해요)
     pub futex_woken: bool,
+    /// (19단계) 사용자와 그룹(uid, gid, 보조 그룹, umask). fork가 물려주고 exec의 setuid 비트가 바꿔요.
+    pub cred: crate::vfs::Cred,
+    /// (19단계) 세션 번호(setsid). 로그인 셸이 세션을 만들어요.
+    pub sid: u64,
+    /// (19단계) 실행할 때의 인자들(널 문자로 구분) = /proc/<pid>/cmdline. ps가 보여 줘요.
+    pub cmdline: Vec<u8>,
+    /// (19단계) 실행 파일 경로 = /proc/<pid>/exe
+    pub exe: String,
+    /// (19단계) 만들어진 시각(부팅 뒤 나노초)과 nice 값(-20 ~ 19)
+    pub start_ns: u64,
+    pub nice: i32,
+    /// (19단계) 멈추거나(SIGSTOP) 다시 시작(SIGCONT)한 것을 부모가 waitpid(WUNTRACED/WCONTINUED)로 아직 못 받았어요.
+    /// 0이면 없음, 시그널 번호면 그 시그널로 멈춤, 0xffff면 다시 시작함
+    pub stop_report: u32,
+    /// (19단계) 프로세스 전체를 멈추라는 시그널(SIGSTOP 등). 스레드마다 사용자 모드로 돌아가는 순간 멈춰요.
+    pub stop_sig: u64,
 }
 
 impl Task {
@@ -448,6 +478,14 @@ impl Task {
             exiting: None,
             exiting_since: 0,
             futex_woken: false,
+            cred: crate::vfs::Cred::root(),
+            sid: 0,
+            cmdline: Vec::new(),
+            exe: String::new(),
+            start_ns: crate::clock::uptime_ns(),
+            nice: 0,
+            stop_report: 0,
+            stop_sig: 0,
         }
     }
 

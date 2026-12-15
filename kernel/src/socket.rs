@@ -34,6 +34,9 @@ use alloc::vec::Vec;
 
 pub const AF_UNSPEC: u16 = 0;
 pub const AF_INET: u16 = 2;
+/// (19단계) 넷링크: 커널과 이야기하는 소켓(busybox ip가 장치·주소·경로를 물어요)
+pub const AF_NETLINK: u16 = 16;
+pub const SOCK_RAW: u64 = 3;
 pub const SOCK_STREAM: u64 = 1;
 pub const SOCK_DGRAM: u64 = 2;
 pub const SOCK_NONBLOCK: u64 = 0x800;
@@ -66,6 +69,13 @@ const UDP_MAX: usize = net::MTU - 28;
 pub enum Kind {
     Stream,
     Dgram,
+    /// (19단계) raw ICMP(ping): 받은 ICMP 패킷을 IP 헤더째로 받고, 보낼 때는 ICMP 메시지를 그대로 보내요.
+    Raw,
+    /// (19단계) 넷링크(NETLINK_ROUTE)
+    Netlink,
+    /// (19단계) AF_UNIX 자리만: 만들 수 있고 ioctl(SIOCGIFINDEX 등, musl의 if_nametoindex가 써요)은 되지만,
+    /// 주소에 묶거나 잇지는 못해요(connect는 ENOENT, bind는 EOPNOTSUPP). 진짜 AF_UNIX는 아직이에요.
+    Unix,
 }
 
 struct Inner {
@@ -95,6 +105,11 @@ struct Inner {
     nodelay: bool,
     /// 논블로킹 connect가 실패한 이유(SO_ERROR가 한 번 꺼내 가요)
     error: Option<SysError>,
+    /// (19단계) raw ICMP: 스택 안 소켓 번호
+    raw: Option<u32>,
+    /// (19단계) 넷링크: 내 주소(pid)와 커널이 준 답(데이터그램)들
+    nl_pid: u32,
+    nl_queue: alloc::collections::VecDeque<Vec<u8>>,
 }
 
 pub struct Socket {
@@ -122,6 +137,9 @@ impl Socket {
                 broadcast: false,
                 nodelay: false,
                 error: None,
+                raw: None,
+                nl_pid: 0,
+                nl_queue: alloc::collections::VecDeque::new(),
             }),
         }
     }
@@ -134,10 +152,13 @@ impl Socket {
 /// 마지막 번호가 닫혔어요: 스택 쪽도 닫아요(TCP는 FIN, listen은 대기 중인 연결에 RST).
 impl Drop for Socket {
     fn drop(&mut self) {
-        let (udp, tcp, listener) = {
+        let (udp, tcp, listener, raw) = {
             let mut i = self.inner.lock();
-            (i.udp, i.tcp.take(), i.listener.take())
+            (i.udp, i.tcp.take(), i.listener.take(), i.raw)
         };
+        if let Some(id) = raw {
+            net::with_stack(|s| net::icmp::raw_close(s, id));
+        }
         if let Some(id) = udp {
             net::with_stack(|s| udp::close(s, id));
         }
@@ -297,19 +318,43 @@ fn settle_connect(sock: &Socket) -> Option<Result<(), SysError>> {
 
 /// socket(종류, 모양, 프로토콜). AF_INET의 SOCK_STREAM(TCP)과 SOCK_DGRAM(UDP)만 돼요.
 pub fn sys_socket(domain: u64, ty: u64, protocol: u64) -> SysResult {
+    if domain == AF_NETLINK as u64 {
+        // (19단계) NETLINK_ROUTE(0)만 있어요.
+        if protocol != 0 || !matches!(ty & 0xf, SOCK_RAW | SOCK_DGRAM) {
+            return Err(SysError::ProtoNoSupport);
+        }
+        return new_fd(Socket::new(Kind::Netlink), ty);
+    }
+    if domain == 1 {
+        if !matches!(ty & 0xf, SOCK_STREAM | SOCK_DGRAM | 5) {
+            return Err(SysError::ProtoNoSupport);
+        }
+        return new_fd(Socket::new(Kind::Unix), ty);
+    }
     if domain != AF_INET as u64 {
-        return Err(SysError::AfNoSupport); // AF_UNIX, AF_INET6 등은 아직이에요.
+        return Err(SysError::AfNoSupport); // AF_INET6 등은 아직이에요.
     }
     let kind = match ty & 0xf {
         SOCK_STREAM if matches!(protocol, 0 | 6) => Kind::Stream,
         SOCK_DGRAM if matches!(protocol, 0 | 17) => Kind::Dgram,
+        // (19단계) raw ICMP 소켓(ping). 리눅스처럼 root만 열 수 있어요.
+        SOCK_RAW if protocol == 1 => {
+            if crate::vfs::cred().euid != 0 {
+                return Err(SysError::Perm);
+            }
+            Kind::Raw
+        }
         SOCK_STREAM | SOCK_DGRAM => return Err(SysError::ProtoNoSupport),
-        _ => return Err(SysError::ProtoNoSupport), // SOCK_RAW(ping) 등
+        _ => return Err(SysError::ProtoNoSupport), // 그 밖의 raw 소켓
     };
     if !net::present() {
         return Err(SysError::NoDevice);
     }
-    new_fd(Socket::new(kind), ty)
+    let sock = Socket::new(kind);
+    if kind == Kind::Raw {
+        sock.inner.lock().raw = Some(stack(|s| net::icmp::raw_open(s))?);
+    }
+    new_fd(sock, ty)
 }
 
 fn new_fd(sock: Socket, flags: u64) -> SysResult {
@@ -326,6 +371,21 @@ fn new_fd(sock: Socket, flags: u64) -> SysResult {
 
 pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
     let sock = socket_of(fd)?;
+    match sock.kind() {
+        Kind::Unix => return Err(SysError::OpNotSupp),
+        Kind::Netlink => {
+            // struct sockaddr_nl: 종류 u16 | 빈칸 u16 | pid u32 | 그룹 u32. pid 0이면 커널이 정해요(프로세스 번호).
+            let b = syscall::user_bytes(addr, len.min(12))?;
+            if b.len() < 8 {
+                return Err(SysError::Invalid);
+            }
+            let pid = u32::from_le_bytes(b[4..8].try_into().unwrap());
+            sock.inner.lock().nl_pid = if pid == 0 { scheduler::with_current(|t| t.tgid) as u32 } else { pid };
+            return Ok(0);
+        }
+        Kind::Raw => return Ok(0),
+        _ => {}
+    }
     let (family, ip, port) = read_addr(addr, len)?;
     if family != AF_INET {
         return Err(SysError::AfNoSupport);
@@ -339,6 +399,7 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
         return Err(SysError::Invalid); // 이미 묶였어요.
     }
     match i.kind {
+        Kind::Unix => return Err(SysError::OpNotSupp),
         Kind::Dgram => {
             let id = stack(|s| udp::bind(s, port, OWNER))??;
             i.udp = Some(id);
@@ -356,6 +417,7 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
             })??;
             i.port = port;
         }
+        Kind::Raw | Kind::Netlink => {}
     }
     i.addr = ip;
     Ok(0)
@@ -410,6 +472,17 @@ pub fn sys_accept(fd: u64, addr: u64, lenp: u64, flags: u64) -> SysResult {
 pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
     let sock = socket_of(fd)?;
     let nonblock = syscall::nonblocking(fd);
+    match sock.kind() {
+        Kind::Netlink => return Ok(0),
+        // (19단계) 묶인 AF_UNIX 소켓이 하나도 없으니, 어느 경로든 "그런 소켓 없음"이에요(syslog의 /dev/log 등).
+        Kind::Unix => return Err(SysError::NotFound),
+        Kind::Raw => {
+            let (family, ip, _) = read_addr(addr, len)?;
+            sock.inner.lock().peer = if family == AF_UNSPEC { None } else { Some((fix_dst(ip), 0)) };
+            return Ok(0);
+        }
+        _ => {}
+    }
     let (family, ip, port) = read_addr(addr, len)?;
     let kind = sock.kind();
     if kind == Kind::Dgram {
@@ -486,6 +559,28 @@ pub fn send(sock: &Socket, bytes: &[u8], flags: u64, nonblock: bool, to: Option<
     let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
     let nosignal = flags & MSG_NOSIGNAL != 0;
     match sock.kind() {
+        Kind::Unix => Err(SysError::NotConnected),
+        Kind::Raw => {
+            let (id, peer) = {
+                let i = sock.inner.lock();
+                (i.raw.ok_or(SysError::BadFd)?, i.peer)
+            };
+            let _ = id;
+            let (dst, _) = to.or(peer).ok_or(SysError::DestAddrRequired)?;
+            if bytes.len() > UDP_MAX + 8 {
+                return Err(SysError::MsgSize);
+            }
+            stack(|s| net::icmp::raw_send(s, fix_dst(dst), bytes))??;
+            net::kick();
+            Ok(bytes.len() as u64)
+        }
+        Kind::Netlink => {
+            let pid = netlink_pid(sock);
+            let mut replies = Vec::new();
+            crate::netif::netlink_request(bytes, pid, &mut replies)?;
+            sock.inner.lock().nl_queue.extend(replies);
+            Ok(bytes.len() as u64)
+        }
         Kind::Dgram => {
             let id = ensure_udp(sock)?;
             let (peer, shut_wr) = {
@@ -538,6 +633,42 @@ pub fn recv(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
         return Err(SysError::Invalid);
     }
     match sock.kind() {
+        Kind::Unix => Err(SysError::NotConnected),
+        Kind::Raw => {
+            let (id, timeout) = {
+                let i = sock.inner.lock();
+                (i.raw.ok_or(SysError::BadFd)?, i.rcvtimeo)
+            };
+            let (from, data) = wait(nonblock, timeout, |s| net::icmp::raw_take(s, id, peek).map(Ok))?;
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            let len = if flags & MSG_TRUNC != 0 { data.len() } else { n };
+            Ok((len as u64, Some((from, 0))))
+        }
+        Kind::Netlink => {
+            let (nonblock, timeout) = (nonblock, sock.inner.lock().rcvtimeo);
+            let deadline = if timeout == 0 { u64::MAX } else { net::now_ticks() + timeout };
+            loop {
+                let got = {
+                    let mut i = sock.inner.lock();
+                    if peek { i.nl_queue.front().cloned() } else { i.nl_queue.pop_front() }
+                };
+                if let Some(data) = got {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    let len = if flags & MSG_TRUNC != 0 { data.len() } else { n };
+                    return Ok((len as u64, None));
+                }
+                // 답은 요청을 보낼 때 바로 만들어요. 비어 있으면 더 올 것이 없어요(알림 그룹은 없어요).
+                if nonblock || net::now_ticks() >= deadline {
+                    return Err(SysError::Again);
+                }
+                if scheduler::signal_pending() {
+                    return Err(SysError::Interrupted);
+                }
+                scheduler::sleep(10);
+            }
+        }
         Kind::Dgram => {
             let id = ensure_udp(sock)?;
             let (peer, timeout) = {
@@ -603,12 +734,12 @@ pub fn recv(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
 pub fn sys_sendto(fd: u64, ptr: u64, len: u64, flags: u64, addr: u64, alen: u64) -> SysResult {
     let sock = socket_of(fd)?;
     let bytes = syscall::user_bytes(ptr, len.min(syscall::MAX_IO))?;
-    let to = if addr != 0 && sock.kind() == Kind::Dgram {
+    let to = if addr != 0 && matches!(sock.kind(), Kind::Dgram | Kind::Raw) {
         let (family, ip, port) = read_addr(addr, alen)?;
         if family != AF_INET {
             return Err(SysError::AfNoSupport);
         }
-        if port == 0 {
+        if port == 0 && sock.kind() == Kind::Dgram {
             return Err(SysError::Invalid);
         }
         Some((ip, port))
@@ -637,6 +768,10 @@ pub fn sys_recvfrom(fd: u64, ptr: u64, len: u64, flags: u64, addr: u64, lenp: u6
     }
     let buf = syscall::user_bytes_mut(ptr, len.min(syscall::MAX_IO))?;
     let (n, from) = recv(&sock, buf, flags, syscall::nonblocking(fd))?;
+    if sock.kind() == Kind::Netlink {
+        write_nl_addr(addr, lenp, 0)?;
+        return Ok(n);
+    }
     match from {
         Some((ip, port)) => write_addr(addr, lenp, ip, port)?,
         None if addr != 0 => {
@@ -679,7 +814,7 @@ pub fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
             return Err(SysError::MsgSize);
         }
     }
-    let to = if name != 0 && sock.kind() == Kind::Dgram {
+    let to = if name != 0 && matches!(sock.kind(), Kind::Dgram | Kind::Raw) {
         let (_, ip, port) = read_addr(name, namelen)?;
         Some((ip, port))
     } else {
@@ -706,7 +841,9 @@ pub fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
         crate::linux::write_user(base, &buf[at..at + k])?;
         at += k;
     }
-    if name != 0 {
+    if name != 0 && sock.kind() == Kind::Netlink {
+        write_nl_addr(name, msg + 8, 0)?;
+    } else if name != 0 {
         let (ip, port) = from.or_else(|| peer_of(&sock).map(|p| (p.2, p.3))).unwrap_or((ZERO_IP, 0));
         write_addr(name, msg + 8, ip, port)?;
     } else {
@@ -758,8 +895,38 @@ fn peer_of(sock: &Socket) -> Option<(Ipv4, u16, Ipv4, u16)> {
     i.peer.map(|(ip, port)| (i.addr, i.port, ip, port))
 }
 
+/// (19단계) 넷링크 소켓의 내 주소(pid). bind 전이면 지금 정해요.
+fn netlink_pid(sock: &Socket) -> u32 {
+    let mut i = sock.inner.lock();
+    if i.nl_pid == 0 {
+        i.nl_pid = scheduler::with_current(|t| t.tgid) as u32;
+    }
+    i.nl_pid
+}
+
+/// struct sockaddr_nl(12바이트): AF_NETLINK | 0 | pid | 그룹 0
+fn write_nl_addr(ptr: u64, lenp: u64, pid: u32) -> Result<(), SysError> {
+    if ptr == 0 || lenp == 0 {
+        return Ok(());
+    }
+    let len = u32::from_le_bytes(syscall::user_bytes(lenp, 4)?.try_into().unwrap()) as usize;
+    let mut b = [0u8; 12];
+    b[0..2].copy_from_slice(&AF_NETLINK.to_le_bytes());
+    b[4..8].copy_from_slice(&pid.to_le_bytes());
+    let n = len.min(12);
+    if n > 0 {
+        crate::linux::write_user(ptr, &b[..n])?;
+    }
+    crate::linux::write_user(lenp, &12u32.to_le_bytes())
+}
+
 pub fn sys_getsockname(fd: u64, addr: u64, lenp: u64) -> SysResult {
     let sock = socket_of(fd)?;
+    if sock.kind() == Kind::Netlink {
+        let pid = netlink_pid(&sock);
+        write_nl_addr(addr, lenp, pid)?;
+        return Ok(0);
+    }
     let (ip, port) = match peer_of(&sock) {
         Some((ip, port, _, _)) if sock.inner.lock().tcp.is_some() => (ip, port),
         _ => {
@@ -823,6 +990,7 @@ pub fn sys_setsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64) -> Sys
         (IPPROTO_TCP, TCP_NODELAY) => i.nodelay = read_int(val, len)? != 0,
         (IPPROTO_TCP, _) => {}
         (IPPROTO_IP, _) => {} // IP_TOS, IP_TTL 등: 받아 두기만 해요.
+        (1 | 255 | 270, _) => {} // (19단계) IPPROTO_ICMP, SOL_RAW, SOL_NETLINK: 받아 두기만 해요.
         _ => return Err(SysError::NoProtoOpt),
     }
     Ok(0)
@@ -848,9 +1016,9 @@ pub fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, lenp: u64) -> Sy
     let value: i32 = {
         let mut i = sock.inner.lock();
         match (level, name) {
-            (SOL_SOCKET, SO_TYPE) => if i.kind == Kind::Stream { 1 } else { 2 },
-            (SOL_SOCKET, SO_DOMAIN) => AF_INET as i32,
-            (SOL_SOCKET, SO_PROTOCOL) => if i.kind == Kind::Stream { 6 } else { 17 },
+            (SOL_SOCKET, SO_TYPE) => match i.kind { Kind::Stream => 1, Kind::Dgram => 2, _ => 3 },
+            (SOL_SOCKET, SO_DOMAIN) => if i.kind == Kind::Netlink { AF_NETLINK as i32 } else { AF_INET as i32 },
+            (SOL_SOCKET, SO_PROTOCOL) => match i.kind { Kind::Stream => 6, Kind::Dgram => 17, Kind::Raw => 1, Kind::Netlink | Kind::Unix => 0 },
             (SOL_SOCKET, SO_ERROR) => {
                 let e = i.error.take().or_else(|| {
                     i.tcp.as_ref().and_then(|c| tcp::error_of(c))
@@ -897,6 +1065,13 @@ pub fn poll_bits(sock: &Socket) -> u16 {
         (i.kind, i.udp, i.tcp.clone(), i.listener.clone(), i.connecting, i.shut_rd, i.shut_wr)
     };
     match kind {
+        Kind::Unix => 0,
+        Kind::Raw => {
+            let id = sock.inner.lock().raw;
+            let readable = id.is_some_and(|id| net::with_stack(|s| net::icmp::raw_peek_len(s, id)).flatten().is_some());
+            POLLOUT | if readable { POLLIN } else { 0 }
+        }
+        Kind::Netlink => POLLOUT | if sock.inner.lock().nl_queue.is_empty() { 0 } else { POLLIN },
         Kind::Dgram => {
             let readable = udp.is_some_and(|id| net::with_stack(|s| udp::peek_len(s, id)).flatten().is_some());
             let mut bits = POLLOUT;
@@ -942,10 +1117,16 @@ pub fn poll_bits(sock: &Socket) -> u16 {
 
 /// FIONREAD: 지금 바로 읽을 수 있는 바이트 수
 pub fn pending(sock: &Socket) -> usize {
-    let (udp, tcp) = {
+    let (udp, tcp, raw) = {
         let i = sock.inner.lock();
-        (i.udp, i.tcp.clone())
+        if i.kind == Kind::Netlink {
+            return i.nl_queue.front().map_or(0, |d| d.len());
+        }
+        (i.udp, i.tcp.clone(), i.raw)
     };
+    if let Some(id) = raw {
+        return net::with_stack(|s| net::icmp::raw_peek_len(s, id).unwrap_or(0)).unwrap_or(0);
+    }
     if let Some(c) = tcp {
         return tcp::pending_bytes(&c);
     }

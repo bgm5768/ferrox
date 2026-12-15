@@ -24,7 +24,7 @@ use core::ptr::null_mut;
 pub const HEAP_START: u64 = 0x0000_5000_0000_0000;
 /// 4단계에서는 램디스크 파일 시스템의 파일 내용도 힙에 들어가서 4 MiB로 늘렸어요.
 /// (태스크 스택은 이제 힙이 아니라 가드 페이지가 있는 따로 영역에서 받아요. kstack.rs)
-pub const HEAP_SIZE: u64 = 32 * 1024 * 1024; // (11단계) 4 MiB → 32 MiB: 램디스크에 Lua 같은 큰 C 프로그램과 그 파일이 들어가요
+pub const HEAP_SIZE: u64 = 192 * 1024 * 1024; // (19단계) 32 MiB → 192 MiB: busybox, 큰 파일(램디스크 96 MiB까지), 디스크 캐시
 
 /// 빈 조각의 머리. 빈 조각의 맨 앞 16바이트에 그대로 적혀 있어요.
 struct FreeBlock {
@@ -54,6 +54,13 @@ pub static HEAP_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("hea
 pub static ALLOCATOR: Locked =
     Locked(IrqLock::named(&HEAP_CLASS, ListHeap { head: null_mut(), size: 0, used: 0, live: 0, total_allocs: 0 }));
 
+static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// (19단계) 힙을 쓸 수 있나요? (커널 기록이 힙이 생기기 전에는 아무것도 남기지 않으려고 봐요)
+pub fn ready() -> bool {
+    READY.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// 힙 페이지들을 매핑하고, 힙 전체를 커다란 빈 조각 하나로 등록해요.
 pub fn init() -> Result<(), &'static str> {
     let mut page = HEAP_START;
@@ -65,6 +72,7 @@ pub fn init() -> Result<(), &'static str> {
     let mut heap = ALLOCATOR.0.lock();
     heap.size = HEAP_SIZE;
     unsafe { heap.insert_free(HEAP_START, HEAP_SIZE) };
+    READY.store(true, core::sync::atomic::Ordering::Release);
     Ok(())
 }
 

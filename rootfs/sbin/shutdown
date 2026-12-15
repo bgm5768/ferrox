@@ -1,0 +1,9 @@
+#!/bin/sh
+# Ferrox: busybox에는 shutdown이 없어서 poweroff, reboot으로 넘겨요.
+# shutdown -h now -> 끄기, shutdown -r now -> 다시 켜기
+for a in "$@"; do
+    case "$a" in
+        -r|-r*) exec reboot ;;
+    esac
+done
+exec poweroff

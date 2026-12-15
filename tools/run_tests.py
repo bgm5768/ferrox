@@ -45,6 +45,9 @@ import codecs
 import shutil
 import glob
 
+# (19단계) ash의 프롬프트. root는 "root@ferrox:~# ", 다른 사용자는 "$ "예요.
+PROMPT = r"(root@ferrox:[^\n]*# |\n\$ )"
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 글자 -> QEMU sendkey 이름 (US 키보드)
@@ -100,7 +103,9 @@ class Machine:
 
     def output(self):
         with self.lock:
-            return re.sub(r"\x1b?\[\d+(;\d+)*m", "", self.log)  # 색깔 코드 빼기
+            # 색깔 코드와 커서 이동 같은 터미널 제어 글자는 빼요(19단계: busybox 프로그램이 많이 써요).
+            text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]|\x1b[=>78cM]", "", self.log)
+            return re.sub(r"\[\d+(;\d+)*m", "", text)
 
     def monitor(self, command):
         self.mon.sendall((command + "\n").encode())
@@ -128,19 +133,33 @@ class Machine:
             else:
                 self.monitor("sendkey " + KEYS.get(ch, ch))
 
+    def quiet(self):
+        """(19단계) 셸이 친 글자를 되돌려 찍지 않게 해요(stty -echo). 그러면 ash가 줄 편집 없이 한 줄씩 읽어서,
+        시리얼에는 명령의 출력과 프롬프트만 남아요. 처음 run 때 한 번만 해요."""
+        if getattr(self, "_quiet", False):
+            return
+        self._quiet = True
+        start = len(self.output())
+        self.type("stty -echo\n")
+        self.wait_for(PROMPT, start + 10, 20)
+        time.sleep(0.3)
+
     def run(self, command, timeout=30):
         """명령을 치고 다음 프롬프트까지 기다려서, 그 사이의 출력을 돌려줘요.
         커널의 진행 메시지([proc], [sched] ...)는 빼고 돌려줘요."""
+        self.quiet()
         start = len(self.output())
         self.type(command + "\n")
-        # 키보드 메아리는 화면에만 찍히고 시리얼에는 안 와요. 그래서 친 뒤의 출력은 곧바로 결과예요.
         body_start = start
-        m = self.wait_for(r"my_os:[^\n]*\$ ", body_start, timeout)
+        m = self.wait_for(PROMPT, body_start, timeout)
         if m is None:
             return None
         time.sleep(0.2)  # 프롬프트 뒤에 늦게 오는 커널 메시지를 기다려요(다음 명령에 섞이지 않게).
         body = self.output()[body_start: body_start + m.start()].replace("\r", "")
         lines = [l for l in body.split("\n") if not re.match(r"^\[[a-z]+\]", l)]
+        # 셸이 친 명령을 되돌려 찍었다면(stty echo 상태) 첫 줄은 빼요.
+        if lines and lines[0].strip().endswith(command.strip()):
+            lines = lines[1:]
         return "\n".join(lines)
 
     def screenshot(self, name):
@@ -300,8 +319,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says my_os, environment comes from /etc/environment",
-          "uname: my_os 18.0 x86_64" in out and "PATH=/bin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (19.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 19.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -325,14 +344,14 @@ def stage11_tests(m, check):
           and "sum of seq 1 5 = 15, exit 0" in out, out)
 
     check("C: system() with a pipeline inside", "\n3\n" in out, out)
-    out = m.run("sh -c echo hi from sh") or ""
+    out = m.run("sh -c 'echo hi from sh'") or ""
     check("sh -c runs one command line", out.strip() == "hi from sh", out)
 
     out = m.run("cdynamic") or ""
     check("a dynamically linked program is refused with a clear message", "-static" in out and "dynamic linking works" not in out, out)
 
-    out = m.run("ccrash") or ""
-    check("C: a NULL pointer write ends only that program (signal 11)", "code -11" in out, out)
+    out = m.run("ccrash; echo rc=$?") or ""
+    check("C: a NULL pointer write ends only that program (signal 11)", "Segmentation fault" in out and "rc=139" in out, out)
     out = m.run("echo shell still alive") or ""
     check("C: the shell survives the crash", "shell still alive" in out, out)
 
@@ -348,7 +367,7 @@ def stage11_tests(m, check):
     m.type('lua -e "while true do end"\n')
     time.sleep(2)
     m.monitor("sendkey ctrl-c")
-    stopped = m.wait_for(r"my_os:[^\n]*\$ ", start, 20)
+    stopped = m.wait_for(PROMPT, start, 20)
     check("Ctrl+C stops a Linux program in an endless loop", bool(stopped), m.output()[start:][-300:])
     time.sleep(0.3)
     m.screenshot("12-linux-c-programs")
@@ -376,7 +395,6 @@ def stage11_tests(m, check):
 FWD_UDP, FWD_TCP, FWD_HTTP = 5555, 5577, 5580
 # (14단계) 서비스: 127.0.0.1:5581 -> OS 8080 (web), 127.0.0.1:5582 -> OS 8081 (www)
 FWD_WEB, FWD_WWW = 5581, 5582
-PROMPT = r"my_os:[^\n]*\$ "
 
 
 def start_http_server():
@@ -557,14 +575,14 @@ def stage13_tests(m, check):
     out = m.run("cthread", timeout=120) or ""
     check("threads: create/join, mutex counter, condvar, TLS, blocking, timed waits, signals, cancel, fork (cthread)",
           bool(re.search(r"cthread: all \d+ checks passed", out)), out)
-    out = m.run("cthread exit", timeout=60) or ""
+    out = m.run("cthread exit; echo rc=$?", timeout=60) or ""
     check("threads: exit() in one thread ends the whole process (exit code 7)",
-          "thread calls exit(7)" in out and "exited with code 7" in out, out)
-    out = m.run("cthread mainexit", timeout=60) or ""
+          "thread calls exit(7)" in out and "rc=7" in out, out)
+    out = m.run("cthread mainexit; echo rc=$?", timeout=60) or ""
     check("threads: main calls pthread_exit, the other thread still finishes, exit code 0",
-          "finished after main called pthread_exit" in out and "exited with code" not in out, out)
-    out = m.run("cthread crash", timeout=60) or ""
-    check("threads: a crash in one thread ends the whole process with SIGSEGV", "exited with code -11, crashed" in out, out)
+          "finished after main called pthread_exit" in out and "rc=0" in out, out)
+    out = m.run("cthread crash; echo rc=$?", timeout=60) or ""
+    check("threads: a crash in one thread ends the whole process with SIGSEGV", "Segmentation fault" in out and "rc=139" in out, out)
 
     start = len(m.output())
     m.type("cthread wait\n")
@@ -590,7 +608,7 @@ def stage13_tests(m, check):
     start = len(m.output())
     m.run("pigz -n -p 4 -k -f /tmp/n.txt", timeout=60)
     threads = m.output()[start:].count("새 스레드")
-    out = m.run("wc -c /tmp/n.txt.gz") or ""
+    out = m.run("wc -c < /tmp/n.txt.gz") or ""
     check("pigz (real pthread program, built unchanged): compresses with %d threads, same bytes as on Linux (%d)" % (threads, expect),
           out.strip() == str(expect) and threads >= 2, "%s (threads %d)" % (out, threads))
     out = m.run("pigz -d -c /tmp/n.txt.gz | wc -l", timeout=60) or ""
@@ -605,8 +623,15 @@ def stage13_tests(m, check):
     def tasks(text):
         found = re.search(r"tasks\s+(\d+)", text)
         return int(found.group(1)) if found else -1
+    # (19단계) 셸(ash)도 명령을 돌릴수록 기록·해시 표 때문에 메모리가 조금 늘어요. 그래서 위에서 한 번 돌려
+    # 셸을 데운 뒤, 같은 스레드 프로그램들을 한 번 더 돌린 앞뒤만 비교해요. 서비스(web, www)와 셸 때문에
+    # 쓰는 프레임이 위아래로 200개쯤 흔들려서, 1 MiB(256 프레임) 안이면 새는 것이 없다고 봐요.
+    # (스레드 30개쯤의 스택과 페이지 표가 새면 한 번에 그보다 훨씬 많이 늘어요.)
+    before = m.run("mem") or ""
+    m.run("cthread exit >/dev/null; cthread mainexit >/dev/null; cthread crash >/dev/null 2>&1; cthread >/dev/null; echo again", timeout=180)
+    after = m.run("mem") or ""
     check("threads: every thread is cleaned up, no memory leaks (frames %d -> %d)" % (frames(before), frames(after)),
-          tasks(after) == tasks(before) and 0 <= frames(after) - frames(before) <= 4, before + after)
+          tasks(after) == tasks(before) and frames(after) > 0 and frames(after) - frames(before) <= 256, before + after)
 
     # (14단계) CPU 여러 개: 스레드가 정말 여러 CPU에서 동시에 도는지, 그래도 안 망가지는지
     out = m.run("csmp", timeout=180) or ""
@@ -735,6 +760,189 @@ def rx_by_cpu(text):
     return counts, queue_cpus
 
 
+# ---- (19단계) 리눅스 기본 명령어 (busybox + ash) ----------------------------------------
+def stage19_tests(m, check):
+    """(19단계) 리눅스에서 쓰던 명령어가 그대로 되는지 종류별로 봐요."""
+    import hashlib
+
+    def ok(name, cmd, want, timeout=30, absent=()):
+        out = m.run(cmd, timeout=timeout) or ""
+        good = True
+        for w in want:
+            if w.startswith("re:"):
+                good = good and bool(re.search(w[3:], out))
+            else:
+                good = good and w in out
+        for w in absent:
+            good = good and w not in out
+        check(name, good, out)
+        return out
+
+    # 파일 다루기
+    ok("files: mkdir -p, touch, ls -al shows mode, owner and date",
+       "cd /tmp && mkdir -p a/b/c && touch a/b/c/f && ls -al a/b/c",
+       ["re:-rw-r--r--\\s+1 root\\s+root\\s+0 \\w{3}\\s+\\d+ \\d\\d:\\d\\d f", "re:drwxr-xr-x .* \\.\\."])
+    ok("files: cp -r, mv, find, rm -r",
+       "cp -r /tmp/a /tmp/a2 && mv /tmp/a2 /tmp/a3 && find /tmp/a3 -type f && rm -r /tmp/a3; ls /tmp/a3",
+       ["/tmp/a3/b/c/f", "No such file or directory"])
+    ok("files: symbolic link (ln -s, readlink, ls -l arrow)",
+       "ln -s /etc/hostname /tmp/hl && readlink /tmp/hl && cat /tmp/hl && ls -l /tmp/hl",
+       ["/etc/hostname\nferrox", "re:lrwxrwxrwx .* /tmp/hl -> /etc/hostname"])
+    ok("files: hard link counts (ln, stat -c %h)",
+       "echo data > /tmp/h1 && ln /tmp/h1 /tmp/h2 && stat -c '%h %s' /tmp/h1 && echo more >> /tmp/h2 && cat /tmp/h1",
+       ["2 5", "data\nmore"])
+    ok("files: chmod and chown change what ls shows",
+       "chmod 640 /tmp/h1 && chown user:users /tmp/h1 && stat -c '%A %U %G' /tmp/h1",
+       ["-rw-r----- user users"])
+    ok("files: timestamps (touch -d, stat %y)",
+       "touch -d '2021-03-04 05:06:07' /tmp/h1 && stat -c %y /tmp/h1", ["2021-03-04 05:06:07"])
+    ok("files: du and df", "du -s /etc && df -h /", ["Filesystem", "re:\\d+\\s+/etc"])
+    ok("files: tar czf / tar tzf",
+       "cd /tmp && tar czf t.tgz a && tar tzf t.tgz", ["a/b/c/f"])
+    ok("files: gzip and gunzip -c",
+       "echo zipped text > /tmp/g && gzip /tmp/g && ls /tmp/g.gz && gunzip -c /tmp/g.gz", ["/tmp/g.gz", "zipped text"])
+    ok("files: md5sum and sha256sum match Python",
+       "md5sum /etc/hostname; sha256sum /etc/hostname",
+       [hashlib.md5(b"ferrox\n").hexdigest(), hashlib.sha256(b"ferrox\n").hexdigest()])
+    ok("files: a 2 MiB file on /disk (dd, ls -l, cmp)",
+       "dd if=/dev/urandom of=/disk/big bs=1024 count=2048 2>/dev/null; cp /disk/big /tmp/big; cmp /disk/big /tmp/big && ls -l /disk/big && rm /disk/big /tmp/big",
+       ["2097152"], timeout=90)
+
+    # 글자 다루기
+    ok("text: sort | uniq -c", "printf 'b\\na\\nb\\n' | sort | uniq -c", ["re:1 a\\n\\s+2 b"])
+    ok("text: cut, sed, awk, tr",
+       "echo a:b:c | cut -d: -f2; echo hello | sed s/l/L/g; echo 1 2 3 | awk '{print $1+$2+$3}'; echo abc | tr a-z A-Z",
+       ["b\nheLLo\n6\nABC"])
+    ok("text: grep -E, head, tail, wc -l",
+       "grep -E '^(root|user):' /etc/passwd | cut -d: -f1; seq 10 | tail -n 2; wc -l < /etc/passwd",
+       ["root\nuser\n9\n10\n4"])
+    ok("text: diff -u, xargs, tee",
+       "printf '1\\n2\\n' > /tmp/d1; printf '1\\n3\\n' > /tmp/d2; diff -u /tmp/d1 /tmp/d2; seq 3 | xargs echo; echo teed | tee /tmp/t1 > /dev/null; cat /tmp/t1",
+       ["-2", "+3", "1 2 3", "teed"])
+    ok("text: more and less print a short file and exit when not on a screen", "less /etc/hostname | cat; more /etc/hostname", ["ferrox\nferrox"])
+
+    # 시스템
+    ok("system: uname -a, hostname, whoami, id",
+       "uname -a; hostname; whoami; id",
+       ["Linux ferrox 19.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+    ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
+    ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
+    ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
+       ["MemTotal:", "init", "null", "zero", "tty", "urandom", "\n5\nnull ok"])
+    ok("system: mount, dmesg, env, which, kill -l",
+       "mount | head -n 3; dmesg | grep -c ok; env | grep ^HOME=; which ls; kill -l | head -n 1",
+       ["proc on /proc", "HOME=/root", "/bin/ls", "HUP"])
+    ok("system: top -b -n 1", "top -b -n 1 | head -n 4", ["Mem:", "CPU:", "PID"])
+    ok("system: sleep and timeout", "time sleep 0.3; timeout 1 sleep 5; echo rc=$?", ["real\t0m 0.3", "rc=143"], timeout=40)
+
+    # 사용자와 권한
+    ok("users: su to another user, permissions are checked",
+       "su user -c 'id; ls /root; cat /etc/shadow; echo hi > /home/user/mine && ls -l /home/user/mine'",
+       ["uid=1000(user) gid=1000(user)", "Permission denied", "re:-rw-r--r-- .*user\\s+user .*mine"])
+    ok("users: adduser -D adds a user and a home directory",
+       "adduser -D bob && grep bob /etc/passwd && ls -ld /home/bob && su bob -c whoami",
+       ["bob:x:1001:1001", "re:drwx.* bob\\s+bob", "\nbob"])
+
+    # 네트워크
+    ok("network: ifconfig, ip addr, ip route, route -n",
+       "ifconfig eth0; ip addr show eth0; ip route; route -n",
+       ["inet addr:10.0.2.15", "10.0.2.15/24", "default via 10.0.2.2", "re:0\\.0\\.0\\.0\\s+10\\.0\\.2\\.2"])
+    ok("network: ping 127.0.0.1, netstat -tln", "ping -c 1 127.0.0.1; netstat -tln",
+       ["1 packets received", ":8080", "LISTEN"], timeout=30)
+
+    # 셸 기능 (ash)
+    ok("shell: $PATH, quoting, 2>, &&, ||, $(...), for loop",
+       "echo $PATH; echo 'a  b' \"$HOME\"; ls /nothere 2>/dev/null || echo failed; true && echo yes; echo $(echo sub); for i in 1 2 3; do printf $i; done; echo",
+       ["/bin:/sbin:/usr/bin:/usr/sbin", "a  b /root", "failed", "yes", "sub", "123"])
+    ok("shell: bash -c and sh scripts", "printf 'echo script $1\\n' > /tmp/s.sh; sh /tmp/s.sh one; bash -c 'echo from bash'",
+       ["script one", "from bash"])
+
+    # 화면이 있는 셸: 메아리를 켜고 키를 직접 눌러 봐요.
+    m.run("stty echo")
+    start = len(m.output())
+    m.type("echo history-check-1\n")
+    m.wait_for(PROMPT, start + 30, 15)
+    time.sleep(0.5)
+    start = len(m.output())
+    m.monitor("sendkey up")
+    time.sleep(0.5)
+    m.monitor("sendkey ret")
+    m.wait_for(PROMPT, start + 5, 15)
+    out = m.output()[start:]
+    check("keys: Up arrow brings back the last command", out.count("history-check-1") >= 2, out)
+    out = m.run("history | tail -n 3") or ""
+    check("keys: history lists it", "echo history-check-1" in out, out)
+
+    start = len(m.output())
+    m.type("ech")
+    m.monitor("sendkey tab")
+    time.sleep(0.5)
+    m.type(" tab-check\n")
+    m.wait_for(PROMPT, start + 10, 15)
+    out = m.output()[start:]
+    check("keys: Tab completes a command name (ech -> echo)", "\ntab-check" in out.replace("\r", ""), out)
+
+    start = len(m.output())
+    m.type("sleep 30\n")
+    time.sleep(1.5)
+    m.monitor("sendkey ctrl-z")
+    stopped = m.wait_for(r"Stopped", start, 10)
+    m.wait_for(PROMPT, start + 10, 10)
+    out = m.run("jobs") or ""
+    check("job control: Ctrl+Z stops sleep, jobs shows it", bool(stopped) and "sleep 30" in out, out)
+    start = len(m.output())
+    m.type("fg\n")
+    time.sleep(1.5)
+    m.monitor("sendkey ctrl-c")
+    back = m.wait_for(PROMPT, start + 3, 10)
+    out = m.run("jobs; echo after-fg") or ""
+    check("job control: fg brings it back, Ctrl+C ends it", bool(back) and "after-fg" in out and "sleep" not in out, out)
+
+    start = len(m.output())
+    m.type("vi /tmp/v.txt\n")
+    time.sleep(2)
+    m.type("ihello from vi")
+    m.monitor("sendkey esc")
+    time.sleep(0.5)
+    m.screenshot("19-vi")
+    m.type(":wq\n")
+    m.wait_for(PROMPT, start + 10, 15)
+    out = m.run("cat /tmp/v.txt") or ""
+    check("vi: insert text, :wq saves the file", out.strip() == "hello from vi", out)
+
+    start = len(m.output())
+    m.type("less /etc/passwd\n")
+    time.sleep(2)
+    m.type("q")
+    back = m.wait_for(PROMPT, start + 10, 10)
+    check("less: opens a file on the screen, q quits", bool(back), m.output()[start:][-300:])
+
+    start = len(m.output())
+    m.type("top\n")
+    time.sleep(3)
+    m.screenshot("19-top")
+    m.type("q")
+    back = m.wait_for(PROMPT, start + 10, 10)
+    check("top: full-screen view, q quits", bool(back) and "Load average" in m.output()[start:], m.output()[start:][-300:])
+
+    start = len(m.output())
+    m.type("tail -f /etc/hostname\n")
+    time.sleep(2)
+    m.monitor("sendkey ctrl-c")
+    back = m.wait_for(PROMPT, start + 10, 10)
+    check("tail -f waits for more, Ctrl+C ends it", bool(back) and "ferrox" in m.output()[start:], m.output()[start:][-300:])
+
+    m.type("clear\n")
+    time.sleep(0.5)
+    m.type("ls -al --color=always /etc | head -n 12\n")
+    time.sleep(2)
+    m.screenshot("19-ls-al")
+    m.type("stty -echo\n")
+    time.sleep(1)
+    out = m.run("echo quiet again") or ""
+    check("the shell is fine after the screen programs", "quiet again" in out, out)
+
+
 def stage18_tests(m, check):
     """(18단계) virtio-net: 카드가 켜졌는지, 받기 줄 인터럽트(MSI-X)가 정해진 CPU에서 처리되는지, 동시 연결,
     CPU별 힙 바구니, 일꾼 여러 개짜리 웹 서버."""
@@ -745,8 +953,9 @@ def stage18_tests(m, check):
           bool(re.search(r"virtio-net NIC: MAC [0-9a-f:]+, 1 queue pair\(s\) of \d+ .*MSI-X on", boot))
           and bool(re.search(r"virtio-net: 1 RX queue interrupt\(s\) via MSI-X, handled on CPU \d", boot)),
           "\n".join(l for l in boot.split("\n") if "virtio" in l))
-    out = (m.run("ifconfig") or "") + (m.run("lspci") or "")
-    check("virtio-net: ifconfig shows the card and MSI-X, lspci names it",
+    # (19단계) ifconfig는 이제 busybox 것이에요. 카드 종류는 예전 셸(fsh)의 ifconfig가 보여 줘요.
+    out = (m.run("fsh -c ifconfig") or "") + (m.run("lspci") or "")
+    check("virtio-net: fsh's ifconfig shows the card and MSI-X, lspci names it",
           "virtio-net (1 queue)" in out and "MSI-X" in out and "(virtio-net)" in out, out)
 
     m.run("lockstat reset")
@@ -788,7 +997,7 @@ def stage18_other_nics(mode, check, cpus):
     try:
         up = m.wait_for(PROMPT, 0, 90) and m.wait_for(r"TCP 포트 8081", 0, 30)
         boot = m.output()
-        out = (m.run("ifconfig") or "") if up else ""
+        out = (m.run("fsh -c ifconfig") or "") if up else ""
         check("e1000 still works: MYOS_NIC=e1000 boots, gets DHCP, ifconfig shows e1000",
               bool(up) and "e1000 NIC: MAC" in boot and "DHCP: 10.0.2.15" in boot and "  e1000  MAC" in out,
               boot[-1500:] + out)
@@ -883,7 +1092,7 @@ def main():
             return machine.output()[start:]
         time.sleep(0.3)
         machine.type(answer + "\n")
-        machine.wait_for(r"my_os:[^\n]*\$ ", start, timeout)
+        machine.wait_for(PROMPT, start, timeout)
         time.sleep(0.2)
         return machine.output()[start:].replace("\r", "")
 
@@ -906,7 +1115,7 @@ def main():
 
         out = m.run("ls /bin | grep e") or ""
         names = set(out.split())
-        check("2-stage pipe: ls /bin | grep e", {"shell", "hello", "head", "grep", "seq"} <= names
+        check("2-stage pipe: ls /bin | grep e", {"hello", "grep", "sed", "echo", "date", "uname"} <= names
               and "cat" not in names and "ls" not in names, out)
 
         out = m.run("seq 20 | sort -rn | head -n 3") or ""
@@ -925,40 +1134,41 @@ def main():
         check("redirect: > and >> into a file", out.split("\n")[:2] == ["hello pipes", "second line"], out)
         out = m.run("cat < /tmp/a.txt | wc") or ""
         check("redirect input: cat < file | wc", out.split() == ["2", "4", "24"], out)
-        out = m.run("ps | grep shell") or ""
-        check("built-in in a pipe: ps | grep shell", "shell" in out and "PID" not in out, out)
+        out = m.run("ps | grep 'sh -l'") or ""
+        check("ps in a pipe: ps | grep 'sh -l' finds the login shell", "sh -l" in out and "PID" not in out, out)
         out = m.run("ps") or ""
         check("no zombies left behind", "zombie" not in out, out)
 
-        out = m.run("sleep 1 &") or ""
-        job = re.search(r"\[(\d+)\] sleep 1", out)
-        check("background job starts: sleep 1 &", bool(job), out)
+        out = m.run("sleep 1 &", timeout=5)
+        check("background job starts: sleep 1 & (the prompt comes back at once)", out is not None, str(out))
         out = m.run("jobs") or ""
-        check("jobs lists it", "sleep 1" in out, out)
-        out = m.run("wait") or ""
-        check("wait reaps it and reports done", bool(job) and ("[%s] done" % job.group(1)) in out, out)
+        check("jobs lists it", "sleep 1" in out and "Running" in out, out)
+        # ash는 일이 끝났다는 알림([1]+ Done)을 다음 프롬프트 앞에 찍어요. 그게 지나간 뒤에 쳐요.
+        time.sleep(2)
+        out = m.run("wait; echo waited rc=$?; jobs") or ""
+        check("wait reaps it, no jobs left", "waited rc=0" in out and "sleep" not in out, out)
 
         # Ctrl+C는 앞쪽 파이프라인 전체를 멈추고, 셸은 살아남아요.
         start = len(m.output())
         m.type("cat | wc\n")
         time.sleep(1.5)
         m.monitor("sendkey ctrl-c")
-        prompt = m.wait_for(r"my_os:[^\n]*\$ ", start, 15)
+        prompt = m.wait_for(PROMPT, start, 15)
         out = m.output()[start:]
-        check("Ctrl+C stops a whole pipeline (cat | wc), shell survives", bool(prompt) and "Ctrl+C" in out, out)
+        check("Ctrl+C stops a whole pipeline (cat | wc), shell survives", bool(prompt), out)
         time.sleep(0.3)
 
         out = m.run("nothere | wc") or ""
-        check("unknown command in a pipe", "nothere: command not found" in out and out.split()[-3:] == ["0", "0", "0"], out)
+        check("unknown command in a pipe", "nothere: not found" in out and out.split()[-3:] == ["0", "0", "0"], out)
 
         m.run("seq 5 > /disk/nums.txt")
         out = m.run("cat /disk/nums.txt | sort -r | head -n 1") or ""
         check("disk file through a pipe", out.strip() == "5", out)
 
         out = m.run("bad code") or ""
-        check("stage 7: bad program is stopped, shell survives", "exited with code" in out, out)
-        out = m.run("ping 10.0.2.2 2", timeout=20) or ""
-        check("stage 7: ping 10.0.2.2", bool(re.search(r"[1-9]\d* received", out)), out)
+        check("stage 7: bad program is stopped, shell survives", "Segmentation fault" in out, out)
+        out = m.run("ping -c 2 10.0.2.2", timeout=20) or ""
+        check("stage 7: ping -c 2 10.0.2.2", bool(re.search(r"[1-9]\d* packets received", out)), out)
         out = m.run("mem") or ""
         check("mem shows copy-on-write counters", "copied on write" in out, out)
         m.screenshot("03-after-tests")
@@ -1056,7 +1266,7 @@ def main():
         m.run("rm /disk/bin/calc")
         out = m.run("pkg install calc") or ""
         check("pkg install calc after moving the file away", "done." in out, out)
-        out = m.run("calc (1+2)^10 % 7") or ""
+        out = m.run("calc '(1+2)^10 % 7'") or ""
         check("calc (1+2)^10 % 7 = 4", out.strip() == "4", out)
 
         # 올리기와 잘못 만든 저장소
@@ -1112,6 +1322,9 @@ def main():
         stage13_tests(m, check)
         m.screenshot("13-threads")
 
+        # ---- (19단계) 리눅스 기본 명령어 ------------------------------------------------
+        stage19_tests(m, check)
+
         # ---- (18단계) virtio-net ------------------------------------------------------
         cpus = stage18_tests(m, check)
         m.run("sync")
@@ -1122,7 +1335,7 @@ def main():
     # 디스크에 쓴 파일이 다시 켜도 남아 있나요?
     m = Machine(mode, disk, shots)
     try:
-        m.wait_for(r"my_os:[^\n]*\$ $", 0, 90)
+        m.wait_for(PROMPT, 0, 90)
         out = m.run("cat /disk/nums.txt | wc -l") or ""
         check("stage 5: /disk file survives a reboot", out.strip() == "5", out)
         out = m.run("pkg list") or ""
@@ -1132,7 +1345,7 @@ def main():
         out = m.run("pkg remove motd") or ""
         check("pkg remove motd", "removed motd 1.0.0" in out, out)
         out = m.run("motd") or ""
-        check("removed program is gone", "command not found" in out, out)
+        check("removed program is gone", "motd: not found" in out, out)
         out = m.run("pkg info banner") or ""
         check("dependencies stay installed after removing motd", "installed  : version 1.0.0" in out
               and not re.search(r"needed by.*motd", out), out)  # (10단계부터 games가 banner를 써서 needed by: games는 나와요)

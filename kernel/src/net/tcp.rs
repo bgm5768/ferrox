@@ -652,6 +652,7 @@ pub fn accept_ready(l: &ListenCell) -> bool {
 
 /// (12단계) listen 소켓을 닫아요. 아직 accept 안 된 연결은 RST로 끊어요.
 pub fn close_listener(l: &ListenRef) {
+    crate::serial_println!("[socket] TCP 포트 {} 닫음", l.port);
     TABLE.lock().listeners.retain(|x| !Arc::ptr_eq(x, l));
     let waiting: Vec<ConnRef> = {
         let mut q = l.q.lock();
@@ -1052,4 +1053,9 @@ pub fn close_orphans() {
         }
         reset_and_close(&mut c, now);
     }
+}
+
+/// (19단계) listen 중인 (소켓 번호, 포트) 목록. /proc/net/tcp가 써요.
+pub fn listeners() -> alloc::vec::Vec<(u32, u16)> {
+    TABLE.lock().listeners.iter().map(|l| (l.id, l.port)).collect()
 }

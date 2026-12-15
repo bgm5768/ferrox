@@ -4,10 +4,11 @@
 
 Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨는지, 잰 숫자, 그때의 한계와 다음 계획이 들어 있어요. 앞 단계의 설명은 그 단계 때 쓴 그대로라서, 파일 경로나 명령이 지금과 조금 다를 수 있어요.
 
-> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-18-stages) show the full source at that point.
+> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-19-stages) show the full source at that point.
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 19 | [리눅스 기본 명령어 전부](stage-19.md) | [`0000000`](https://github.com/bgm5768/ferrox/tree/0000000000000000000000000000000000000000) |
 | 18 | [virtio-net과 패킷 나누기](stage-18.md) | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) |
 | 17 | [연결별 네트워크 락](stage-17.md) | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) |
 | 16 | [CPU별 실행 대기열](stage-16.md) | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) |

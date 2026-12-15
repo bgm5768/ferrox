@@ -1,19 +1,30 @@
-# busybox (12단계)
+# busybox (12단계, 19단계부터 기본 명령)
 
 [BusyBox](https://busybox.net) 1.36.1을 **고치지 않고** musl로 정적 링크한 파일이에요.
-이 OS에서는 `/bin/busybox`로 들어가요. 리눅스용 진짜 네트워크 프로그램이 우리 OS의
-소켓 위에서 그대로 도는지 보려고 넣었어요.
 
-켜 둔 기능(`busybox.config`): `wget`, `nc`(서버 모드 `-l` 포함), `httpd`(CGI, 기본 인증 포함), 긴 옵션.
-(`httpd`의 기본 인증을 켠 이유: 1.36.1에서 CGI만 켜고 인증을 끄면 `/`를 물을 때 `index.html` 대신 404가 나와요. 리눅스에서도 똑같아요.)
+- 12단계: 리눅스용 진짜 네트워크 프로그램(`wget`, `nc`, `httpd`)이 우리 OS의 소켓 위에서 그대로 도는지 보려고 넣었어요.
+- 19단계: 설정을 busybox 기본 설정(`make defconfig`)으로 넓혔어요. 명령 400개쯤(`applets.txt`)이 들어 있고,
+  **이 OS의 기본 명령이 됐어요.** 로그인 셸은 busybox의 `ash`이고, `ls`, `cat`, `vi`, `less`, `top`, `ps`, `grep`,
+  `sed`, `awk`, `tar`, `gzip`, `find`, `ping`, `ifconfig`, `ip` 같은 이름은 모두 `/bin/busybox`로 가는 심볼릭 링크예요
+  (리눅스의 배치처럼 `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`에 나눠 둬요).
+
+defconfig에서 바꾼 것(`busybox.config`):
+
+- `STATIC=y`: 정적 링크(동적 링크는 아직 없어요).
+- `TC` 끔: musl 헤더로는 빌드되지 않아요.
+- `ASH_SLEEP` 끔: `sleep`이 셸 내장이 아니라 따로 도는 프로그램이 되게(작업 제어 시험용).
+- `FEATURE_EDITING_VI` 켬: `set -o vi`로 vi식 줄 편집.
+- `BASH_IS_ASH` 켬: `bash`라는 이름으로도 ash가 돌아요(진짜 bash는 아니에요).
+- `httpd`의 기본 인증 켬: 1.36.1에서 CGI만 켜고 인증을 끄면 `/`를 물을 때 `index.html` 대신 404가 나와요(리눅스에서도 같아요).
 
 ```
-busybox wget -O - http://10.0.2.2:8000/hello.txt     호스트의 웹 서버에서 받아 화면에
-busybox nc 10.0.2.2 9000                            호스트와 TCP로 이야기하기
-busybox httpd -f -p 80 -h /www                      이 OS에서 웹 서버 (호스트에서 http://127.0.0.1:5580/, Ctrl+C로 멈춰요)
+busybox --list                                      들어 있는 명령 모두
+wget -O - http://10.0.2.2:8000/hello.txt            호스트의 웹 서버에서 받아 화면에
+nc 10.0.2.2 9000                                    호스트와 TCP로 이야기하기
+httpd -f -p 80 -h /www                              이 OS에서 웹 서버 (호스트에서 http://127.0.0.1:5580/)
 ```
 
-다시 만들기: `sh c/busybox/build.sh` (musl-gcc, make, bzip2가 필요해요).
+다시 만들기: `sh c/busybox/build.sh` (musl-gcc, make, bzip2, 리눅스 커널 헤더가 필요해요).
 
 ## 라이선스
 

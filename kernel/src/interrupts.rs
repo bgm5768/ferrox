@@ -16,7 +16,6 @@
 //!   - 키보드의 Ctrl+C가 앞에서 돌던 사용자 프로그램을 끝내요.
 
 use crate::gdt::{TablePointer, DOUBLE_FAULT_IST, KERNEL_CODE};
-use crate::keyboard::KeyEvent;
 use crate::pic::{self, KEYBOARD_VECTOR, TIMER_VECTOR};
 use crate::scheduler::EXIT_FAULT;
 use crate::{keyboard, kstack, memory, println, process, scheduler, serial_println, console};
@@ -527,7 +526,7 @@ extern "C" fn netrx_handler(regs: &mut crate::syscall::Registers, q: usize) {
 static LAST_STATUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 extern "C" fn timer_handler(regs: &mut crate::syscall::Registers) {
-    let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let ticks = crate::clock::tick();
     // (15단계) 타이머는 큰 커널 잠금 없이 돌아요. 화면 그리기만 아직 잠금 아래라서, 잠금이 비어 있을 때만 그려요
     // (다른 CPU가 오래 쥐고 있으면 이번 틱은 건너뛰어요. 상태 줄이 한 번 늦게 바뀔 뿐이에요).
     if let Some(_bkl) = crate::smp::bkl_try_enter() {
@@ -605,28 +604,20 @@ extern "C" fn keyboard_handler(regs: &mut crate::syscall::Registers) {
     if scancode == 0x58 {
         scheduler::debug_dump();
     }
-    let event = keyboard::handle_scancode(scancode);
+    let bytes = keyboard::handle_scancode(scancode);
     // EOI를 먼저 보내요. Ctrl+C 처리에서 다른 태스크로 넘어갈 수 있거든요.
     pic::end_of_interrupt(KEYBOARD_VECTOR);
-    match event {
-        KeyEvent::None => {}
-        // 한 줄이 완성됐어요. 입력을 기다리며 자던 프로세스(보통 셸)를 깨워요.
-        KeyEvent::Line => scheduler::wake_key_waiters(),
-        // Ctrl+C: (8단계) 앞쪽(foreground) 프로세스 그룹 전체에 SIGINT를 보내요.
-        // `counter | grep 1`이면 counter와 grep이 같이 끝나요. 셸은 SIGINT를 무시해서 살아남아요.
-        // 아무도 안 끝났으면(셸이 프롬프트에서 기다리는 중) 셸의 입력 줄만 비워요.
-        // (12단계) SIGINT 처리 함수를 둔 프로그램은 끝나지 않고 그 함수가 불려요.
-        KeyEvent::Interrupt => {
-            let (killed, was_current, caught) = scheduler::interrupt_foreground();
-            for (pid, name) in &killed {
-                console::kernel_message(format_args!("process #{} {} interrupted (Ctrl+C)", pid, name));
-            }
-            if killed.is_empty() && !caught {
-                keyboard::finish_empty_line();
-                scheduler::wake_key_waiters();
-            } else if was_current {
-                // 끝낸 것 중에 하필 지금 돌던 프로세스가 있으면 바로 다른 태스크로 넘겨요.
-                // 끝난 프로세스로는 다시 돌아오지 않아요.
+    if !bytes.as_slice().is_empty() {
+        // (19단계) 바이트를 터미널 줄 규칙에 넘겨요. 읽을 것이 생기면 기다리던 프로세스를 깨우고,
+        // Ctrl+C / Ctrl+\ / Ctrl+Z는 앞쪽(foreground) 프로세스 그룹에 SIGINT / SIGQUIT / SIGTSTP를 보내요.
+        let outcome = crate::tty::receive(bytes.as_slice());
+        if outcome.wake {
+            scheduler::wake_key_waiters();
+        }
+        if let Some(sig) = outcome.signal {
+            scheduler::wake_key_waiters();
+            if crate::tty::signal_foreground(sig) {
+                // 끝낸 것 중에 지금 돌던 프로세스가 있으면 바로 다른 태스크로 넘겨요.
                 scheduler::reschedule();
             }
         }

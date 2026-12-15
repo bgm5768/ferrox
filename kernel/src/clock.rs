@@ -76,11 +76,70 @@ pub fn init() -> u64 {
 
 /// 부팅 뒤 지난 시간(나노초). 타이머 틱이 10 ms라서 10 ms 단위로 늘어요.
 pub fn uptime_ns() -> u64 {
-    let ticks = crate::interrupts::TICKS.load(Ordering::Relaxed);
-    ticks * (1_000_000_000 / crate::pic::TIMER_HZ as u64)
+    // (19단계) 틱(10 ms)만 쓰면 ping이 0 ms나 10 ms만 보여요. 마지막 틱 뒤로 흐른 시간을 TSC로 더해요
+    // (한 틱 길이를 넘지 않게). 거꾸로 가지 않게 지금까지 준 가장 큰 값보다 작으면 그 값을 줘요.
+    let tick_ns = 1_000_000_000 / crate::pic::TIMER_HZ as u64;
+    let (ticks, tsc) = loop {
+        let s1 = TICK_SEQ.load(Ordering::Acquire);
+        let ticks = crate::interrupts::TICKS.load(Ordering::Relaxed);
+        let tsc = TICK_TSC.load(Ordering::Relaxed);
+        if s1 & 1 == 0 && TICK_SEQ.load(Ordering::Acquire) == s1 {
+            break (ticks, tsc);
+        }
+        core::hint::spin_loop();
+    };
+    let mut ns = ticks * tick_ns;
+    if tsc != 0 {
+        let extra = crate::net::tsc_to_us(rdtsc().saturating_sub(tsc)) * 1000;
+        ns += extra.min(tick_ns - 1000);
+    }
+    let last = LAST_NS.fetch_max(ns, Ordering::Relaxed);
+    ns.max(last)
+}
+
+static TICK_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TICK_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LAST_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// (19단계) 타이머 틱마다: 틱 수를 늘리고 그때의 TSC를 함께 적어요.
+pub fn tick() -> u64 {
+    TICK_SEQ.fetch_add(1, Ordering::AcqRel);
+    let ticks = crate::interrupts::TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    TICK_TSC.store(rdtsc(), Ordering::Relaxed);
+    TICK_SEQ.fetch_add(1, Ordering::AcqRel);
+    ticks
 }
 
 /// 지금 시각(유닉스 시간, 나노초)
 pub fn now_ns() -> u64 {
     BOOT_EPOCH.load(Ordering::Relaxed) * 1_000_000_000 + uptime_ns()
+}
+
+static TSC_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TICK_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn rdtsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// (19단계) 부팅 때 한 번: TSC(CPU 시계 카운터)와 타이머 틱을 함께 적어 둬요. /proc/cpuinfo의 MHz를 재려고요.
+pub fn mark_tsc() {
+    TSC_START.store(rdtsc(), Ordering::Relaxed);
+    TICK_START.store(crate::interrupts::TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// (19단계) CPU 클럭(MHz) 어림값. 부팅 직후(1초 전)에는 0.
+pub fn tsc_mhz() -> u64 {
+    let ticks = crate::interrupts::TICKS.load(Ordering::Relaxed).saturating_sub(TICK_START.load(Ordering::Relaxed));
+    if ticks < crate::pic::TIMER_HZ as u64 {
+        return 0;
+    }
+    let cycles = rdtsc().saturating_sub(TSC_START.load(Ordering::Relaxed));
+    cycles / (ticks * 1_000_000 / crate::pic::TIMER_HZ as u64)
+}
+
+/// (19단계) 시각 맞추기(date -s, settimeofday, clock_settime). ns는 유닉스 시간(나노초).
+pub fn set_now(ns: u64) {
+    let up = uptime_ns();
+    BOOT_EPOCH.store(ns.saturating_sub(up) / 1_000_000_000, Ordering::Relaxed);
 }

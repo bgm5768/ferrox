@@ -16,23 +16,48 @@
 //! src/main.rs는 그 이미지로 QEMU를 띄우는 작은 프로그램이에요. 데이터 디스크(disk.img)가 없으면
 //! 그 프로그램이 만들어요(6단계까지는 이 빌드 스크립트가 만들었어요).
 //!
-//! 램디스크 이미지 형식(직접 정한 아주 단순한 형식, 숫자는 모두 리틀 엔디언, 6단계와 같아요):
-//!   "MYOSINIT" (8바이트) | 파일 수 u32 |
-//!   파일마다: 경로 길이 u16 | 경로 바이트 | 내용 길이 u32 | 내용 바이트
+//! 램디스크 이미지 형식(직접 정한 아주 단순한 형식, 숫자는 모두 리틀 엔디언, 19단계):
+//!   "MYOSINI2" (8바이트) | 항목 수 u32 |
+//!   항목마다: 경로 길이 u16 | 경로 바이트 | 모드 u32 | uid u32 | gid u32 | 내용 길이 u32 | 내용 바이트
+//!   모드는 리눅스 st_mode(종류 + 권한)예요. 폴더는 내용이 비고, 심볼릭 링크는 내용이 가리키는 경로예요.
+//!
+//! (19단계) 기본 명령은 busybox예요. c/busybox/applets.txt의 이름마다 /bin/busybox를 가리키는 링크를 만들어요.
+//! 로그인 셸은 busybox의 ash(/bin/sh)이고, 예전 Rust 셸은 /bin/fsh로 남겨요.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// 사용자 프로그램 이름. user/src/bin/<이름>.rs 가 /bin/<이름> 이 돼요.
+/// (19단계) ls, cat, grep 같은 이름은 busybox의 진짜 리눅스 명령이 맡아요. 그래서 겹치는 Rust 프로그램은 뺐어요.
 const PROGRAMS: &[&str] = &[
-    "shell", "ls", "cat", "cp", "hello", "counter", "bad", "ping", "udpsend", "udpecho", "http", "nslookup",
-    // 8단계: 파이프에 붙여 쓰는 작은 도구들과 fork 실험
-    "grep", "wc", "head", "sort", "seq", "forktest",
+    "hello", "counter", "bad", "udpsend", "udpecho", "http",
+    // 8단계: fork 실험
+    "forktest",
     // 9단계: 패키지 관리자. (fortune, calc 같은 데모 프로그램은 램디스크에 넣지 않아요. 패키지로만 받아요.)
     "pkg",
 ];
+
+/// (19단계) 예전 셸(fsh)에만 있던 Ferrox 전용 명령. 같은 이름의 작은 스크립트가 fsh에게 넘겨요.
+const FSH_COMMANDS: &[&str] = &["lockstat", "mem", "format", "dhcp", "lspci"];
+
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+
+/// 램디스크에 들어갈 항목 하나
+struct Entry {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    data: Vec<u8>,
+}
+
+fn file(mode: u32, data: Vec<u8>) -> Entry {
+    Entry { mode: S_IFREG | mode, uid: 0, gid: 0, data }
+}
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -60,14 +85,26 @@ fn main() {
     // --- 2. 램디스크 이미지 ----------------------------------------------------
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     collect_dir(&root.join("rootfs"), "", &mut files);
+    let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
+    for (path, data) in files.drain(..) {
+        // 실행 파일 폴더의 파일과 "#!" 스크립트는 rwxr-xr-x, 비밀번호 파일은 root만, 나머지는 rw-r--r--
+        let mode = if path == "/etc/shadow" {
+            0o600
+        } else if data.starts_with(b"#!") || path.starts_with("/bin/") || path.starts_with("/sbin/") || path.starts_with("/usr/bin/") {
+            0o755
+        } else {
+            0o644
+        };
+        entries.insert(path, file(mode, data));
+    }
     let bin_dir = root.join("user/target/x86_64-my_os/release");
     for name in PROGRAMS {
         let data = fs::read(bin_dir.join(name)).unwrap_or_else(|e| panic!("missing user program {}: {}", name, e));
-        files.push((format!("/bin/{}", name), data));
+        entries.insert(format!("/bin/{}", name), file(0o755, data));
     }
-    // (11단계) /bin/sh: 셸과 같은 프로그램이에요. C 프로그램의 system()과 popen()이 "/bin/sh -c 명령"을 불러요.
+    // 예전 Rust 셸. busybox가 없으면 커널이 이걸 로그인 셸로 띄워요.
     let shell = fs::read(bin_dir.join("shell")).unwrap();
-    files.push(("/bin/sh".to_string(), shell));
+    entries.insert("/bin/fsh".to_string(), file(0o755, shell));
     // (11단계) 리눅스용 C 프로그램: c/programs/*.c 와 Lua를 musl로 빌드해서 /bin에 넣어요.
     build_c_programs(&root, &out_dir, &mut files);
     // (13단계) pigz: 스레드로 여러 조각을 한꺼번에 압축하는 진짜 pthread 프로그램. c/pigz/build.sh로 만든 파일이에요.
@@ -75,15 +112,43 @@ fn main() {
         Ok(data) => files.push(("/bin/pigz".to_string(), data)),
         Err(_) => println!("cargo:warning=c/pigz/pigz is missing: /bin/pigz is left out (run sh c/pigz/build.sh)"),
     }
-    // (12단계) busybox: 고치지 않은 리눅스 프로그램(wget, nc, httpd). c/busybox/build.sh로 만든 파일을 그대로 넣어요.
+    for (path, data) in files.drain(..) {
+        entries.insert(path, file(0o755, data));
+    }
+    // (12단계, 19단계) busybox: 고치지 않은 리눅스 명령 모음. c/busybox/build.sh로 만든 파일을 그대로 넣어요.
     match fs::read(root.join("c/busybox/busybox")) {
-        Ok(data) => files.push(("/bin/busybox".to_string(), data)),
-        Err(_) => println!("cargo:warning=c/busybox/busybox is missing: /bin/busybox is left out (run sh c/busybox/build.sh)"),
+        Ok(data) => {
+            entries.insert("/bin/busybox".to_string(), file(0o755, data));
+            let list = fs::read_to_string(root.join("c/busybox/applets.txt")).unwrap_or_default();
+            // 같은 이름의 진짜 프로그램(예: 우리 /bin/svc)이 있으면 그쪽이 이기도록 링크를 만들지 않아요.
+            let real: Vec<String> = entries.iter()
+                .filter(|(p, e)| e.mode & 0o170000 == S_IFREG && ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"].iter().any(|d| p.starts_with(d)))
+                .map(|(p, _)| p.rsplit('/').next().unwrap().to_string())
+                .collect();
+            for line in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                let path = format!("/{}", line.trim_start_matches('/'));
+                let name = path.rsplit('/').next().unwrap();
+                if real.iter().any(|r| r == name) || FSH_COMMANDS.contains(&name) {
+                    continue;
+                }
+                entries.insert(path, Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/bin/busybox".to_vec() });
+            }
+        }
+        Err(_) => println!("cargo:warning=c/busybox/busybox is missing: /bin/busybox is left out, the old shell fsh is used (run sh c/busybox/build.sh)"),
+    }
+    for name in FSH_COMMANDS {
+        let script = format!("#!/bin/sh\n# Ferrox 전용 명령: 예전 셸(fsh)의 내장 명령으로 넘겨요.\nexec /bin/fsh -c \"{} $*\"\n", name);
+        entries.insert(format!("/bin/{}", name), file(0o755, script.into_bytes()));
+    }
+    // 폴더: 일반 사용자 user(1000)의 집, 그 밖의 표준 폴더
+    for (dir, mode, uid) in [("/home/user", 0o755, 1000), ("/usr/local/bin", 0o755, 0), ("/var/run", 0o755, 0),
+                             ("/run", 0o755, 0), ("/etc/profile.d", 0o755, 0), ("/opt", 0o755, 0), ("/srv", 0o755, 0)] {
+        entries.insert(dir.to_string(), Entry { mode: S_IFDIR | mode, uid, gid: uid, data: Vec::new() });
     }
     // (10단계) 패키지 서명을 확인할 공개 키. 공개 키(.pub)만 넣어요. 비밀 키(.secret)는 절대 넣지 않아요.
     let mut keys = 0;
-    if let Ok(entries) = fs::read_dir(&keys_dir) {
-        for entry in entries.flatten() {
+    if let Ok(dir) = fs::read_dir(&keys_dir) {
+        for entry in dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".secret") {
                 println!("cargo:warning={} is a SECRET key inside {}. it is NOT put into the OS image, but move it out (pkgtool.py keeps secret keys in ~/.config/my_os/keys)", name, keys_dir.display());
@@ -96,22 +161,24 @@ fn main() {
             if !data.starts_with(b"my_os public key 1") {
                 panic!("{} is not a my_os public key file", entry.path().display());
             }
-            files.push((format!("/etc/pkg/keys/{}", name), data));
+            entries.insert(format!("/etc/pkg/keys/{}", name), file(0o644, data));
             keys += 1;
         }
     }
     if keys == 0 {
         println!("cargo:warning=no package signing keys in {}: pkg will refuse every repository. make one: python3 tools/pkgtool.py keygen NAME", keys_dir.display());
     }
-    files.sort();
+    // 폴더 항목이 그 안의 파일보다 먼저 오도록 경로 순서(BTreeMap)대로 써요.
     let mut image = Vec::new();
-    image.extend_from_slice(b"MYOSINIT");
-    image.extend_from_slice(&(files.len() as u32).to_le_bytes());
-    for (path, data) in &files {
+    image.extend_from_slice(b"MYOSINI2");
+    image.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (path, e) in &entries {
         image.extend_from_slice(&(path.len() as u16).to_le_bytes());
         image.extend_from_slice(path.as_bytes());
-        image.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        image.extend_from_slice(data);
+        for n in [e.mode, e.uid, e.gid, e.data.len() as u32] {
+            image.extend_from_slice(&n.to_le_bytes());
+        }
+        image.extend_from_slice(&e.data);
     }
     let initrd = out_dir.join("initrd.img");
     fs::write(&initrd, &image).expect("could not write initrd.img");

@@ -1,0 +1,835 @@
+//! (19단계) 리눅스 시스템 호출 중 파일 시스템과 사용자(권한) 쪽.
+//!
+//! 18단계까지는 "모든 파일이 root 것, 권한 0755, 시각은 부팅 때"였어요. 이제 vfs가 진짜 주인, 권한, 시각,
+//! 심볼릭 링크와 하드 링크, 이름 있는 파이프를 알아서, 여기서 리눅스 규칙대로 그대로 보여 줘요.
+//! busybox의 ls -l, stat, chmod, chown, ln, find, cp -a, touch, du, df 같은 명령이 이것들로 돌아요.
+
+use crate::linux::{c_string, write_user};
+use crate::scheduler;
+use crate::syscall::{self, SysError};
+use crate::task::{Handle, OpenFile};
+use crate::vfs::{self, Cred, FileId, Meta, Time, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK};
+use crate::fs;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use alloc::collections::BTreeMap;
+use core::sync::atomic::Ordering;
+
+type SysResult = Result<u64, SysError>;
+
+pub const AT_FDCWD: i64 = -100;
+pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+pub const AT_REMOVEDIR: u64 = 0x200;
+pub const AT_SYMLINK_FOLLOW: u64 = 0x400;
+pub const AT_EMPTY_PATH: u64 = 0x1000;
+pub const AT_EACCESS: u64 = 0x200;
+
+pub const O_WRONLY: u64 = 1;
+pub const O_RDWR: u64 = 2;
+pub const O_ACCMODE: u64 = 3;
+pub const O_CREAT: u64 = 0x40;
+pub const O_EXCL: u64 = 0x80;
+pub const O_NOCTTY: u64 = 0x100;
+pub const O_TRUNC: u64 = 0x200;
+pub const O_APPEND: u64 = 0x400;
+pub const O_NONBLOCK: u64 = 0x800;
+pub const O_DIRECTORY: u64 = 0x1_0000;
+pub const O_NOFOLLOW: u64 = 0x2_0000;
+pub const O_CLOEXEC: u64 = 0x8_0000;
+pub const O_PATH: u64 = 0x20_0000;
+
+// ---------------------------------------------------------------------------
+// 경로
+// ---------------------------------------------------------------------------
+
+/// 경로 인자를 절대 경로로 풀어요. dirfd가 AT_FDCWD면 지금 디렉터리 기준, 열린 디렉터리면 그 디렉터리 기준.
+pub fn path_at(dirfd: i64, ptr: u64) -> Result<String, SysError> {
+    let raw = c_string(ptr, 4096)?;
+    if raw.is_empty() {
+        return Err(SysError::NotFound);
+    }
+    let path = core::str::from_utf8(&raw).map_err(|_| SysError::NotFound)?;
+    let base = base_dir(dirfd, path)?;
+    let mut full = fs::resolve(&base, path);
+    // 끝의 /는 "디렉터리여야 해요"라는 뜻이라 남겨 둬요(vfs::walk가 봐요).
+    if path.len() > 1 && path.ends_with('/') && !full.ends_with('/') {
+        full.push('/');
+    }
+    Ok(full)
+}
+
+fn base_dir(dirfd: i64, path: &str) -> Result<String, SysError> {
+    if path.starts_with('/') || dirfd == AT_FDCWD {
+        return Ok(scheduler::with_current(|t| t.cwd.clone()));
+    }
+    let f = syscall::file(dirfd as u64)?;
+    match &f.handle {
+        Handle::Dir { path, .. } => Ok(path.clone()),
+        _ => Err(SysError::NotDir),
+    }
+}
+
+/// 경로가 비어 있고 AT_EMPTY_PATH면 dirfd 자체를 가리켜요(fstatat(fd, "", ..)).
+fn empty_path(ptr: u64, flags: u64) -> bool {
+    flags & AT_EMPTY_PATH != 0 && (ptr == 0 || c_string(ptr, 1).map(|s| s.is_empty()).unwrap_or(false))
+}
+
+/// 열린 번호가 가리키는 파일(디렉터리 포함)
+fn fd_id(fd: i64) -> Result<FileId, SysError> {
+    if fd == AT_FDCWD {
+        let cwd = scheduler::with_current(|t| t.cwd.clone());
+        return Ok(vfs::walk(&cwd, true)?.id);
+    }
+    match syscall::handle(fd as u64)? {
+        Handle::File { file, .. } | Handle::Dir { file, .. } => Ok(file),
+        Handle::Keyboard | Handle::Console => Ok(FileId::Dev(vfs::DEV_TTY1)),
+        Handle::Null => Ok(FileId::Dev(vfs::DEV_NULL)),
+        _ => Err(SysError::BadFd),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stat
+// ---------------------------------------------------------------------------
+
+/// struct stat (x86_64, 144바이트)
+fn stat_bytes(m: &Meta) -> [u8; 144] {
+    let mut b = [0u8; 144];
+    b[0..8].copy_from_slice(&m.dev.to_le_bytes());
+    b[8..16].copy_from_slice(&m.ino.to_le_bytes());
+    b[16..24].copy_from_slice(&(m.nlink as u64).to_le_bytes());
+    b[24..28].copy_from_slice(&m.mode.to_le_bytes());
+    b[28..32].copy_from_slice(&m.uid.to_le_bytes());
+    b[32..36].copy_from_slice(&m.gid.to_le_bytes());
+    b[40..48].copy_from_slice(&m.rdev.to_le_bytes());
+    b[48..56].copy_from_slice(&m.size.to_le_bytes());
+    b[56..64].copy_from_slice(&(m.blksize.max(512) as u64).to_le_bytes());
+    b[64..72].copy_from_slice(&m.blocks.to_le_bytes());
+    for (at, t) in [(72, m.atime), (88, m.mtime), (104, m.ctime)] {
+        b[at..at + 8].copy_from_slice(&t.sec.to_le_bytes());
+        b[at + 8..at + 16].copy_from_slice(&(t.nsec as u64).to_le_bytes());
+    }
+    b
+}
+
+fn simple_meta(mode: u32, ino: u64, dev: u64, rdev: u64, uid: u32, gid: u32) -> Meta {
+    let t = crate::procfs::boot_time();
+    Meta { mode, uid, gid, nlink: 1, size: 0, atime: t, mtime: t, ctime: t, rdev, blocks: 0, blksize: 4096, ino, dev }
+}
+
+/// 열린 번호의 stat
+pub fn handle_meta(h: &Handle) -> Result<Meta, SysError> {
+    match h {
+        Handle::File { file, .. } | Handle::Dir { file, .. } => vfs::meta(*file),
+        Handle::Keyboard | Handle::Console => vfs::meta(FileId::Dev(vfs::DEV_TTY1)),
+        Handle::Null => vfs::meta(FileId::Dev(vfs::DEV_NULL)),
+        Handle::PipeRead(p) | Handle::PipeWrite(p) => Ok(simple_meta(S_IFIFO | 0o600, p.id, 9, 0, 0, 0)),
+        Handle::Udp { .. } | Handle::Tcp { .. } => Ok(simple_meta(S_IFSOCK | 0o777, 1, 8, 0, 0, 0)),
+        Handle::Socket(s) => Ok(simple_meta(S_IFSOCK | 0o777, Arc::as_ptr(s) as u64 & 0xffff_ffff, 8, 0, 0, 0)),
+        Handle::Epoll(_) => Ok(simple_meta(0o600, 1, 10, 0, 0, 0)),
+    }
+}
+
+pub fn sys_stat(path: u64, out: u64, follow: bool) -> SysResult {
+    let p = path_at(AT_FDCWD, path)?;
+    let id = vfs::walk(&p, follow)?.id;
+    write_user(out, &stat_bytes(&vfs::meta(id)?))?;
+    Ok(0)
+}
+
+pub fn sys_fstat(fd: u64, out: u64) -> SysResult {
+    let h = syscall::handle(fd)?;
+    write_user(out, &stat_bytes(&handle_meta(&h)?))?;
+    Ok(0)
+}
+
+pub fn sys_newfstatat(dirfd: i64, ptr: u64, out: u64, flags: u64) -> SysResult {
+    if empty_path(ptr, flags) {
+        if dirfd == AT_FDCWD {
+            write_user(out, &stat_bytes(&vfs::meta(fd_id(dirfd)?)?))?;
+            return Ok(0);
+        }
+        return sys_fstat(dirfd as u64, out);
+    }
+    let p = path_at(dirfd, ptr)?;
+    let id = vfs::walk(&p, flags & AT_SYMLINK_NOFOLLOW == 0)?.id;
+    write_user(out, &stat_bytes(&vfs::meta(id)?))?;
+    Ok(0)
+}
+
+/// statx: 새 프로그램(coreutils 9 등)이 써요. busybox와 musl은 ENOSYS면 fstatat으로 바꿔 불러요.
+pub fn sys_statx(dirfd: i64, ptr: u64, flags: u64, _mask: u64, out: u64) -> SysResult {
+    let m = if empty_path(ptr, flags) {
+        if dirfd == AT_FDCWD { vfs::meta(fd_id(dirfd)?)? } else { handle_meta(&syscall::handle(dirfd as u64)?)? }
+    } else {
+        let p = path_at(dirfd, ptr)?;
+        vfs::meta(vfs::walk(&p, flags & AT_SYMLINK_NOFOLLOW == 0)?.id)?
+    };
+    let mut b = [0u8; 256];
+    b[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
+    b[4..8].copy_from_slice(&m.blksize.max(512).to_le_bytes());
+    b[16..20].copy_from_slice(&m.nlink.to_le_bytes());
+    b[20..24].copy_from_slice(&m.uid.to_le_bytes());
+    b[24..28].copy_from_slice(&m.gid.to_le_bytes());
+    b[28..30].copy_from_slice(&(m.mode as u16).to_le_bytes());
+    b[32..40].copy_from_slice(&m.ino.to_le_bytes());
+    b[40..48].copy_from_slice(&m.size.to_le_bytes());
+    b[48..56].copy_from_slice(&m.blocks.to_le_bytes());
+    for (at, t) in [(64, m.atime), (80, m.ctime), (96, m.ctime), (112, m.mtime)] {
+        b[at..at + 8].copy_from_slice(&t.sec.to_le_bytes());
+        b[at + 8..at + 12].copy_from_slice(&t.nsec.to_le_bytes());
+    }
+    b[128..132].copy_from_slice(&((m.rdev >> 8) as u32).to_le_bytes());
+    b[132..136].copy_from_slice(&((m.rdev & 0xff) as u32).to_le_bytes());
+    b[136..140].copy_from_slice(&((m.dev >> 8) as u32).to_le_bytes());
+    b[140..144].copy_from_slice(&((m.dev & 0xff) as u32).to_le_bytes());
+    write_user(out, &b)?;
+    Ok(0)
+}
+
+fn statfs_bytes(id: FileId) -> Result<[u8; 120], SysError> {
+    let (magic, s) = vfs::statfs_id(id)?;
+    let bs = s.block_size.max(1);
+    let mut b = [0u8; 120];
+    let free = s.total_bytes.saturating_sub(s.used_bytes) / bs;
+    let fields: [u64; 7] = [
+        magic,
+        bs,
+        s.total_bytes / bs,
+        free,
+        free,
+        s.total_files,
+        s.total_files.saturating_sub(s.used_files),
+    ];
+    for (i, v) in fields.iter().enumerate() {
+        b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let fsid = match id { FileId::Disk(_) => vfs::DEV_DISK, FileId::Ram(_) => vfs::DEV_RAM, FileId::Proc(_) => vfs::DEV_PROC, FileId::Dev(_) => vfs::DEV_DEV };
+    b[56..64].copy_from_slice(&fsid.to_le_bytes());
+    b[64..72].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
+    b[72..80].copy_from_slice(&bs.to_le_bytes()); // f_frsize
+    Ok(b)
+}
+
+pub fn sys_statfs(ptr: u64, out: u64) -> SysResult {
+    let p = path_at(AT_FDCWD, ptr)?;
+    let b = statfs_bytes(vfs::walk(&p, true)?.id)?;
+    write_user(out, &b)?;
+    Ok(0)
+}
+
+pub fn sys_fstatfs(fd: u64, out: u64) -> SysResult {
+    let b = statfs_bytes(fd_id(fd as i64).unwrap_or(vfs::ROOT_ID))?;
+    write_user(out, &b)?;
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// 열기
+// ---------------------------------------------------------------------------
+
+/// 이름 있는 파이프(FIFO): 같은 아이노드를 연 프로세스들이 같은 파이프를 나눠 써요.
+static FIFOS: crate::lock::IrqLock<BTreeMap<u64, Arc<crate::pipe::Pipe>>> = crate::lock::IrqLock::new(BTreeMap::new());
+
+fn fifo_key(id: FileId) -> u64 {
+    match id {
+        FileId::Ram(i) => i as u64,
+        FileId::Disk(i) => (1 << 40) | i as u64,
+        _ => u64::MAX,
+    }
+}
+
+fn open_fifo(id: FileId, writable: bool) -> Handle {
+    let pipe = {
+        let mut t = FIFOS.lock();
+        t.retain(|_, p| !(Arc::strong_count(p) == 1 && p.unused()));
+        t.entry(fifo_key(id)).or_insert_with(|| Arc::new(crate::pipe::Pipe::new_fifo())).clone()
+    };
+    if writable {
+        pipe.open_writer();
+        Handle::PipeWrite(pipe)
+    } else {
+        pipe.open_reader();
+        Handle::PipeRead(pipe)
+    }
+}
+
+/// 다른(또는 이) 프로세스의 열린 파일 하나를 빌려 와요(/proc/<pid>/fd/<n>을 열 때).
+fn borrow_fd(pid: u64, fd: usize) -> Option<crate::task::Fd> {
+    let mut found = None;
+    scheduler::with_each(|t| {
+        if found.is_none() && t.id == pid {
+            found = t.files.lock().fds.get(fd).cloned().flatten();
+        }
+    });
+    found
+}
+
+pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
+    let path = path_at(dirfd, ptr)?;
+    let acc = flags & O_ACCMODE;
+    let writable = acc == O_WRONLY || acc == O_RDWR;
+    let readable = acc != O_WRONLY;
+
+    // /proc/<pid>/fd/<n>: 링크를 따라가지 않고 그 열린 파일을 그대로 나눠 가져요(파이프도 열 수 있어요).
+    if let Ok(w) = vfs::walk(&path, false) {
+        if let FileId::Proc(p) = w.id {
+            if let Some((pid, _, fd)) = crate::procfs::fd_target(p) {
+                let open = borrow_fd(pid, fd).ok_or(SysError::NotFound)?;
+                let fd = syscall::alloc_fd(open)?;
+                if flags & O_CLOEXEC != 0 {
+                    crate::linux::set_cloexec(fd, true);
+                }
+                return Ok(fd);
+            }
+        }
+    }
+
+    let follow = flags & O_NOFOLLOW == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0);
+    let mut created = false;
+    let file = match vfs::walk(&path, follow) {
+        Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(SysError::Exists),
+        Ok(w) => w.id,
+        Err(SysError::NotFound) if flags & O_CREAT != 0 => {
+            created = true;
+            match vfs::create(path.trim_end_matches('/'), (mode as u32) & 0o7777) {
+                Ok(id) => id,
+                // 다른 프로세스가 막 만들었으면 그걸 열어요.
+                Err(SysError::Exists) if flags & O_EXCL == 0 => vfs::walk(&path, true)?.id,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    let m = vfs::meta(file)?;
+    if m.is_link() {
+        return Err(SysError::Loop); // O_NOFOLLOW인데 링크
+    }
+    if flags & O_PATH != 0 {
+        let h = if m.is_dir() { Handle::Dir { file, path: vfs::canonical(&path)? } } else { Handle::File { file, writable: false } };
+        let fd = syscall::alloc_fd(OpenFile::with_path(h, 0, path))?;
+        if flags & O_CLOEXEC != 0 {
+            crate::linux::set_cloexec(fd, true);
+        }
+        return Ok(fd);
+    }
+    if !created {
+        let c = vfs::cred();
+        let want = if readable { vfs::R_OK } else { 0 } | if writable || flags & O_TRUNC != 0 { vfs::W_OK } else { 0 };
+        if !vfs::permitted(&m, &c, want) {
+            return Err(SysError::Access);
+        }
+    }
+    if flags & O_DIRECTORY != 0 && !m.is_dir() {
+        return Err(SysError::NotDir);
+    }
+    let handle = match m.mode & S_IFMT {
+        S_IFDIR => {
+            if writable {
+                return Err(SysError::IsDir);
+            }
+            Handle::Dir { file, path: vfs::canonical(&path).unwrap_or(path.clone()) }
+        }
+        S_IFIFO => open_fifo(file, writable),
+        S_IFCHR => match file {
+            FileId::Dev(d) if vfs::dev_is_tty(d) => Handle::Console,
+            FileId::Dev(vfs::DEV_NULL) => Handle::Null,
+            _ => Handle::File { file, writable },
+        },
+        _ => {
+            if writable && flags & O_TRUNC != 0 && m.mode & S_IFMT == S_IFREG {
+                vfs::set_size(file, 0)?;
+            }
+            Handle::File { file, writable }
+        }
+    };
+    let open = OpenFile::with_path(handle, 0, path);
+    let mut fl = 0u32;
+    if flags & O_APPEND != 0 {
+        fl |= O_APPEND as u32;
+    }
+    if flags & O_NONBLOCK != 0 {
+        fl |= O_NONBLOCK as u32;
+    }
+    open.flags.store(fl, Ordering::Relaxed);
+    let fd = syscall::alloc_fd(open)?;
+    if flags & O_CLOEXEC != 0 {
+        crate::linux::set_cloexec(fd, true);
+    }
+    Ok(fd)
+}
+
+// ---------------------------------------------------------------------------
+// 디렉터리
+// ---------------------------------------------------------------------------
+
+pub fn sys_getdents64(fd: u64, ptr: u64, len: u64) -> SysResult {
+    let open = syscall::file(fd)?;
+    let (dir, path) = match &open.handle {
+        Handle::Dir { file, path } => (*file, path.clone()),
+        _ => return Err(SysError::NotDir),
+    };
+    let me = vfs::meta(dir)?;
+    let parent = vfs::walk(&fs::resolve(&path, ".."), true).ok().and_then(|w| vfs::meta(w.id).ok()).map(|m| m.ino).unwrap_or(me.ino);
+    let mut entries: Vec<(u64, u8, String)> = Vec::new();
+    entries.push((me.ino, 4, String::from(".")));
+    entries.push((parent, 4, String::from("..")));
+    for e in vfs::readdir(dir)? {
+        entries.push((e.ino, (e.mode >> 12) as u8, e.name));
+    }
+    let start = open.offset.load(Ordering::Relaxed);
+    let mut out: Vec<u8> = Vec::new();
+    let mut next = start;
+    for (i, (id, kind, name)) in entries.iter().enumerate().skip(start) {
+        let reclen = (19 + name.len() + 1 + 7) & !7;
+        if out.len() + reclen > len as usize {
+            break;
+        }
+        let at = out.len();
+        out.resize(at + reclen, 0);
+        out[at..at + 8].copy_from_slice(&id.to_le_bytes());
+        out[at + 8..at + 16].copy_from_slice(&((i + 1) as u64).to_le_bytes());
+        out[at + 16..at + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+        out[at + 18] = *kind;
+        out[at + 19..at + 19 + name.len()].copy_from_slice(name.as_bytes());
+        next = i + 1;
+    }
+    if out.is_empty() && next < entries.len() {
+        return Err(SysError::Invalid); // 버퍼가 항목 하나도 못 담아요.
+    }
+    write_user(ptr, &out)?;
+    open.offset.store(next, Ordering::Relaxed);
+    vfs::touch_atime(dir);
+    Ok(out.len() as u64)
+}
+
+pub fn chdir(path: &str) -> SysResult {
+    let id = vfs::walk(path, true)?.id;
+    let m = vfs::meta(id)?;
+    if !m.is_dir() {
+        return Err(SysError::NotDir);
+    }
+    if !vfs::permitted(&m, &vfs::cred(), vfs::X_OK) {
+        return Err(SysError::Access);
+    }
+    let canon = vfs::canonical(path)?;
+    scheduler::with_group(|t| t.cwd = canon.clone());
+    Ok(0)
+}
+
+pub fn sys_chdir(ptr: u64) -> SysResult {
+    let p = path_at(AT_FDCWD, ptr)?;
+    chdir(&p)
+}
+
+pub fn sys_fchdir(fd: u64) -> SysResult {
+    match syscall::handle(fd)? {
+        Handle::Dir { path, .. } => chdir(&path),
+        _ => Err(SysError::NotDir),
+    }
+}
+
+pub fn sys_getcwd(ptr: u64, size: u64) -> SysResult {
+    let cwd = scheduler::with_current(|t| t.cwd.clone());
+    if cwd.len() + 1 > size as usize {
+        return Err(SysError::Range);
+    }
+    let mut bytes = Vec::from(cwd.as_bytes());
+    bytes.push(0);
+    write_user(ptr, &bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+pub fn sys_mkdirat(dirfd: i64, ptr: u64, mode: u64) -> SysResult {
+    let p = path_at(dirfd, ptr)?;
+    vfs::mkdir(p.trim_end_matches('/'), mode as u32 & 0o7777).map(|_| 0)
+}
+
+pub fn sys_mknodat(dirfd: i64, ptr: u64, mode: u64, _dev: u64) -> SysResult {
+    let p = path_at(dirfd, ptr)?;
+    let mode = mode as u32;
+    match mode & S_IFMT {
+        S_IFIFO => vfs::mkfifo(&p, mode & 0o7777).map(|_| 0),
+        0 | S_IFREG => vfs::create(&p, mode & 0o7777).map(|_| 0),
+        // 장치 파일은 /dev에만 있어요(커널이 정해 둔 것).
+        _ => Err(SysError::Perm),
+    }
+}
+
+pub fn sys_unlinkat(dirfd: i64, ptr: u64, flags: u64) -> SysResult {
+    let p = path_at(dirfd, ptr)?;
+    if flags & AT_REMOVEDIR != 0 {
+        vfs::rmdir(p.trim_end_matches('/')).map(|_| 0)
+    } else {
+        if p.ends_with('/') {
+            return Err(if vfs::lookup(&p).is_ok() { SysError::IsDir } else { SysError::NotFound });
+        }
+        vfs::unlink(&p).map(|_| 0)
+    }
+}
+
+pub fn sys_renameat(olddir: i64, old: u64, newdir: i64, new: u64, flags: u64) -> SysResult {
+    let from = path_at(olddir, old)?;
+    let to = path_at(newdir, new)?;
+    if flags & 1 != 0 && vfs::lookup_nofollow(to.trim_end_matches('/')).is_ok() {
+        return Err(SysError::Exists); // RENAME_NOREPLACE
+    }
+    if flags & !1 != 0 {
+        return Err(SysError::Invalid);
+    }
+    vfs::rename(from.trim_end_matches('/'), to.trim_end_matches('/')).map(|_| 0)
+}
+
+pub fn sys_linkat(olddir: i64, old: u64, newdir: i64, new: u64, flags: u64) -> SysResult {
+    let from = path_at(olddir, old)?;
+    let to = path_at(newdir, new)?;
+    vfs::link(&from, &to, flags & AT_SYMLINK_FOLLOW != 0).map(|_| 0)
+}
+
+pub fn sys_symlinkat(target: u64, newdir: i64, new: u64) -> SysResult {
+    let t = c_string(target, 4096)?;
+    if t.is_empty() {
+        return Err(SysError::NotFound);
+    }
+    let t = core::str::from_utf8(&t).map_err(|_| SysError::Invalid)?;
+    let to = path_at(newdir, new)?;
+    vfs::symlink(t, &to).map(|_| 0)
+}
+
+pub fn sys_readlinkat(dirfd: i64, ptr: u64, buf: u64, size: u64) -> SysResult {
+    if (size as i64) <= 0 {
+        return Err(SysError::Invalid);
+    }
+    let text = if empty_path(ptr, AT_EMPTY_PATH) {
+        vfs::readlink_id(fd_id(dirfd)?)?
+    } else {
+        let p = path_at(dirfd, ptr)?;
+        let id = vfs::walk(&p, false)?.id;
+        vfs::readlink_id(id)?
+    };
+    let n = text.len().min(size as usize);
+    write_user(buf, &text.as_bytes()[..n])?;
+    Ok(n as u64)
+}
+
+// ---------------------------------------------------------------------------
+// 권한, 주인, 시각
+// ---------------------------------------------------------------------------
+
+fn path_id(dirfd: i64, ptr: u64, flags: u64) -> Result<FileId, SysError> {
+    if empty_path(ptr, flags) {
+        return fd_id(dirfd);
+    }
+    let p = path_at(dirfd, ptr)?;
+    Ok(vfs::walk(&p, flags & AT_SYMLINK_NOFOLLOW == 0)?.id)
+}
+
+pub fn sys_fchmodat(dirfd: i64, ptr: u64, mode: u64, flags: u64) -> SysResult {
+    let id = path_id(dirfd, ptr, flags)?;
+    if vfs::is_link(id) {
+        return Err(SysError::OpNotSupp);
+    }
+    vfs::chmod(id, mode as u32).map(|_| 0)
+}
+
+pub fn sys_fchmod(fd: u64, mode: u64) -> SysResult {
+    vfs::chmod(fd_id(fd as i64)?, mode as u32).map(|_| 0)
+}
+
+fn opt_id(v: u64) -> Option<u32> {
+    let v = v as u32;
+    (v != u32::MAX).then_some(v)
+}
+
+pub fn sys_fchownat(dirfd: i64, ptr: u64, uid: u64, gid: u64, flags: u64) -> SysResult {
+    let id = path_id(dirfd, ptr, flags)?;
+    vfs::chown(id, opt_id(uid), opt_id(gid)).map(|_| 0)
+}
+
+pub fn sys_fchown(fd: u64, uid: u64, gid: u64) -> SysResult {
+    vfs::chown(fd_id(fd as i64)?, opt_id(uid), opt_id(gid)).map(|_| 0)
+}
+
+const UTIME_NOW: u64 = (1 << 30) - 1;
+const UTIME_OMIT: u64 = (1 << 30) - 2;
+
+fn read_u64_at(ptr: u64, off: u64) -> Result<u64, SysError> {
+    crate::linux::read_u64(ptr + off)
+}
+
+/// utimensat(dirfd, path, times[2], flags). path가 NULL이면 dirfd 자체.
+pub fn sys_utimensat(dirfd: i64, ptr: u64, times: u64, flags: u64) -> SysResult {
+    let id = if ptr == 0 { fd_id(dirfd)? } else { path_id(dirfd, ptr, flags)? };
+    let now = Time::now();
+    if times == 0 {
+        return vfs::set_times(id, Some(now), Some(now), true).map(|_| 0);
+    }
+    let mut ts = [None, None];
+    let mut all_now = true;
+    for i in 0..2u64 {
+        let sec = read_u64_at(times, i * 16)?;
+        let nsec = read_u64_at(times, i * 16 + 8)?;
+        ts[i as usize] = match nsec {
+            UTIME_OMIT => None,
+            UTIME_NOW => Some(now),
+            n if n < 1_000_000_000 => {
+                all_now = false;
+                Some(Time { sec: sec as i64, nsec: n as u32 })
+            }
+            _ => return Err(SysError::Invalid),
+        };
+    }
+    if ts[0].is_none() && ts[1].is_none() {
+        return Ok(0);
+    }
+    vfs::set_times(id, ts[0], ts[1], all_now).map(|_| 0)
+}
+
+/// utimes(path, timeval[2]) / futimesat
+pub fn sys_utimes(dirfd: i64, ptr: u64, times: u64) -> SysResult {
+    let id = path_id(dirfd, ptr, 0)?;
+    if times == 0 {
+        let now = Time::now();
+        return vfs::set_times(id, Some(now), Some(now), true).map(|_| 0);
+    }
+    let a = Time { sec: read_u64_at(times, 0)? as i64, nsec: (read_u64_at(times, 8)? * 1000) as u32 };
+    let m = Time { sec: read_u64_at(times, 16)? as i64, nsec: (read_u64_at(times, 24)? * 1000) as u32 };
+    vfs::set_times(id, Some(a), Some(m), false).map(|_| 0)
+}
+
+/// utime(path, utimbuf{actime, modtime})
+pub fn sys_utime(ptr: u64, times: u64) -> SysResult {
+    let id = path_id(AT_FDCWD, ptr, 0)?;
+    if times == 0 {
+        let now = Time::now();
+        return vfs::set_times(id, Some(now), Some(now), true).map(|_| 0);
+    }
+    let a = Time { sec: read_u64_at(times, 0)? as i64, nsec: 0 };
+    let m = Time { sec: read_u64_at(times, 8)? as i64, nsec: 0 };
+    vfs::set_times(id, Some(a), Some(m), false).map(|_| 0)
+}
+
+pub fn sys_umask(mask: u64) -> SysResult {
+    let mut old = 0;
+    scheduler::with_group(|t| {
+        old = t.cred.umask;
+        t.cred.umask = mask as u32 & 0o777;
+    });
+    Ok(old as u64)
+}
+
+/// access/faccessat: 진짜 사용자(uid)로 확인해요(AT_EACCESS면 유효 사용자).
+pub fn sys_faccessat(dirfd: i64, ptr: u64, mode: u64, flags: u64) -> SysResult {
+    let p = path_at(dirfd, ptr)?;
+    let mut c = vfs::cred();
+    if flags & AT_EACCESS == 0 {
+        c.euid = c.uid;
+        c.egid = c.gid;
+    }
+    let id = vfs::walk_as(&p, flags & AT_SYMLINK_NOFOLLOW == 0, &c)?.id;
+    if mode & 7 == 0 {
+        return Ok(0);
+    }
+    let m = vfs::meta(id)?;
+    if vfs::permitted(&m, &c, mode as u32 & 7) { Ok(0) } else { Err(SysError::Access) }
+}
+
+pub fn sys_truncate(ptr: u64, len: u64) -> SysResult {
+    let p = path_at(AT_FDCWD, ptr)?;
+    let id = vfs::walk(&p, true)?.id;
+    let m = vfs::meta(id)?;
+    if m.is_dir() {
+        return Err(SysError::IsDir);
+    }
+    if !vfs::permitted(&m, &vfs::cred(), vfs::W_OK) {
+        return Err(SysError::Access);
+    }
+    if (len as i64) < 0 {
+        return Err(SysError::Invalid);
+    }
+    vfs::set_size(id, len).map(|_| 0)
+}
+
+pub fn sys_ftruncate(fd: u64, len: u64) -> SysResult {
+    if (len as i64) < 0 {
+        return Err(SysError::Invalid);
+    }
+    match syscall::handle(fd)? {
+        Handle::File { file, writable: true } => vfs::set_size(file, len).map(|_| 0),
+        Handle::File { .. } => Err(SysError::BadFd),
+        _ => Err(SysError::Invalid),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 사용자와 그룹
+// ---------------------------------------------------------------------------
+
+fn my_cred() -> Cred {
+    vfs::cred()
+}
+
+fn set_cred(c: Cred) {
+    scheduler::with_group(|t| t.cred = c.clone());
+}
+
+pub fn sys_setuid(uid: u64) -> SysResult {
+    let uid = uid as u32;
+    let mut c = my_cred();
+    if c.euid == 0 {
+        c.uid = uid;
+        c.euid = uid;
+        c.suid = uid;
+    } else if uid == c.uid || uid == c.suid {
+        c.euid = uid;
+    } else {
+        return Err(SysError::Perm);
+    }
+    set_cred(c);
+    Ok(0)
+}
+
+pub fn sys_setgid(gid: u64) -> SysResult {
+    let gid = gid as u32;
+    let mut c = my_cred();
+    if c.euid == 0 {
+        c.gid = gid;
+        c.egid = gid;
+        c.sgid = gid;
+    } else if gid == c.gid || gid == c.sgid {
+        c.egid = gid;
+    } else {
+        return Err(SysError::Perm);
+    }
+    set_cred(c);
+    Ok(0)
+}
+
+/// setresuid(r, e, s): -1은 그대로. root가 아니면 지금의 세 값 중 하나로만 바꿀 수 있어요.
+pub fn sys_setresuid(r: u64, e: u64, s: u64) -> SysResult {
+    let mut c = my_cred();
+    let ok = |v: Option<u32>, c: &Cred| v.is_none_or(|v| c.euid == 0 || v == c.uid || v == c.euid || v == c.suid);
+    let (r, e, s) = (opt_id(r), opt_id(e), opt_id(s));
+    if !(ok(r, &c) && ok(e, &c) && ok(s, &c)) {
+        return Err(SysError::Perm);
+    }
+    if let Some(v) = r { c.uid = v; }
+    if let Some(v) = e { c.euid = v; }
+    if let Some(v) = s { c.suid = v; }
+    set_cred(c);
+    Ok(0)
+}
+
+pub fn sys_setresgid(r: u64, e: u64, s: u64) -> SysResult {
+    let mut c = my_cred();
+    let ok = |v: Option<u32>, c: &Cred| v.is_none_or(|v| c.euid == 0 || v == c.gid || v == c.egid || v == c.sgid);
+    let (r, e, s) = (opt_id(r), opt_id(e), opt_id(s));
+    if !(ok(r, &c) && ok(e, &c) && ok(s, &c)) {
+        return Err(SysError::Perm);
+    }
+    if let Some(v) = r { c.gid = v; }
+    if let Some(v) = e { c.egid = v; }
+    if let Some(v) = s { c.sgid = v; }
+    set_cred(c);
+    Ok(0)
+}
+
+/// setreuid(r, e): 리눅스처럼, 진짜 uid를 바꾸거나 유효 uid가 진짜 uid와 달라지면 저장된 uid도 새 유효 uid로.
+pub fn sys_setreuid(r: u64, e: u64) -> SysResult {
+    let c = my_cred();
+    let (rr, ee) = (opt_id(r), opt_id(e));
+    let s = if rr.is_some() || ee.is_some_and(|v| v != c.uid) { ee.or(Some(c.euid)).map(|v| v as u64).unwrap() } else { u64::MAX };
+    sys_setresuid(r, e, s)
+}
+
+pub fn sys_setregid(r: u64, e: u64) -> SysResult {
+    let c = my_cred();
+    let (rr, ee) = (opt_id(r), opt_id(e));
+    let s = if rr.is_some() || ee.is_some_and(|v| v != c.gid) { ee.or(Some(c.egid)).map(|v| v as u64).unwrap() } else { u64::MAX };
+    sys_setresgid(r, e, s)
+}
+
+pub fn sys_getres(r: u64, e: u64, s: u64, group: bool) -> SysResult {
+    let c = my_cred();
+    let v = if group { [c.gid, c.egid, c.sgid] } else { [c.uid, c.euid, c.suid] };
+    for (ptr, val) in [(r, v[0]), (e, v[1]), (s, v[2])] {
+        write_user(ptr, &val.to_le_bytes())?;
+    }
+    Ok(0)
+}
+
+pub fn sys_getgroups(size: u64, list: u64) -> SysResult {
+    let c = my_cred();
+    let n = c.groups.len() as u64;
+    if size == 0 {
+        return Ok(n);
+    }
+    if size < n {
+        return Err(SysError::Invalid);
+    }
+    let mut b = Vec::new();
+    for g in &c.groups {
+        b.extend_from_slice(&g.to_le_bytes());
+    }
+    write_user(list, &b)?;
+    Ok(n)
+}
+
+pub fn sys_setgroups(size: u64, list: u64) -> SysResult {
+    let mut c = my_cred();
+    if c.euid != 0 {
+        return Err(SysError::Perm);
+    }
+    if size > 65536 {
+        return Err(SysError::Invalid);
+    }
+    let bytes = syscall::user_bytes(list, size * 4)?;
+    c.groups = bytes.chunks(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
+    set_cred(c);
+    Ok(0)
+}
+
+pub fn sys_setfsid(v: u64, group: bool) -> SysResult {
+    let c = my_cred();
+    let old = if group { c.egid } else { c.euid };
+    if v as u32 != u32::MAX {
+        if group { sys_setresgid(u64::MAX, v, u64::MAX).ok(); } else { sys_setresuid(u64::MAX, v, u64::MAX).ok(); }
+    }
+    Ok(old as u64)
+}
+
+/// sethostname/setdomainname: root만
+pub fn sys_sethostname(ptr: u64, len: u64, domain: bool) -> SysResult {
+    if my_cred().euid != 0 {
+        return Err(SysError::Perm);
+    }
+    if len > 64 {
+        return Err(SysError::Invalid);
+    }
+    let b = syscall::user_bytes(ptr, len)?;
+    if domain { crate::procfs::set_domainname(b)?; } else { crate::procfs::set_hostname(b)?; }
+    Ok(0)
+}
+
+/// exec할 때: 실행 권한과 setuid/setgid 비트를 봐요. 새 자격을 돌려줘요(실패하면 오류).
+pub fn exec_cred(path: &str) -> Result<Cred, SysError> {
+    let id = vfs::walk(path, true)?.id;
+    let m = vfs::meta(id)?;
+    if m.is_dir() {
+        return Err(SysError::Access);
+    }
+    let mut c = vfs::cred();
+    if !vfs::permitted(&m, &c, vfs::X_OK) {
+        return Err(SysError::Access);
+    }
+    if m.mode & vfs::S_ISUID != 0 {
+        c.euid = m.uid;
+    }
+    if m.mode & vfs::S_ISGID != 0 {
+        c.egid = m.gid;
+    }
+    c.suid = c.euid;
+    c.sgid = c.egid;
+    Ok(c)
+}

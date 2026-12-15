@@ -1,5 +1,5 @@
 #!/bin/sh
-# busybox 1.36.1을 musl로 정적 링크해서 다시 만들어요. (12단계)
+# busybox 1.36.1을 musl로 정적 링크해서 다시 만들어요. (12단계, 19단계에 설정을 defconfig로 넓혔어요)
 # 이 폴더의 busybox 파일은 이 스크립트로 만든 거예요. 그대로 써도 되고, 직접 다시 만들어도 돼요.
 #
 #   sh c/busybox/build.sh            (musl-gcc, make, bzip2, wget 또는 curl이 필요해요)
@@ -23,7 +23,13 @@ rm -rf busybox-1.36.1
 tar xjf busybox-1.36.1.tar.bz2
 cd busybox-1.36.1
 cp "$HERE/busybox.config" .config
-make CC=musl-gcc oldconfig < /dev/null > /dev/null
-make CC=musl-gcc -j"$(nproc)"
+# musl-gcc는 리눅스 커널 헤더(linux/, asm/)를 모르니 시스템의 것을 맨 뒤에 보여 줘요.
+mkdir -p "$WORK/kh"
+for d in linux asm-generic mtd; do ln -sfn "/usr/include/$d" "$WORK/kh/$d"; done
+ln -sfn /usr/include/x86_64-linux-gnu/asm "$WORK/kh/asm"
+make CC=musl-gcc EXTRA_CFLAGS="-idirafter $WORK/kh" oldconfig < /dev/null > /dev/null
+make CC=musl-gcc EXTRA_CFLAGS="-idirafter $WORK/kh" -j"$(nproc)"
 cp busybox "$HERE/busybox"
+# 명령 이름 목록: 빌드 스크립트(build.rs)가 이 목록대로 /bin, /sbin, /usr/bin, /usr/sbin에 링크를 만들어요.
+./busybox --list-full | grep -v '^linuxrc$' | sort > "$HERE/applets.txt"
 echo "done: $HERE/busybox ($(wc -c < busybox) bytes)"

@@ -745,6 +745,31 @@ pub struct TaskInfo {
     pub cpu: usize,
 }
 
+/// (19단계) 실행할 수 있는(돌고 있거나 줄 선) 태스크 수(쉬는 태스크 빼고) = /proc/loadavg
+pub fn runnable_count() -> usize {
+    let guard = SCHED.lock();
+    let s = guard.as_ref().unwrap();
+    s.tasks
+        .iter()
+        .filter(|t| matches!(t.state, State::Ready | State::Running) && !(t.name.starts_with("idle") && !t.is_user()))
+        .count()
+}
+
+/// (19단계) 태스크 수
+pub fn task_count() -> usize {
+    SCHED.lock().as_ref().unwrap().tasks.len()
+}
+
+/// (19단계) 마지막으로 준 번호
+pub fn last_id() -> u64 {
+    SCHED.lock().as_ref().unwrap().next_id - 1
+}
+
+/// (19단계) 문맥 전환 수 = /proc/stat의 ctxt
+pub fn switch_count() -> u64 {
+    SWITCHES.load(Ordering::Relaxed)
+}
+
 pub fn snapshot() -> Vec<TaskInfo> {
     let guard = SCHED.lock();
     let s = guard.as_ref().unwrap();
@@ -864,7 +889,7 @@ fn kill_group(s: &mut Scheduler, tgid: u64, code: i64) {
             t.exiting_since = now;
             note_deadline(now + STUCK_TICKS + 1);
         }
-        if interruptible(t.state) {
+        if interruptible(t.state) || t.state == State::Stopped {
             wake(t);
         }
     }
@@ -886,13 +911,25 @@ pub enum Disposition {
     Terminate,
     /// 프로그램의 시그널 처리 함수를 불러요
     Handler,
+    /// (19단계) 프로세스를 멈춰요(SIGSTOP, SIGTSTP = Ctrl+Z, SIGTTIN, SIGTTOU). SIGCONT가 다시 움직여요.
+    Stop,
 }
 
-/// 기본 동작(SIG_DFL)이 무엇인지. 멈추기(SIGSTOP, SIGTSTP 등)는 아직 없어서 무시로 봐요.
+pub const SIGCONT: u64 = 18;
+pub const SIGSTOP: u64 = 19;
+pub const SIGTSTP: u64 = 20;
+pub const SIGTTIN: u64 = 21;
+pub const SIGTTOU: u64 = 22;
+/// 멈추게 하는 시그널 네 개의 비트
+pub const STOP_BITS: u64 = sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU);
+/// SIGCHLD의 SA_NOCLDSTOP: 자식이 멈추거나 다시 움직일 때는 SIGCHLD를 받지 않아요.
+const SA_NOCLDSTOP: u64 = 1;
+
+/// 기본 동작(SIG_DFL)이 무엇인지.
 pub fn default_action(sig: u64) -> Disposition {
     match sig {
         17 | 18 | 23 | 28 => Disposition::Ignore,          // SIGCHLD, SIGCONT, SIGURG, SIGWINCH
-        19 | 20 | 21 | 22 => Disposition::Ignore,          // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU (멈추기 대신 무시)
+        19 | 20 | 21 | 22 => Disposition::Stop,            // (19단계) SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
         _ => Disposition::Terminate,
     }
 }
@@ -901,6 +938,9 @@ pub fn default_action(sig: u64) -> Disposition {
 pub fn disposition(t: &Task, sig: u64) -> Disposition {
     if sig == SIGKILL {
         return Disposition::Terminate;
+    }
+    if sig == SIGSTOP {
+        return Disposition::Stop;
     }
     if sig == SIGINT && t.ignore_sigint {
         return Disposition::Ignore;
@@ -938,10 +978,19 @@ fn post(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) -> Opt
 }
 
 fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) -> Option<bool> {
-    let t = s.tasks.iter_mut().find(|t| t.id == id && t.state != State::Finished && t.is_user())?;
+    let tgid = s.tasks.iter().find(|t| t.id == id && t.state != State::Finished && t.is_user())?.tgid;
     if sig == 0 {
         return Some(false);
     }
+    // (19단계) SIGCONT는 막혀 있든 무시하든 멈춘 프로세스를 다시 움직여요. 멈추는 시그널은 기다리던 SIGCONT를 지워요.
+    if sig == SIGCONT {
+        continue_process(s, tgid);
+    } else if sig_bit(sig) & STOP_BITS != 0 {
+        for t in s.tasks.iter_mut().filter(|t| t.tgid == tgid) {
+            t.pending &= !sig_bit(SIGCONT);
+        }
+    }
+    let t = s.tasks.iter_mut().find(|t| t.id == id && t.state != State::Finished && t.is_user())?;
     let bit = sig_bit(sig);
     let blocked = bit & t.sigmask & !UNBLOCKABLE_BITS != 0;
     let disp = disposition(t, sig);
@@ -967,6 +1016,10 @@ fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) 
     }
     match disp {
         Disposition::Ignore => Some(false),
+        Disposition::Stop => {
+            stop_process(s, tgid, sig);
+            Some(false)
+        }
         Disposition::Handler => {
             t.pending |= bit;
             crate::scheduler::attention();
@@ -978,8 +1031,11 @@ fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) 
         }
         Disposition::Terminate => {
             // (13단계) 스레드가 여럿이면 프로세스 전체를 끝내요(각 스레드가 스스로 끝나게 깨워요).
+            // (19단계) 스레드가 하나여도, 지금 도는 태스크가 아니면 같은 방법으로 끝내요. 커널 안에서 자는
+            // 태스크(accept, read 등)를 그 자리에서 없애면 그 시스템 호출이 쥐고 있던 Arc(소켓 등)가 영영
+            // 안 풀려요. busybox httpd를 끈 뒤에도 포트가 LISTEN으로 남던 버그예요.
             let tgid = t.tgid;
-            if live_members(s, tgid) > 1 {
+            if live_members(s, tgid) > 1 || id != s.cur() {
                 kill_group(s, tgid, -(sig as i64));
             } else {
                 finish(s, id, -(sig as i64));
@@ -987,6 +1043,96 @@ fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) 
             Some(true)
         }
     }
+}
+
+/// (19단계) 프로세스 tgid를 멈춰요: 스레드마다 stop_sig를 적고 깨워요. 각 스레드는 사용자 모드로 돌아가는
+/// 순간(signal::deliver) State::Stopped로 잠들어요. 부모에게는 바로 알려요(waitpid WUNTRACED, SIGCHLD).
+fn stop_process(s: &mut Scheduler, tgid: u64, sig: u64) {
+    let mut any = false;
+    for t in s.tasks.iter_mut().filter(|t| t.tgid == tgid && t.state != State::Finished && t.is_user()) {
+        if t.exiting.is_some() {
+            return;
+        }
+        t.stop_sig = sig;
+        any = true;
+        if interruptible(t.state) {
+            wake(t);
+        }
+    }
+    if !any {
+        return;
+    }
+    crate::scheduler::attention();
+    if let Some(leader) = s.tasks.iter_mut().find(|t| t.id == tgid) {
+        leader.stop_report = sig as u32;
+    }
+    notify_parent_job(s, tgid, 5, sig as i32); // CLD_STOPPED
+}
+
+/// (19단계) SIGCONT: 멈춘(또는 멈추려던) 프로세스를 다시 움직여요.
+fn continue_process(s: &mut Scheduler, tgid: u64) {
+    let mut was = false;
+    for t in s.tasks.iter_mut().filter(|t| t.tgid == tgid && t.state != State::Finished && t.is_user()) {
+        t.pending &= !STOP_BITS;
+        if t.stop_sig != 0 || t.state == State::Stopped {
+            was = true;
+        }
+        t.stop_sig = 0;
+        if t.state == State::Stopped {
+            wake(t);
+        }
+    }
+    if was {
+        crate::scheduler::attention();
+        if let Some(leader) = s.tasks.iter_mut().find(|t| t.id == tgid) {
+            leader.stop_report = 0xffff;
+        }
+        notify_parent_job(s, tgid, 6, SIGCONT as i32); // CLD_CONTINUED
+    }
+}
+
+/// (19단계) 자식이 멈췄거나 다시 움직였어요: 기다리던 부모를 깨우고 SIGCHLD를 보내요(SA_NOCLDSTOP이 아니면).
+fn notify_parent_job(s: &mut Scheduler, tgid: u64, code: i32, status: i32) {
+    let Some(parent) = s.tasks.iter().find(|t| t.id == tgid).map(|t| t.parent) else { return };
+    for t in s.tasks.iter_mut() {
+        if t.state == (State::WaitingForExit { pid: tgid }) || (t.state == State::WaitingForChild && t.tgid == parent) {
+            wake(t);
+        }
+    }
+    let send = s
+        .tasks
+        .iter()
+        .find(|t| t.tgid == parent && t.state != State::Finished)
+        .is_some_and(|p| p.is_user() && p.sigactions[SIGCHLD as usize].flags & SA_NOCLDSTOP == 0);
+    if send {
+        post_process(s, parent, SIGCHLD, crate::task::SigInfo { code, pid: tgid as u32, status });
+    }
+}
+
+/// (19단계) 사용자 모드로 돌아가기 전에(signal::deliver): 멈추라는 표시가 있으면 SIGCONT까지 잠들어요.
+/// 돌려주는 값: 멈췄다가 깨어났나요?
+pub fn stop_if_asked() -> bool {
+    without_interrupts(|| {
+        {
+            let mut guard = SCHED.lock();
+            let s = guard.as_mut().unwrap();
+            let t = me_mut(s);
+            if t.stop_sig == 0 || t.exiting.is_some() || t.state == State::Finished {
+                return false;
+            }
+            sleep_current(t, State::Stopped);
+        }
+        schedule();
+        true
+    })
+}
+
+/// (19단계) 지금 프로세스를 sig로 멈춰요(막아 두었다가 푼 SIGTSTP 등을 deliver가 처리할 때).
+pub fn stop_self(sig: u64) {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut().unwrap();
+    let tgid = me_mut(s).tgid;
+    stop_process(s, tgid, sig);
 }
 
 /// (13단계) 프로세스(스레드 그룹) tgid에게 보내는 시그널(kill, SIGCHLD, Ctrl+C). 리눅스처럼 스레드 하나가 받아요:
@@ -1122,7 +1268,8 @@ pub fn signal_pending() -> bool {
 
 /// 이 태스크에 처리할 시그널이 와 있나요? (13단계) 프로세스가 끝나는 중이면 언제나 "예"예요.
 fn has_signal(t: &Task) -> bool {
-    if t.exiting.is_some() {
+    // (19단계) 멈추라는 표시도: 잠든 시스템 호출에서 나와 멈춰야 해요(다시 움직이면 그 호출을 다시 해요).
+    if t.exiting.is_some() || t.stop_sig != 0 {
         return true;
     }
     let mut ready = t.pending & !(t.sigmask & !UNBLOCKABLE_BITS);
@@ -1360,16 +1507,62 @@ pub fn wait(pid: u64) -> Option<i64> {
 ///   nohang: 끝난 자식이 아직 없으면 기다리지 않고 Ok(None) (셸이 백그라운드 작업을 치울 때 써요)
 /// 기다릴 자식이 하나도 없으면 Err(NoChild).
 pub fn waitpid(pid: i64, nohang: bool) -> Result<Option<(u64, i64)>, SysError> {
+    match waitpid_opts(pid, if nohang { 1 } else { 0 })? {
+        Some((p, WaitStatus::Exited(code))) => Ok(Some((p, code))),
+        Some(_) => Ok(None),
+        None => Ok(None),
+    }
+}
+
+/// (19단계) waitpid가 알려 주는 것: 끝남(종료 코드), 멈춤(시그널), 다시 움직임
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WaitStatus {
+    Exited(i64),
+    Stopped(u64),
+    Continued,
+}
+
+/// (19단계) 옵션: 1 = WNOHANG, 2 = WUNTRACED(멈춘 자식도), 8 = WCONTINUED(다시 움직인 자식도).
+/// pid: > 0 그 자식, -1 아무나, 0 내 그룹의 자식, < -1 그룹 -pid의 자식
+pub fn waitpid_opts(pid: i64, options: u64) -> Result<Option<(u64, WaitStatus)>, SysError> {
+    let nohang = options & 1 != 0;
     without_interrupts(|| loop {
         {
             let mut guard = SCHED.lock();
             let s = guard.as_mut().unwrap();
-            // (13단계) 자식은 "프로세스"의 자식이에요. 어느 스레드가 기다려도 돼요.
             let me = me_mut(s).tgid;
+            let my_pgid = me_mut(s).pgid;
+            let want_pgid = if pid == 0 { Some(my_pgid) } else if pid < -1 { Some(pid.unsigned_abs()) } else { None };
+            // 멈추거나 다시 움직인 자식(프로세스의 첫 스레드에 적혀 있어요)
+            if options & (2 | 8) != 0 {
+                for t in s.tasks.iter_mut().filter(|t| t.id == t.tgid && t.parent == me && t.tgid != me && t.state != State::Finished && t.is_user()) {
+                    let hit = if pid > 0 { t.tgid == pid as u64 } else { want_pgid.is_none_or(|g| t.pgid == g) };
+                    if !hit || t.stop_report == 0 {
+                        continue;
+                    }
+                    if t.stop_report == 0xffff && options & 8 != 0 {
+                        t.stop_report = 0;
+                        return Ok(Some((t.tgid, WaitStatus::Continued)));
+                    }
+                    if t.stop_report != 0xffff && options & 2 != 0 {
+                        let sig = t.stop_report as u64;
+                        t.stop_report = 0;
+                        return Ok(Some((t.tgid, WaitStatus::Stopped(sig))));
+                    }
+                }
+            }
+            // 그룹으로 고르면, 그 그룹에 있던(지금 그 그룹인) 자식만. 좀비는 그룹을 기억하지 않아서 "아무나"로 봐요.
+            let pid = if pid > 0 { pid } else { -1 };
+            let alive_in_group = |s: &Scheduler| {
+                s.tasks.iter().any(|t| t.parent == me && t.tgid != me && t.state != State::Finished && want_pgid.is_none_or(|g| t.pgid == g))
+            };
+            if want_pgid.is_some() && !alive_in_group(s) && !s.exited.iter().any(|z| z.parent == me) {
+                return Err(SysError::NoChild);
+            }
             let mine = |p: u64| pid == -1 || p == pid as u64;
             if let Some(i) = s.exited.iter().position(|z| z.parent == me && mine(z.pid)) {
                 let z = s.exited.remove(i);
-                return Ok(Some((z.pid, z.code)));
+                return Ok(Some((z.pid, WaitStatus::Exited(z.code))));
             }
             let alive = s.tasks.iter().any(|t| t.parent == me && t.tgid != me && t.state != State::Finished && mine(t.tgid));
             if !alive {
@@ -1378,7 +1571,6 @@ pub fn waitpid(pid: i64, nohang: bool) -> Result<Option<(u64, i64)>, SysError> {
             if nohang {
                 return Ok(None);
             }
-            // (12단계) 기다리는 동안 처리할 시그널이 오면 EINTR(처리 함수가 끝나면 SA_RESTART로 다시 기다려요).
             if has_signal(me_mut(s)) {
                 return Err(SysError::Interrupted);
             }

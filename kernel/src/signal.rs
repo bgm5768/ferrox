@@ -76,6 +76,7 @@ pub fn altstack_flags(alt: &AltStack, rsp: u64) -> u32 {
 
 enum Next {
     Terminate(u64),
+    Stop(u64),
     Handle { sig: u64, act: SigAction, info: SigInfo, alt: AltStack, old_mask: u64 },
 }
 
@@ -83,11 +84,16 @@ enum Next {
 /// 끝내거나(기본 동작), 처리 함수로 가도록 regs를 바꿔요.
 /// interrupted: 방금 끝난 시스템 호출이 EINTR로 끊겼다면 그 번호(SA_RESTART로 다시 할지 정해요).
 pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
+    deliver_inner(regs, interrupted, false)
+}
+
+/// stopped: 이번에 멈췄다가 다시 움직였는지. 그러면 처리 함수 없이 끊긴 시스템 호출은 (sleep, poll도) 다시 해요.
+fn deliver_inner(regs: &mut Registers, interrupted: Option<u64>, mut stopped: bool) {
     if regs.cs & 3 != 3 {
         return;
     }
     // (15단계) 대부분은 할 일이 없어요. 락 한 번으로 확인하고, 할 일이 있을 때만 큰 커널 잠금을 잡아요.
-    if scheduler::current_quiet() {
+    if scheduler::current_quiet() && !stopped {
         return;
     }
     let gen = scheduler::attention_snapshot();
@@ -95,15 +101,22 @@ pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
         t.state == crate::task::State::Finished
             || t.exiting.is_some()
             || t.saved_mask.is_some()
+            || t.stop_sig != 0
             || t.pending & !(t.sigmask & !UNBLOCKABLE_BITS) != 0
     });
-    if !busy {
+    if !busy && !stopped {
         scheduler::mark_quiet(gen);
         return;
     }
     let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_SIGNAL);
     // (13단계) 프로세스 전체가 끝나는 중이면(다른 스레드가 exit_group을 불렀거나 끝내는 시그널) 여기서 끝나요.
     scheduler::exit_if_dying();
+    // (19단계) 프로세스를 멈추라는 표시(SIGSTOP, Ctrl+Z)가 있으면 SIGCONT가 올 때까지 여기서 잠들어요.
+    // 깨어나면 끊겼던 시스템 호출은 아래에서 조용히 다시 해요(처리 함수가 없으면).
+    while scheduler::stop_if_asked() {
+        stopped = true;
+        scheduler::exit_if_dying();
+    }
     let mut reset_sig = 0u64;
     let next = scheduler::with_current(|t| {
         if !t.is_user() {
@@ -125,6 +138,7 @@ pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
             match scheduler::disposition(t, sig) {
                 Disposition::Ignore => continue,
                 Disposition::Terminate => return Some(Next::Terminate(sig)),
+                Disposition::Stop => return Some(Next::Stop(sig)),
                 Disposition::Handler => {
                     let act = t.sigactions[sig as usize];
                     let old_mask = t.saved_mask.take().unwrap_or(t.sigmask);
@@ -156,11 +170,18 @@ pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
         None => {
             // 처리 함수 없이 끊긴 시스템 호출(막아 둔 시그널이 풀리며 사라진 경우 등)은 조용히 다시 해요.
             if let Some(number) = interrupted {
-                if restartable(number) {
+                // 멈췄다 움직인 경우엔 sleep, poll 같은 것도 다시 해요(sigsuspend, pause, sigtimedwait은 빼고).
+                if restartable(number) || (stopped && !matches!(number, 34 | 130 | 128)) {
                     regs.rax = number;
                     regs.rip -= 2;
                 }
             }
+        }
+        Some(Next::Stop(sig)) => {
+            // (19단계) 막아 두었다가 푼 멈춤 시그널: 프로세스를 멈추고, 다시 움직이면 나머지를 처리해요.
+            scheduler::stop_self(sig);
+            drop(_bkl);
+            deliver_inner(regs, interrupted, true);
         }
         Some(Next::Terminate(sig)) => {
             crate::serial_println!("[signal] #{} 시그널 {}번 기본 동작으로 끝남", scheduler::current_id(), sig);

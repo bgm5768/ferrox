@@ -27,6 +27,7 @@
 
 use crate::font;
 use crate::lock::IrqLock;
+use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::Ordering;
 
@@ -249,12 +250,36 @@ fn draw_cursor_line(row: usize, col: usize, color: Color) {
 }
 
 pub struct Writer {
+    /// 커서 위치(화면 전체의 칸 좌표). column == cols는 "줄 끝에 닿았음": 다음 글자가 오면 다음 줄로 가요.
     row: usize,
     column: usize,
+    /// 지금 글자색(위 4비트 배경, 아래 4비트 글자). fg/bg/bold/reverse에서 계산해요.
     color: u8,
-    /// ANSI 색 코드를 읽는 중인지: 0 = 보통, 1 = ESC를 봤음, 2 = ESC [ 다음 숫자를 읽는 중
+    fg: u8,
+    bg: u8,
+    bold: bool,
+    reverse: bool,
+    /// (19단계) 제어 코드를 읽는 중인 상태: 0 보통, 1 ESC 다음, 2 ESC [ (CSI), 3 한 바이트 건너뛰기,
+    /// 5 ESC ] (OSC, BEL이나 ESC \ 까지), 6 OSC 안의 ESC
     escape: u8,
-    escape_number: u16,
+    params: [u16; 16],
+    nparams: usize,
+    /// CSI 바로 뒤의 '?' 같은 표시(0이면 없음)
+    private: u8,
+    /// 스크롤 영역(화면 전체의 줄 번호, 둘 다 포함). ESC [ r 로 바꿔요(vi, less).
+    scroll_top: usize,
+    scroll_bot: usize,
+    /// 줄 끝에서 다음 줄로 넘어가기(ESC [ ? 7 h/l)
+    autowrap: bool,
+    cursor_visible: bool,
+    /// ESC 7 / ESC [ s 로 저장한 커서와 색
+    saved: (usize, usize, u8, u8, bool, bool),
+    /// UTF-8 한 글자를 모으는 중: (지금까지의 값, 남은 바이트 수)
+    utf8: (u32, u8),
+    /// 화면이 프로그램에 답할 것(ESC [ 6 n 에 대한 커서 위치 등). console_write가 꺼내 가요.
+    reply: Vec<u8>,
+    /// 다른 화면(ESC [ ? 1049 h): 원래 글 영역을 여기 맡겨 둬요.
+    alt_saved: Option<Vec<u16>>,
     /// 화면에 있는 칸 내용(글자 | 색 << 8). 스크롤할 때 프레임버퍼를 읽지 않으려고 기억해 둬요.
     cells: [[u16; MAX_COLS]; MAX_ROWS],
     /// 커서가 지금 그려져 있는 칸, 그리고 깜빡임 상태
@@ -268,18 +293,51 @@ const DEFAULT_COLOR: u8 = (Color::Black as u8) << 4 | Color::LightGray as u8;
 /// 빈 칸과 스크롤로 새로 생긴 줄은 항상 검은 바탕으로 채워요.
 const BLANK: u16 = (Color::Black as u16) << 12 | (Color::LightGray as u16) << 8 | b' ' as u16;
 
+/// ANSI 색 번호(0 검정, 1 빨강, 2 초록, 3 노랑, 4 파랑, 5 자홍, 6 청록, 7 흰색) -> VGA 팔레트 번호
+const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+
 /// 화면은 하나뿐이니 전역 Writer도 하나만 두고, 락으로 보호해요.
 /// 락을 잡는 동안은 인터럽트가 꺼져서, 글을 쓰다가 다른 태스크로 바뀌는 일이 없어요.
 pub static WRITER: IrqLock<Writer> = IrqLock::new(Writer {
     row: TOP,
     column: 0,
     color: DEFAULT_COLOR,
+    fg: 7,
+    bg: 0,
+    bold: false,
+    reverse: false,
     escape: 0,
-    escape_number: 0,
+    params: [0; 16],
+    nparams: 0,
+    private: 0,
+    scroll_top: TOP,
+    scroll_bot: usize::MAX,
+    autowrap: true,
+    cursor_visible: true,
+    saved: (TOP, 0, 7, 0, false, false),
+    utf8: (0, 0),
+    reply: Vec::new(),
+    alt_saved: None,
     cells: [[BLANK; MAX_COLS]; MAX_ROWS],
     cursor_at: None,
     cursor_on: true,
 });
+
+/// 유니코드 글자 중 글꼴(코드 페이지 437)에 있는 것들. 없으면 ■(0xfe)로 그려요.
+fn cp437(c: u32) -> u8 {
+    match c {
+        0x20..=0x7e => c as u8,
+        0xa0 => b' ',
+        0xb0 => 0xf8, 0xb1 => 0xf1, 0xb2 => 0xfd, 0xb7 => 0xfa, 0xe9 => 0x82, 0xfc => 0x81, 0xf6 => 0x94, 0xe4 => 0x84,
+        0x2022 | 0x25cf => 0x07, 0x2026 => 0xfa, 0x2190 => 0x1b, 0x2191 => 0x18, 0x2192 => 0x1a, 0x2193 => 0x19,
+        0x2500 | 0x2501 => 0xc4, 0x2502 | 0x2503 => 0xb3, 0x250c | 0x256d => 0xda, 0x2510 | 0x256e => 0xbf,
+        0x2514 | 0x2570 => 0xc0, 0x2518 | 0x256f => 0xd9, 0x251c => 0xc3, 0x2524 => 0xb4, 0x252c => 0xc2,
+        0x2534 => 0xc1, 0x253c => 0xc5, 0x2550 => 0xcd, 0x2551 => 0xba, 0x2554 => 0xc9, 0x2557 => 0xbb,
+        0x255a => 0xc8, 0x255d => 0xbc, 0x2580 => 0xdf, 0x2584 => 0xdc, 0x2588 => 0xdb, 0x2591 => 0xb0,
+        0x2592 => 0xb1, 0x2593 => 0xb2, 0x25a0 => 0xfe, 0x2713 => 0xfb, 0x221a => 0xfb,
+        _ => 0xfe,
+    }
+}
 
 impl Writer {
     pub fn set_color(&mut self, fg: Color, bg: Color) {
@@ -294,85 +352,486 @@ impl Writer {
         screen().rows
     }
 
+    /// 스크롤 영역의 아랫줄(처음에는 화면 맨 아랫줄)
+    fn bot(&self) -> usize {
+        self.scroll_bot.min(self.rows() - 1)
+    }
+
     /// 칸에 값을 쓰고 그려요. 이미 같은 값이면 그리지 않아요(바뀐 칸만 그리기).
     fn put(&mut self, row: usize, col: usize, cell: u16) {
         if row >= MAX_ROWS || col >= MAX_COLS {
             return;
         }
         if self.cells[row][col] != cell {
+            if self.cursor_at == Some((row, col)) {
+                self.cursor_at = None; // 커서 자리가 새 글자로 덮였어요.
+            }
             self.cells[row][col] = cell;
             draw_cell(row, col, cell);
         }
     }
 
+    /// 지울 때 채우는 칸: 지금 배경색의 공백
+    fn blank(&self) -> u16 {
+        let bg = if self.reverse { self.fg & 7 } else { self.bg };
+        (bg as u16) << 12 | (Color::LightGray as u16) << 8 | b' ' as u16
+    }
+
+    fn update_color(&mut self) {
+        let mut fg = self.fg;
+        if self.bold && fg < 8 {
+            fg += 8;
+        }
+        let (f, b) = if self.reverse { (self.bg, fg) } else { (fg, self.bg) };
+        self.color = (b & 0x0f) << 4 | (f & 0x0f);
+    }
+
+    /// 글자 하나를 지금 위치에 찍고 오른쪽으로 가요(줄 끝이면 다음 줄로).
+    fn put_char(&mut self, byte: u8) {
+        if self.column >= self.cols() {
+            if self.autowrap {
+                self.column = 0;
+                self.line_feed();
+            } else {
+                self.column = self.cols() - 1;
+            }
+        }
+        let cell = (self.color as u16) << 8 | byte as u16;
+        self.put(self.row, self.column, cell);
+        self.column += 1;
+    }
+
+    /// 커널 메시지(print!)용: 줄바꿈은 맨 앞으로 + 한 줄 아래
     pub fn write_byte(&mut self, byte: u8) {
         match byte {
             b'\n' => self.new_line(),
-            byte => {
-                if self.column >= self.cols() {
-                    self.new_line();
-                }
-                let cell = (self.color as u16) << 8 | byte as u16;
-                self.put(self.row, self.column, cell);
-                self.column += 1;
+            byte => self.put_char(byte),
+        }
+    }
+
+    /// 한 줄 아래로. 스크롤 영역의 맨 아랫줄이면 영역을 한 줄 올려요.
+    fn line_feed(&mut self) {
+        let bot = self.bot();
+        if self.row == bot {
+            self.scroll_up(self.scroll_top, bot, 1);
+        } else if self.row < self.rows() - 1 {
+            self.row += 1;
+        }
+    }
+
+    /// 한 줄 위로(ESC M). 스크롤 영역의 맨 윗줄이면 영역을 한 줄 내려요.
+    fn reverse_line_feed(&mut self) {
+        if self.row == self.scroll_top {
+            self.scroll_down(self.scroll_top, self.bot(), 1);
+        } else if self.row > TOP {
+            self.row -= 1;
+        }
+    }
+
+    /// top..=bot 줄을 n줄 위로 올리고 아래를 비워요.
+    fn scroll_up(&mut self, top: usize, bot: usize, n: usize) {
+        if top > bot {
+            return;
+        }
+        let n = n.min(bot - top + 1);
+        self.hide_cursor();
+        let cols = self.cols();
+        for row in top..=bot - n {
+            for col in 0..cols {
+                let below = self.cells[row + n][col];
+                self.put(row, col, below);
+            }
+        }
+        let blank = self.blank();
+        for row in bot + 1 - n..=bot {
+            for col in 0..cols {
+                self.put(row, col, blank);
             }
         }
     }
 
-    /// 사용자 프로그램이 보낸 바이트를 찍어요. 제어 문자와 ANSI 색 코드를 처리해요.
+    /// top..=bot 줄을 n줄 아래로 내리고 위를 비워요.
+    fn scroll_down(&mut self, top: usize, bot: usize, n: usize) {
+        if top > bot {
+            return;
+        }
+        let n = n.min(bot - top + 1);
+        self.hide_cursor();
+        let cols = self.cols();
+        for row in (top + n..=bot).rev() {
+            for col in 0..cols {
+                let above = self.cells[row - n][col];
+                self.put(row, col, above);
+            }
+        }
+        let blank = self.blank();
+        for row in top..top + n {
+            for col in 0..cols {
+                self.put(row, col, blank);
+            }
+        }
+    }
+
+    fn erase(&mut self, row: usize, from: usize, to: usize) {
+        let blank = self.blank();
+        for col in from..to.min(self.cols()) {
+            self.put(row, col, blank);
+        }
+    }
+
+    /// 사용자 프로그램이 보낸 바이트를 찍어요. 제어 문자와 VT100(xterm, 리눅스 콘솔) 제어 코드를 처리해요.
     pub fn write_console_byte(&mut self, byte: u8) {
-        match (self.escape, byte) {
-            (0, 0x1b) => self.escape = 1,
-            (0, 0x0c) => self.clear_screen(),
-            (0, b'\t') => {
-                // 탭: 다음 4의 배수 칸까지 띄워요.
-                let spaces = 4 - self.column % 4;
-                for _ in 0..spaces {
-                    self.write_byte(b' ');
+        match self.escape {
+            0 => self.plain(byte),
+            1 => {
+                self.escape = 0;
+                match byte {
+                    b'[' => {
+                        self.escape = 2;
+                        self.params = [0; 16];
+                        self.nparams = 0;
+                        self.private = 0;
+                    }
+                    b']' => self.escape = 5,
+                    b'(' | b')' | b'*' | b'+' | b'#' | b'%' => self.escape = 3,
+                    b'7' => self.save_cursor(),
+                    b'8' => self.restore_cursor(),
+                    b'M' => self.reverse_line_feed(),
+                    b'D' => self.line_feed(),
+                    b'E' => {
+                        self.column = 0;
+                        self.line_feed();
+                    }
+                    b'c' => self.reset(),
+                    _ => {} // ESC = / ESC > (키패드 모드) 등은 그냥 넘어가요.
                 }
             }
-            (0, b'\n') | (0, 0x20..=0x7e) => self.write_byte(byte),
-            (0, b'\r') => {}
-            // UTF-8의 이어지는 바이트(10xxxxxx)는 건너뛰어요. 첫 바이트에서 ■를 이미 찍었어요.
-            (0, 0x80..=0xbf) => {}
-            (0, _) => self.write_byte(0xfe), // 다른 글자(한글 등)는 글꼴에 없어서 ■로 대신해요.
-            (1, b'[') => {
-                self.escape = 2;
-                self.escape_number = 0;
-            }
-            (2, b'0'..=b'9') => {
-                self.escape_number = self.escape_number.saturating_mul(10).saturating_add((byte - b'0') as u16);
-            }
-            (2, b';') => {
-                self.apply_ansi(self.escape_number);
-                self.escape_number = 0;
-            }
-            (2, b'm') => {
-                self.apply_ansi(self.escape_number);
-                self.escape = 0;
-            }
-            _ => self.escape = 0, // 모르는 코드는 버려요.
+            2 => match byte {
+                b'0'..=b'9' => {
+                    // (19단계) 지금 채우는 칸은 nparams - 1번이에요. 예전에는 두 번째 숫자부터 다음 칸에 들어가서
+                    // ESC[39;1H가 3번째 줄로 갔어요(vi 화면이 깨졌어요).
+                    if self.nparams == 0 {
+                        self.nparams = 1;
+                    }
+                    let i = (self.nparams - 1).min(15);
+                    self.params[i] = self.params[i].saturating_mul(10).saturating_add((byte - b'0') as u16);
+                }
+                b';' | b':' => {
+                    if self.nparams == 0 {
+                        self.nparams = 1;
+                    }
+                    self.nparams = (self.nparams + 1).min(16);
+                }
+                b'?' | b'>' | b'=' | b'<' => self.private = byte,
+                0x20..=0x2f => {}
+                0x40..=0x7e => {
+                    self.escape = 0;
+                    self.csi(byte);
+                }
+                0x1b => self.escape = 1,
+                0x18 | 0x1a => self.escape = 0,
+                _ => self.plain(byte), // 코드 한가운데의 \r, \b 같은 제어 문자도 처리해요(VT100과 같아요).
+            },
+            3 => self.escape = 0,
+            5 => match byte {
+                0x07 => self.escape = 0,
+                0x1b => self.escape = 6,
+                _ => {}
+            },
+            _ => self.escape = 0, // OSC 끝(ESC \)
         }
     }
 
-    fn apply_ansi(&mut self, code: u16) {
-        let fg = match code {
-            0 => {
-                self.color = DEFAULT_COLOR;
+    fn plain(&mut self, byte: u8) {
+        // UTF-8: 여러 바이트를 모아 한 글자로. 글꼴에 있는 글자(상자 그리기 선 등)는 그리고, 없으면 ■.
+        if self.utf8.1 > 0 {
+            if byte & 0xc0 == 0x80 {
+                self.utf8.0 = self.utf8.0 << 6 | (byte & 0x3f) as u32;
+                self.utf8.1 -= 1;
+                if self.utf8.1 == 0 {
+                    let c = cp437(self.utf8.0);
+                    self.put_char(c);
+                }
                 return;
             }
-            1 => return, // 굵게: 그냥 넘어가요.
-            30 | 90 => Color::DarkGray,
-            31 | 91 => Color::LightRed,
-            32 | 92 => Color::LightGreen,
-            33 | 93 => Color::Yellow,
-            34 | 94 => Color::LightBlue,
-            35 | 95 => Color::Pink,
-            36 | 96 => Color::LightCyan,
-            37 | 97 => Color::White,
-            _ => return,
-        };
-        self.color = (self.color & 0xf0) | fg as u8;
+            self.utf8 = (0, 0);
+        }
+        match byte {
+            0x1b => self.escape = 1,
+            b'\r' => self.column = 0,
+            b'\n' | 0x0b => self.line_feed(),
+            // 폼 피드: 글 영역 지우기 (옛 셸(fsh)의 clear가 써요)
+            0x0c => self.clear_screen(),
+            0x08 => {
+                self.column = self.column.min(self.cols() - 1);
+                self.column = self.column.saturating_sub(1);
+            }
+            b'\t' => {
+                let next = (self.column / 8 + 1) * 8;
+                self.column = next.min(self.cols() - 1);
+            }
+            0x20..=0x7e => self.put_char(byte),
+            0xc0..=0xdf => self.utf8 = ((byte & 0x1f) as u32, 1),
+            0xe0..=0xef => self.utf8 = ((byte & 0x0f) as u32, 2),
+            0xf0..=0xf7 => self.utf8 = ((byte & 0x07) as u32, 3),
+            0x80..=0xff => self.put_char(0xfe),
+            _ => {} // 벨(0x07) 등 다른 제어 문자는 무시해요.
+        }
+    }
+
+    /// n번째 숫자(없거나 0이면 기본값)
+    fn param(&self, i: usize, default: u16) -> usize {
+        if i < self.nparams && self.params[i] != 0 { self.params[i] as usize } else { default as usize }
+    }
+
+    fn goto(&mut self, row: usize, col: usize) {
+        self.row = (TOP + row).min(self.rows() - 1);
+        self.column = col.min(self.cols() - 1);
+    }
+
+    fn csi(&mut self, fin: u8) {
+        let cols = self.cols();
+        let rows = self.rows();
+        if self.private == b'?' {
+            let on = fin == b'h';
+            if fin != b'h' && fin != b'l' {
+                return;
+            }
+            for i in 0..self.nparams.max(1) {
+                match self.params[i] {
+                    25 => self.cursor_visible = on,
+                    7 => self.autowrap = on,
+                    47 | 1047 | 1049 => self.alt_screen(on),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.private != 0 {
+            return; // ESC [ > c 같은 것은 무시
+        }
+        match fin {
+            b'A' => {
+                let limit = if self.row >= self.scroll_top { self.scroll_top } else { TOP };
+                self.row = self.row.saturating_sub(self.param(0, 1)).max(limit);
+                self.column = self.column.min(cols - 1);
+            }
+            b'B' | b'e' => {
+                let limit = if self.row <= self.bot() { self.bot() } else { rows - 1 };
+                self.row = (self.row + self.param(0, 1)).min(limit);
+                self.column = self.column.min(cols - 1);
+            }
+            b'C' | b'a' => self.column = (self.column + self.param(0, 1)).min(cols - 1),
+            b'D' => self.column = self.column.min(cols - 1).saturating_sub(self.param(0, 1)),
+            b'E' => {
+                self.row = (self.row + self.param(0, 1)).min(self.bot());
+                self.column = 0;
+            }
+            b'F' => {
+                self.row = self.row.saturating_sub(self.param(0, 1)).max(TOP);
+                self.column = 0;
+            }
+            b'G' | b'`' => self.column = (self.param(0, 1) - 1).min(cols - 1),
+            b'd' => self.row = (TOP + self.param(0, 1) - 1).min(rows - 1),
+            b'H' | b'f' => self.goto(self.param(0, 1) - 1, self.param(1, 1) - 1),
+            b'J' => {
+                let row = self.row;
+                let col = self.column.min(cols);
+                match self.param(0, 0) {
+                    0 => {
+                        self.erase(row, col, cols);
+                        for r in row + 1..rows {
+                            self.erase(r, 0, cols);
+                        }
+                    }
+                    1 => {
+                        for r in TOP..row {
+                            self.erase(r, 0, cols);
+                        }
+                        self.erase(row, 0, col + 1);
+                    }
+                    _ => {
+                        for r in TOP..rows {
+                            self.erase(r, 0, cols);
+                        }
+                    }
+                }
+            }
+            b'K' => {
+                let row = self.row;
+                let col = self.column.min(cols);
+                match self.param(0, 0) {
+                    0 => self.erase(row, col, cols),
+                    1 => self.erase(row, 0, col + 1),
+                    _ => self.erase(row, 0, cols),
+                }
+            }
+            b'L' if self.row >= self.scroll_top && self.row <= self.bot() => {
+                let n = self.param(0, 1);
+                self.scroll_down(self.row, self.bot(), n);
+                self.column = 0;
+            }
+            b'M' if self.row >= self.scroll_top && self.row <= self.bot() => {
+                let n = self.param(0, 1);
+                self.scroll_up(self.row, self.bot(), n);
+                self.column = 0;
+            }
+            b'@' => {
+                let n = self.param(0, 1);
+                let row = self.row;
+                let col = self.column.min(cols - 1);
+                for c in (col..cols).rev() {
+                    let v = if c >= col + n { self.cells[row][c - n] } else { self.blank() };
+                    self.put(row, c, v);
+                }
+            }
+            b'P' => {
+                let n = self.param(0, 1);
+                let row = self.row;
+                let col = self.column.min(cols - 1);
+                for c in col..cols {
+                    let v = if c + n < cols { self.cells[row][c + n] } else { self.blank() };
+                    self.put(row, c, v);
+                }
+            }
+            b'X' => {
+                let col = self.column.min(cols - 1);
+                let n = self.param(0, 1);
+                self.erase(self.row, col, col + n);
+            }
+            b'S' => self.scroll_up(self.scroll_top, self.bot(), self.param(0, 1)),
+            b'T' => self.scroll_down(self.scroll_top, self.bot(), self.param(0, 1)),
+            b'm' => self.sgr(),
+            b'r' => {
+                let top = self.param(0, 1);
+                let bot = self.param(1, (rows - TOP) as u16);
+                if top < bot && TOP + bot - 1 < rows {
+                    self.scroll_top = TOP + top - 1;
+                    self.scroll_bot = TOP + bot - 1;
+                    self.goto(0, 0);
+                } else if self.nparams == 0 {
+                    self.scroll_top = TOP;
+                    self.scroll_bot = usize::MAX;
+                    self.goto(0, 0);
+                }
+            }
+            b's' => self.save_cursor(),
+            b'u' => self.restore_cursor(),
+            b'n' => match self.param(0, 0) {
+                5 => self.reply.extend_from_slice(b"\x1b[0n"),
+                6 => {
+                    let text = alloc::format!("\x1b[{};{}R", self.row - TOP + 1, self.column.min(cols - 1) + 1);
+                    self.reply.extend_from_slice(text.as_bytes());
+                }
+                _ => {}
+            },
+            b'c' => self.reply.extend_from_slice(b"\x1b[?6c"),
+            _ => {}
+        }
+    }
+
+    /// SGR(ESC [ ... m): 글자 모양과 색
+    fn sgr(&mut self) {
+        let n = self.nparams.max(1);
+        let mut i = 0;
+        while i < n {
+            let p = self.params[i];
+            match p {
+                0 => {
+                    self.fg = 7;
+                    self.bg = 0;
+                    self.bold = false;
+                    self.reverse = false;
+                }
+                1 => self.bold = true,
+                2 | 22 => self.bold = false,
+                7 => self.reverse = true,
+                27 => self.reverse = false,
+                30..=37 => self.fg = ANSI_TO_VGA[(p - 30) as usize],
+                39 => self.fg = 7,
+                40..=47 => self.bg = ANSI_TO_VGA[(p - 40) as usize],
+                49 => self.bg = 0,
+                90..=97 => self.fg = ANSI_TO_VGA[(p - 90) as usize] + 8,
+                100..=107 => self.bg = ANSI_TO_VGA[(p - 100) as usize] + 8,
+                38 | 48 => {
+                    // 256색(5;n)과 트루컬러(2;r;g;b): 16색 중 가까운 것으로
+                    let color = match self.params.get(i + 1) {
+                        Some(5) => {
+                            let c = self.params.get(i + 2).copied().unwrap_or(7);
+                            i += 2;
+                            if c < 8 { ANSI_TO_VGA[c as usize] } else if c < 16 { ANSI_TO_VGA[(c - 8) as usize] + 8 } else { 7 }
+                        }
+                        Some(2) => {
+                            let r = self.params.get(i + 2).copied().unwrap_or(0);
+                            let g = self.params.get(i + 3).copied().unwrap_or(0);
+                            let b = self.params.get(i + 4).copied().unwrap_or(0);
+                            i += 4;
+                            let idx = (r > 127) as usize | ((g > 127) as usize) << 1 | ((b > 127) as usize) << 2;
+                            ANSI_TO_VGA[idx]
+                        }
+                        _ => 7,
+                    };
+                    if p == 38 { self.fg = color } else { self.bg = color & 7 }
+                }
+                _ => {} // 밑줄, 깜빡임 등은 그리지 않아요.
+            }
+            i += 1;
+        }
+        self.update_color();
+    }
+
+    fn save_cursor(&mut self) {
+        self.saved = (self.row, self.column, self.fg, self.bg, self.bold, self.reverse);
+    }
+
+    fn restore_cursor(&mut self) {
+        let (row, col, fg, bg, bold, reverse) = self.saved;
+        self.row = row.clamp(TOP, self.rows() - 1);
+        self.column = col.min(self.cols());
+        self.fg = fg;
+        self.bg = bg;
+        self.bold = bold;
+        self.reverse = reverse;
+        self.update_color();
+    }
+
+    /// 다른 화면(ESC [ ? 1049 h/l): 전체 화면 프로그램이 끝나면 원래 글이 돌아와요.
+    fn alt_screen(&mut self, on: bool) {
+        let (cols, rows) = (self.cols(), self.rows());
+        if on && self.alt_saved.is_none() {
+            self.save_cursor();
+            let mut saved = Vec::with_capacity((rows - TOP) * cols);
+            for r in TOP..rows {
+                saved.extend_from_slice(&self.cells[r][..cols]);
+            }
+            self.alt_saved = Some(saved);
+            for r in TOP..rows {
+                self.erase(r, 0, cols);
+            }
+        } else if !on {
+            if let Some(saved) = self.alt_saved.take() {
+                self.hide_cursor();
+                for (i, cell) in saved.into_iter().enumerate() {
+                    self.put(TOP + i / cols, i % cols, cell);
+                }
+                self.restore_cursor();
+            }
+        }
+    }
+
+    /// ESC c: 처음 상태로
+    fn reset(&mut self) {
+        self.fg = 7;
+        self.bg = 0;
+        self.bold = false;
+        self.reverse = false;
+        self.update_color();
+        self.scroll_top = TOP;
+        self.scroll_bot = usize::MAX;
+        self.autowrap = true;
+        self.cursor_visible = true;
+        self.alt_saved = None;
+        self.clear_screen();
     }
 
     pub fn write_str_bytes(&mut self, s: &str) {
@@ -387,24 +846,10 @@ impl Writer {
         }
     }
 
-    /// 다음 줄로 내려가요. 이미 맨 아랫줄이면 글 영역을 한 줄 위로 올려요(스크롤).
+    /// 다음 줄 맨 앞으로 가요. 이미 맨 아랫줄이면 글 영역을 한 줄 위로 올려요(스크롤).
     fn new_line(&mut self) {
         self.column = 0;
-        let rows = self.rows();
-        if self.row < rows - 1 {
-            self.row += 1;
-            return;
-        }
-        // 칸 배열에서 한 줄씩 위로 옮기며, 바뀐 칸만 다시 그려요.
-        self.hide_cursor();
-        let cols = self.cols();
-        for row in TOP + 1..rows {
-            for col in 0..cols {
-                let below = self.cells[row][col];
-                self.put(row - 1, col, below);
-            }
-        }
-        self.clear_row(rows - 1);
+        self.line_feed();
     }
 
     fn clear_row(&mut self, row: usize) {
@@ -454,8 +899,12 @@ impl Writer {
     }
 
     /// 커서를 지금 쓰는 위치로 옮겨요. VGA 시절에는 하드웨어가 커서를 그려 줬지만,
-    /// 이제는 칸 아래쪽에 밑줄을 직접 그려요.
+    /// 이제는 칸 아래쪽에 밑줄을 직접 그려요. (19단계) 프로그램이 커서를 숨겼으면(ESC [ ? 25 l) 그리지 않아요.
     fn move_cursor(&mut self) {
+        if !self.cursor_visible {
+            self.hide_cursor();
+            return;
+        }
         let pos = (self.row, self.column.min(self.cols() - 1));
         if self.cursor_at == Some(pos) {
             return;
@@ -476,21 +925,12 @@ impl Writer {
             draw_cell(row, col, self.cells[row][col]);
         }
     }
+}
 
-    /// 백스페이스: 한 칸 뒤로 가서 그 칸을 지워요. 줄의 맨 앞이면 윗줄 끝으로 가요.
-    pub fn backspace(&mut self) {
-        if self.column > 0 {
-            self.column -= 1;
-        } else if self.row > TOP {
-            self.row -= 1;
-            self.column = self.cols() - 1;
-        } else {
-            return;
-        }
-        self.hide_cursor();
-        self.put(self.row, self.column, BLANK);
-        self.move_cursor();
-    }
+/// (19단계) 터미널 창 크기(칸, 줄): 상태 표시줄과 태스크 칸을 뺀 글 영역이에요(stty size, vi, less가 봐요).
+pub fn term_size() -> (usize, usize) {
+    let (cols, rows) = size();
+    (cols, rows.saturating_sub(TOP).max(1))
 }
 
 /// 맨 윗줄 상태 표시줄을 그려요. 타이머 인터럽트가 부르니 락 없이 0번 줄에만 바로 그려요.
@@ -505,7 +945,7 @@ pub fn draw_status(ticks: u64) {
     let _ = fmt::write(
         &mut line,
         format_args!(
-            " my_os stage 18 ({} {}x{}, {} CPU)   uptime {}.{}s   tasks {}   switches {}   ip {}",
+            " Ferrox stage 19 ({} {}x{}, {} CPU)   uptime {}.{}s   tasks {}   switches {}   ip {}",
             s.firmware,
             s.width,
             s.height,
@@ -565,19 +1005,21 @@ impl fmt::Write for Writer {
 
 /// write 시스템 호출이 부르는 화면 출력. 한 번의 write는 락 하나로 통째로 찍혀요.
 /// 시리얼 포트에도 똑같이 보내서, 테스트할 때 터미널에서도 볼 수 있어요.
-pub fn console_write(bytes: &[u8]) {
+/// (19단계) 돌려주는 값: 화면이 프로그램에 답할 바이트(ESC [ 6 n의 커서 위치 등). tty가 입력으로 넣어요.
+pub fn console_write(bytes: &[u8]) -> Vec<u8> {
     let mut writer = WRITER.lock();
     // (15단계) 시리얼 락도 write 한 번 동안 쥐어요. 큰 커널 잠금 없이 도는 커널 메시지(net, 정리 등)가
     // 프로그램 출력 한 줄 한가운데 끼어들지 않게요. 순서: WRITER -> SERIAL.
     let mut serial = crate::serial::SERIAL.lock();
     for &b in bytes {
         writer.write_console_byte(b);
-        if b != 0x0c && b != 0x1b {
+        if b != 0x0c {
             serial.write_byte(b);
         }
     }
     drop(serial);
     writer.move_cursor();
+    core::mem::take(&mut writer.reply)
 }
 
 /// 커널이 사용자에게 알리는 한 줄(빨간 글씨). 프로세스를 강제로 끝낼 때 써요.
@@ -598,11 +1040,6 @@ pub fn kernel_message(args: fmt::Arguments) {
         writer.move_cursor();
     }
     crate::serial_println!("[kernel] {}", args);
-}
-
-/// 키보드 처리 함수가 부르는 백스페이스.
-pub fn backspace() {
-    WRITER.lock().backspace();
 }
 
 /// 태스크 칸 하나에 글자를 그려요. 칸 너비(화면 너비의 절반)를 넘는 부분은 잘라요.

@@ -14,12 +14,12 @@
   <img alt="Rust で記述" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI と BIOS で起動" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="自動テスト 137 件" src="https://img.shields.io/badge/tests-137%20automated-2ea44f">
+  <img alt="自動テスト 176 件" src="https://img.shields.io/badge/tests-176%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状態: 実験的" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。カーネル全体は約 2 万行で、一人で読み切れる大きさです。
+**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 19 からは、起動すると Linux と同じようなシェルが迎えます。BusyBox の ash (履歴、Tab 補完) と、`ls -al`、`vi`、`less`、`top`、`grep`、`tar`、`ping` などのいつものコマンドがそのまま使えます。カーネル全体は約 2 万 7 千行で、一人で読み切れる大きさです。
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -27,9 +27,9 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 ```
 
 <p align="center">
-  <img src="screenshots/15-stage14-smp-services.png" alt="Ferrox のシェル: サービスマネージャーが 2 つの Web サーバーを動かし、4 CPU のベンチマーク、ランダム化されたアドレス、メモリ情報" width="88%">
+  <img src="screenshots/20-stage19-shell.png" alt="Ferrox のシェル: ash で ls -al、uname -a、history" width="88%">
   <br>
-  <sub>サービスマネージャーが 2 つの Web サーバーを動かし、スレッドは 4 CPU で 3.4 倍速くなり、アドレスは実行ごとに変わります (ASLR)。OS 内のシェルは開発時の名前 <code>my_os</code> のままです。</sub>
+  <sub>起動するとすぐに root のシェルです。<code>ls -al</code>、<code>uname -a</code>、<code>history</code> が Linux と同じように動きます。BusyBox は改変なしで Ferrox 自身のカーネルの上で動いています。</sub>
 </p>
 
 ## Ferrox の特長
@@ -38,21 +38,21 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 |---|---|
 | 🦀 **メモリ安全なカーネル** | カーネルまで Rust で書いているので、バッファオーバーフローや解放済みメモリの使用といった C カーネルによくあるバグを言語が防ぎます。`unsafe` はハードウェアに直接触れる部分だけです。 |
 | 🛡️ **最初から堅牢** | W^X を強制し、書き込みと実行を同時に許すメモリは拒否します (Linux は既定で許可します)。さらにスタック・ヒープ・mmap の ASLR、NX、SMEP、UMIP も有効です。 |
-| 🐧 **Linux のプログラムをそのまま** | Linux x86_64 のシステムコールを約 150 個サポート。musl で静的リンクしたプログラムは改変なしで動きます: BusyBox (`wget`、`nc`、`httpd`)、Lua 5.4、4 スレッドで動く pigz (出力は Linux と同一)。シグナル、ソケット、スレッド、epoll も動作します。 |
+| 🐧 **Linux のプログラムをそのまま** | Linux x86_64 のシステムコールを約 180 個サポート。musl で静的リンクしたプログラムは改変なしで動きます: 約 400 個のコマンドを持つ BusyBox が標準のユーザーランドで、ほかに Lua 5.4、4 スレッドで動く pigz (出力は Linux と同一)。本物の tty (termios、ジョブ制御)、ファイルの所有者と権限、シンボリックリンク、`/proc`、`/dev` があるので、`vi`、`top`、`ps` などもそのまま使えます。 |
 | 🔏 **署名付きパッケージ** | パッケージマネージャー `pkg` は、システムが信頼する Ed25519 鍵で署名されたリポジトリだけを受け付けます。各パッケージは SHA-256 で確認し、古いインデックスへの巻き戻しを防ぎ、鍵の交換もできます。 |
 | 💾 **ファイルが残る** | `/disk` は本物のディスク上のファイルシステムです。書いたファイルは再起動後もそのまま残り、バックアップ対象のリストを管理する必要はありません。 |
 | 🔁 **落ちても戻るサービス** | サービスマネージャー `svd` が起動時にサーバーを立ち上げ、落ちたら 1、2、4 … 30 秒の間隔で再起動し、ログを `/var/log` に残します。操作は `svc` で行います。 |
 | ⚡ **マルチコア向け設計** | CPU ごとの実行キューとワークスティーリング、TCP 接続ごとのロック、CPU ごとに受信キューと MSI-X 割り込みを割り当てる virtio-net。組み込みのロック順序チェッカーは負荷の下でも違反 0 件です。 |
-| ✅ **段階ごとに自動テスト** | 137 件の自動テストが OS を実際に起動し、シェルからパッケージ、ネットワーク、スレッドまで確認します。BIOS と UEFI、4 CPU と 1 CPU のすべてで実行します。 |
+| ✅ **段階ごとに自動テスト** | 176 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS と UEFI、4 CPU と 1 CPU のすべてで実行します。 |
 
 ## ひと目で
 
 | | |
 |---|---|
-| カーネル | Rust で約 2 万行 |
-| ブートイメージ | 約 9.5 MB (UEFI)、9.9 MB (BIOS) |
+| カーネル | Rust で約 2 万 7 千行 |
+| ブートイメージ | 約 11.6 MB (UEFI)、12 MB (BIOS) |
 | メモリ | 256 MB で動作 |
-| 同梱プログラム | Rust 製ツール 25 個、C プログラム 22 個、BusyBox、Lua、pigz |
+| 同梱プログラム | BusyBox (約 400 コマンド、ash シェル)、Rust 製ツール 25 個、C プログラム 22 個、Lua、pigz |
 | ネットワーク | 自作の TCP/IP スタック、virtio-net (マルチキュー) と e1000 ドライバー |
 | Web サーバー | 4 CPU で毎秒約 9,200 リクエスト (KVM なしの QEMU、tap ネットワーク、同時接続 32) |
 
@@ -113,15 +113,17 @@ cargo run -- images          # ディスクイメージのパスを表示 (USB �
 ### まずはこれを試してみてください
 
 ```text
-help                      コマンド一覧
+ls -al /etc               いつもの Linux コマンド (BusyBox)
+vi hello.txt              i で入力、Esc、:wq で保存
+top                       プロセス一覧、q で終了
+history                   上矢印、Tab、Ctrl+Z、jobs、fg も使えます
+ping -c 3 10.0.2.2        Ferrox の TCP/IP でホストへ
 svc                       起動時に立ち上がったサービス (web, www)
 lua /home/hello.lua       改変なしの Lua 5.4
-busybox uname -a          改変なしの BusyBox
 cthread                   Linux スレッドのテスト 25 件
-csecure addr              2 回実行するとアドレスが変わります (ASLR)
 echo hi > /disk/note.txt  再起動しても残ります
-mem                       メモリ、CPU、ロックの統計
-shutdown                  ディスクを書き出して電源を切る
+lockstat                  Ferrox のロックと CPU の統計
+poweroff                  電源を切る
 ```
 
 起動中に、手元のコンピューターで <http://127.0.0.1:5581/> (epoll Web サーバー) と <http://127.0.0.1:5582/> (BusyBox httpd) を開いてみてください。
@@ -173,13 +175,13 @@ motd
 ```mermaid
 flowchart TB
   subgraph user["ユーザー空間 (リング 3)"]
-    rust["Rust 製の Ferrox ツール<br/>シェル · pkg · svd · svc"]
-    linux["静的リンクした Linux プログラム<br/>BusyBox · Lua · pigz · 自分の C コード"]
+    rust["Rust 製の Ferrox ツール<br/>fsh · pkg · svd · svc"]
+    linux["静的リンクした Linux プログラム<br/>BusyBox (ash, ls, vi, top …) · Lua · pigz · 自分の C コード"]
   end
   subgraph kernel["Ferrox カーネル (Rust)"]
     abi["Ferrox システムコール · Linux x86_64 システムコール"]
     core["プロセスとスレッド · CPU ごとのスケジューラー · 仮想メモリ (W^X, ASLR)"]
-    io["/disk の MyFS · TCP/IP · シグナル · epoll · パイプ"]
+    io["VFS · /disk の MyFS v2 · /proc · tty · TCP/IP · シグナル · epoll · パイプ"]
     drv["virtio-net · e1000 · ATA · キーボード · フレームバッファー · APIC と MSI-X"]
   end
   rust --> abi
@@ -193,15 +195,16 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 
 - **QEMU でしか試していません。** 実機の PC で USB から起動する方法は書いてありますが、実機では確認していません。
 - **テキスト画面のみです。** グラフィックスとマウスはまだありません。
-- **Linux プログラムは静的リンクしたものだけ動きます。** 動的リンク、AF_UNIX ソケット、IPv6、TLS、SSH はまだです。
-- **ファイルシステムが小さいです。** `/disk` は 4 MiB、ファイル 1 つは 268 KiB まで、ジャーナルはありません。
-- **ユーザーと権限はまだありません。** すべて 1 人のユーザーとして動きます。
+- **Linux プログラムは静的リンクしたものだけ動きます。** 動的リンク、AF_UNIX ソケット、疑似端末 (pty)、IPv6、TLS、SSH はまだです。
+- **GNU ではなく BusyBox です。** シェルは bash ではなく ash で、GNU コマンドのまれなオプションはないことがあります。`man`、`nano`、`sudo`、`curl` はまだありません。
+- **ジャーナルはまだありません。** `/disk` (MyFS v2) はファイル 1 つ 4 GiB まで扱えますが、書き込み中に電源が切れると不整合が残ることがあります。
+- **ユーザーと権限は基本だけです。** ファイルの所有者と権限を確認し、root から `su` で切り替えられますが、ログイン画面と setuid はまだなく、サービスは root で動きます。
 - **ページフォールトはまだ巨大カーネルロックの下で処理します。** そのため fork を多用するサーバーは CPU を増やしてもあまり速くなりません。
 - 性能の数字は KVM なしの QEMU で測りました。実機では異なります。
 
-[ロードマップ](docs/ROADMAP.md) の次の予定: virtio-blk、ページフォールトを巨大ロックの外へ、IOAPIC、ジャーナル付きファイルシステム、ユーザーと権限、SSH と TLS。
+[ロードマップ](docs/ROADMAP.md) の次の予定: virtio-blk、ページフォールトを巨大ロックの外へ、IOAPIC、ファイルシステムのジャーナル、疑似端末と AF_UNIX、ログインと setuid、SSH と TLS。
 
-## 18 段階で作った OS
+## 19 段階で作った OS
 
 1 コミットが 1 段階なので、何もないところから OS が育つ様子をそのまま追えます。コミットをクリックするとその時点のソース全体が見られます (`git checkout <コミット>` でも可)。各段階の詳しい解説は [docs/stages](docs/stages/README.md) にあります (韓国語)。
 
@@ -225,6 +228,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | CPU ごとの実行キューとワークスティーリング | [段階 16](docs/stages/stage-16.md) |
 | 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | TCP 接続ごとのロックとソケットごとの起床 | [段階 17](docs/stages/stage-17.md) |
 | 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | マルチキューの virtio-net で受信を複数 CPU に分散 | [段階 18](docs/stages/stage-18.md) |
+| 19 | [`0000000`](https://github.com/bgm5768/ferrox/tree/0000000000000000000000000000000000000000) | Linux の基本コマンド: BusyBox と ash、tty、権限、リンク、`/proc` | [段階 19](docs/stages/stage-19.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 

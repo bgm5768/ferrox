@@ -1,192 +1,215 @@
-//! PS/2 키보드: 스캔 코드를 글자로 바꾸고, 한 줄 입력(줄 편집)을 처리해요.
+//! PS/2 키보드: 스캔 코드를 바이트로 바꿔 터미널(tty.rs)에 넘겨요.
 //!
 //! 키보드는 글자가 아니라 "몇 번 키가 눌렸다/떼어졌다"는 숫자(스캔 코드)를 보내요.
 //! QEMU와 대부분의 PC는 "스캔 코드 세트 1"을 써요.
 //!   - 누를 때: 0x01~0x58 같은 값 (예: A = 0x1E)
 //!   - 뗄 때: 누를 때 값에 0x80을 더한 값 (예: A를 떼면 0x9E)
-//!   - 0xE0이 먼저 오면 화살표 같은 확장 키예요. 오른쪽 Ctrl만 알아보고 나머지는 무시해요.
+//!   - 0xE0이 먼저 오면 화살표 같은 확장 키예요.
 //!
-//! 4단계: 줄 편집은 여전히 커널이 해요(유닉스의 "터미널 줄 규칙"과 같은 생각이에요).
-//! 사용자 프로그램은 read(0, ...)로 Enter까지 친 한 줄을 통째로 받아요.
-//! Ctrl+C를 누르면 지금 셸이 기다리고 있는 프로그램을 끝내요.
+//! (19단계) 18단계까지는 여기서 한 줄을 편집했어요. 이제 키보드는 리눅스 콘솔과 같은 바이트만 만들어요.
+//!   Enter = \r, Backspace = 0x7f, Ctrl+글자 = 0x01~0x1a, Alt+글자 = ESC 글자
+//!   화살표 = ESC [ A/B/C/D, Home = ESC [ 1 ~, End = ESC [ 4 ~, Insert/Delete = ESC [ 2 ~ / 3 ~,
+//!   PgUp/PgDn = ESC [ 5 ~ / 6 ~, F1~F5 = ESC [ [ A ~ E, F6~F10 = ESC [ 17 ~ ...
+//! 한 줄 편집, Ctrl+C 같은 시그널, 메아리는 터미널 줄 규칙(tty.rs)이 termios 설정대로 해요.
 
 use crate::lock::IrqLock;
-use crate::{print, console};
 
 /// 미국식 배열. 스캔 코드를 배열 위치로 써서 글자를 찾아요. 0은 "글자 없는 키".
-const NORMAL: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
-const SHIFTED: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+const NORMAL: &[u8; 58] = b"\0\x1b1234567890-=\x7f\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+const SHIFTED: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x7f\tQWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+/// 숫자 키패드(Num Lock 켜짐): 0x47~0x53
+const KEYPAD: &[u8; 13] = b"789-456+1230.";
 
 const LEFT_SHIFT: u8 = 0x2a;
 const RIGHT_SHIFT: u8 = 0x36;
 const CAPS_LOCK: u8 = 0x3a;
+const NUM_LOCK: u8 = 0x45;
 const CONTROL: u8 = 0x1d; // 왼쪽 Ctrl. 오른쪽 Ctrl은 0xE0 다음에 같은 값이 와요.
-const KEY_C: u8 = 0x2e;
-const KEY_D: u8 = 0x20;
+const ALT: u8 = 0x38; // 왼쪽 Alt. 오른쪽 Alt(AltGr)는 0xE0 다음에 같은 값이 와요.
 const RELEASED: u8 = 0x80;
 const EXTENDED_PREFIX: u8 = 0xe0;
-
-/// 한 줄에 받을 수 있는 최대 글자 수. 프롬프트("> ")까지 한 화면 줄에 들어가게 해요.
-pub const MAX_LINE: usize = 76;
-
-/// 스캔 코드 하나를 처리한 결과. 키보드 인터럽트 처리 함수가 보고 할 일을 정해요.
-pub enum KeyEvent {
-    /// 별일 없음(글자 하나 찍기, 백스페이스 등)
-    None,
-    /// Enter로 한 줄이 완성됨 -> 기다리던 프로세스를 깨워요.
-    Line,
-    /// Ctrl+C -> 앞에서 돌던 프로그램을 끝내요.
-    Interrupt,
-}
-
-/// 입력 중인 한 줄.
-#[derive(Clone, Copy)]
-pub struct Line {
-    bytes: [u8; MAX_LINE],
-    len: usize,
-    /// (8단계) 빈 줄에서 Ctrl+D를 눌렀어요 = "입력 끝"
-    eof: bool,
-}
-
-impl Line {
-    const fn new() -> Line {
-        Line { bytes: [0; MAX_LINE], len: 0, eof: false }
-    }
-
-    pub fn is_eof(&self) -> bool {
-        self.eof
-    }
-
-    pub fn as_str(&self) -> &str {
-        // 넣을 때 ASCII만 넣으니 항상 올바른 UTF-8이에요.
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
-}
 
 struct KeyboardState {
     shift: bool,
     control: bool,
+    alt: bool,
     caps_lock: bool,
+    num_lock: bool,
     extended: bool,
-    /// 지금 입력하고 있는 줄
-    editing: Line,
-    /// Enter를 눌러 완성된 줄. 본 코드(main)가 가져가면 None이 돼요.
-    finished: Option<Line>,
 }
 
 static STATE: IrqLock<KeyboardState> = IrqLock::new(KeyboardState {
     shift: false,
     control: false,
+    alt: false,
     caps_lock: false,
+    num_lock: true,
     extended: false,
-    editing: Line::new(),
-    finished: None,
 });
 
-/// 키보드 인터럽트 처리 함수가 스캔 코드 하나마다 불러요.
-pub fn handle_scancode(code: u8) -> KeyEvent {
+/// 키 하나가 만든 바이트들(가장 긴 것: ESC [ 2 4 ~ 다섯 바이트, Alt면 하나 더)
+pub struct Bytes {
+    buf: [u8; 8],
+    len: usize,
+}
+
+impl Bytes {
+    fn new() -> Bytes {
+        Bytes { buf: [0; 8], len: 0 }
+    }
+    fn push(&mut self, b: u8) {
+        if self.len < self.buf.len() {
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+    }
+    fn extend(&mut self, s: &[u8]) {
+        for &b in s {
+            self.push(b);
+        }
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// 화살표·편집 키(0xE0 다음 코드, 또는 Num Lock이 꺼진 키패드)가 보내는 글자들
+fn special(key: u8) -> Option<&'static [u8]> {
+    Some(match key {
+        0x48 => b"\x1b[A",  // 위
+        0x50 => b"\x1b[B",  // 아래
+        0x4d => b"\x1b[C",  // 오른쪽
+        0x4b => b"\x1b[D",  // 왼쪽
+        0x47 => b"\x1b[1~", // Home
+        0x4f => b"\x1b[4~", // End
+        0x52 => b"\x1b[2~", // Insert
+        0x53 => b"\x1b[3~", // Delete
+        0x49 => b"\x1b[5~", // Page Up
+        0x51 => b"\x1b[6~", // Page Down
+        _ => return None,
+    })
+}
+
+/// F1~F11 (F12는 고장 찾기용 태스크 목록이라 보내지 않아요)
+fn function_key(key: u8) -> Option<&'static [u8]> {
+    Some(match key {
+        0x3b => b"\x1b[[A",
+        0x3c => b"\x1b[[B",
+        0x3d => b"\x1b[[C",
+        0x3e => b"\x1b[[D",
+        0x3f => b"\x1b[[E",
+        0x40 => b"\x1b[17~",
+        0x41 => b"\x1b[18~",
+        0x42 => b"\x1b[19~",
+        0x43 => b"\x1b[20~",
+        0x44 => b"\x1b[21~",
+        0x57 => b"\x1b[23~",
+        _ => return None,
+    })
+}
+
+/// 키보드 인터럽트 처리 함수가 스캔 코드 하나마다 불러요. 터미널에 넘길 바이트들을 돌려줘요.
+pub fn handle_scancode(code: u8) -> Bytes {
+    let mut out = Bytes::new();
     let mut state = STATE.lock();
 
     if code == EXTENDED_PREFIX {
         state.extended = true;
-        return KeyEvent::None;
+        return out;
     }
     let released = code & RELEASED != 0;
     let key = code & !RELEASED;
 
     if state.extended {
-        // 확장 키의 두 번째 바이트. 오른쪽 Ctrl만 보고 나머지(화살표 등)는 건너뛰어요.
         state.extended = false;
-        if key == CONTROL {
-            state.control = !released;
+        match key {
+            CONTROL => state.control = !released,
+            ALT => state.alt = !released,
+            _ if released => {}
+            0x1c => out.push(b'\r'), // 키패드 Enter
+            0x35 => out.push(b'/'),  // 키패드 /
+            0x2a | 0x37 => {}        // Print Screen의 앞뒤 조각
+            _ => {
+                if let Some(seq) = special(key) {
+                    if state.alt {
+                        out.push(0x1b);
+                    }
+                    out.extend(seq);
+                }
+            }
         }
-        return KeyEvent::None;
+        return out;
     }
 
     match key {
         LEFT_SHIFT | RIGHT_SHIFT => {
             state.shift = !released;
-            return KeyEvent::None;
+            return out;
         }
         CONTROL => {
             state.control = !released;
-            return KeyEvent::None;
+            return out;
+        }
+        ALT => {
+            state.alt = !released;
+            return out;
         }
         CAPS_LOCK if !released => {
             state.caps_lock = !state.caps_lock;
-            return KeyEvent::None;
+            return out;
+        }
+        NUM_LOCK if !released => {
+            state.num_lock = !state.num_lock;
+            return out;
         }
         _ => {}
     }
-    if released || key as usize >= NORMAL.len() {
-        return KeyEvent::None;
+    if released {
+        return out;
     }
-    if state.control {
-        if key == KEY_C {
-            // 입력 중이던 줄은 버리고 ^C를 찍어요.
-            state.editing = Line::new();
-            print!("^C\n");
-            return KeyEvent::Interrupt;
+    if let Some(seq) = function_key(key) {
+        out.extend(seq);
+        return out;
+    }
+    // 키패드: Num Lock이면 숫자, 아니면 화살표·편집 키
+    if (0x47..=0x53).contains(&key) {
+        if state.num_lock && !state.shift {
+            out.push(KEYPAD[(key - 0x47) as usize]);
+        } else if let Some(seq) = special(key) {
+            out.extend(seq);
+        } else {
+            out.push(KEYPAD[(key - 0x47) as usize]);
         }
-        if key == KEY_D && state.editing.len == 0 {
-            // (8단계) 빈 줄에서 Ctrl+D: 읽던 프로그램이 "파일 끝"(read가 0)을 받아요.
-            // 키보드로 `wc`나 `sort`에 입력을 주다가 끝낼 때 써요(유닉스 터미널과 같아요).
-            print!("^D\n");
-            let mut line = Line::new();
-            line.eof = true;
-            state.finished = Some(line);
-            return KeyEvent::Line;
-        }
-        return KeyEvent::None; // 다른 Ctrl 조합은 무시해요.
+        return out;
+    }
+    if key as usize >= NORMAL.len() {
+        return out;
     }
 
     let mut ch = if state.shift { SHIFTED[key as usize] } else { NORMAL[key as usize] };
+    if ch == 0 {
+        return out;
+    }
     if state.caps_lock && ch.is_ascii_alphabetic() {
         // Caps Lock은 글자만 대소문자를 뒤집어요(Shift와 같이 누르면 다시 소문자).
         ch = if ch.is_ascii_lowercase() { ch.to_ascii_uppercase() } else { ch.to_ascii_lowercase() };
     }
-
-    match ch {
-        b'\n' => {
-            print!("\n");
-            // 이전 줄을 아직 main이 안 가져갔다면 새 줄로 덮어써요.
-            state.finished = Some(state.editing);
-            state.editing = Line::new();
-            return KeyEvent::Line;
-        }
-        0x08 => {
-            // 백스페이스: 줄에 글자가 있을 때만 하나 지워요. 프롬프트는 지우면 안 되니까요.
-            if state.editing.len > 0 {
-                state.editing.len -= 1;
-                console::backspace();
-            }
-        }
-        0x20..=0x7e => {
-            if state.editing.len < MAX_LINE {
-                let len = state.editing.len;
-                state.editing.bytes[len] = ch;
-                state.editing.len += 1;
-                print!("{}", ch as char);
-            }
-        }
-        _ => {} // Esc, Tab 같은 키는 무시해요.
+    if state.control {
+        ch = match ch {
+            b'a'..=b'z' | b'A'..=b'Z' => ch & 0x1f,
+            b'@' | b' ' | b'2' => 0,
+            b'[' | b'{' | b'3' => 0x1b,
+            b'\\' | b'|' | b'4' => 0x1c,
+            b']' | b'}' | b'5' => 0x1d,
+            b'^' | b'~' | b'6' => 0x1e,
+            b'_' | b'-' | b'/' | b'?' | b'7' => 0x1f,
+            b'8' | 0x7f => 0x7f,
+            _ => ch,
+        };
     }
-    KeyEvent::None
-}
-
-/// 완성된 줄이 있으면 가져가요. read 시스템 호출이 불러요.
-/// 키보드 인터럽트도 같은 STATE 락을 잡지만, IrqLock이 잡는 동안 인터럽트를 꺼 줘요.
-pub fn take_line() -> Option<Line> {
-    STATE.lock().finished.take()
-}
-
-/// 가져갈 줄이 있는지만 봐요. 셸이 잠들기 직전에 확인해요.
-pub fn has_line() -> bool {
-    STATE.lock().finished.is_some()
-}
-
-/// 빈 줄을 완성된 것처럼 넣어요. 끝낼 앞쪽 프로그램이 없을 때 Ctrl+C를 누르면,
-/// 셸이 빈 줄을 받아 프롬프트를 새로 찍게 하려고 써요.
-pub fn finish_empty_line() {
-    STATE.lock().finished = Some(Line::new());
+    if state.alt {
+        out.push(0x1b);
+    }
+    out.push(ch);
+    out
 }

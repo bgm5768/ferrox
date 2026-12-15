@@ -8,6 +8,7 @@
 
 use super::wire::{self, be16, ip_at, Ipv4};
 use super::{rdtsc, tsc_to_us, Stack, PROTO_ICMP};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 pub const ECHO_REPLY: u8 = 0;
@@ -34,12 +35,48 @@ pub struct PingWait {
 pub struct Icmp {
     pub waits: Vec<PingWait>,
     pub echo_replied: u64,
+    /// (19단계) 리눅스 프로그램의 raw ICMP 소켓(socket(AF_INET, SOCK_RAW, IPPROTO_ICMP), busybox ping).
+    /// 받은 ICMP 패킷을 IP 헤더째로 소켓마다 한 부씩 넣어 둬요.
+    pub raw: Vec<RawSock>,
 }
+
+pub struct RawSock {
+    pub id: u32,
+    pub queue: VecDeque<(Ipv4, Vec<u8>)>,
+}
+
+/// 소켓 하나에 쌓아 둘 패킷 수(넘으면 오래된 것부터 버려요)
+const RAW_QUEUE: usize = 64;
 
 impl Icmp {
     pub fn new() -> Icmp {
-        Icmp { waits: Vec::new(), echo_replied: 0 }
+        Icmp { waits: Vec::new(), echo_replied: 0, raw: Vec::new() }
     }
+}
+
+/// (19단계) raw ICMP 소켓 열기·닫기·꺼내기
+pub fn raw_open(stack: &mut Stack) -> u32 {
+    let id = stack.alloc_socket_id();
+    stack.icmp.raw.push(RawSock { id, queue: VecDeque::new() });
+    id
+}
+
+pub fn raw_close(stack: &mut Stack, id: u32) {
+    stack.icmp.raw.retain(|r| r.id != id);
+}
+
+pub fn raw_take(stack: &mut Stack, id: u32, peek: bool) -> Option<(Ipv4, Vec<u8>)> {
+    let r = stack.icmp.raw.iter_mut().find(|r| r.id == id)?;
+    if peek { r.queue.front().cloned() } else { r.queue.pop_front() }
+}
+
+pub fn raw_peek_len(stack: &mut Stack, id: u32) -> Option<usize> {
+    stack.icmp.raw.iter().find(|r| r.id == id).and_then(|r| r.queue.front().map(|p| p.1.len()))
+}
+
+/// 프로그램이 만든 ICMP 메시지(헤더 + 데이터, 체크섬 포함)를 그대로 보내요.
+pub fn raw_send(stack: &mut Stack, dst: Ipv4, msg: &[u8]) -> Result<(), crate::syscall::SysError> {
+    stack.send_ip(dst, PROTO_ICMP, msg)
 }
 
 /// ICMP 메시지를 만들어 보내요(체크섬은 헤더와 데이터 전체에 대해 계산해요).
@@ -91,11 +128,23 @@ pub fn send_port_unreachable(stack: &mut Stack, original_ip_packet: &[u8]) {
 }
 
 /// 받은 ICMP 처리
-pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, ttl: u8, _ip_packet: &[u8], data: &[u8]) {
+pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, ttl: u8, ip_packet: &[u8], data: &[u8]) {
     super::STATS.icmp_in.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if data.len() < 8 || wire::checksum(data, 0) != 0 {
         super::dropped();
         return;
+    }
+    // (19단계) raw 소켓마다 IP 헤더째로 한 부씩(리눅스와 같아요). 커널이 할 일(답장 등)은 그대로 해요.
+    if !stack.icmp.raw.is_empty() {
+        let header_len = (ip_packet[0] & 0x0f) as usize * 4;
+        let whole = &ip_packet[..(header_len + data.len()).min(ip_packet.len())];
+        for r in stack.icmp.raw.iter_mut() {
+            if r.queue.len() >= RAW_QUEUE {
+                r.queue.pop_front();
+            }
+            r.queue.push_back((src, whole.to_vec()));
+        }
+        super::wake_users();
     }
     match data[0] {
         // 누가 나에게 ping을 했어요. 받은 그대로(id, seq, 데이터) 돌려줘요.

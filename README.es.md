@@ -14,12 +14,12 @@
   <img alt="Escrito en Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Arranca con UEFI y BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="137 pruebas automáticas" src="https://img.shields.io/badge/tests-137%20automated-2ea44f">
+  <img alt="176 pruebas automáticas" src="https://img.shields.io/badge/tests-176%20automated-2ea44f">
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Estado: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. El núcleo completo tiene unas 20.000 líneas: una sola persona puede leerlo entero.
+**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. Desde la etapa 19 te recibe una shell al estilo de Linux: la ash de BusyBox, con historial y autocompletado con Tab, y las órdenes de siempre como `ls -al`, `vi`, `less`, `top`, `grep`, `tar` y `ping`. El núcleo completo tiene unas 27.000 líneas: una sola persona puede leerlo entero.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -27,9 +27,9 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 ```
 
 <p align="center">
-  <img src="screenshots/15-stage14-smp-services.png" alt="Shell de Ferrox: el gestor de servicios con dos servidores web, una prueba con 4 CPU, direcciones aleatorias y estado de la memoria" width="88%">
+  <img src="screenshots/20-stage19-shell.png" alt="Shell de Ferrox: ls -al, uname -a e history en ash" width="88%">
   <br>
-  <sub>El gestor de servicios mantiene dos servidores web, los hilos van 3,4 veces más rápido con 4 CPU y las direcciones cambian en cada ejecución (ASLR). Dentro del sistema, la shell todavía usa su nombre de trabajo, <code>my_os</code>.</sub>
+  <sub>Arranca directamente en una shell de root: <code>ls -al</code>, <code>uname -a</code> e <code>history</code> funcionan como en Linux, con BusyBox sin modificar sobre el propio núcleo de Ferrox.</sub>
 </p>
 
 ## Por qué Ferrox
@@ -38,21 +38,21 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 |---|---|
 | 🦀 **Núcleo con memoria segura** | Al estar escrito en Rust, el propio lenguaje descarta clases enteras de errores típicos de los núcleos en C (desbordamientos de búfer, uso tras liberar). `unsafe` solo aparece donde se toca el hardware. |
 | 🛡️ **Endurecido de serie** | W^X obligatorio: ningún programa puede mapear memoria que sea a la vez escribible y ejecutable (Linux lo permite por defecto). Además, ASLR para pila, montículo y mmap, NX, SMEP y UMIP. |
-| 🐧 **Ejecuta programas de Linux tal cual** | Unas 150 llamadas al sistema de Linux x86_64. Los programas enlazados estáticamente con musl funcionan sin cambios: BusyBox (`wget`, `nc`, `httpd`), Lua 5.4 y pigz con 4 hilos, con una salida idéntica a la de Linux. Señales, sockets, hilos y epoll funcionan. |
+| 🐧 **Ejecuta programas de Linux tal cual** | Unas 180 llamadas al sistema de Linux x86_64. Los programas enlazados estáticamente con musl funcionan sin cambios: BusyBox, con unas 400 órdenes, es el espacio de usuario por defecto, y además Lua 5.4 y pigz con 4 hilos, con una salida idéntica a la de Linux. Una tty real (termios, control de trabajos), propietarios y permisos de archivos, enlaces simbólicos, `/proc` y `/dev` hacen que `vi`, `top` o `ps` se sientan como en casa. |
 | 🔏 **Paquetes firmados** | El gestor de paquetes `pkg` solo acepta repositorios firmados con claves Ed25519 en las que el sistema confía. Cada paquete se verifica con SHA-256, se rechazan los índices antiguos (protección contra la reversión) y las claves se pueden rotar. |
 | 💾 **Tus archivos se quedan** | `/disk` es un sistema de archivos real en disco. Lo que escribes ahí sigue ahí después de reiniciar, sin listas de copias de seguridad que mantener. |
 | 🔁 **Servicios que vuelven** | El gestor de servicios `svd` arranca tus servidores al iniciar, los reinicia si fallan (esperas de 1, 2, 4 … 30 s) y guarda sus registros en `/var/log`. Se controla con `svc`. |
 | ⚡ **Pensado para muchos núcleos** | SMP con colas de ejecución por CPU y robo de trabajo, bloqueos por conexión TCP y virtio-net con una cola de recepción e interrupción MSI-X por CPU. Un verificador del orden de bloqueos integrado informa de 0 infracciones bajo carga. |
-| ✅ **Probado en cada etapa** | 137 pruebas automáticas arrancan el sistema y comprueban desde la shell hasta los paquetes, la red y los hilos, en BIOS y UEFI, con 4 CPU y con 1 CPU. |
+| ✅ **Probado en cada etapa** | 176 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS y UEFI, con 4 CPU y con 1 CPU. |
 
 ## De un vistazo
 
 | | |
 |---|---|
-| Núcleo | unas 20.000 líneas de Rust |
-| Imagen de arranque | unos 9,5 MB (UEFI), 9,9 MB (BIOS) |
+| Núcleo | unas 27.000 líneas de Rust |
+| Imagen de arranque | unos 11,6 MB (UEFI), 12 MB (BIOS) |
 | Memoria | funciona con 256 MB |
-| Programas incluidos | 25 herramientas nativas en Rust, 22 programas en C, BusyBox, Lua, pigz |
+| Programas incluidos | BusyBox (unas 400 órdenes, shell ash), 25 herramientas nativas en Rust, 22 programas en C, Lua, pigz |
 | Red | pila TCP/IP propia, controladores virtio-net (multicola) y e1000 |
 | Servidor web | unas 9.200 peticiones/s con 4 CPU (QEMU sin KVM, red tap, 32 conexiones) |
 
@@ -113,15 +113,17 @@ cargo run -- images          # muestra las rutas de las imágenes (para grabarla
 ### Prueba esto
 
 ```text
-help                      lista de órdenes
+ls -al /etc               las órdenes de Linux de siempre (BusyBox)
+vi hello.txt              i para escribir, Esc, :wq para guardar
+top                       lista de procesos, q para salir
+history                   también flecha arriba, Tab, Ctrl+Z, jobs y fg
+ping -c 3 10.0.2.2        el anfitrión, con el TCP/IP propio de Ferrox
 svc                       servicios arrancados al iniciar (web, www)
 lua /home/hello.lua       Lua 5.4 sin modificar
-busybox uname -a          BusyBox sin modificar
 cthread                   25 pruebas de hilos de Linux
-csecure addr              ejecútalo dos veces: las direcciones cambian (ASLR)
 echo hi > /disk/note.txt  sigue ahí después de reiniciar
-mem                       memoria, CPU y estadísticas de bloqueos
-shutdown                  vacía el disco y apaga
+lockstat                  estadísticas de bloqueos y CPU de Ferrox
+poweroff                  apaga
 ```
 
 Mientras se ejecuta, abre <http://127.0.0.1:5581/> (servidor web con epoll) y <http://127.0.0.1:5582/> (BusyBox httpd) en tu ordenador.
@@ -173,13 +175,13 @@ motd
 ```mermaid
 flowchart TB
   subgraph user["Espacio de usuario (anillo 3)"]
-    rust["Herramientas de Ferrox en Rust<br/>shell · pkg · svd · svc"]
-    linux["Programas de Linux estáticos<br/>BusyBox · Lua · pigz · tu código C"]
+    rust["Herramientas de Ferrox en Rust<br/>fsh · pkg · svd · svc"]
+    linux["Programas de Linux estáticos<br/>BusyBox (ash, ls, vi, top …) · Lua · pigz · tu código C"]
   end
   subgraph kernel["Núcleo de Ferrox (Rust)"]
     abi["Llamadas de Ferrox · llamadas al sistema de Linux x86_64"]
     core["Procesos e hilos · planificador por CPU · memoria virtual (W^X, ASLR)"]
-    io["MyFS en /disk · TCP/IP · señales · epoll · tuberías"]
+    io["VFS · MyFS v2 en /disk · /proc · tty · TCP/IP · señales · epoll · tuberías"]
     drv["virtio-net · e1000 · ATA · teclado · framebuffer · APIC y MSI-X"]
   end
   rust --> abi
@@ -193,15 +195,16 @@ Ferrox es un proyecto personal para aprender; todavía no sustituye a Linux.
 
 - **Solo se ha probado en QEMU.** El arranque desde USB en un PC real está documentado, pero no se ha comprobado en hardware real.
 - **Solo consola de texto.** Todavía no hay gráficos ni ratón.
-- **Los programas de Linux deben estar enlazados estáticamente.** Aún no hay enlace dinámico, sockets AF_UNIX, IPv6, TLS ni SSH.
-- **Sistema de archivos pequeño.** `/disk` tiene 4 MiB, archivos de hasta 268 KiB y no tiene registro por diario (journal).
-- **Todavía no hay usuarios ni permisos.** Todo se ejecuta como un solo usuario.
+- **Los programas de Linux deben estar enlazados estáticamente.** Aún no hay enlace dinámico, sockets AF_UNIX, pseudoterminales, IPv6, TLS ni SSH.
+- **BusyBox, no GNU.** La shell es ash, no bash, y pueden faltar opciones poco comunes de las herramientas GNU. Todavía no hay `man`, `nano`, `sudo` ni `curl`.
+- **Todavía sin diario (journal).** `/disk` (MyFS v2) admite archivos de hasta 4 GiB, pero un corte de luz en mitad de una escritura puede dejarlo inconsistente.
+- **Usuarios y permisos básicos.** Se respetan propietarios y permisos de archivos y `su` funciona desde root, pero aún no hay pantalla de inicio de sesión ni setuid, y los servicios se ejecutan como root.
 - **Los fallos de página siguen tomando el gran bloqueo del núcleo,** así que los servidores que hacen muchos fork aún no escalan con más CPU.
 - Las mediciones se hicieron en QEMU sin KVM. En hardware real los números serán distintos.
 
-Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): virtio-blk, fallos de página fuera del gran bloqueo, IOAPIC, un sistema de archivos con diario, usuarios y permisos, SSH y TLS.
+Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): virtio-blk, fallos de página fuera del gran bloqueo, IOAPIC, un diario para el sistema de archivos, pseudoterminales y AF_UNIX, inicio de sesión y setuid, SSH y TLS.
 
-## Construido en 18 etapas
+## Construido en 19 etapas
 
 Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo desde cero. Haz clic en un commit para ver todo el código en ese momento (o usa `git checkout <commit>`). Las notas detalladas de cada etapa están en coreano en [docs/stages](docs/stages/README.md).
 
@@ -225,6 +228,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 16 | [`2d021b3`](https://github.com/bgm5768/ferrox/tree/2d021b37544637f55aabef173c2f6f654246ccb7) | Colas de ejecución por CPU y robo de trabajo | [etapa 16](docs/stages/stage-16.md) |
 | 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | Bloqueos por conexión TCP y despertares por socket | [etapa 17](docs/stages/stage-17.md) |
 | 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | virtio-net multicola, con la recepción repartida entre CPU | [etapa 18](docs/stages/stage-18.md) |
+| 19 | [`0000000`](https://github.com/bgm5768/ferrox/tree/0000000000000000000000000000000000000000) | Órdenes básicas de Linux: BusyBox y ash, tty, permisos, enlaces, `/proc` | [etapa 19](docs/stages/stage-19.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 

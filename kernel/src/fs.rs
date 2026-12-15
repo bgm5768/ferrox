@@ -1,37 +1,62 @@
-//! 램디스크 파일 시스템: 메모리(커널 힙) 안에만 있는 아주 단순한 파일 시스템.
+//! 램디스크 파일 시스템: 메모리(커널 힙) 안에만 있는 파일 시스템. 루트(/)를 맡아요.
 //!
-//! 5단계부터는 루트(/)만 맡아요. /disk 아래는 디스크 파일 시스템(diskfs.rs)이 맡고, 둘을 잇는 건
-//! vfs.rs예요. 램디스크의 파일은 모두 메모리에 있어서 전원을 끄면 사라져요.
-//! 그래도 디렉터리, 파일 만들기, 읽기, 쓰기, 덧붙이기, 지우기는 진짜처럼 동작해요.
+//! 5단계부터 /disk 아래는 디스크 파일 시스템(diskfs.rs)이 맡고, 둘을 잇는 건 vfs.rs예요.
+//! 램디스크의 파일은 모두 메모리에 있어서 전원을 끄면 사라져요.
+//!
+//! (19단계) 리눅스 프로그램(busybox의 ls -l, cp -a, ln -s, chmod, touch, tar ...)이 기대하는 것을 거의 다 갖췄어요.
+//!   - 아이노드마다 권한(rwxr-xr-x), 주인(uid, gid), 링크 수, 세 가지 시각(atime 읽은 때, mtime 내용 바꾼 때,
+//!     ctime 정보 바꾼 때)이 있어요.
+//!   - 종류: 보통 파일, 디렉터리, 심볼릭 링크(다른 경로를 적어 둔 작은 파일), 이름 있는 파이프(FIFO).
+//!   - 하드 링크: 디렉터리 두 곳의 이름이 같은 아이노드를 가리킬 수 있어요(ln). 링크 수가 0이 되고
+//!     열어 둔 사람도 없어야 진짜로 지워요. 열어 둔 채로 지운 파일은 닫을 때까지 읽고 쓸 수 있어요(유닉스와 같아요).
+//!   - 이름은 255바이트까지, 경로는 이름 하나씩 따라가요. 심볼릭 링크와 "..", 마운트는 vfs.rs가 처리해요.
 //!
 //! 구조는 유닉스 파일 시스템의 축소판이에요.
 //!   - 아이노드(inode): 파일이나 디렉터리 하나. `nodes` 목록의 위치(번호)로 불러요. 0번이 루트(/).
 //!   - 파일 아이노드는 내용(Vec<u8>)을, 디렉터리 아이노드는 (이름, 아이노드 번호) 목록을 가져요.
-//!   - 경로("/docs/fs.txt")는 루트에서 시작해 이름을 하나씩 따라가며 찾아요.
-//! 열린 파일(파일 디스크립터)은 아이노드 번호와 "다음에 읽고 쓸 위치"만 기억해요(task.rs의 Handle).
 //!
 //! 부팅할 때 커널 안에 들어 있는 초기 램디스크 이미지(build.rs가 만든 initrd.img)를 풀어
-//! 처음 파일들(/bin의 프로그램, 안내 문서)을 채워요.
+//! 처음 파일들(/bin의 프로그램, /etc의 설정 파일)을 채워요.
 
 use crate::lock::IrqLock;
 use crate::syscall::SysError;
+use crate::vfs::{DirEnt, Meta, SetAttr, Time, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// 이름 한 개의 최대 길이 (시스템 호출의 DirEntry에 들어가는 크기)
-pub const MAX_NAME: usize = 30;
-/// 파일 하나의 최대 크기, 파일 시스템 전체의 최대 크기. 힙(4 MiB)을 다 써 버리지 않게 막아요.
-const MAX_FILE_SIZE: usize = 4 * 1024 * 1024; // (11단계) 256 KiB → 4 MiB
-const MAX_TOTAL_SIZE: usize = 16 * 1024 * 1024; // (11단계) 2 MiB → 16 MiB
+/// 이름 한 개의 최대 길이(리눅스와 같아요)
+pub const MAX_NAME: usize = 255;
+/// 파일 하나의 최대 크기, 파일 시스템 전체의 최대 크기. 커널 힙을 다 써 버리지 않게 막아요.
+pub const MAX_FILE_SIZE: usize = 48 * 1024 * 1024; // (19단계) 4 MiB → 48 MiB
+const MAX_TOTAL_SIZE: usize = 96 * 1024 * 1024; // (19단계) 16 MiB → 96 MiB (힙도 160 MiB로 늘렸어요)
 
-pub enum Node {
-    File { data: Vec<u8> },
-    Dir { entries: Vec<(String, usize)> },
+pub enum Kind {
+    File(Vec<u8>),
+    Dir(Vec<(String, usize)>),
+    Symlink(String),
+    Fifo,
+}
+
+pub struct Inode {
+    pub kind: Kind,
+    /// 권한 비트(0o7777). 종류 비트는 kind에서 나와요.
+    pub perm: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// 이 아이노드를 가리키는 이름 수. 디렉터리는 2 + 하위 디렉터리 수(".."들)예요.
+    pub nlink: u32,
+    /// 열린 파일(OpenFile)이 몇 개 가리키는지. 링크 수와 이것이 모두 0이 되면 지워요.
+    pub opens: u32,
+    pub atime: Time,
+    pub mtime: Time,
+    pub ctime: Time,
 }
 
 pub struct FileSystem {
     /// 아이노드 목록. 지운 아이노드는 None으로 비워 두고 나중에 다시 써요.
-    nodes: Vec<Option<Node>>,
+    nodes: Vec<Option<Inode>>,
+    /// 빈 칸 번호들(다시 쓸 자리)
+    free: Vec<usize>,
     /// 파일 내용의 총 바이트 수
     total: usize,
 }
@@ -39,9 +64,9 @@ pub struct FileSystem {
 pub static FS_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("ramfs", crate::lock::rank::DISK);
 pub static FS: IrqLock<Option<FileSystem>> = IrqLock::named(&FS_CLASS, None);
 
-const ROOT: usize = 0;
+pub const ROOT: usize = 0;
 
-/// 디렉터리 목록 한 줄
+/// 디렉터리 목록 한 줄 (옛 list 시스템 호출용)
 pub struct ListEntry {
     pub name: String,
     pub is_dir: bool,
@@ -50,29 +75,68 @@ pub struct ListEntry {
 
 /// 부팅 때 한 번: 빈 파일 시스템을 만들고 초기 램디스크 이미지를 풀어요.
 /// (파일 수, 총 바이트 수)를 돌려줘요.
+///
+/// 이미지 형식 (19단계, "MYOSINI2"): 파일 수 u32 | 파일마다: 경로 길이 u16 | 경로 | 모드 u32 | uid u32 | gid u32 | 내용 길이 u32 | 내용
+///   모드는 리눅스의 st_mode(종류 + 권한). 심볼릭 링크면 내용이 가리키는 경로예요.
+/// 옛 형식("MYOSINIT", 모드 칸 없음)도 읽어요(모두 보통 파일, 0755).
 pub fn init(image: &[u8]) -> Result<(usize, usize), &'static str> {
-    let mut fs = FileSystem { nodes: alloc::vec![Some(Node::Dir { entries: Vec::new() })], total: 0 };
+    let now = Time::now();
+    let mut fs = FileSystem { nodes: Vec::new(), free: Vec::new(), total: 0 };
+    fs.nodes.push(Some(Inode::new(Kind::Dir(Vec::new()), 0o755, 0, 0, now)));
     let mut reader = Reader { bytes: image, pos: 0 };
-    if reader.take(8)? != b"MYOSINIT" {
-        return Err("initrd: wrong magic");
-    }
+    let magic = reader.take(8)?;
+    let v2 = match magic {
+        b"MYOSINI2" => true,
+        b"MYOSINIT" => false,
+        _ => return Err("initrd: wrong magic"),
+    };
     let count = u32::from_le_bytes(reader.take(4)?.try_into().unwrap());
     for _ in 0..count {
         let path_len = u16::from_le_bytes(reader.take(2)?.try_into().unwrap()) as usize;
         let path = core::str::from_utf8(reader.take(path_len)?).map_err(|_| "initrd: bad path")?;
+        let mode = if v2 { u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) } else { S_IFREG | 0o755 };
+        let (uid, gid) = if v2 {
+            (u32::from_le_bytes(reader.take(4)?.try_into().unwrap()), u32::from_le_bytes(reader.take(4)?.try_into().unwrap()))
+        } else {
+            (0, 0)
+        };
         let data_len = u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize;
         let data = reader.take(data_len)?;
         // 경로의 디렉터리들(/bin 등)을 먼저 만들고 파일을 넣어요.
-        if let Some(slash) = path.rfind('/') {
-            if slash > 0 {
-                fs.mkdir_all(&path[..slash]).map_err(|_| "initrd: cannot make directory")?;
+        let (parent_path, name) = match path.rfind('/') {
+            Some(slash) => (&path[..slash], &path[slash + 1..]),
+            None => return Err("initrd: relative path"),
+        };
+        let parent = fs.mkdir_all(parent_path).map_err(|_| "initrd: cannot make directory")?;
+        let perm = mode & 0o7777;
+        match mode & S_IFMT {
+            S_IFDIR => {
+                let dir = fs.mkdir_all(path).map_err(|_| "initrd: cannot make directory")?;
+                fs.inode_mut(dir).map(|n| {
+                    n.perm = perm;
+                    n.uid = uid;
+                    n.gid = gid;
+                }).map_err(|_| "initrd")?;
+            }
+            S_IFLNK => {
+                let target = core::str::from_utf8(data).map_err(|_| "initrd: bad link")?;
+                fs.symlink(parent, name, target, uid, gid).map_err(|_| "initrd: cannot make link")?;
+            }
+            _ => {
+                let inode = fs.create(parent, name, perm, uid, gid).map_err(|_| "initrd: cannot create file")?;
+                fs.write(inode, 0, data).map_err(|_| "initrd: file too big")?;
             }
         }
-        let inode = fs.create(path).map_err(|_| "initrd: cannot create file")?;
-        fs.write(inode, 0, data).map_err(|_| "initrd: file too big")?;
     }
-    // 프로그램이 마음껏 써 볼 빈 디렉터리 하나
-    let _ = fs.mkdir_all("/tmp");
+    // 누구나 쓰는 임시 폴더(스티키 비트: 남의 파일은 못 지워요)와 root의 집
+    for (dir, perm) in [("/tmp", 0o1777), ("/root", 0o700), ("/home", 0o755), ("/var", 0o755), ("/var/log", 0o755),
+                        ("/var/tmp", 0o1777), ("/mnt", 0o755), ("/proc", 0o555), ("/dev", 0o755), ("/sys", 0o555)] {
+        if let Ok(ino) = fs.mkdir_all(dir) {
+            if let Ok(n) = fs.inode_mut(ino) {
+                n.perm = perm;
+            }
+        }
+    }
     let total = fs.total;
     *FS.lock() = Some(fs);
     Ok((count as usize, total))
@@ -93,8 +157,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// 경로를 정리해요: cwd 기준 상대 경로를 절대 경로로 바꾸고 ".", "..", 빈 칸("//")을 없애요.
+/// 경로를 글자로만 정리해요: cwd 기준 상대 경로를 절대 경로로 바꾸고 ".", "..", 빈 칸("//")을 없애요.
 /// 예: cwd "/docs", path "../bin/./ls" -> "/bin/ls"
+/// (19단계) 심볼릭 링크를 따라가는 진짜 경로 풀기는 vfs::walk예요. 이건 이름 만들기에만 써요.
 pub fn resolve(cwd: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let start = if path.starts_with('/') { "" } else { cwd };
@@ -118,42 +183,56 @@ pub fn resolve(cwd: &str, path: &str) -> String {
     out
 }
 
+impl Inode {
+    fn new(kind: Kind, perm: u32, uid: u32, gid: u32, now: Time) -> Inode {
+        let nlink = if matches!(kind, Kind::Dir(_)) { 2 } else { 1 };
+        Inode { kind, perm: perm & 0o7777, uid, gid, nlink, opens: 0, atime: now, mtime: now, ctime: now }
+    }
+
+    fn type_bits(&self) -> u32 {
+        match self.kind {
+            Kind::File(_) => S_IFREG,
+            Kind::Dir(_) => S_IFDIR,
+            Kind::Symlink(_) => S_IFLNK,
+            Kind::Fifo => S_IFIFO,
+        }
+    }
+
+    fn size(&self) -> usize {
+        match &self.kind {
+            Kind::File(d) => d.len(),
+            Kind::Dir(e) => (e.len() + 2) * 32,
+            Kind::Symlink(t) => t.len(),
+            Kind::Fifo => 0,
+        }
+    }
+}
+
 impl FileSystem {
-    fn node(&self, inode: usize) -> Result<&Node, SysError> {
-        self.nodes.get(inode).and_then(|n| n.as_ref()).ok_or(SysError::NotFound)
+    fn inode(&self, ino: usize) -> Result<&Inode, SysError> {
+        self.nodes.get(ino).and_then(|n| n.as_ref()).ok_or(SysError::NotFound)
     }
 
-    fn dir_entries(&self, inode: usize) -> Result<&Vec<(String, usize)>, SysError> {
-        match self.node(inode)? {
-            Node::Dir { entries } => Ok(entries),
-            Node::File { .. } => Err(SysError::NotDir),
+    fn inode_mut(&mut self, ino: usize) -> Result<&mut Inode, SysError> {
+        self.nodes.get_mut(ino).and_then(|n| n.as_mut()).ok_or(SysError::NotFound)
+    }
+
+    fn entries(&self, dir: usize) -> Result<&Vec<(String, usize)>, SysError> {
+        match &self.inode(dir)?.kind {
+            Kind::Dir(e) => Ok(e),
+            _ => Err(SysError::NotDir),
         }
     }
 
-    /// 절대 경로(resolve로 정리된)로 아이노드를 찾아요.
-    pub fn lookup(&self, path: &str) -> Result<usize, SysError> {
-        let mut inode = ROOT;
-        for name in path.split('/').filter(|p| !p.is_empty()) {
-            let entries = self.dir_entries(inode)?;
-            inode = entries.iter().find(|(n, _)| n == name).map(|(_, i)| *i).ok_or(SysError::NotFound)?;
+    fn entries_mut(&mut self, dir: usize) -> Result<&mut Vec<(String, usize)>, SysError> {
+        match &mut self.inode_mut(dir)?.kind {
+            Kind::Dir(e) => Ok(e),
+            _ => Err(SysError::NotDir),
         }
-        Ok(inode)
     }
 
-    /// "/a/b/c" -> (a/b의 아이노드, "c")
-    fn parent_of<'p>(&self, path: &'p str) -> Result<(usize, &'p str), SysError> {
-        let slash = path.rfind('/').ok_or(SysError::Invalid)?;
-        let name = &path[slash + 1..];
-        if name.is_empty() || name.len() > MAX_NAME {
-            return Err(SysError::Invalid);
-        }
-        let parent = self.lookup(&path[..slash])?;
-        self.dir_entries(parent)?; // 디렉터리인지 확인
-        Ok((parent, name))
-    }
-
-    fn add_node(&mut self, node: Node) -> usize {
-        match self.nodes.iter().position(|n| n.is_none()) {
+    fn add_node(&mut self, node: Inode) -> usize {
+        match self.free.pop() {
             Some(free) => {
                 self.nodes[free] = Some(node);
                 free
@@ -165,148 +244,348 @@ impl FileSystem {
         }
     }
 
-    fn link(&mut self, parent: usize, name: &str, inode: usize) {
-        if let Some(Some(Node::Dir { entries })) = self.nodes.get_mut(parent) {
-            entries.push((String::from(name), inode));
-        }
-    }
-
-    /// 파일을 만들어요. 이미 있는 파일이면 그 파일을 그대로 돌려줘요(내용은 그대로).
-    pub fn create(&mut self, path: &str) -> Result<usize, SysError> {
-        match self.lookup(path) {
-            Ok(inode) => match self.node(inode)? {
-                Node::File { .. } => Ok(inode),
-                Node::Dir { .. } => Err(SysError::IsDir),
-            },
-            Err(SysError::NotFound) => {
-                let (parent, name) = self.parent_of(path)?;
-                let inode = self.add_node(Node::File { data: Vec::new() });
-                self.link(parent, name, inode);
-                Ok(inode)
+    /// 아무도 가리키지 않고 열어 둔 사람도 없으면 진짜로 지워요.
+    fn maybe_free(&mut self, ino: usize) {
+        let gone = matches!(self.nodes.get(ino), Some(Some(n)) if n.nlink == 0 && n.opens == 0);
+        if gone && ino != ROOT {
+            if let Some(Inode { kind: Kind::File(d), .. }) = &self.nodes[ino] {
+                self.total -= d.len();
             }
-            Err(e) => Err(e),
+            self.nodes[ino] = None;
+            self.free.push(ino);
         }
     }
 
-    pub fn mkdir(&mut self, path: &str) -> Result<usize, SysError> {
-        if self.lookup(path).is_ok() {
-            return Err(SysError::Exists);
-        }
-        let (parent, name) = self.parent_of(path)?;
-        let inode = self.add_node(Node::Dir { entries: Vec::new() });
-        self.link(parent, name, inode);
-        Ok(inode)
-    }
-
-    /// 경로의 디렉터리를 모두 만들어요(이미 있으면 넘어가요). 초기 이미지를 풀 때 써요.
-    fn mkdir_all(&mut self, path: &str) -> Result<(), SysError> {
-        let mut sofar = String::new();
-        for name in path.split('/').filter(|p| !p.is_empty()) {
-            sofar.push('/');
-            sofar.push_str(name);
-            match self.mkdir(&sofar) {
-                Ok(_) | Err(SysError::Exists) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    /// 파일이나 빈 디렉터리를 지워요.
-    pub fn remove(&mut self, path: &str) -> Result<(), SysError> {
-        let inode = self.lookup(path)?;
-        if inode == ROOT {
+    fn check_name(name: &str) -> Result<(), SysError> {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(SysError::Invalid);
         }
-        if let Node::Dir { entries } = self.node(inode)? {
-            if !entries.is_empty() {
-                return Err(SysError::NotEmpty);
-            }
+        if name.len() > MAX_NAME {
+            return Err(SysError::NameTooLong);
         }
-        let (parent, name) = self.parent_of(path)?;
-        if let Some(Some(Node::Dir { entries })) = self.nodes.get_mut(parent) {
-            entries.retain(|(n, _)| n != name);
-        }
-        if let Some(Some(Node::File { data })) = self.nodes.get(inode) {
-            self.total -= data.len();
-        }
-        // 주의: 이 파일을 열어 둔 프로세스가 있으면, 그 디스크립터는 이제 사라진 아이노드를 가리켜요.
-        // 읽고 쓰면 NotFound가 나요. (진짜 유닉스는 마지막으로 닫힐 때까지 내용을 남겨 둬요.)
-        self.nodes[inode] = None;
         Ok(())
     }
 
-    pub fn is_dir(&self, inode: usize) -> Result<bool, SysError> {
-        Ok(matches!(self.node(inode)?, Node::Dir { .. }))
+    /// 디렉터리 dir 안에서 이름 name을 찾아요.
+    pub fn lookup(&self, dir: usize, name: &str) -> Result<usize, SysError> {
+        self.entries(dir)?.iter().find(|(n, _)| n == name).map(|(_, i)| *i).ok_or(SysError::NotFound)
     }
 
-    pub fn size(&self, inode: usize) -> Result<usize, SysError> {
-        match self.node(inode)? {
-            Node::File { data } => Ok(data.len()),
-            Node::Dir { entries } => Ok(entries.len()),
+    /// 새 아이노드를 dir 안에 name으로 걸어요. 이미 있으면 Exists.
+    fn insert(&mut self, dir: usize, name: &str, node: Inode) -> Result<usize, SysError> {
+        Self::check_name(name)?;
+        if self.lookup(dir, name).is_ok() {
+            return Err(SysError::Exists);
+        }
+        let is_dir = matches!(node.kind, Kind::Dir(_));
+        let ino = self.add_node(node);
+        let now = Time::now();
+        self.entries_mut(dir)?.push((String::from(name), ino));
+        let d = self.inode_mut(dir)?;
+        d.mtime = now;
+        d.ctime = now;
+        if is_dir {
+            d.nlink += 1;
+        }
+        Ok(ino)
+    }
+
+    pub fn create(&mut self, dir: usize, name: &str, perm: u32, uid: u32, gid: u32) -> Result<usize, SysError> {
+        self.insert(dir, name, Inode::new(Kind::File(Vec::new()), perm, uid, gid, Time::now()))
+    }
+
+    pub fn mkdir(&mut self, dir: usize, name: &str, perm: u32, uid: u32, gid: u32) -> Result<usize, SysError> {
+        self.insert(dir, name, Inode::new(Kind::Dir(Vec::new()), perm, uid, gid, Time::now()))
+    }
+
+    pub fn mkfifo(&mut self, dir: usize, name: &str, perm: u32, uid: u32, gid: u32) -> Result<usize, SysError> {
+        self.insert(dir, name, Inode::new(Kind::Fifo, perm, uid, gid, Time::now()))
+    }
+
+    pub fn symlink(&mut self, dir: usize, name: &str, target: &str, uid: u32, gid: u32) -> Result<usize, SysError> {
+        if target.is_empty() {
+            return Err(SysError::NotFound);
+        }
+        if target.len() > 4095 {
+            return Err(SysError::NameTooLong);
+        }
+        self.insert(dir, name, Inode::new(Kind::Symlink(String::from(target)), 0o777, uid, gid, Time::now()))
+    }
+
+    /// 하드 링크: 이미 있는 아이노드 ino에 새 이름을 하나 더 붙여요. 디렉터리는 안 돼요.
+    pub fn link(&mut self, dir: usize, name: &str, ino: usize) -> Result<(), SysError> {
+        Self::check_name(name)?;
+        if matches!(self.inode(ino)?.kind, Kind::Dir(_)) {
+            return Err(SysError::Perm);
+        }
+        if self.lookup(dir, name).is_ok() {
+            return Err(SysError::Exists);
+        }
+        let now = Time::now();
+        self.entries_mut(dir)?.push((String::from(name), ino));
+        let n = self.inode_mut(ino)?;
+        n.nlink += 1;
+        n.ctime = now;
+        let d = self.inode_mut(dir)?;
+        d.mtime = now;
+        d.ctime = now;
+        Ok(())
+    }
+
+    /// 파일(디렉터리가 아닌 것)의 이름 하나를 지워요.
+    pub fn unlink(&mut self, dir: usize, name: &str) -> Result<(), SysError> {
+        let ino = self.lookup(dir, name)?;
+        if matches!(self.inode(ino)?.kind, Kind::Dir(_)) {
+            return Err(SysError::IsDir);
+        }
+        self.detach(dir, name, ino)
+    }
+
+    /// 빈 디렉터리를 지워요.
+    pub fn rmdir(&mut self, dir: usize, name: &str) -> Result<(), SysError> {
+        let ino = self.lookup(dir, name)?;
+        match &self.inode(ino)?.kind {
+            Kind::Dir(e) if !e.is_empty() => return Err(SysError::NotEmpty),
+            Kind::Dir(_) => {}
+            _ => return Err(SysError::NotDir),
+        }
+        if ino == ROOT {
+            return Err(SysError::Busy);
+        }
+        self.detach(dir, name, ino)
+    }
+
+    fn detach(&mut self, dir: usize, name: &str, ino: usize) -> Result<(), SysError> {
+        let now = Time::now();
+        let is_dir = matches!(self.inode(ino)?.kind, Kind::Dir(_));
+        self.entries_mut(dir)?.retain(|(n, _)| n != name);
+        let d = self.inode_mut(dir)?;
+        d.mtime = now;
+        d.ctime = now;
+        if is_dir {
+            d.nlink -= 1;
+        }
+        let n = self.inode_mut(ino)?;
+        n.ctime = now;
+        n.nlink = if is_dir { 0 } else { n.nlink - 1 };
+        self.maybe_free(ino);
+        Ok(())
+    }
+
+    /// 이름 바꾸기/옮기기. new 자리에 무언가 있으면 바꿔치기해요(리눅스 rename 규칙).
+    pub fn rename(&mut self, odir: usize, oname: &str, ndir: usize, nname: &str) -> Result<(), SysError> {
+        Self::check_name(nname)?;
+        let ino = self.lookup(odir, oname)?;
+        let moving_dir = matches!(self.inode(ino)?.kind, Kind::Dir(_));
+        if odir == ndir && oname == nname {
+            return Ok(());
+        }
+        if let Ok(existing) = self.lookup(ndir, nname) {
+            if existing == ino {
+                // 같은 파일의 두 하드 링크: 리눅스는 아무것도 안 해요.
+                return Ok(());
+            }
+            let target_dir = matches!(self.inode(existing)?.kind, Kind::Dir(_));
+            match (moving_dir, target_dir) {
+                (true, false) => return Err(SysError::NotDir),
+                (false, true) => return Err(SysError::IsDir),
+                (true, true) => self.rmdir(ndir, nname)?,
+                (false, false) => self.unlink(ndir, nname)?,
+            }
+        }
+        let now = Time::now();
+        // 옛 자리에서 빼고 새 자리에 넣어요. 링크 수는 그대로(디렉터리면 부모 둘의 ".." 수만 바뀌어요).
+        self.entries_mut(odir)?.retain(|(n, _)| n != oname);
+        self.entries_mut(ndir)?.push((String::from(nname), ino));
+        if moving_dir && odir != ndir {
+            self.inode_mut(odir)?.nlink -= 1;
+            self.inode_mut(ndir)?.nlink += 1;
+        }
+        for d in [odir, ndir] {
+            let d = self.inode_mut(d)?;
+            d.mtime = now;
+            d.ctime = now;
+        }
+        self.inode_mut(ino)?.ctime = now;
+        Ok(())
+    }
+
+    /// 경로의 디렉터리를 모두 만들어요(이미 있으면 넘어가요). 초기 이미지를 풀 때 써요. 마지막 디렉터리 번호를 줘요.
+    fn mkdir_all(&mut self, path: &str) -> Result<usize, SysError> {
+        let mut dir = ROOT;
+        for name in path.split('/').filter(|p| !p.is_empty()) {
+            dir = match self.lookup(dir, name) {
+                Ok(i) => i,
+                Err(SysError::NotFound) => self.mkdir(dir, name, 0o755, 0, 0)?,
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(dir)
+    }
+
+    pub fn meta(&self, ino: usize) -> Result<Meta, SysError> {
+        let n = self.inode(ino)?;
+        let size = n.size() as u64;
+        Ok(Meta {
+            mode: n.type_bits() | n.perm,
+            uid: n.uid,
+            gid: n.gid,
+            nlink: n.nlink,
+            size,
+            atime: n.atime,
+            mtime: n.mtime,
+            ctime: n.ctime,
+            rdev: 0,
+            blocks: size.div_ceil(4096) * 8,
+            blksize: 4096,
+            ino: ino as u64 + 1,
+            dev: crate::vfs::DEV_RAM,
+        })
+    }
+
+    pub fn is_dir(&self, ino: usize) -> Result<bool, SysError> {
+        Ok(matches!(self.inode(ino)?.kind, Kind::Dir(_)))
+    }
+
+    pub fn size(&self, ino: usize) -> Result<usize, SysError> {
+        Ok(self.inode(ino)?.size())
+    }
+
+    pub fn readlink(&self, ino: usize) -> Result<String, SysError> {
+        match &self.inode(ino)?.kind {
+            Kind::Symlink(t) => Ok(t.clone()),
+            _ => Err(SysError::Invalid),
         }
     }
 
-    /// 파일 내용 전체(프로그램을 실행할 때 ELF를 읽으려고 써요)
-    pub fn data(&self, inode: usize) -> Result<&[u8], SysError> {
-        match self.node(inode)? {
-            Node::File { data } => Ok(data),
-            Node::Dir { .. } => Err(SysError::IsDir),
+    pub fn setattr(&mut self, ino: usize, attr: &SetAttr) -> Result<(), SysError> {
+        let now = Time::now();
+        if let Some(len) = attr.size {
+            self.set_size(ino, len as usize)?;
         }
+        let n = self.inode_mut(ino)?;
+        if let Some(m) = attr.mode {
+            n.perm = m & 0o7777;
+        }
+        if let Some(u) = attr.uid {
+            n.uid = u;
+        }
+        if let Some(g) = attr.gid {
+            n.gid = g;
+        }
+        if let Some(t) = attr.atime {
+            n.atime = t;
+        }
+        if let Some(t) = attr.mtime {
+            n.mtime = t;
+        }
+        n.ctime = now;
+        Ok(())
+    }
+
+    /// 열린 파일이 하나 생겼어요/없어졌어요(지운 파일을 닫을 때까지 남겨 두려고 세요).
+    pub fn opened(&mut self, ino: usize) {
+        if let Ok(n) = self.inode_mut(ino) {
+            n.opens += 1;
+        }
+    }
+
+    pub fn closed(&mut self, ino: usize) {
+        if let Ok(n) = self.inode_mut(ino) {
+            n.opens = n.opens.saturating_sub(1);
+        }
+        self.maybe_free(ino);
     }
 
     /// offset부터 buf 크기만큼 읽어요. 읽은 바이트 수를 돌려줘요(파일 끝이면 0).
-    pub fn read(&self, inode: usize, offset: usize, buf: &mut [u8]) -> Result<usize, SysError> {
-        let data = self.data(inode)?;
+    pub fn read(&self, ino: usize, offset: usize, buf: &mut [u8]) -> Result<usize, SysError> {
+        let data = self.data(ino)?;
         if offset >= data.len() {
             return Ok(0);
         }
-        let n = buf.len().min(data.len() - offset);
-        buf[..n].copy_from_slice(&data[offset..offset + n]);
-        Ok(n)
+        let len = buf.len().min(data.len() - offset);
+        buf[..len].copy_from_slice(&data[offset..offset + len]);
+        Ok(len)
+    }
+
+    /// 파일 내용 전체(프로그램을 실행할 때 ELF를 읽으려고 써요)
+    pub fn data(&self, ino: usize) -> Result<&[u8], SysError> {
+        match &self.inode(ino)?.kind {
+            Kind::File(d) => Ok(d),
+            Kind::Dir(_) => Err(SysError::IsDir),
+            _ => Err(SysError::Invalid),
+        }
     }
 
     /// offset 위치에 써요. 파일보다 뒤에 쓰면 그 사이는 0으로 채워 늘려요.
-    pub fn write(&mut self, inode: usize, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
+    pub fn write(&mut self, ino: usize, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
         let total = self.total;
-        let Some(Some(Node::File { data })) = self.nodes.get_mut(inode) else {
-            return Err(SysError::NotFound);
+        let now = Time::now();
+        let n = self.inode_mut(ino)?;
+        let Kind::File(data) = &mut n.kind else {
+            return Err(SysError::IsDir);
         };
-        let end = offset.checked_add(bytes.len()).ok_or(SysError::NoSpace)?;
+        let end = offset.checked_add(bytes.len()).ok_or(SysError::FileTooBig)?;
         let grow = end.saturating_sub(data.len());
-        if end > MAX_FILE_SIZE || total + grow > MAX_TOTAL_SIZE {
+        if end > MAX_FILE_SIZE {
+            return Err(SysError::FileTooBig);
+        }
+        if total + grow > MAX_TOTAL_SIZE {
             return Err(SysError::NoSpace);
         }
         if end > data.len() {
             data.resize(end, 0);
         }
         data[offset..end].copy_from_slice(bytes);
+        n.mtime = now;
+        n.ctime = now;
         self.total += grow;
         Ok(bytes.len())
     }
 
-    /// 파일 내용을 비워요(">"로 덮어쓸 때).
-    pub fn truncate(&mut self, inode: usize) -> Result<(), SysError> {
-        let Some(Some(Node::File { data })) = self.nodes.get_mut(inode) else {
+    /// 파일 길이를 len으로(줄이거나 0으로 늘리기).
+    pub fn set_size(&mut self, ino: usize, len: usize) -> Result<(), SysError> {
+        let total = self.total;
+        let now = Time::now();
+        let n = self.inode_mut(ino)?;
+        let Kind::File(data) = &mut n.kind else {
             return Err(SysError::IsDir);
         };
-        self.total -= data.len();
-        data.clear();
+        if len > MAX_FILE_SIZE {
+            return Err(SysError::FileTooBig);
+        }
+        let old = data.len();
+        if len > old && total + (len - old) > MAX_TOTAL_SIZE {
+            return Err(SysError::NoSpace);
+        }
+        data.resize(len, 0);
+        if len < old / 2 {
+            data.shrink_to_fit();
+        }
+        n.mtime = now;
+        n.ctime = now;
+        self.total = total + len - old;
         Ok(())
+    }
+
+    pub fn touch_atime(&mut self, ino: usize) {
+        if let Ok(n) = self.inode_mut(ino) {
+            n.atime = Time::now();
+        }
     }
 
     /// df용: (파일 내용 총 바이트, 쓰는 아이노드 수, 전체 크기 제한)
     pub fn usage(&self) -> (usize, usize, usize) {
-        (self.total, self.nodes.iter().filter(|n| n.is_some()).count(), MAX_TOTAL_SIZE)
+        (self.total, self.nodes.len() - self.free.len(), MAX_TOTAL_SIZE)
     }
 
-    /// 디렉터리 안의 항목들. 이름 순으로 정렬해요.
-    pub fn list(&self, inode: usize) -> Result<Vec<ListEntry>, SysError> {
+    /// 디렉터리 안의 항목들(넣은 순서). "."과 ".."은 vfs가 붙여요.
+    pub fn readdir(&self, dir: usize) -> Result<Vec<DirEnt>, SysError> {
         let mut out = Vec::new();
-        for (name, child) in self.dir_entries(inode)? {
-            out.push(ListEntry { name: name.clone(), is_dir: self.is_dir(*child)?, size: self.size(*child)? });
+        for (name, child) in self.entries(dir)? {
+            let mode = self.inode(*child).map(|n| n.type_bits()).unwrap_or(S_IFREG);
+            out.push(DirEnt { name: name.clone(), ino: *child as u64 + 1, mode });
         }
-        out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 }

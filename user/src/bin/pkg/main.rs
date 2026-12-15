@@ -41,7 +41,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use format::{Index, IndexEntry, Manifest, Version};
-use ulib::files::{exists, list_names, mkdir_all, read_file, write_file};
+use ulib::files::{exists, list_names, mkdir_all, read_file, write_exec_file, write_file};
 use ulib::{color, print, println, Ipv4};
 
 ulib::entry!(main);
@@ -504,7 +504,9 @@ fn install_bytes(bytes: &[u8], expected: Option<&IndexEntry>) -> Res<Manifest> {
         if let Some(slash) = full.rfind('/') {
             mkdir_all(&full[..slash]).map_err(|e| format!("{}: {}", &full[..slash], e))?;
         }
-        write_file(&full, data).map_err(|e| format!("{}: {}", full, e))?;
+        // (19단계) bin/ 아래 파일은 실행 권한을 줘요. 이제 실행 권한이 없으면 실행되지 않아요.
+        let made = if path.starts_with("bin/") { write_exec_file(&full, data) } else { write_file(&full, data) };
+        made.map_err(|e| format!("{}: {}", full, e))?;
     }
     // 5) 올리기였다면: 새 버전에 없는 옛 파일을 지워요.
     if let Some(old) = old {

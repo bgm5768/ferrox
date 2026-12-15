@@ -188,6 +188,8 @@ pub const O_WRITE: u64 = 1;
 pub const O_CREATE: u64 = 2;
 pub const O_TRUNCATE: u64 = 4;
 pub const O_APPEND: u64 = 8;
+/// (19단계) 새로 만들 때 실행 권한(rwxr-xr-x)을 줘요. 없으면 rw-r--r--예요.
+pub const O_EXEC: u64 = 16;
 
 pub fn open(path: &str, flags: u64) -> Result<u64> {
     check(syscall(nr::OPEN, path.as_ptr() as u64, path.len() as u64, flags, 0))
