@@ -121,7 +121,7 @@ fn main() {
                 Ok("e1000") => "e1000,netdev=net0",
                 _ => "virtio-net-pci,netdev=net0",
             };
-            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7,hostfwd=tcp::5577-:7777,hostfwd=tcp::5580-:80,hostfwd=tcp::5581-:8080,hostfwd=tcp::5582-:8081", "-device", device]);
+            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7,hostfwd=tcp::5577-:7777,hostfwd=tcp::5580-:80,hostfwd=tcp::5581-:8080,hostfwd=tcp::5582-:8081,hostfwd=tcp::5522-:22,hostfwd=tcp::5543-:443", "-device", device]);
         }
     }
     // (14단계) CPU 수: MYOS_SMP(기본 4). 인자에 -smp가 있으면 그것을 따라요.

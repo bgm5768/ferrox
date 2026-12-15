@@ -14,12 +14,12 @@
   <img alt="使用 Rust 编写" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="支持 UEFI 和 BIOS 启动" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="199 项自动化测试" src="https://img.shields.io/badge/tests-199%20automated-2ea44f">
+  <img alt="239 项自动化测试" src="https://img.shields.io/badge/tests-239%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状态：实验性" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** 是一个用 Rust 从零编写的 x86_64 操作系统。它最初只是一个打印一行文字的引导程序，经过一个个阶段的积累，如今已是一个多核内核：可以不加修改地运行 Linux 程序、提供网页服务、自动重启崩溃的服务，并且只安装经过签名的软件包。从阶段 20 开始，开机会像 Linux 一样显示登录提示：有真正的 GNU bash、`sudo` 和 `su`、`nano`、`man`，BusyBox 的约 400 个常用命令（`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` 等）也照常可用。整个内核约 2.85 万行，一个人就能读完。
+**Ferrox** 是一个用 Rust 从零编写的 x86_64 操作系统。它最初只是一个打印一行文字的引导程序，经过一个个阶段的积累，如今已是一个多核内核：可以不加修改地运行 Linux 程序、提供网页服务、自动重启崩溃的服务，并且只安装经过签名的软件包。从阶段 20 开始，开机会像 Linux 一样显示登录提示：有真正的 GNU bash、`sudo` 和 `su`、`nano`、`man`，BusyBox 的约 400 个常用命令（`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` 等）也照常可用。从阶段 21 开始，还可以从自己的电脑用 `ssh` 登录、用 `scp` 和 `sftp` 传文件，并通过 HTTPS 提供网页；`curl` 用 mbedTLS 校验证书。整个内核约 2.87 万行，一个人就能读完。
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,13 +43,13 @@ $ cargo run          # 构建系统并在 QEMU 中以 4 个 CPU 启动
 | 💾 **文件不会丢** | `/disk` 是真正的磁盘文件系统。写在那里的文件重启后依然存在，无需维护备份清单。 |
 | 🔁 **崩溃后自动恢复的服务** | 服务管理器 `svd` 在启动时拉起服务器，崩溃后按 1、2、4 … 30 秒的间隔重启，并把日志保存在 `/var/log`。用 `svc` 命令管理。 |
 | ⚡ **为多核而设计** | 每个 CPU 独立的运行队列和工作窃取、按 TCP 连接划分的锁，以及为每个 CPU 分配接收队列和 MSI-X 中断的 virtio-net。内置的锁顺序检查器在负载下报告 0 次违规。 |
-| ✅ **每个阶段都有自动化测试** | 199 项自动化测试会真正启动系统，从 shell 命令和按键到软件包、网络和线程逐一检查，覆盖 BIOS 和 UEFI、4 个 CPU 和 1 个 CPU。 |
+| ✅ **每个阶段都有自动化测试** | 239 项自动化测试会真正启动系统，从 shell 命令和按键到软件包、网络和线程逐一检查，覆盖 BIOS 和 UEFI、4 个 CPU 和 1 个 CPU。 |
 
 ## 一览
 
 | | |
 |---|---|
-| 内核 | 约 2.7 万行 Rust |
+| 内核 | 约 2.87 万行 Rust |
 | 启动镜像 | 约 11.6 MB（UEFI）、12 MB（BIOS） |
 | 内存 | 256 MB 即可运行 |
 | 自带程序 | bash、sudo、nano、man（mandoc）、BusyBox（约 400 个命令）、25 个 Rust 原生工具、24 个 C 程序、Lua、pigz |
@@ -122,7 +122,7 @@ vi hello.txt              按 i 输入，Esc，:wq 保存
 top                       进程列表，按 q 退出
 history                   上箭头、Tab、Ctrl+Z、jobs、fg 也都能用
 ping -c 3 10.0.2.2        经由 Ferrox 自己的 TCP/IP 到主机
-svc                       开机启动的服务（web、www）
+svc                       开机启动的服务（web、www、ssh、https）
 lua /home/hello.lua       未经修改的 Lua 5.4
 cthread                   25 项 Linux 线程测试
 echo hi > /disk/note.txt  重启后依然存在
@@ -130,7 +130,7 @@ lockstat                  Ferrox 的锁和 CPU 统计
 poweroff                  关机
 ```
 
-运行期间，在你的电脑上打开 <http://127.0.0.1:5581/>（epoll Web 服务器）和 <http://127.0.0.1:5582/>（BusyBox httpd）。
+运行期间，在你的电脑上打开 <http://127.0.0.1:5581/>（epoll Web 服务器）和 <http://127.0.0.1:5582/>（BusyBox httpd）。也可以在终端里用 `ssh -p 5522 user@127.0.0.1`（密码 `user`）登录，Windows 10 和 11 自带的 OpenSSH 客户端也可以。<https://127.0.0.1:5543/> 用自签名证书通过 HTTPS 提供同样的页面。
 
 <details>
 <summary><b>试用签名包管理器</b></summary>
@@ -199,16 +199,16 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 
 - **只在 QEMU 中测试过。** 文档里写了如何从 U 盘在真实电脑上启动，但还没有在真实硬件上验证。
 - **只有文本界面。** 还没有图形界面和鼠标。
-- **Linux 程序必须静态链接。** 还不支持动态链接、IPv6、TLS 和 SSH。
-- **是 BusyBox，不是 GNU coreutils。** bash、nano、man 和 sudo 是真正的程序，但 `ls`、`grep` 等是 BusyBox 版本，GNU 的一些少见选项可能没有。还没有 `curl`、`git` 和 Python。
+- **Linux 程序必须静态链接。** 还不支持动态链接和 IPv6。
+- **是 BusyBox，不是 GNU coreutils。** bash、nano、man 和 sudo 是真正的程序，但 `ls`、`grep` 等是 BusyBox 版本，GNU 的一些少见选项可能没有。已经有 `curl`，还没有 `git` 和 Python。
 - **还没有日志（journal）。** `/disk`（MyFS v2）单个文件最大 4 GiB，但写入途中断电可能留下不一致。
-- **只能在一个屏幕上登录。** 只能从 QEMU 窗口登录（还没有 SSH 或第二个终端），默认密码是公开的，服务仍以 root 运行。
+- **只有一个屏幕，默认密码是公开的。** 可以从 QEMU 窗口或通过 SSH 登录（还没有第二个终端），默认密码是公开的（SSH 只对 127.0.0.1 开放），HTTPS 证书是自签名的，服务仍以 root 运行。
 - **缺页异常仍在大内核锁下处理，** 所以大量 fork 的服务器增加 CPU 后提升不大。
 - 性能数据是在无 KVM 的 QEMU 中测得的，真实硬件上会有所不同。
 
-[路线图](docs/ROADMAP.md) 的下一步：SSH 和 TLS、每个服务使用不同用户以及串口登录、屏幕显示韩文等非英文字符、动态链接、移植更多程序（curl、git、Python），然后是 virtio-blk 与文件系统日志、把缺页处理移出大锁、IOAPIC、真机。
+[路线图](docs/ROADMAP.md) 的下一步：每个服务使用不同用户以及串口登录、屏幕显示韩文等非英文字符、动态链接、移植更多程序（git、Python），然后是 virtio-blk 与文件系统日志、把缺页处理移出大锁、IOAPIC、真机。
 
-## 分 20 个阶段构建
+## 分 21 个阶段构建
 
 每个阶段对应一次提交，可以看到一个操作系统如何从零长大。点击提交即可查看当时的完整源码（也可以用 `git checkout <提交>`）。每个阶段的详细说明在 [docs/stages](docs/stages/README.md)（韩语）。
 
@@ -253,5 +253,6 @@ Ferrox 自己的代码采用 [MIT 许可证](LICENSE)。下面列出的第三方
 - **Lua 5.4.6**（`c/lua/`、`c/prebuilt/lua`）：MIT 许可证，Copyright © 1994–2023 Lua.org, PUC-Rio。全文见 `c/lua/src/lua.h` 末尾。
 - **GNU bash 5.3 和 GNU nano 9.3**（`c/ports/bin/`）：GNU GPL 第 3 版或更高版本。nano 内含 ncurses 6.5（MIT/X11）。源码来源和构建方法见 `c/ports/`。
 - **mandoc 1.14.6 和 sudo 1.9.17p2**（`c/ports/bin/`）：ISC 许可证（部分为 BSD 和 zlib）。mandoc 内含 zlib 1.3.1。见 `c/ports/README.md`。
+- **dropbear 2026.95、OpenSSH 10.2p1 的 sftp-server、mbedTLS 3.6.7 和 curl 8.23.0**（`c/ports/bin/`）：MIT 风格（dropbear、curl）、BSD（sftp-server）和 Apache-2.0（mbedTLS）。根证书包由 Mozilla 的列表（MPL 2.0）生成。见 `c/ports/README.md`。
 - **pigz 2.8 和 zlib 1.3.1**（`c/pigz/pigz`）：zlib 许可证。详见 `c/pigz/README.md`。
 - **字体**（`kernel/src/font.rs`）：见 `kernel/src/FONT-LICENSE.txt`。

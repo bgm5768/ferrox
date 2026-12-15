@@ -51,12 +51,36 @@ pub fn path_at(dirfd: i64, ptr: u64) -> Result<String, SysError> {
     }
     let path = core::str::from_utf8(&raw).map_err(|_| SysError::NotFound)?;
     let base = base_dir(dirfd, path)?;
-    let mut full = fs::resolve(&base, path);
+    let mut full = physical(&base, path);
     // 끝의 /는 "디렉터리여야 해요"라는 뜻이라 남겨 둬요(vfs::walk가 봐요).
-    if path.len() > 1 && path.ends_with('/') && !full.ends_with('/') {
+    // (21단계) 끝이 "."이나 ".."이어도 디렉터리예요. "~/.ssh/."처럼 링크 뒤의 "."은 링크가 아니라 그 폴더예요.
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if path.len() > 1 && (path.ends_with('/') || last == "." || last == "..") && !full.ends_with('/') {
         full.push('/');
     }
     Ok(full)
+}
+
+/// (21단계) 경로를 합쳐요. ".."은 글자로만 지우지 않고, 그 앞부분의 심볼릭 링크를 먼저 풀어요(리눅스처럼).
+/// 예: ~/.ssh가 /disk/ssh/user를 가리키면 ~/.ssh/..은 /disk/ssh예요(그냥 지우면 ~가 돼요).
+fn physical(base: &str, path: &str) -> String {
+    let joined = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}/{}", base, path) };
+    let comps: alloc::vec::Vec<&str> = joined.split('/').collect();
+    let Some(i) = comps.iter().rposition(|c| *c == "..") else {
+        return fs::resolve(base, path);
+    };
+    let head = comps[..i].join("/");
+    let rest = comps[i + 1..].join("/");
+    match vfs::canonical(if head.is_empty() { "/" } else { &head }) {
+        Ok(real) => {
+            let parent = match real.rfind('/') {
+                Some(0) | None => String::from("/"),
+                Some(k) => String::from(&real[..k]),
+            };
+            fs::resolve(&parent, &rest)
+        }
+        Err(_) => fs::resolve(base, path),
+    }
 }
 
 fn base_dir(dirfd: i64, path: &str) -> Result<String, SysError> {

@@ -153,8 +153,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "20.0-ferrox";
-pub const VERSION_TEXT: &str = "#20 SMP Ferrox stage 20 (hobby OS in Rust)";
+pub const RELEASE: &str = "21.0-ferrox";
+pub const VERSION_TEXT: &str = "#21 SMP Ferrox stage 21 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");

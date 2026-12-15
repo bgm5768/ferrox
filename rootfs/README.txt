@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 20!
+Welcome to Ferrox stage 21!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -137,6 +137,24 @@ script), and AF_UNIX sockets (socketpair, named and abstract sockets,
 passing open files, SO_PEERCRED; syslogd and logger use /dev/log).
 The test programs cpty and cunix check them. Still missing: ssh (next),
 dynamic linking, IPv6, mounting new file systems.
+
+New in stage 21: ssh, scp, sftp, HTTPS and curl.
+Ferrox runs an ssh server (dropbear 2026.95). QEMU forwards the host's
+127.0.0.1:5522 to its port 22, so on your own PC (Linux, macOS, or the
+OpenSSH client that comes with Windows 10 and 11) you can type
+  ssh -p 5522 user@127.0.0.1           password user (root: ferrox)
+  scp -P 5522 file.txt user@127.0.0.1:  copy a file in (sftp works too)
+The host keys are made at the first boot and kept in /disk/etc/dropbear,
+so they stay the same after a reboot. Put your public key in
+~/.ssh/authorized_keys to log in without a password (~/.ssh is kept on
+/disk/ssh). Inside Ferrox: ssh, scp and dropbearkey (the ssh client).
+HTTPS: tlsd (mbedTLS 3.6) listens on port 443 and passes requests to the
+www server; QEMU forwards https://127.0.0.1:5543/ to it. Its certificate
+is self-signed (made at the first boot, /etc/ssl/ferrox.crt), so a
+browser warns the first time. curl 8.23 checks certificates against the
+Mozilla root list in /etc/ssl/certs/ca-certificates.crt. Try:
+  curl --cacert /etc/ssl/ferrox.crt https://localhost/
+  svc log ssh                login records; svc log https
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

@@ -14,12 +14,12 @@
   <img alt="Rust で記述" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI と BIOS で起動" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="自動テスト 199 件" src="https://img.shields.io/badge/tests-199%20automated-2ea44f">
+  <img alt="自動テスト 239 件" src="https://img.shields.io/badge/tests-239%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状態: 実験的" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。カーネル全体は約 2 万 8 千 5 百行で、一人で読み切れる大きさです。
+**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。段階 21 からは、手元のコンピューターから `ssh` でログインし、`scp` と `sftp` でファイルを転送し、HTTPS で Web ページを配信できます。`curl` は mbedTLS で証明書を検証します。カーネル全体は約 2 万 8 千 7 百行で、一人で読み切れる大きさです。
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,13 +43,13 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 | 💾 **ファイルが残る** | `/disk` は本物のディスク上のファイルシステムです。書いたファイルは再起動後もそのまま残り、バックアップ対象のリストを管理する必要はありません。 |
 | 🔁 **落ちても戻るサービス** | サービスマネージャー `svd` が起動時にサーバーを立ち上げ、落ちたら 1、2、4 … 30 秒の間隔で再起動し、ログを `/var/log` に残します。操作は `svc` で行います。 |
 | ⚡ **マルチコア向け設計** | CPU ごとの実行キューとワークスティーリング、TCP 接続ごとのロック、CPU ごとに受信キューと MSI-X 割り込みを割り当てる virtio-net。組み込みのロック順序チェッカーは負荷の下でも違反 0 件です。 |
-| ✅ **段階ごとに自動テスト** | 199 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS と UEFI、4 CPU と 1 CPU のすべてで実行します。 |
+| ✅ **段階ごとに自動テスト** | 239 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS と UEFI、4 CPU と 1 CPU のすべてで実行します。 |
 
 ## ひと目で
 
 | | |
 |---|---|
-| カーネル | Rust で約 2 万 7 千行 |
+| カーネル | Rust で約 2 万 8 千 7 百行 |
 | ブートイメージ | 約 11.6 MB (UEFI)、12 MB (BIOS) |
 | メモリ | 256 MB で動作 |
 | 同梱プログラム | bash、sudo、nano、man (mandoc)、BusyBox (約 400 コマンド)、Rust 製ツール 25 個、C プログラム 24 個、Lua、pigz |
@@ -122,7 +122,7 @@ vi hello.txt              i で入力、Esc、:wq で保存
 top                       プロセス一覧、q で終了
 history                   上矢印、Tab、Ctrl+Z、jobs、fg も使えます
 ping -c 3 10.0.2.2        Ferrox の TCP/IP でホストへ
-svc                       起動時に立ち上がったサービス (web, www)
+svc                       起動時に立ち上がったサービス (web, www, ssh, https)
 lua /home/hello.lua       改変なしの Lua 5.4
 cthread                   Linux スレッドのテスト 25 件
 echo hi > /disk/note.txt  再起動しても残ります
@@ -130,7 +130,7 @@ lockstat                  Ferrox のロックと CPU の統計
 poweroff                  電源を切る
 ```
 
-起動中に、手元のコンピューターで <http://127.0.0.1:5581/> (epoll Web サーバー) と <http://127.0.0.1:5582/> (BusyBox httpd) を開いてみてください。
+起動中に、手元のコンピューターで <http://127.0.0.1:5581/> (epoll Web サーバー) と <http://127.0.0.1:5582/> (BusyBox httpd) を開いてみてください。端末から `ssh -p 5522 user@127.0.0.1` (パスワード `user`) でログインすることもできます。Windows 10 と 11 に付属の OpenSSH クライアントでも動きます。<https://127.0.0.1:5543/> は同じページを自己署名証明書の HTTPS で配信します。
 
 <details>
 <summary><b>署名付きパッケージマネージャーを試す</b></summary>
@@ -199,16 +199,16 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 
 - **QEMU でしか試していません。** 実機の PC で USB から起動する方法は書いてありますが、実機では確認していません。
 - **テキスト画面のみです。** グラフィックスとマウスはまだありません。
-- **Linux プログラムは静的リンクしたものだけ動きます。** 動的リンク、IPv6、TLS、SSH はまだです。
-- **GNU coreutils ではなく BusyBox です。** bash、nano、man、sudo は本物ですが、`ls` や `grep` などは BusyBox 版なので、GNU のまれなオプションはないことがあります。`curl`、`git`、Python はまだありません。
+- **Linux プログラムは静的リンクしたものだけ動きます。** 動的リンクと IPv6 はまだです。
+- **GNU coreutils ではなく BusyBox です。** bash、nano、man、sudo は本物ですが、`ls` や `grep` などは BusyBox 版なので、GNU のまれなオプションはないことがあります。`curl` はありますが、`git` と Python はまだありません。
 - **ジャーナルはまだありません。** `/disk` (MyFS v2) はファイル 1 つ 4 GiB まで扱えますが、書き込み中に電源が切れると不整合が残ることがあります。
-- **ログインできるのは画面 1 つだけです。** QEMU の画面からしか入れず (SSH や 2 つ目の端末はまだ)、初期パスワードは公開されていて、サービスはまだ root で動きます。
+- **画面は 1 つ、パスワードは公開されています。** QEMU の画面か SSH でログインします (2 つ目の端末はまだ)。初期パスワードは公開されていて (SSH は 127.0.0.1 にだけ開いています)、HTTPS の証明書は自己署名で、サービスはまだ root で動きます。
 - **ページフォールトはまだ巨大カーネルロックの下で処理します。** そのため fork を多用するサーバーは CPU を増やしてもあまり速くなりません。
 - 性能の数字は KVM なしの QEMU で測りました。実機では異なります。
 
-[ロードマップ](docs/ROADMAP.md) の次の予定: SSH と TLS、サービスごとのユーザーとシリアルログイン、画面に韓国語などの文字を表示、動的リンク、プログラムの移植 (curl、git、Python)、その後 virtio-blk とジャーナル、ページフォールトを巨大ロックの外へ、IOAPIC、実機。
+[ロードマップ](docs/ROADMAP.md) の次の予定: サービスごとのユーザーとシリアルログイン、画面に韓国語などの文字を表示、動的リンク、プログラムの移植 (git、Python)、その後 virtio-blk とジャーナル、ページフォールトを巨大ロックの外へ、IOAPIC、実機。
 
-## 20 段階で作った OS
+## 21 段階で作った OS
 
 1 コミットが 1 段階なので、何もないところから OS が育つ様子をそのまま追えます。コミットをクリックするとその時点のソース全体が見られます (`git checkout <コミット>` でも可)。各段階の詳しい解説は [docs/stages](docs/stages/README.md) にあります (韓国語)。
 
@@ -253,5 +253,6 @@ Ferrox 自身のコードは [MIT ライセンス](LICENSE) です。以下の�
 - **Lua 5.4.6** (`c/lua/`、`c/prebuilt/lua`): MIT ライセンス、Copyright © 1994–2023 Lua.org, PUC-Rio。全文は `c/lua/src/lua.h` の末尾にあります。
 - **GNU bash 5.3 と GNU nano 9.3** (`c/ports/bin/`): GNU GPL バージョン 3 以降。nano には ncurses 6.5 (MIT/X11) が含まれます。ソースの入手先とビルド方法は `c/ports/` にあります。
 - **mandoc 1.14.6 と sudo 1.9.17p2** (`c/ports/bin/`): ISC ライセンス (一部 BSD、zlib)。mandoc には zlib 1.3.1 が含まれます。`c/ports/README.md` を参照してください。
+- **dropbear 2026.95、OpenSSH 10.2p1 の sftp-server、mbedTLS 3.6.7、curl 8.23.0** (`c/ports/bin/`): MIT 形式 (dropbear、curl)、BSD (sftp-server)、Apache-2.0 (mbedTLS)。ルート証明書のバンドルは Mozilla のリスト (MPL 2.0) から作ります。`c/ports/README.md` を参照してください。
 - **pigz 2.8 と zlib 1.3.1** (`c/pigz/pigz`): zlib ライセンス。詳しくは `c/pigz/README.md` を参照してください。
 - **フォント** (`kernel/src/font.rs`): `kernel/src/FONT-LICENSE.txt` を参照してください。

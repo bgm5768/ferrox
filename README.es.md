@@ -14,12 +14,12 @@
   <img alt="Escrito en Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Arranca con UEFI y BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="199 pruebas automáticas" src="https://img.shields.io/badge/tests-199%20automated-2ea44f">
+  <img alt="239 pruebas automáticas" src="https://img.shields.io/badge/tests-239%20automated-2ea44f">
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Estado: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. Desde la etapa 20 te recibe como un Linux: una pantalla de inicio de sesión, GNU bash de verdad, `sudo` y `su`, `nano` y `man`, además de las unas 400 órdenes de BusyBox de siempre, como `ls -al`, `vi`, `top`, `grep`, `tar` y `ping`. El núcleo completo tiene unas 28.500 líneas: una sola persona puede leerlo entero.
+**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. Desde la etapa 20 te recibe como un Linux: una pantalla de inicio de sesión, GNU bash de verdad, `sudo` y `su`, `nano` y `man`, además de las unas 400 órdenes de BusyBox de siempre, como `ls -al`, `vi`, `top`, `grep`, `tar` y `ping`. Desde la etapa 21 también puedes entrar por `ssh` desde tu propio ordenador, copiar archivos con `scp` y `sftp` y servir páginas por HTTPS; `curl` comprueba los certificados con mbedTLS. El núcleo completo tiene unas 28.700 líneas: una sola persona puede leerlo entero.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,13 +43,13 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 | 💾 **Tus archivos se quedan** | `/disk` es un sistema de archivos real en disco. Lo que escribes ahí sigue ahí después de reiniciar, sin listas de copias de seguridad que mantener. |
 | 🔁 **Servicios que vuelven** | El gestor de servicios `svd` arranca tus servidores al iniciar, los reinicia si fallan (esperas de 1, 2, 4 … 30 s) y guarda sus registros en `/var/log`. Se controla con `svc`. |
 | ⚡ **Pensado para muchos núcleos** | SMP con colas de ejecución por CPU y robo de trabajo, bloqueos por conexión TCP y virtio-net con una cola de recepción e interrupción MSI-X por CPU. Un verificador del orden de bloqueos integrado informa de 0 infracciones bajo carga. |
-| ✅ **Probado en cada etapa** | 199 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS y UEFI, con 4 CPU y con 1 CPU. |
+| ✅ **Probado en cada etapa** | 239 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS y UEFI, con 4 CPU y con 1 CPU. |
 
 ## De un vistazo
 
 | | |
 |---|---|
-| Núcleo | unas 27.000 líneas de Rust |
+| Núcleo | unas 28.700 líneas de Rust |
 | Imagen de arranque | unos 11,6 MB (UEFI), 12 MB (BIOS) |
 | Memoria | funciona con 256 MB |
 | Programas incluidos | bash, sudo, nano, man (mandoc), BusyBox (unas 400 órdenes), 25 herramientas nativas en Rust, 24 programas en C, Lua, pigz |
@@ -122,7 +122,7 @@ vi hello.txt              i para escribir, Esc, :wq para guardar
 top                       lista de procesos, q para salir
 history                   también flecha arriba, Tab, Ctrl+Z, jobs y fg
 ping -c 3 10.0.2.2        el anfitrión, con el TCP/IP propio de Ferrox
-svc                       servicios arrancados al iniciar (web, www)
+svc                       servicios arrancados al iniciar (web, www, ssh, https)
 lua /home/hello.lua       Lua 5.4 sin modificar
 cthread                   25 pruebas de hilos de Linux
 echo hi > /disk/note.txt  sigue ahí después de reiniciar
@@ -130,7 +130,7 @@ lockstat                  estadísticas de bloqueos y CPU de Ferrox
 poweroff                  apaga
 ```
 
-Mientras se ejecuta, abre <http://127.0.0.1:5581/> (servidor web con epoll) y <http://127.0.0.1:5582/> (BusyBox httpd) en tu ordenador.
+Mientras se ejecuta, abre <http://127.0.0.1:5581/> (servidor web con epoll) y <http://127.0.0.1:5582/> (BusyBox httpd) en tu ordenador, o entra desde una terminal con `ssh -p 5522 user@127.0.0.1` (contraseña `user`; también funciona el cliente OpenSSH que viene con Windows 10 y 11). <https://127.0.0.1:5543/> sirve las mismas páginas por HTTPS con un certificado autofirmado.
 
 <details>
 <summary><b>Prueba el gestor de paquetes firmados</b></summary>
@@ -199,16 +199,16 @@ Ferrox es un proyecto personal para aprender; todavía no sustituye a Linux.
 
 - **Solo se ha probado en QEMU.** El arranque desde USB en un PC real está documentado, pero no se ha comprobado en hardware real.
 - **Solo consola de texto.** Todavía no hay gráficos ni ratón.
-- **Los programas de Linux deben estar enlazados estáticamente.** Aún no hay enlace dinámico, IPv6, TLS ni SSH.
-- **BusyBox, no GNU coreutils.** bash, nano, man y sudo son los de verdad, pero `ls`, `grep` y compañía son los de BusyBox, así que pueden faltar opciones poco comunes de GNU. Todavía no hay `curl`, `git` ni Python.
+- **Los programas de Linux deben estar enlazados estáticamente.** Aún no hay enlace dinámico ni IPv6.
+- **BusyBox, no GNU coreutils.** bash, nano, man y sudo son los de verdad, pero `ls`, `grep` y compañía son los de BusyBox, así que pueden faltar opciones poco comunes de GNU. Ya está `curl`; `git` y Python todavía no.
 - **Todavía sin diario (journal).** `/disk` (MyFS v2) admite archivos de hasta 4 GiB, pero un corte de luz en mitad de una escritura puede dejarlo inconsistente.
-- **Una sola consola.** Solo se puede iniciar sesión en la pantalla de QEMU (todavía sin SSH ni una segunda terminal), las contraseñas por defecto son públicas y los servicios aún se ejecutan como root.
+- **Una sola pantalla, contraseñas públicas.** Se inicia sesión en la pantalla de QEMU o por SSH (todavía sin segunda terminal), las contraseñas por defecto son públicas (SSH solo se reenvía a 127.0.0.1), el certificado HTTPS es autofirmado y los servicios aún se ejecutan como root.
 - **Los fallos de página siguen tomando el gran bloqueo del núcleo,** así que los servidores que hacen muchos fork aún no escalan con más CPU.
 - Las mediciones se hicieron en QEMU sin KVM. En hardware real los números serán distintos.
 
-Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): SSH y TLS, un usuario por servicio e inicio de sesión por puerto serie, texto coreano y otros caracteres no ingleses en pantalla, enlazado dinámico, más programas portados (curl, git, Python), y después virtio-blk con diario, fallos de página fuera del gran bloqueo, IOAPIC y hardware real.
+Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): un usuario por servicio e inicio de sesión por puerto serie, texto coreano y otros caracteres no ingleses en pantalla, enlazado dinámico, más programas portados (git, Python), y después virtio-blk con diario, fallos de página fuera del gran bloqueo, IOAPIC y hardware real.
 
-## Construido en 20 etapas
+## Construido en 21 etapas
 
 Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo desde cero. Haz clic en un commit para ver todo el código en ese momento (o usa `git checkout <commit>`). Las notas detalladas de cada etapa están en coreano en [docs/stages](docs/stages/README.md).
 
@@ -253,5 +253,6 @@ Fuentes originales sin modificar, o archivos compilados a partir de ellas:
 - **Lua 5.4.6** (`c/lua/`, `c/prebuilt/lua`): licencia MIT, Copyright © 1994–2023 Lua.org, PUC-Rio. El texto completo está al final de `c/lua/src/lua.h`.
 - **GNU bash 5.3 y GNU nano 9.3** (`c/ports/bin/`): GNU GPL versión 3 o posterior. nano incluye ncurses 6.5 (MIT/X11). De dónde vienen las fuentes y cómo se compilan está en `c/ports/`.
 - **mandoc 1.14.6 y sudo 1.9.17p2** (`c/ports/bin/`): licencia ISC (partes BSD y zlib). mandoc incluye zlib 1.3.1. Consulta `c/ports/README.md`.
+- **dropbear 2026.95, el sftp-server de OpenSSH 10.2p1, mbedTLS 3.6.7 y curl 8.23.0** (`c/ports/bin/`): estilo MIT (dropbear, curl), BSD (sftp-server) y Apache-2.0 (mbedTLS). El paquete de certificados raíz se genera a partir de la lista de Mozilla (MPL 2.0). Consulta `c/ports/README.md`.
 - **pigz 2.8 y zlib 1.3.1** (`c/pigz/pigz`): licencia zlib. Consulta `c/pigz/README.md`.
 - **Fuente tipográfica** (`kernel/src/font.rs`): consulta `kernel/src/FONT-LICENSE.txt`.

@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-15 "Ferrox 20" "Ferrox Manual"
+.TH FERROX 7 2026-12-15 "Ferrox 21" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -81,11 +81,49 @@ makes a new pair and the program on the other side sees
 .B sudo
 runs each command in one,
 .B script
-records a session in one, and a future ssh server will use them too.
+records a session in one, and the ssh server gives each login one.
 Local programs can also talk over AF_UNIX sockets
 .RB ( socketpair ,
 named sockets in the file system, abstract names, passing open files
 with SCM_RIGHTS, SO_PEERCRED).
+.SH SSH AND HTTPS
+The service manager starts an ssh server
+.RB ( dropbear )
+on port 22. QEMU forwards the host's port 5522 to it:
+.PP
+.RS
+ssh -p 5522 user@127.0.0.1
+.br
+scp -P 5522 file.txt user@127.0.0.1:
+.RE
+.PP
+Host keys are made at the first boot in
+.B /disk/etc/dropbear
+and stay across reboots. Public keys go in
+.BR ~/.ssh/authorized_keys ;
+.B ~/.ssh
+is kept on
+.BR /disk/ssh .
+.B scp
+and
+.B sftp
+from the host use OpenSSH's
+.BR sftp-server .
+Inside Ferrox,
+.B ssh
+(dbclient),
+.B scp
+and
+.B dropbearkey
+are the client side.
+.PP
+.B tlsd
+answers HTTPS on port 443 (host port 5543) and passes each request to the
+www server on port 8081. Its self-signed certificate is
+.BR /etc/ssl/ferrox.crt .
+.B curl
+checks servers against the Mozilla root certificates in
+.BR /etc/ssl/certs/ca-certificates.crt .
 .SH FERROX COMMANDS
 .TP
 .B lockstat
@@ -125,14 +163,19 @@ read by login shells.
 .B /disk
 a file system on the virtual disk that survives reboots.
 .TP
+.B /disk/etc/dropbear, /disk/etc/ssl
+ssh host keys and the HTTPS key and certificate.
+.TP
 .B /README.txt
 notes for every stage.
 .SH LIMITS
-No ssh yet (planned for the next stage), no dynamic linking, no IPv6,
+No dynamic linking, no IPv6, no eventfd,
 no mounting of new file systems, and the console font has no Korean
 characters.
 .SH SEE ALSO
 .BR bash (1),
+.BR dropbear (8),
+.BR dbclient (1),
 .BR nano (1),
 .BR man (1),
 .BR sudo (8),

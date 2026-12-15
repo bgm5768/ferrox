@@ -1,0 +1,16 @@
+#!/bin/sh
+# (21단계) HTTPS 서버를 띄워요. 서비스 관리자 svd가 /etc/services의 https 줄로 불러요.
+#
+# tlsd가 443번 포트에서 TLS를 풀고, 안의 HTTP 요청을 127.0.0.1:8081(busybox httpd, www 서비스)로 넘겨요.
+# 인증서는 처음 켤 때 한 번 만들어서 /disk/etc/ssl에 둬요(자체 서명, 이름 localhost, ferrox, 127.0.0.1).
+# /disk가 없으면 램디스크(/run/ssl)에 만들어요(그때는 켤 때마다 바뀌어요).
+# QEMU가 PC의 127.0.0.1:5543을 여기로 이어 줘요:  https://127.0.0.1:5543/
+if [ -d /disk ] && mkdir -p /disk/etc/ssl 2>/dev/null; then
+    dir=/disk/etc/ssl
+else
+    dir=/run/ssl
+    mkdir -p $dir
+fi
+# 인증서(공개)는 누구나 읽어도 돼요. 비밀 키 파일은 tlsd가 600으로 만들어요.
+[ -e /etc/ssl/ferrox.crt ] || ln -sfn $dir/ferrox.crt /etc/ssl/ferrox.crt
+exec /usr/sbin/tlsd -p 443 -b 8081 -d $dir

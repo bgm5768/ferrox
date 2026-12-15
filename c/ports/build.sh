@@ -1,5 +1,6 @@
 #!/bin/sh
-# (20단계) bash, nano, man(mandoc), sudo를 musl로 정적 링크해서 만들어요.
+# (20단계) bash, nano, man(mandoc), sudo, (21단계) dropbear(ssh), sftp-server, mbedTLS, curl, tlsd(HTTPS)를
+# musl로 정적 링크해서 만들어요. 인증서 묶음(ca-certificates.crt)도 모질라 원본 목록에서 직접 만들어요.
 # 이 폴더의 bin/ 파일들은 이 스크립트로 만든 거예요. 그대로 써도 되고, 직접 다시 만들어도 돼요.
 #
 #   sh c/ports/build.sh            (musl-gcc, make, xz, wget 또는 curl, 리눅스 커널 헤더가 필요해요)
@@ -127,8 +128,96 @@ build_sudo() {
     cd "$WORK"
 }
 
+build_dropbear() {
+    zlib
+    fetch dropbear_2026.95.orig.tar.bz2 $UB/universe/d/dropbear/dropbear_2026.95.orig.tar.bz2 \
+        931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36
+    rm -rf dropbear-2026.95 && tar xjf dropbear_2026.95.orig.tar.bz2 && cd dropbear-2026.95
+    # (21단계) 바꾼 기본값: 명령을 찾는 경로(pkg로 깐 프로그램이 있는 /disk/bin도), sftp-server 위치. 호스트 키는 기본 /etc/dropbear/ 그대로예요
+    # (Ferrox의 /etc/dropbear는 /disk/etc/dropbear를 가리키는 링크라 다시 켜도 남아요).
+    cat > localoptions.h <<'EOT'
+#define DEFAULT_PATH "/usr/local/bin:/usr/bin:/bin:/disk/bin"
+#define DEFAULT_ROOT_PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/disk/bin"
+#define SFTPSERVER_PATH "/usr/libexec/sftp-server"
+#define DROPBEAR_PATH_SSH_PROGRAM "/usr/bin/dbclient"
+EOT
+    CC=musl-gcc CFLAGS="-Os -I$SYS/usr/include" LDFLAGS="-static -L$SYS/usr/lib" ./configure --prefix=/usr \
+        --enable-static --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx \
+        --disable-pututline --disable-pututxline --disable-harden > /dev/null
+    make -j"$(nproc)" PROGRAMS="dropbear dbclient dropbearkey dropbearconvert scp" MULTI=1 STATIC=1 > /dev/null
+    strip -o "$HERE/bin/dropbearmulti" dropbearmulti
+    for p in dropbear.8 dbclient.1 dropbearkey.1 dropbearconvert.1; do cp "manpages/$p" "$HERE/man/$p"; done
+    cd "$WORK"
+}
+
+build_sftp() {
+    # (21단계) OpenSSH의 sftp-server만 만들어요. 요즘 scp(OpenSSH 9.0부터)와 WinSCP, 윈도우 탐색기 같은
+    # 프로그램은 파일을 SFTP로 옮겨요. dropbear에는 SFTP 서버가 없어서 OpenSSH의 것을 빌려 와요(암호는 안 써요).
+    zlib
+    fetch openssh_10.2p1.orig.tar.gz $UB/main/o/openssh/openssh_10.2p1.orig.tar.gz \
+        ccc42c0419937959263fa1dbd16dafc18c56b984c03562d2937ce56a60f798b2
+    rm -rf openssh-10.2p1 && tar xzf openssh_10.2p1.orig.tar.gz && cd openssh-10.2p1
+    CC=musl-gcc CFLAGS="-Os -idirafter $KH" LDFLAGS=-static ./configure --prefix=/usr --sysconfdir=/etc/ssh \
+        --libexecdir=/usr/libexec --without-openssl --with-zlib="$SYS/usr" --without-pam --without-selinux \
+        --disable-lastlog --disable-utmp --disable-wtmp --without-sandbox --without-pie > /dev/null
+    make -j"$(nproc)" sftp-server > /dev/null
+    strip -o "$HERE/bin/sftp-server" sftp-server
+    cp sftp-server.8 "$HERE/man/sftp-server.8"
+    cd "$WORK"
+}
+
+mbedtls() {
+    [ -f "$SYS/usr/lib/libmbedtls.a" ] && return
+    fetch mbedtls_3.6.7.orig.tar.bz2 $UB/universe/m/mbedtls/mbedtls_3.6.7.orig.tar.bz2 \
+        a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6
+    rm -rf mbedtls-3.6.7 && tar xjf mbedtls_3.6.7.orig.tar.bz2 && cd mbedtls-3.6.7
+    make -j"$(nproc)" -C library CC=musl-gcc CFLAGS=-Os > /dev/null
+    mkdir -p "$SYS/usr/lib" "$SYS/usr/include"
+    cp library/libmbedtls.a library/libmbedx509.a library/libmbedcrypto.a "$SYS/usr/lib/"
+    cp -r include/mbedtls include/psa "$SYS/usr/include/"
+    cd "$WORK"
+}
+
+build_curl() {
+    # (21단계) curl: https, http, ftp(s), ws(s)만 켜요. 암호는 mbedTLS, 믿는 인증서는 /etc/ssl/certs/ca-certificates.crt.
+    zlib; mbedtls
+    fetch curl_8.23.0.orig.tar.gz $UB/main/c/curl/curl_8.23.0.orig.tar.gz \
+        e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49
+    rm -rf curl-8.23.0 && tar xzf curl_8.23.0.orig.tar.gz && cd curl-8.23.0
+    # Ferrox에는 아직 eventfd가 없어서, curl이 깨우기 신호로 eventfd 대신 소켓 짝(AF_UNIX)을 쓰게 해요.
+    ac_cv_func_eventfd=no CC=musl-gcc CFLAGS=-Os ./configure --prefix=/usr --disable-shared --enable-static \
+        --with-mbedtls="$SYS/usr" --with-zlib="$SYS/usr" --without-libpsl --without-brotli --without-zstd \
+        --without-nghttp2 --without-libidn2 --without-librtmp --without-libssh2 --disable-ldap --disable-ldaps \
+        --disable-rtsp --disable-dict --disable-telnet --disable-tftp --disable-pop3 --disable-imap --disable-smtp \
+        --disable-gopher --disable-mqtt --disable-manual --disable-docs \
+        --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt --with-ca-path=no --disable-threaded-resolver > /dev/null
+    make -j"$(nproc)" LDFLAGS="-all-static -L$SYS/usr/lib" > /dev/null
+    strip -o "$HERE/bin/curl" src/curl
+    cd "$WORK"
+}
+
+build_certs() {
+    # (21단계) 모질라가 관리하는 루트 인증서 목록(certdata.txt)을 PEM 묶음 하나로 바꿔요.
+    # 우분투 ca-certificates 패키지의 원본과 변환 스크립트를 그대로 써요. 이 컴퓨터의 인증서는 쓰지 않아요.
+    fetch ca-certificates_20261130ubuntu1.tar.xz $UB/main/c/ca-certificates/ca-certificates_20261130ubuntu1.tar.xz \
+        f849481d40175768f7bd0afc49c8e2af9850987d3617f255d06811e2abcfa7b1
+    rm -rf cas cagen && mkdir cas cagen && tar xJf ca-certificates_20261130ubuntu1.tar.xz -C cas
+    cp cas/*/mozilla/certdata.txt cas/*/mozilla/blacklist.txt cagen/
+    (cd cagen && python3 -I "$(ls -d "$WORK"/cas/*/mozilla)/certdata2pem.py" > /dev/null)
+    cat $(ls cagen/*.crt | LC_ALL=C sort) > "$HERE/bin/ca-certificates.crt"
+    echo "$(grep -c BEGIN "$HERE/bin/ca-certificates.crt") certificates"
+}
+
+build_tlsd() {
+    # (21단계) Ferrox의 HTTPS 앞단 서버. 소스는 src/tlsd.c예요.
+    mbedtls
+    musl-gcc -Os -Wall -I"$SYS/usr/include" -o tlsd "$HERE/src/tlsd.c" -static -L"$SYS/usr/lib" \
+        -lmbedtls -lmbedx509 -lmbedcrypto
+    strip -o "$HERE/bin/tlsd" tlsd
+}
+
 mkdir -p "$HERE/man"
-for p in ${@:-bash nano mandoc sudo}; do
+for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd}; do
     echo "== $p"
     "build_$p"
 done

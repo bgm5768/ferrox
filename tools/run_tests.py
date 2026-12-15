@@ -344,8 +344,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (20.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 20.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (21.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 21.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -849,7 +849,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 20.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 21.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1074,6 +1074,484 @@ def stage20_tests(m, check):
     m.type("exec /bin/sh -l\n")
     m.wait_for(PROMPT, start + 10, 20)
     time.sleep(0.5)
+
+# ---------------------------------------------------------------------------
+# (21단계) ssh: 이 컴퓨터의 ssh/scp/sftp(OpenSSH)로 OS 안의 dropbear에 들어가요.
+# QEMU가 127.0.0.1:5522를 OS의 22번으로 이어 줘요(src/main.rs의 hostfwd). 시험용 키와 known_hosts는
+# target/test-ssh에 새로 만들어요(내 ~/.ssh는 건드리지 않아요).
+SSH_PORT = 5522
+SSH_DIR = os.path.join(ROOT, "target", "test-ssh")
+
+
+def ssh_base(tool="ssh", key=True):
+    port_flag = "-P" if tool in ("scp", "sftp") else "-p"
+    args = [tool, port_flag, str(SSH_PORT), "-o", "UserKnownHostsFile=" + os.path.join(SSH_DIR, "known_hosts"),
+            "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR",
+            "-o", "ServerAliveInterval=0"]
+    if key:
+        args += ["-i", os.path.join(SSH_DIR, "id_ed25519"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"]
+    return args
+
+
+def ssh_run(user, command, stdin=None, timeout=60, extra=()):
+    """키로 들어가서 명령 하나. (종료 코드, 출력) 돌려줘요."""
+    try:
+        p = subprocess.run(ssh_base() + list(extra) + ["%s@127.0.0.1" % user, command], input=stdin,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired as e:
+        return -1, "timeout: %s" % (e.output or b"").decode("utf-8", "replace")
+
+
+def host_tool(args, timeout=120):
+    try:
+        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired as e:
+        return -1, "timeout: %s" % (e.output or b"").decode("utf-8", "replace")
+
+
+class PtySsh:
+    """(21단계) 사람이 터미널에서 ssh를 쓰는 것처럼: 가상 터미널(pty) 안에서 ssh를 돌리고, 글자를 보내고 기다려요.
+    비밀번호도 이렇게 쳐요(sshpass 같은 도구가 없어도 돼요). 리눅스와 macOS에서만 돼요(pty 모듈)."""
+
+    def __init__(self, user, rows=24, cols=80, key=False, extra=()):
+        import pty, fcntl, termios, struct
+        self.fcntl, self.termios, self.struct = fcntl, termios, struct
+        args = ssh_base(key=key) + ["-tt", "-o", "NumberOfPasswordPrompts=1", "-o", "PubkeyAuthentication=%s" % ("yes" if key else "no")]
+        args += list(extra) + ["%s@127.0.0.1" % user]
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.execvp(args[0], args)
+        self.resize(rows, cols, signal=False)
+        self.buf = b""
+        self.seen = b""
+
+    def resize(self, rows, cols, signal=True):
+        self.fcntl.ioctl(self.fd, self.termios.TIOCSWINSZ, self.struct.pack("HHHH", rows, cols, 0, 0))
+        if signal:
+            os.kill(self.pid, 28)  # SIGWINCH: ssh가 새 크기를 서버에 알려요
+
+    def send(self, text):
+        os.write(self.fd, text.encode() if isinstance(text, str) else text)
+
+    def expect(self, pattern, timeout=30):
+        import select
+        deadline = time.time() + timeout
+        rx = re.compile(pattern.encode(), re.S)
+        while time.time() < deadline:
+            m = rx.search(self.buf)
+            if m:
+                out = self.buf[:m.end()]
+                self.buf = self.buf[m.end():]
+                return out.decode("utf-8", "replace")
+            r, _, _ = select.select([self.fd], [], [], 0.2)
+            if r:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                self.buf += data
+                self.seen += data
+        return None
+
+    def close(self, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.expect(r"\A\Z", 0.5)  # 끝나기 전에 찍은 마지막 글자까지 읽어요
+                try:
+                    os.close(self.fd)
+                except OSError:
+                    pass
+                return os.waitstatus_to_exitcode(status)
+            self.expect(r"\A\Z", 0.3)  # 남은 출력을 읽어서 ssh가 막히지 않게
+        os.kill(self.pid, 9)
+        os.waitpid(self.pid, 0)
+        return None
+
+    def text(self):
+        return self.seen.decode("utf-8", "replace")
+
+
+def stage21_tests(m, check):
+    """(21단계) 이 컴퓨터에서 ssh로 Ferrox에 들어가요: 비밀번호와 공개 키 로그인, 가상 터미널(창 크기, Ctrl+C,
+    nano), 명령의 종료 코드와 입력, scp(옛 방식과 SFTP), sftp, 포트 전달, Ferrox 안의 ssh 클라이언트."""
+    if not shutil.which("ssh") or not shutil.which("scp"):
+        print("  (skip) stage 21 ssh tests: this computer has no OpenSSH client (ssh, scp)")
+        return False
+    if os.path.isdir(SSH_DIR):
+        shutil.rmtree(SSH_DIR)
+    os.makedirs(SSH_DIR)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "ferrox-test", "-f", os.path.join(SSH_DIR, "id_ed25519")],
+                   check=True)
+    pub = open(os.path.join(SSH_DIR, "id_ed25519.pub")).read().strip()
+
+    def ok(name, cmd, want, timeout=30, absent=()):
+        out = m.run(cmd, timeout=timeout) or ""
+        good = all((bool(re.search(w[3:], out)) if w.startswith("re:") else w in out) for w in want)
+        good = good and all(w not in out for w in absent)
+        check(name, good, out)
+        return out
+
+    out = ok("ssh: svd runs the dropbear ssh server on port 22",
+             "svc | grep ssh; netstat -ltn | grep ':22 '; ps | grep -c '[d]ropbear -F'", ["running", "re::22 ", "re:\\n1\\n"])
+    ok("ssh: host keys were made on first boot and kept on /disk (ed25519, ecdsa)",
+       "ls -l /etc/dropbear; stat -c '%a %U %n' /disk/etc/dropbear/dropbear_ed25519_host_key /disk/etc/dropbear/dropbear_ecdsa_host_key; "
+       "grep -c 'Fingerprint: SHA256:' /var/log/ssh.log",
+       ["/etc/dropbear -> /disk/etc/dropbear", "600 root /disk/etc/dropbear/dropbear_ed25519_host_key",
+        "600 root /disk/etc/dropbear/dropbear_ecdsa_host_key", "re:\\n2\\n"])
+
+    # 비밀번호로 들어가서, 사람처럼 터미널을 써요.
+    t = PtySsh("user")
+    asked = t.expect(r"[Pp]assword: ", 60)
+    t.send("user\n")
+    got = t.expect(r"user@ferrox:~\$ ", 60)
+    check("ssh: user logs in with password 'user' and gets a bash prompt", bool(asked) and bool(got), t.text()[-800:])
+    t.send("tty; stty size; echo $0 $TERM\n")
+    out = t.expect(r"bash \S+\r\n.*?\$ ", 20) or ""
+    check("ssh: the session runs in a pseudo terminal (/dev/pts/N, 24 rows 80 columns, login bash)",
+          bool(re.search(r"/dev/pts/\d+\r\n24 80\r\n-bash", out)), out or t.text()[-500:])
+    t.resize(40, 120)
+    time.sleep(1.5)
+    t.send("stty size\n")
+    out = t.expect(r"\d+ \d+\r\n.*?\$ ", 20) or ""
+    check("ssh: resizing the window reaches the OS (40 rows 120 columns)", "40 120" in out, out or t.text()[-500:])
+    t.send("sleep 60\n")
+    time.sleep(1.5)
+    t.send("\x03")
+    out = t.expect(r"\$ ", 15) or ""
+    t.send("echo rc=$?\n")
+    out += t.expect(r"rc=\d+", 15) or ""
+    check("ssh: Ctrl+C stops a running command (sleep), the shell stays", "rc=130" in out, out or t.text()[-500:])
+    t.send("nano /tmp/ssh-nano.txt\n")
+    shown = t.expect(r"GNU nano 9\.3", 20)
+    time.sleep(1)
+    t.send("typed in nano over ssh")
+    time.sleep(0.5)
+    t.send("\x0f")  # Ctrl+O
+    t.expect(r"File Name to Write", 10)
+    time.sleep(0.5)
+    t.send("\r")
+    time.sleep(1)
+    t.send("\x18")  # Ctrl+X
+    time.sleep(1)
+    t.send("cat /tmp/ssh-nano.txt\n")
+    out = t.expect(r"typed in nano over ssh\r\n", 15)
+    check("ssh: nano draws its screen and saves a file over ssh", bool(shown) and bool(out), t.text()[-500:])
+    t.send("sudo -k; sudo id\n")
+    t.expect(r"password for user: ", 20)
+    time.sleep(0.3)
+    t.send("user\n")
+    out = t.expect(r"uid=0\(root\)[^\n]*\n.*?\$ ", 30)
+    check("ssh: sudo asks for the password inside the ssh terminal and runs as root", bool(out), t.text()[-500:])
+    t.send("exit\n")
+    code = t.close(20)
+    check("ssh: exit ends the session cleanly (exit code 0)", code == 0, "exit code %r\n%s" % (code, t.text()[-300:]))
+
+    t = PtySsh("user")
+    t.expect(r"[Pp]assword: ", 60)
+    t.send("not-the-password\n")
+    code = t.close(30)
+    check("ssh: a wrong password is refused", code == 255 and "user@ferrox" not in t.text(),
+          t.text()[-500:])
+    t = PtySsh("root")
+    t.expect(r"[Pp]assword: ", 60)
+    t.send("ferrox\n")
+    got = t.expect(r"root@ferrox:~# ", 60)
+    t.send("id -un; exit\n")
+    code = t.close(20)
+    check("ssh: root logs in with password 'ferrox'", bool(got) and code == 0, t.text()[-500:])
+
+    # 공개 키: ~/.ssh는 /disk/ssh/이름을 가리켜서 다시 켜도 남아요.
+    ok("ssh: ~/.ssh of root and user point to /disk/ssh (kept across reboots)",
+       "ls -ld /root/.ssh /home/user/.ssh; stat -c '%a %U' /disk/ssh/user",
+       ["/root/.ssh -> /disk/ssh/root", "/home/user/.ssh -> /disk/ssh/user", "700 user"])
+    m.run("echo '%s' >> /home/user/.ssh/authorized_keys; chown user:user /home/user/.ssh/authorized_keys; "
+          "chmod 600 /home/user/.ssh/authorized_keys; echo '%s' >> /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys" % (pub, pub))
+    rc, out = ssh_run("user", "id; echo shell=$SHELL; pwd")
+    check("ssh: public key login (no password), the command runs as user in /home/user",
+          rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
+    rc, out = ssh_run("root", "id -un; uname -r")
+    check("ssh: root logs in with the same key", rc == 0 and "root\n21.0-ferrox" in out, out)
+    # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
+    m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
+    rc, out = ssh_run("user", "t21path")
+    rc2, out2 = ssh_run("root", "t21path")
+    m.run("rm -f /disk/bin/t21path")
+    check("ssh: a single command finds programs that pkg installed in /disk/bin (user and root)",
+          rc == 0 and "disk-bin-ok" in out and rc2 == 0 and "disk-bin-ok" in out2, "rc=%d %s / rc=%d %s" % (rc, out, rc2, out2))
+    rc, out = ssh_run("user", "echo out; echo err >&2; exit 7")
+    check("ssh: stdout, stderr and the exit code (7) come back", rc == 7 and "out" in out and "err" in out, "rc=%d %s" % (rc, out))
+    data = "".join("line %d of piped input\n" % i for i in range(2000)).encode()
+    rc, out = ssh_run("user", "wc -l; sha256sum", stdin=data)
+    import hashlib
+    check("ssh: stdin flows through (2000 lines, sha256 matches)",
+          rc == 0 and "2000" in out, "rc=%d %s" % (rc, out))
+    rc, out = ssh_run("user", "sha256sum", stdin=data)
+    check("ssh: piped bytes arrive unchanged (sha256)", rc == 0 and hashlib.sha256(data).hexdigest() in out, out)
+
+    # 파일 옮기기: 옛 scp 방식(-O), 요즘 scp(SFTP), sftp
+    blob = os.urandom(3 * 1024 * 1024 + 123)
+    src = os.path.join(SSH_DIR, "blob.bin")
+    open(src, "wb").write(blob)
+    digest = hashlib.sha256(blob).hexdigest()
+    t0 = time.time()
+    rc1, out1 = host_tool(ssh_base("scp") + ["-O", src, "user@127.0.0.1:/tmp/blob-scp.bin"])
+    took = time.time() - t0
+    rc2, out2 = host_tool(ssh_base("scp") + [src, "user@127.0.0.1:/tmp/blob-sftp.bin"])
+    rc, out = ssh_run("user", "sha256sum /tmp/blob-scp.bin /tmp/blob-sftp.bin")
+    check("scp: upload 3 MiB with the classic scp protocol (-O), sha256 matches",
+          rc1 == 0 and ("%s  /tmp/blob-scp.bin" % digest) in out, "%s %s (%.1fs)" % (out1, out, took))
+    check("scp: upload with today's scp (SFTP, OpenSSH sftp-server), sha256 matches",
+          rc2 == 0 and ("%s  /tmp/blob-sftp.bin" % digest) in out, "%s %s" % (out2, out))
+    back = os.path.join(SSH_DIR, "back.bin")
+    rc3, out3 = host_tool(ssh_base("scp") + ["user@127.0.0.1:/tmp/blob-sftp.bin", back])
+    same = os.path.exists(back) and hashlib.sha256(open(back, "rb").read()).hexdigest() == digest
+    check("scp: download it back, the same bytes", rc3 == 0 and same, out3)
+    batch = os.path.join(SSH_DIR, "sftp-batch.txt")
+    open(batch, "w").write("mkdir /tmp/sftpdir\ncd /tmp/sftpdir\nput %s small.bin\nls -l\nrename small.bin renamed.bin\nls\nrm renamed.bin\n"
+                           "cd ..\nrmdir sftpdir\npwd\n" % os.path.join(SSH_DIR, "id_ed25519.pub"))
+    rc4, out4 = host_tool(ssh_base("sftp") + ["-b", batch, "user@127.0.0.1"])
+    check("sftp: mkdir, put, ls, rename, rm, rmdir", rc4 == 0 and "small.bin" in out4 and "renamed.bin" in out4
+          and "Remote working directory: /tmp" in out4, out4)
+
+    # 포트 전달(-L): 이 컴퓨터의 포트를 ssh 안으로 OS의 웹 서버(8080)에 이어요.
+    lport = free_port()
+    fwd = subprocess.Popen(ssh_base() + ["-N", "-L", "127.0.0.1:%d:127.0.0.1:8080" % lport, "user@127.0.0.1"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    body = ""
+    try:
+        for _ in range(40):
+            try:
+                with socket.create_connection(("127.0.0.1", lport), timeout=5) as c:
+                    c.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+                    chunks = []
+                    while True:
+                        d = c.recv(4096)
+                        if not d:
+                            break
+                        chunks.append(d)
+                    body = b"".join(chunks).decode("utf-8", "replace")
+                if "200" in body:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.5)
+    finally:
+        fwd.terminate()
+        fwd.wait(10)
+    check("ssh -L: a local port forwarded through ssh reaches the OS web server (port 8080)", "HTTP/1.1 200" in body or "HTTP/1.0 200" in body, body[:300])
+
+    # Ferrox 안의 ssh 클라이언트(dropbear dbclient)와 scp로 자기 자신에게
+    ok("ssh client in Ferrox: dropbearkey makes a key, ssh and scp to itself",
+       "rm -f /tmp/k; dropbearkey -t ed25519 -f /tmp/k >/dev/null 2>&1; dropbearkey -y -f /tmp/k | grep ^ssh- >> /home/user/.ssh/authorized_keys; "
+       "ssh -y -i /tmp/k user@127.0.0.1 'echo inner:$(id -un)'; echo hi > /tmp/s1; scp -i /tmp/k /tmp/s1 user@127.0.0.1:/tmp/s2 && cat /tmp/s2",
+       ["inner:user", "\nhi"], 90)
+    ok("ssh: logins are written to /var/log/ssh.log", "grep -c 'auth succeeded' /var/log/ssh.log; grep -c 'Bad password' /var/log/ssh.log",
+       ["re:(^|\\n)[1-9]\\d*\\n[1-9]"])
+    fp = (m.run("dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key | grep Fingerprint") or "").strip()
+    return fp
+
+
+def stage21_after_reboot(m, check, fp):
+    """(21단계) 다시 켠 뒤: 호스트 키가 같아서(known_hosts 그대로) 경고 없이 들어가고, 넣어 둔 공개 키도 남아 있어요."""
+    if not fp:
+        return
+    out = (m.run("dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key | grep Fingerprint") or "").strip()
+    rc = -1
+    for _ in range(20):
+        rc, got = ssh_run("user", "echo again", extra=["-o", "StrictHostKeyChecking=yes"])
+        if rc == 0:
+            break
+        time.sleep(1)
+    check("ssh: after a reboot the host key is the same and the saved public key still logs in",
+          fp == out and rc == 0 and "again" in got, "%s / %s / rc=%d %s" % (fp, out, rc, got))
+
+
+# ---------------------------------------------------------------------------
+# (21단계) TLS: Ferrox의 HTTPS 서버(tlsd)와 curl(mbedTLS). QEMU가 127.0.0.1:5543을 OS의 443번으로 이어 줘요.
+FWD_HTTPS = 5543
+TLS_DIR = os.path.join(ROOT, "target", "test-tls")
+
+
+def https_get(path, cafile, host="127.0.0.1", timeout=10):
+    """호스트의 파이썬 ssl로 Ferrox의 https에 접속해요. cafile을 믿을 인증서로 써요(이름도 확인해요)."""
+    import http.client, ssl
+    ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+    c = http.client.HTTPSConnection(host, FWD_HTTPS, context=ctx, timeout=timeout)
+    try:
+        c.request("GET", path)
+        r = c.getresponse()
+        return r.status, r.read()
+    finally:
+        c.close()
+
+
+def make_test_ca():
+    """호스트에서 openssl로 시험용 CA와, 그 CA가 서명한 서버 인증서(이름 host, 10.0.2.2)를 만들어요."""
+    where = os.path.join(TLS_DIR, "host-ca")
+    os.makedirs(where, exist_ok=True)
+    d = lambda n: os.path.join(where, n)
+    q = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-keyout", d("ca.key"), "-out", d("ca.crt"), "-days", "30", "-subj", "/CN=Ferrox test CA"], **q)
+    subprocess.run(["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-keyout", d("server.key"), "-out", d("server.csr"), "-subj", "/CN=host"], **q)
+    with open(d("ext.cnf"), "w") as f:
+        f.write("subjectAltName=DNS:host,IP:10.0.2.2\nbasicConstraints=CA:FALSE\n")
+    subprocess.run(["openssl", "x509", "-req", "-in", d("server.csr"), "-CA", d("ca.crt"), "-CAkey", d("ca.key"),
+                    "-CAcreateserial", "-out", d("server.crt"), "-days", "30", "-extfile", d("ext.cnf")], **q)
+    return d("ca.crt"), d("server.crt"), d("server.key")
+
+
+def start_https_server(crt, key):
+    import http.server, ssl
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"hello over TLS from the host\n"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(crt, key)
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def tls_fingerprint(m):
+    out = m.run("grep 'SHA256' /var/log/https.log | tail -1") or ""
+    hit = re.search(r"((?:[0-9A-F]{2}:){31}[0-9A-F]{2})", out)
+    return hit.group(1) if hit else ""
+
+
+def stage21_tls_tests(m, check):
+    """(21단계) TLS: HTTPS 서버가 뜨고 인증서를 /disk에 두는지, 호스트가 그 인증서로 확인하고 접속되는지,
+    인증서 없이는 확인이 실패하는지, 큰 파일, Ferrox 안의 curl(자기 자신과 호스트의 https), 모질라 인증서 묶음."""
+    import hashlib, ssl, urllib.request
+    if os.path.isdir(TLS_DIR):
+        shutil.rmtree(TLS_DIR)
+    os.makedirs(TLS_DIR)
+    made_ca = make_test_ca() if shutil.which("openssl") else None
+    made_at = time.time()
+    out = ""
+    for _ in range(20):
+        out = m.run("svc status | grep https; ls -l /disk/etc/ssl/ferrox.key /disk/etc/ssl/ferrox.crt") or ""
+        if "running" in out and "ferrox.crt" in out:
+            break
+        time.sleep(1)
+    check("tls: svd runs the https server and keeps its key (mode 600) and certificate on /disk",
+          "running" in out and re.search(r"-rw-------.*ferrox\.key", out) is not None and "ferrox.crt" in out, out)
+    fp = tls_fingerprint(m)
+    check("tls: the https log shows the certificate's SHA256 fingerprint", bool(fp), m.run("cat /var/log/https.log") or "")
+    crt_path = os.path.join(TLS_DIR, "ferrox.crt")
+    rc, pem = ssh_run("user", "cat /etc/ssl/ferrox.crt")
+    with open(crt_path, "w") as f:
+        f.write(pem)
+    der = ssl.PEM_cert_to_DER_cert(pem) if "BEGIN CERTIFICATE" in pem else b""
+    host_fp = ":".join("%02X" % b for b in hashlib.sha256(der).digest())
+    check("tls: the certificate fetched over ssh has the fingerprint from the log", rc == 0 and host_fp == fp,
+          "%s vs %s" % (host_fp, fp))
+
+    page = ""
+    status = -1
+    for _ in range(10):
+        try:
+            status, body = https_get("/", crt_path)
+            page = body.decode("utf-8", "replace")
+            break
+        except Exception as e:
+            page = repr(e)
+            time.sleep(1)
+    try:
+        plain = urllib.request.urlopen("http://127.0.0.1:%d/" % FWD_WWW, timeout=10).read().decode("utf-8", "replace")
+    except Exception as e:
+        plain = repr(e)
+    check("tls: the host verifies Ferrox's certificate and gets the www page over https (127.0.0.1)",
+          status == 200 and page == plain and len(page) > 20, page[:300])
+    try:
+        status2, _ = https_get("/", crt_path, host="localhost")
+    except Exception as e:
+        status2 = repr(e)
+    check("tls: the certificate's name also fits localhost", status2 == 200, str(status2))
+    try:
+        https_get("/", None)
+        refused = "no error"
+    except ssl.SSLCertVerificationError as e:
+        refused = "verify failed: %s" % e
+    except Exception as e:
+        refused = repr(e)
+    check("tls: without trusting that certificate the host refuses the connection", refused.startswith("verify failed"), refused)
+
+    blob = os.urandom(3 * 1024 * 1024 + 123)
+    rc, _ = ssh_run("root", "cat > /www/big.bin", stdin=blob, timeout=120)
+    try:
+        status, got = https_get("/big.bin", crt_path, timeout=120)
+    except Exception as e:
+        status, got = repr(e), b""
+    check("tls: a 3 MiB file comes through https unchanged", rc == 0 and status == 200 and got == blob,
+          "rc=%s status=%s %d bytes" % (rc, status, len(got)))
+    m.run("rm -f /www/big.bin")
+
+    out = m.run("curl -s --cacert /etc/ssl/ferrox.crt https://localhost/ | head -c 200; echo; echo rc=$?", timeout=60) or ""
+    check("tls: Ferrox's curl verifies its own https server", plain[:40] in out, out)
+    out = m.run("curl -s https://localhost/ > /dev/null; echo rc=$?", timeout=60) or ""
+    check("tls: Ferrox's curl refuses a certificate it doesn't trust (exit code 60)", "rc=60" in out, out)
+    out = m.run("grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt; curl -V | head -1") or ""
+    n = re.search(r"^(\d+)", out.strip())
+    check("tls: the Mozilla root certificate bundle is there and curl uses mbedTLS",
+          n is not None and int(n.group(1)) >= 100 and "mbedTLS" in out, out)
+
+    if shutil.which("openssl"):
+        ca, scrt, skey = made_ca
+        # 인증서는 "지금"부터 유효해요. OS 시계(RTC, 초 단위)가 호스트보다 조금 늦을 수 있어서 몇 초 기다려요.
+        time.sleep(max(0, made_at + 5 - time.time()))
+        server = start_https_server(scrt, skey)
+        port = server.server_address[1]
+        rc, _ = ssh_run("root", "cat > /tmp/testca.crt", stdin=open(ca, "rb").read())
+        out = m.run("curl -s --cacert /tmp/testca.crt https://host:%d/; echo rc=$?" % port, timeout=60) or ""
+        check("tls: Ferrox's curl reaches an https server on the host and checks its CA and name (host = 10.0.2.2)",
+              "hello over TLS from the host" in out and "rc=0" in out, out)
+        out = m.run("curl -s https://host:%d/ > /dev/null; echo rc=$?" % port, timeout=60) or ""
+        check("tls: the default bundle doesn't trust the test CA, so curl stops (exit code 60)", "rc=60" in out, out)
+        out = m.run("curl -s --cacert /tmp/testca.crt https://10.0.2.2:%d/ > /dev/null; echo rc=$?; "
+                    "curl -s --cacert /tmp/testca.crt --resolve wrong:%d:10.0.2.2 https://wrong:%d/ > /dev/null; echo rc=$?"
+                    % (port, port, port), timeout=60) or ""
+        check("tls: curl accepts the IP name in the certificate and refuses a wrong host name",
+              re.search(r"rc=0\s+rc=60", out) is not None, out)
+        server.shutdown()
+    else:
+        print("  (skip) tls tests against a host https server: this computer has no openssl")
+    return fp
+
+
+def stage21_tls_after_reboot(m, check, fp):
+    if not fp:
+        return
+    got = ""
+    for _ in range(20):
+        got = tls_fingerprint(m)
+        if got:
+            break
+        time.sleep(1)
+    try:
+        status, _ = https_get("/", os.path.join(TLS_DIR, "ferrox.crt"))
+    except Exception as e:
+        status = repr(e)
+    check("tls: after a reboot the https certificate is the same and the host still trusts it", got == fp and status == 200,
+          "%s / %s / %s" % (fp, got, status))
+
 
 def stage18_tests(m, check):
     """(18단계) virtio-net: 카드가 켜졌는지, 받기 줄 인터럽트(MSI-X)가 정해진 CPU에서 처리되는지, 동시 연결,
@@ -1460,6 +1938,10 @@ def main():
         # ---- (20단계) 가상 터미널, 로그인, su, sudo, bash, nano, man ----------------------------------
         stage20_tests(m, check)
 
+        # ---- (21단계) ssh와 TLS ---------------------------------------------------------------
+        ssh_fp = stage21_tests(m, check)
+        tls_fp = stage21_tls_tests(m, check) if ssh_fp else ""   # (21단계) TLS 시험은 ssh로 파일을 옮겨요
+
         # ---- (18단계) virtio-net ------------------------------------------------------
         cpus = stage18_tests(m, check)
         m.run("sync")
@@ -1477,6 +1959,8 @@ def main():
         check("installed packages survive a reboot", bool(re.search(r"motd\s+1\.0\.0", out)) and bool(re.search(r"fortune\s+1\.1\.0", out)), out)
         out = m.run("motd AFTER") or ""
         check("installed program still runs after the reboot", "#####" in out and "saying" in out, out)
+        stage21_after_reboot(m, check, ssh_fp)
+        stage21_tls_after_reboot(m, check, tls_fp)
         out = m.run("pkg remove motd") or ""
         check("pkg remove motd", "removed motd 1.0.0" in out, out)
         out = m.run("motd") or ""

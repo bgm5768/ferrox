@@ -119,6 +119,7 @@ mod nr {
     pub const FORK: u64 = 57;
     pub const VFORK: u64 = 58;
     pub const EXECVE: u64 = 59;
+    pub const EXECVEAT: u64 = 322;
     pub const EXIT: u64 = 60;
     pub const WAIT4: u64 = 61;
     pub const KILL: u64 = 62;
@@ -523,6 +524,7 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::FORK | nr::VFORK => syscall::fork_with(regs, None, None),
         nr::CLONE => sys_clone(regs, a, b, c, d, e),
         nr::EXECVE => sys_execve(regs, a, b, c),
+        nr::EXECVEAT => sys_execveat(regs, a as i64, b, c, d, e),
         // (13단계) exit는 스레드 하나만, exit_group은 프로세스 전체를 끝내요.
         nr::EXIT => scheduler::exit_thread((a & 0xff) as i64),
         nr::EXIT_GROUP => scheduler::exit_current((a & 0xff) as i64),
@@ -726,29 +728,53 @@ pub(crate) fn set_cloexec(fd: u64, on: bool) {
     });
 }
 
+/// (21단계) 보통 파일은 MAX_IO(64 KiB)보다 큰 read/write도 한 번에 끝까지 해요(64 KiB씩 나눠서).
+/// 리눅스에서 보통 파일 쓰기는 디스크가 차지 않는 한 짧게 끝나지 않아요. OpenSSH의 sftp-server는
+/// 짧게 쓰이면 다시 쓰지 않고 바로 "Failure"를 돌려줘서, 요즘 scp(SFTP)로 파일을 못 올렸어요.
+const FILE_IO_MAX: u64 = 0x7fff_f000;
+
+fn chunked(ptr: u64, len: u64, mut step: impl FnMut(u64, u64) -> SysResult) -> SysResult {
+    let len = len.min(FILE_IO_MAX);
+    let mut done = 0;
+    while done < len {
+        let chunk = (len - done).min(syscall::MAX_IO);
+        match step(ptr + done, chunk) {
+            Ok(n) => {
+                done += n;
+                if n < chunk {
+                    break;
+                }
+            }
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+
 fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
-    let len = len.min(syscall::MAX_IO);
     match syscall::handle(fd)? {
         Handle::Null => Ok(0),
-        _ => syscall::sys_read(fd, ptr, len),
+        Handle::File { .. } => chunked(ptr, len, |p, n| syscall::sys_read(fd, p, n)),
+        _ => syscall::sys_read(fd, ptr, len.min(syscall::MAX_IO)),
     }
 }
 
 fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
-    let len = len.min(syscall::MAX_IO);
     match syscall::handle(fd)? {
-        Handle::Null => syscall::user_bytes(ptr, len).map(|_| len),
+        Handle::Null => syscall::user_bytes(ptr, len.min(syscall::MAX_IO)).map(|_| len),
         Handle::File { writable: false, .. } => Err(SysError::BadFd),
-        _ => syscall::sys_write(fd, ptr, len),
+        Handle::File { .. } => chunked(ptr, len, |p, n| syscall::sys_write(fd, p, n)),
+        _ => syscall::sys_write(fd, ptr, len.min(syscall::MAX_IO)),
     }
 }
 
 fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     match syscall::handle(fd)? {
-        Handle::File { file, .. } => {
-            let buf = syscall::user_bytes_mut(ptr, len.min(syscall::MAX_IO))?;
-            vfs::read(file, offset as usize, buf).map(|n| n as u64)
-        }
+        Handle::File { file, .. } => chunked(ptr, len, |p, n| {
+            let buf = syscall::user_bytes_mut(p, n)?;
+            vfs::read(file.clone(), (offset + (p - ptr)) as usize, buf).map(|n| n as u64)
+        }),
         Handle::Dir { .. } => Err(SysError::IsDir),
         _ => Err(SysError::Spipe),
     }
@@ -756,10 +782,10 @@ fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
 
 fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     match syscall::handle(fd)? {
-        Handle::File { file, writable: true } => {
-            let bytes = syscall::user_bytes(ptr, len.min(syscall::MAX_IO))?;
-            vfs::write(file, offset as usize, bytes).map(|n| n as u64)
-        }
+        Handle::File { file, writable: true } => chunked(ptr, len, |p, n| {
+            let bytes = syscall::user_bytes(p, n)?;
+            vfs::write(file.clone(), (offset + (p - ptr)) as usize, bytes).map(|n| n as u64)
+        }),
         Handle::File { .. } => Err(SysError::BadFd),
         _ => Err(SysError::Spipe),
     }
@@ -1865,6 +1891,34 @@ fn sys_clone(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u64, tls
 fn sys_execve(regs: &mut Registers, path: u64, argv: u64, envp: u64) -> SysResult {
     let path = c_string(path, 4096)?;
     let path = String::from_utf8(path).map_err(|_| SysError::NotFound)?;
+    exec_path(regs, path, argv, envp)
+}
+
+/// (21단계) execveat: dirfd 기준 경로, 또는 AT_EMPTY_PATH(0x1000)면 열어 둔 파일 그 자체를 실행해요(fexecve).
+/// dropbear가 연결마다 자기 자신을 다시 실행할 때(fexecve) 써요. 그래야 연결마다 주소 배치(ASLR)가 새로 정해져요.
+fn sys_execveat(regs: &mut Registers, dirfd: i64, path: u64, argv: u64, envp: u64, flags: u64) -> SysResult {
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+        return Err(SysError::Invalid);
+    }
+    let raw = c_string(path, 4096)?;
+    let full = if raw.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Err(SysError::NotFound);
+        }
+        let f = syscall::file(dirfd as u64)?;
+        if !matches!(f.handle, Handle::File { .. }) || f.path.is_empty() {
+            return Err(SysError::Access);
+        }
+        f.path.clone()
+    } else {
+        crate::linuxfs::path_at(dirfd, path)?
+    };
+    exec_path(regs, full, argv, envp)
+}
+
+fn exec_path(regs: &mut Registers, path: String, argv: u64, envp: u64) -> SysResult {
     let mut total = 0;
     let mut argv = c_string_array(argv, &mut total)?;
     let envp = c_string_array(envp, &mut total)?;

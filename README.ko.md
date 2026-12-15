@@ -14,12 +14,12 @@
   <img alt="Rust로 작성" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI와 BIOS 부팅" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="자동 테스트 199개" src="https://img.shields.io/badge/tests-199%20automated-2ea44f">
+  <img alt="자동 테스트 239개" src="https://img.shields.io/badge/tests-239%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="상태: 실험 중" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox**는 Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 글자 한 줄을 찍는 부트로더에서 시작해서, 한 단계씩 쌓아 올려 지금은 CPU 여러 개를 쓰는 커널이 리눅스 프로그램을 고치지 않고 돌리고, 웹 페이지를 내주고, 죽은 서비스를 다시 살리고, 서명된 패키지만 설치해요. 20단계부터는 켜면 리눅스처럼 로그인 화면이 맞아요. 진짜 GNU bash, `sudo`와 `su`, `nano`, `man`이 있고, BusyBox의 명령 400개(`ls -al`, `vi`, `top`, `grep`, `tar`, `ping` ...)가 그대로 돼요. 커널 전체가 약 2만 8천5백 줄이라 한 사람이 다 읽을 수 있어요.
+**Ferrox**는 Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 글자 한 줄을 찍는 부트로더에서 시작해서, 한 단계씩 쌓아 올려 지금은 CPU 여러 개를 쓰는 커널이 리눅스 프로그램을 고치지 않고 돌리고, 웹 페이지를 내주고, 죽은 서비스를 다시 살리고, 서명된 패키지만 설치해요. 20단계부터는 켜면 리눅스처럼 로그인 화면이 맞아요. 진짜 GNU bash, `sudo`와 `su`, `nano`, `man`이 있고, BusyBox의 명령 400개(`ls -al`, `vi`, `top`, `grep`, `tar`, `ping` ...)가 그대로 돼요. 21단계부터는 내 컴퓨터에서 `ssh`로 들어오고, `scp`와 `sftp`로 파일을 옮기고, HTTPS로 웹 페이지를 내줘요. `curl`은 mbedTLS로 인증서를 확인해요. 커널 전체가 약 2만 8천7백 줄이라 한 사람이 다 읽을 수 있어요.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,13 +43,13 @@ $ cargo run          # OS를 빌드해서 QEMU에서 CPU 4개로 켜요
 | 💾 **파일이 그대로 남아요** | `/disk`는 진짜 디스크 파일 시스템이에요. 거기 쓴 파일은 재부팅해도 그대로 있고, 백업 목록을 따로 챙길 필요가 없어요. |
 | 🔁 **죽어도 다시 살아나는 서비스** | 서비스 관리자 `svd`가 부팅 때 서버를 띄우고, 죽으면 1, 2, 4 … 30초 간격으로 다시 띄우고, 로그를 `/var/log`에 남겨요. `svc`로 다뤄요. |
 | ⚡ **여러 CPU에 맞게** | CPU별 실행 대기열과 작업 훔치기, TCP 연결마다 따로인 락, CPU마다 받기 대기열과 MSI-X 인터럽트를 나눠 주는 virtio-net. 락 순서 검사기가 부하 속에서도 위반 0개를 보여 줘요. |
-| ✅ **단계마다 자동 시험** | 자동 테스트 199개가 OS를 직접 켜서 셸 명령과 키 입력부터 패키지, 네트워크, 스레드까지 확인해요. BIOS와 UEFI, CPU 4개와 1개에서 모두 돌려요. |
+| ✅ **단계마다 자동 시험** | 자동 테스트 239개가 OS를 직접 켜서 셸 명령과 키 입력부터 패키지, 네트워크, 스레드까지 확인해요. BIOS와 UEFI, CPU 4개와 1개에서 모두 돌려요. |
 
 ## 한눈에 보기
 
 | | |
 |---|---|
-| 커널 | Rust 약 2만 7천 줄 |
+| 커널 | Rust 약 2만 8천7백 줄 |
 | 부팅 이미지 | 약 11.6 MB(UEFI), 12 MB(BIOS) |
 | 메모리 | 256 MB에서 돌아요 |
 | 들어 있는 프로그램 | bash, sudo, nano, man(mandoc), BusyBox(명령 400개쯤), Rust로 만든 도구 25개, C 프로그램 24개, Lua, pigz |
@@ -122,7 +122,7 @@ vi hello.txt              i로 쓰고 Esc, :wq로 저장
 top                       프로세스 목록, q로 끝
 history                   위 화살표, Tab, Ctrl+Z, jobs, fg도 돼요
 ping -c 3 10.0.2.2        Ferrox의 TCP/IP로 호스트까지
-svc                       부팅 때 뜬 서비스(web, www)
+svc                       부팅 때 뜬 서비스(web, www, ssh, https)
 lua /home/hello.lua       고치지 않은 Lua 5.4
 cthread                   리눅스 스레드 시험 25개
 echo hi > /disk/note.txt  재부팅해도 남아 있어요
@@ -130,7 +130,7 @@ lockstat                  Ferrox의 락과 CPU 통계
 poweroff                  꺼요
 ```
 
-켜 둔 동안 내 컴퓨터에서 <http://127.0.0.1:5581/>(epoll 웹 서버)과 <http://127.0.0.1:5582/>(BusyBox httpd)을 열어 보세요.
+켜 둔 동안 내 컴퓨터에서 <http://127.0.0.1:5581/>(epoll 웹 서버)과 <http://127.0.0.1:5582/>(BusyBox httpd)을 열어 보세요. 터미널에서 `ssh -p 5522 user@127.0.0.1`(비밀번호 `user`)로 들어올 수도 있어요. 윈도우 10과 11에 들어 있는 OpenSSH 클라이언트로도 돼요. <https://127.0.0.1:5543/>은 같은 페이지를 자체 서명 인증서의 HTTPS로 내줘요.
 
 <details>
 <summary><b>서명된 패키지 관리자 써 보기</b></summary>
@@ -199,16 +199,16 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 
 - **QEMU에서만 시험했어요.** 진짜 PC에서 USB로 켜는 방법은 적어 뒀지만, 진짜 하드웨어에서 확인하지는 못했어요.
 - **글자 화면뿐이에요.** 그래픽과 마우스는 아직 없어요.
-- **리눅스 프로그램은 정적 링크한 것만 돼요.** 동적 링크, IPv6, TLS, SSH는 아직이에요.
-- **GNU coreutils가 아니라 BusyBox예요.** bash, nano, man, sudo는 진짜지만 `ls`, `grep` 같은 명령은 BusyBox판이라 GNU의 드문 옵션은 없을 수 있어요. `curl`, `git`, Python은 아직 없어요.
+- **리눅스 프로그램은 정적 링크한 것만 돼요.** 동적 링크와 IPv6는 아직이에요.
+- **GNU coreutils가 아니라 BusyBox예요.** bash, nano, man, sudo는 진짜지만 `ls`, `grep` 같은 명령은 BusyBox판이라 GNU의 드문 옵션은 없을 수 있어요. `curl`은 있고, `git`과 Python은 아직 없어요.
 - **저널이 아직 없어요.** `/disk`(MyFS 버전 2)는 파일 하나 4 GiB까지 되지만, 쓰는 도중에 전원이 나가면 어긋날 수 있어요.
-- **화면 하나에서만 로그인해요.** QEMU 화면에서만 들어갈 수 있고(SSH나 두 번째 터미널은 아직), 기본 비밀번호는 공개돼 있고, 서비스는 아직 root로 돌아요.
+- **화면은 하나, 비밀번호는 공개돼 있어요.** QEMU 화면이나 SSH로 들어가요(두 번째 터미널은 아직). 기본 비밀번호는 공개돼 있고(SSH는 127.0.0.1에만 열려요), HTTPS 인증서는 자체 서명이고, 서비스는 아직 root로 돌아요.
 - **페이지 폴트는 아직 큰 커널 잠금 아래에서 처리해요.** 그래서 fork를 많이 하는 서버는 CPU를 늘려도 잘 빨라지지 않아요.
 - 성능 숫자는 KVM 없는 QEMU에서 쟀어요. 진짜 하드웨어에서는 다를 거예요.
 
-[로드맵](docs/ROADMAP.md)의 다음 차례: SSH와 TLS, 서비스마다 다른 사용자와 시리얼 로그인, 화면에 한글 보이기, 동적 링크, 프로그램 더 옮기기(curl, git, Python), 그다음 virtio-blk와 저널, 페이지 폴트를 큰 잠금 밖으로, IOAPIC, 진짜 하드웨어.
+[로드맵](docs/ROADMAP.md)의 다음 차례: 서비스마다 다른 사용자와 시리얼 로그인, 화면에 한글 보이기, 동적 링크, 프로그램 더 옮기기(git, Python), 그다음 virtio-blk와 저널, 페이지 폴트를 큰 잠금 밖으로, IOAPIC, 진짜 하드웨어.
 
-## 20단계로 만든 OS
+## 21단계로 만든 OS
 
 커밋 하나가 한 단계라서, 아무것도 없는 데서 OS가 자라는 과정을 그대로 볼 수 있어요. 커밋을 누르면 그때의 전체 코드가 보여요(`git checkout 커밋`으로도 돼요). 단계마다 자세한 설명은 [docs/stages](docs/stages/README.md)에 있어요.
 
@@ -254,4 +254,5 @@ Ferrox의 코드는 [MIT 라이선스](LICENSE)예요. 아래에 적은 다른 �
 - **pigz 2.8과 zlib 1.3.1** (`c/pigz/pigz`): zlib 라이선스. 자세한 내용은 `c/pigz/README.md`에 있어요.
 - **GNU bash 5.3과 GNU nano 9.3** (`c/ports/bin/`): GNU GPL 버전 3 이상. nano 안에 ncurses 6.5(MIT/X11)가 들어 있어요. 소스 위치와 만드는 방법은 `c/ports/`에 있어요.
 - **mandoc 1.14.6과 sudo 1.9.17p2** (`c/ports/bin/`): ISC 라이선스(일부 BSD, zlib). mandoc 안에 zlib 1.3.1이 들어 있어요. `c/ports/README.md`를 보세요.
+- **dropbear 2026.95, OpenSSH 10.2p1의 sftp-server, mbedTLS 3.6.7, curl 8.23.0** (`c/ports/bin/`): MIT 형식(dropbear, curl), BSD(sftp-server), Apache-2.0(mbedTLS). 루트 인증서 묶음은 모질라 목록(MPL 2.0)에서 만들어요. `c/ports/README.md`를 보세요.
 - **글꼴** (`kernel/src/font.rs`): `kernel/src/FONT-LICENSE.txt`를 보세요.

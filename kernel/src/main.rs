@@ -352,7 +352,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     ok_fmt(format_args!("hardening: {}", security::summary()));
 
-    serial_println!("[my_os] 20단계 초기화 완료. 로그인 화면을 띄워요.");
+    serial_println!("[my_os] 21단계 초기화 완료. 로그인 화면을 띄워요.");
     println!();
 
     // (14단계) 서비스 관리자: /etc/services에 적힌 서버들을 띄우고 지켜봐요(죽으면 다시 띄움).
