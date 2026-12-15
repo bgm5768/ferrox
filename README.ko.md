@@ -233,6 +233,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | TCP 연결별 네트워크 락과 소켓별 깨우기 | [17단계](docs/stages/stage-17.md) |
 | 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | virtio-net과 패킷 분산 | [18단계](docs/stages/stage-18.md) |
 | 19 | [`e1177a9`](https://github.com/bgm5768/ferrox/tree/e1177a91da892aaabf7a9913ff4a3ea95ab20040) | 리눅스 기본 명령어: BusyBox와 ash, tty, 권한, 링크, /proc | [19단계](docs/stages/stage-19.md) |
+| 20 | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) | 로그인, root, setuid, `su`, `sudo`, 진짜 bash, nano, `man`, 가상 터미널, AF_UNIX 소켓 | [20단계](docs/stages/stage-20.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

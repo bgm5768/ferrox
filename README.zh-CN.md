@@ -233,6 +233,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | 按 TCP 连接划分的锁和按套接字唤醒 | [阶段 17](docs/stages/stage-17.md) |
 | 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | 多队列 virtio-net，把接收分散到多个 CPU | [阶段 18](docs/stages/stage-18.md) |
 | 19 | [`e1177a9`](https://github.com/bgm5768/ferrox/tree/e1177a91da892aaabf7a9913ff4a3ea95ab20040) | Linux 基本命令：BusyBox 与 ash、tty、权限、链接、`/proc` | [阶段 19](docs/stages/stage-19.md) |
+| 20 | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) | 登录、root、setuid、`su`、`sudo`、真正的 bash、nano、`man`、伪终端、AF_UNIX 套接字 | [阶段 20](docs/stages/stage-20.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 

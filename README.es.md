@@ -233,6 +233,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 17 | [`c2ecdf0`](https://github.com/bgm5768/ferrox/tree/c2ecdf0f7ceb4a655740663985f9fa870427162d) | Bloqueos por conexión TCP y despertares por socket | [etapa 17](docs/stages/stage-17.md) |
 | 18 | [`c77b666`](https://github.com/bgm5768/ferrox/tree/c77b666b0cb5306f0280e5cfa645bcd036961ad4) | virtio-net multicola, con la recepción repartida entre CPU | [etapa 18](docs/stages/stage-18.md) |
 | 19 | [`e1177a9`](https://github.com/bgm5768/ferrox/tree/e1177a91da892aaabf7a9913ff4a3ea95ab20040) | Órdenes básicas de Linux: BusyBox y ash, tty, permisos, enlaces, `/proc` | [etapa 19](docs/stages/stage-19.md) |
+| 20 | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) | Inicio de sesión, root, setuid, `su`, `sudo`, bash de verdad, nano, `man`, pseudoterminales, sockets AF_UNIX | [etapa 20](docs/stages/stage-20.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 
