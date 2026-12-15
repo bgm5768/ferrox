@@ -1,5 +1,5 @@
 #!/bin/sh
-# (20단계) bash, nano, man(mandoc), sudo를 musl로 정적 링크해서 만들어요.
+# (20단계) bash, nano, man(mandoc), sudo, (21단계) dropbear(ssh), sftp-server를 musl로 정적 링크해서 만들어요.
 # 이 폴더의 bin/ 파일들은 이 스크립트로 만든 거예요. 그대로 써도 되고, 직접 다시 만들어도 돼요.
 #
 #   sh c/ports/build.sh            (musl-gcc, make, xz, wget 또는 curl, 리눅스 커널 헤더가 필요해요)
@@ -127,8 +127,46 @@ build_sudo() {
     cd "$WORK"
 }
 
+build_dropbear() {
+    zlib
+    fetch dropbear_2026.95.orig.tar.bz2 $UB/universe/d/dropbear/dropbear_2026.95.orig.tar.bz2 \
+        931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36
+    rm -rf dropbear-2026.95 && tar xjf dropbear_2026.95.orig.tar.bz2 && cd dropbear-2026.95
+    # (21단계) 바꾼 기본값: 명령을 찾는 경로, sftp-server 위치. 호스트 키는 기본 /etc/dropbear/ 그대로예요
+    # (Ferrox의 /etc/dropbear는 /disk/etc/dropbear를 가리키는 링크라 다시 켜도 남아요).
+    cat > localoptions.h <<'EOT'
+#define DEFAULT_PATH "/usr/local/bin:/usr/bin:/bin"
+#define DEFAULT_ROOT_PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+#define SFTPSERVER_PATH "/usr/libexec/sftp-server"
+#define DROPBEAR_PATH_SSH_PROGRAM "/usr/bin/dbclient"
+EOT
+    CC=musl-gcc CFLAGS="-Os -I$SYS/usr/include" LDFLAGS="-static -L$SYS/usr/lib" ./configure --prefix=/usr \
+        --enable-static --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx \
+        --disable-pututline --disable-pututxline --disable-harden > /dev/null
+    make -j"$(nproc)" PROGRAMS="dropbear dbclient dropbearkey dropbearconvert scp" MULTI=1 STATIC=1 > /dev/null
+    strip -o "$HERE/bin/dropbearmulti" dropbearmulti
+    for p in dropbear.8 dbclient.1 dropbearkey.1 dropbearconvert.1; do cp "manpages/$p" "$HERE/man/$p"; done
+    cd "$WORK"
+}
+
+build_sftp() {
+    # (21단계) OpenSSH의 sftp-server만 만들어요. 요즘 scp(OpenSSH 9.0부터)와 WinSCP, 윈도우 탐색기 같은
+    # 프로그램은 파일을 SFTP로 옮겨요. dropbear에는 SFTP 서버가 없어서 OpenSSH의 것을 빌려 와요(암호는 안 써요).
+    zlib
+    fetch openssh_10.2p1.orig.tar.gz $UB/main/o/openssh/openssh_10.2p1.orig.tar.gz \
+        ccc42c0419937959263fa1dbd16dafc18c56b984c03562d2937ce56a60f798b2
+    rm -rf openssh-10.2p1 && tar xzf openssh_10.2p1.orig.tar.gz && cd openssh-10.2p1
+    CC=musl-gcc CFLAGS="-Os -idirafter $KH" LDFLAGS=-static ./configure --prefix=/usr --sysconfdir=/etc/ssh \
+        --libexecdir=/usr/libexec --without-openssl --with-zlib="$SYS/usr" --without-pam --without-selinux \
+        --disable-lastlog --disable-utmp --disable-wtmp --without-sandbox --without-pie > /dev/null
+    make -j"$(nproc)" sftp-server > /dev/null
+    strip -o "$HERE/bin/sftp-server" sftp-server
+    cp sftp-server.8 "$HERE/man/sftp-server.8"
+    cd "$WORK"
+}
+
 mkdir -p "$HERE/man"
-for p in ${@:-bash nano mandoc sudo}; do
+for p in ${@:-bash nano mandoc sudo dropbear sftp}; do
     echo "== $p"
     "build_$p"
 done

@@ -135,6 +135,22 @@ fn main() {
             entries.insert(link.to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/usr/bin/mandoc".to_vec() });
         }
     }
+    // (21단계) ssh: dropbear 하나가 서버(dropbear), 클라이언트(dbclient = ssh), scp, 키 만들기(dropbearkey)를 다 해요.
+    // 불린 이름을 보고 무엇을 할지 정해요. sftp-server는 OpenSSH의 것이에요(요즘 scp와 WinSCP는 SFTP로 옮겨요).
+    match fs::read(ports.join("dropbearmulti")) {
+        Ok(data) => {
+            entries.insert("/usr/sbin/dropbearmulti".to_string(), file(0o755, data));
+            for link in ["/usr/sbin/dropbear", "/usr/bin/dbclient", "/usr/bin/ssh", "/usr/bin/scp", "/usr/bin/dropbearkey",
+                         "/usr/bin/dropbearconvert"] {
+                entries.insert(link.to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/usr/sbin/dropbearmulti".to_vec() });
+            }
+        }
+        Err(_) => println!("cargo:warning=c/ports/bin/dropbearmulti is missing: ssh is left out (run sh c/ports/build.sh dropbear)"),
+    }
+    match fs::read(ports.join("sftp-server")) {
+        Ok(data) => { entries.insert("/usr/libexec/sftp-server".to_string(), file(0o755, data)); }
+        Err(_) => println!("cargo:warning=c/ports/bin/sftp-server is missing: sftp is left out (run sh c/ports/build.sh sftp)"),
+    }
     if entries.contains_key("/bin/bash") {
         entries.insert("/usr/bin/bash".to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/bin/bash".to_vec() });
     }

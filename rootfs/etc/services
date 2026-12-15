@@ -8,3 +8,6 @@
 web     /bin/cepoll serve 8080 -1
 # www: busybox httpd가 /www 폴더를 내줘요. 호스트에서 http://127.0.0.1:5582/
 www     /bin/busybox httpd -f -p 8081 -h /www
+# (21단계) ssh: dropbear ssh 서버(22번). 처음 켤 때 호스트 키를 /disk/etc/dropbear에 만들어요.
+# 호스트에서 ssh -p 5522 user@127.0.0.1 (비밀번호 user), root는 비밀번호 ferrox
+ssh     /sbin/sshd-start
