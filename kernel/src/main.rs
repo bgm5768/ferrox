@@ -82,6 +82,7 @@ mod syscall;
 mod task;
 mod vfs;
 mod vm;
+mod pvh;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -117,8 +118,12 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    // (22단계) 부팅 시간 재기: 커널에 들어온 순간의 TSC. PVH 길은 32비트 진입 코드가 이미 적어 뒀어요.
+    if !pvh::BOOTED.load(core::sync::atomic::Ordering::Relaxed) {
+        pvh::PVH_ENTRY_TSC.store(net::rdtsc(), core::sync::atomic::Ordering::Relaxed);
+    }
     serial::init();
-    serial_println!("[my_os] 14단계 커널 시작");
+    serial_println!("[my_os] 커널 시작");
 
     // --- 0. 화면 ------------------------------------------------------------
     // 부트로더가 넘겨준 프레임버퍼를 콘솔에 알려 줘요. 이게 끝나야 println!이 화면에 보여요.
@@ -146,7 +151,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     });
     // UEFI로 왔는지 BIOS로 왔는지는 메모리 지도의 구역 종류를 보면 알 수 있어요.
     // 펌웨어만 아는 구역은 UnknownUefi(UEFI 메모리 종류 번호) 또는 UnknownBios(E820 종류 번호)로 와요.
-    let firmware = if boot_info.memory_regions.iter().any(|r| matches!(r.kind, MemoryRegionKind::UnknownUefi(_))) {
+    let firmware = if pvh::BOOTED.load(core::sync::atomic::Ordering::Relaxed) {
+        "PVH"
+    } else if boot_info.memory_regions.iter().any(|r| matches!(r.kind, MemoryRegionKind::UnknownUefi(_))) {
         "UEFI"
     } else {
         "BIOS"
@@ -158,7 +165,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         writer.clear_screen();
     }
     console::draw_status(0);
-    println!("Hello from my_os! Stage 14: booted by {} through bootloader 0.11, now on many CPUs (SMP) and ready to serve.", firmware);
+    if firmware == "PVH" {
+        println!("Hello from Ferrox! Booted directly by the VM manager (PVH), no firmware, no bootloader.");
+    } else {
+        println!("Hello from Ferrox! Booted by {} through bootloader 0.11.", firmware);
+    }
     match fb_info {
         Some(fb) => {
             let (cols, rows) = console::size();
@@ -299,6 +310,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // (19단계) /proc/loadavg를 5초마다 셈하는 커널 태스크
     let _ = scheduler::spawn_kernel("loadavg", procfs::loadavg_task, 0);
 
+    // (22단계) 로컬 APIC를 켜고 타이머와 TSC 빠르기를 한 번에 재요(50 ms). 네트워크 스택도 이 TSC 값을 써요.
+    let apic_result = apic::init_bsp();
+    if apic_result.is_ok() {
+        apic::calibrate();
+    }
+
     // --- 6-2. 네트워크 스택 (6단계) ------------------------------------------
     // 스택을 만들고 net 태스크를 띄워 DHCP를 시작해요. 주소를 받을 때까지 5초쯤 기다려 보고,
     // 못 받아도 셸은 띄워요(나중에 dhcp나 ifconfig 명령으로 다시 할 수 있어요).
@@ -328,10 +345,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // (14단계) 나머지 CPU 깨우기
     let rsdp = boot_info.rsdp_addr.into_option();
-    match apic::init_bsp() {
+    match apic_result {
         Ok(physical) => {
-            net::calibrate_tsc();
-            apic::calibrate();
             let cpus = smp::start_aps(&boot_info.memory_regions, rsdp, smp::MAX_CPUS);
             // (18단계) 모든 CPU가 자기 GDT를 갖췄으니(CPU 번호를 믿을 수 있어요) CPU별 힙 바구니를 켜요.
             allocator::enable_cpu_caches();
@@ -346,6 +361,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
         }
         Err(e) => {
+            net::calibrate_tsc();
             println!("[!!] no local APIC ({}), running on one CPU", e);
             allocator::enable_cpu_caches();
         }
@@ -353,6 +369,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     ok_fmt(format_args!("hardening: {}", security::summary()));
 
     serial_println!("[my_os] 21단계 초기화 완료. 로그인 화면을 띄워요.");
+    // (22단계) 부팅 시간과 메모리. 자동 테스트(tools/boot_time.py)가 이 줄을 읽어요.
+    pvh::report_boot();
     println!();
 
     // (14단계) 서비스 관리자: /etc/services에 적힌 서버들을 띄우고 지켜봐요(죽으면 다시 띄움).

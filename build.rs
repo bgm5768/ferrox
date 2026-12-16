@@ -280,6 +280,47 @@ fn main() {
     println!("cargo:rustc-env=UEFI_IMAGE={}", uefi_image.display());
     println!("cargo:rustc-env=BIOS_IMAGE={}", bios_image.display());
     println!("cargo:rustc-env=KERNEL_ELF={}", kernel.display());
+
+    // --- 5. (22단계) VM 관리자가 바로 켜는 커널 파일(PVH) ------------------------------------
+    // 같은 커널 ELF를 복사하고, LOAD 구역의 물리 주소(p_paddr)만 "가상 주소 - 0xffffffff80000000 + 2 MiB"로 고쳐요.
+    // QEMU의 -kernel과 Firecracker는 이 물리 주소에 커널을 올리고, 커널 안의 "Xen" ELF 노트(kernel/src/pvh.rs)를 보고
+    // 32비트 진입 코드로 켜요. 램디스크(initrd.img)는 따로 넘겨요. 펌웨어도 부트로더도 거치지 않아요.
+    let vmlinux = out_dir.join("ferrox-vmlinux");
+    let mut elf = fs::read(&kernel).expect("could not read the kernel ELF");
+    set_pvh_physical_addresses(&mut elf);
+    fs::write(&vmlinux, &elf).expect("could not write ferrox-vmlinux");
+    println!("cargo:rustc-env=VMLINUX={}", vmlinux.display());
+    println!("cargo:rustc-env=INITRD={}", initrd.display());
+}
+
+/// (22단계) kernel/src/pvh.rs의 KERNEL_VIRT, KERNEL_PHYS와 같아야 해요.
+const PVH_KERNEL_VIRT: u64 = 0xffff_ffff_8000_0000;
+const PVH_KERNEL_PHYS: u64 = 0x20_0000;
+
+/// ELF64 프로그램 헤더 중 LOAD(1)의 p_paddr을 고쳐 써요.
+fn set_pvh_physical_addresses(elf: &mut [u8]) {
+    assert!(&elf[..4] == b"\x7fELF" && elf[4] == 2, "kernel is not an ELF64 file");
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().unwrap()) as usize;
+    let phoff = u64_at(elf, 0x20) as usize;
+    let phentsize = u16_at(elf, 0x36);
+    let phnum = u16_at(elf, 0x38);
+    let mut notes = 0;
+    for i in 0..phnum {
+        let ph = phoff + i * phentsize;
+        let kind = u32::from_le_bytes(elf[ph..ph + 4].try_into().unwrap());
+        if kind == 4 {
+            notes += 1;
+        }
+        if kind != 1 {
+            continue;
+        }
+        let vaddr = u64_at(elf, ph + 0x10);
+        assert!(vaddr >= PVH_KERNEL_VIRT, "kernel segment below {:#x}", PVH_KERNEL_VIRT);
+        let paddr = vaddr - PVH_KERNEL_VIRT + PVH_KERNEL_PHYS;
+        elf[ph + 0x18..ph + 0x20].copy_from_slice(&paddr.to_le_bytes());
+    }
+    assert!(notes > 0, "the kernel has no PT_NOTE segment, so the PVH entry note is missing");
 }
 
 /// 폴더 `dir`에서 cargo를 한 번 더 실행해요.

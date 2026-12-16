@@ -344,8 +344,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (21.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 21.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (22.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 22.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -849,7 +849,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 21.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 22.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1276,7 +1276,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n21.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n22.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1594,6 +1594,26 @@ def stage18_tests(m, check):
     check("lock order checker: still no violations after the virtio-net load (lockstat)",
           bool(found) and int(found.group(1)) == 0, out)
     return cpus
+
+def stage22_tests(mode, check, log):
+    """(22단계) 펌웨어 없이 켜기(PVH)와 부팅 시간. 숫자는 tools/boot_time.py로 재요."""
+    import boot_time
+    m = boot_time.BOOT_LINE.search(log.encode())
+    path = "pvh" if mode in ("pvh", "microvm") else "bootloader"
+    check("boot time: the kernel reports its boot time and memory ([boot] line, path %s)" % path,
+          bool(m) and ("path " + path) in log, "\n".join(l for l in log.split("\n") if "[boot]" in l or "[pvh]" in l))
+    a = boot_time.accel()
+    login, kernel, mem, ok, out = boot_time.measure("microvm", 1)
+    budget = boot_time.BUDGET[(a, "microvm")]
+    check("microvm: QEMU microvm (no firmware, no PCI, no ACPI) boots the kernel by PVH to the login prompt",
+          ok == 1 and "[pvh]" in out, out[-1500:])
+    if ok:
+        print("        (microvm, %s: login prompt %.3f s after QEMU starts, kernel %.1f ms, memory in use %.1f MiB)"
+              % (a, login, kernel, mem / 1024))
+        check("microvm boot stays within budget (%s: login <= %.1f s, kernel <= %d ms, memory <= %d MiB)"
+              % (a, budget[0], budget[1], budget[2] // 1024),
+              login <= budget[0] and kernel <= budget[1] and mem <= budget[2],
+              "login %.3f s, kernel %.1f ms, memory %d KiB" % (login, kernel, mem))
 
 
 def stage18_other_nics(mode, check, cpus):
@@ -1984,6 +2004,9 @@ def main():
 
     # ---- (18단계) e1000으로도, 대기열 여러 개로도 ------------------------------------------
     stage18_other_nics(mode, check, cpus)
+
+    # ---- (22단계) 펌웨어 없이 켜기와 부팅 시간 ------------------------------------------------
+    stage22_tests(mode, check, log_all)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

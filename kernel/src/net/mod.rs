@@ -220,6 +220,11 @@ pub fn tsc_to_us(cycles: u64) -> u64 {
     cycles / TSC_PER_US.load(Ordering::Relaxed).max(1)
 }
 
+/// (22단계) 다른 곳(apic::calibrate)에서 잰 TSC 빠르기를 적어요.
+pub fn set_tsc_per_us(per_us: u64) {
+    TSC_PER_US.store(per_us.max(1), Ordering::Relaxed);
+}
+
 /// 타이머(10 ms 틱)로 TSC의 빠르기를 재요. 틱 경계에서 시작해서 5틱(50 ms) 동안 센 값으로 나눠요.
 pub fn calibrate_tsc() {
     let wait_tick = |t: u64| {
@@ -502,7 +507,10 @@ pub fn kick() {
 /// 카드를 찾았으면 스택을 만들고, net 태스크를 띄우고, DHCP를 시작해요.
 pub fn init() -> Result<(), &'static str> {
     let mac = nic::mac().ok_or("no network card")?;
-    calibrate_tsc();
+    // (22단계) 로컬 APIC를 재면서 TSC도 이미 쟀으면 다시 기다리지 않아요(부팅이 50 ms 빨라져요).
+    if TSC_PER_US.load(Ordering::Relaxed) <= 1 {
+        calibrate_tsc();
+    }
     let mut bits = [0u8; 8];
     bits[..6].copy_from_slice(&mac);
     MAC_BITS.store(u64::from_le_bytes(bits), Ordering::Relaxed);

@@ -13,13 +13,13 @@
 <p align="center">
   <img alt="Rust で記述" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
-  <img alt="UEFI と BIOS で起動" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="自動テスト 239 件" src="https://img.shields.io/badge/tests-239%20automated-2ea44f">
+  <img alt="UEFI と BIOS で起動" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
+  <img alt="自動テスト 242 件" src="https://img.shields.io/badge/tests-242%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状態: 実験的" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。段階 21 からは、手元のコンピューターから `ssh` でログインし、`scp` と `sftp` でファイルを転送し、HTTPS で Web ページを配信できます。`curl` は mbedTLS で証明書を検証します。カーネル全体は約 2 万 8 千 7 百行で、一人で読み切れる大きさです。
+**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。段階 21 からは、手元のコンピューターから `ssh` でログインし、`scp` と `sftp` でファイルを転送し、HTTPS で Web ページを配信できます。`curl` は mbedTLS で証明書を検証します。段階 22 からは、Firecracker のように仮想マシンマネージャーがファームウェアやブートローダーなしでカーネルを直接起動でき (PVH)、カーネルが自分の起動時間を測って表示します。カーネル全体は約 2 万 9 千 1 百行で、一人で読み切れる大きさです。
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,13 +43,13 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 | 💾 **ファイルが残る** | `/disk` は本物のディスク上のファイルシステムです。書いたファイルは再起動後もそのまま残り、バックアップ対象のリストを管理する必要はありません。 |
 | 🔁 **落ちても戻るサービス** | サービスマネージャー `svd` が起動時にサーバーを立ち上げ、落ちたら 1、2、4 … 30 秒の間隔で再起動し、ログを `/var/log` に残します。操作は `svc` で行います。 |
 | ⚡ **マルチコア向け設計** | CPU ごとの実行キューとワークスティーリング、TCP 接続ごとのロック、CPU ごとに受信キューと MSI-X 割り込みを割り当てる virtio-net。組み込みのロック順序チェッカーは負荷の下でも違反 0 件です。 |
-| ✅ **段階ごとに自動テスト** | 239 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS と UEFI、4 CPU と 1 CPU のすべてで実行します。 |
+| ✅ **段階ごとに自動テスト** | 242 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS と UEFI、4 CPU と 1 CPU のすべてで実行します。 |
 
 ## ひと目で
 
 | | |
 |---|---|
-| カーネル | Rust で約 2 万 8 千 7 百行 |
+| カーネル | Rust で約 2 万 9 千 1 百行 |
 | ブートイメージ | 約 11.6 MB (UEFI)、12 MB (BIOS) |
 | メモリ | 256 MB で動作 |
 | 同梱プログラム | bash、sudo、nano、man (mandoc)、BusyBox (約 400 コマンド)、Rust 製ツール 25 個、C プログラム 24 個、Lua、pigz |
@@ -208,7 +208,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 
 [ロードマップ](docs/ROADMAP.md) の次の予定: サービスごとのユーザーとシリアルログイン、画面に韓国語などの文字を表示、動的リンク、プログラムの移植 (git、Python)、その後 virtio-blk とジャーナル、ページフォールトを巨大ロックの外へ、IOAPIC、実機。
 
-## 21 段階で作った OS
+## 22 段階で作った OS
 
 1 コミットが 1 段階なので、何もないところから OS が育つ様子をそのまま追えます。コミットをクリックするとその時点のソース全体が見られます (`git checkout <コミット>` でも可)。各段階の詳しい解説は [docs/stages](docs/stages/README.md) にあります (韓国語)。
 

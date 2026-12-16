@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 21!
+Welcome to Ferrox stage 22!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -155,6 +155,15 @@ browser warns the first time. curl 8.23 checks certificates against the
 Mozilla root list in /etc/ssl/certs/ca-certificates.crt. Try:
   curl --cacert /etc/ssl/ferrox.crt https://localhost/
   svc log ssh                login records; svc log https
+
+New in stage 22: booting with no firmware (PVH).
+A virtual machine manager such as QEMU (-kernel) or Firecracker can now
+load the kernel and this RAM disk itself and jump straight into the
+kernel, without BIOS, UEFI or a bootloader. On QEMU's small "microvm"
+machine (no PCI, no ACPI) Ferrox reaches the login prompt in well under
+a second even without hardware virtualization. The kernel prints how
+long it took from its first instruction to the first program:
+  dmesg | grep boot
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

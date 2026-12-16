@@ -6,6 +6,12 @@
 //!   cargo run -- bios              옛 BIOS로 부팅 (QEMU에 들어 있는 SeaBIOS)
 //!   cargo run -- uefi -display none   맨 앞 낱말 뒤의 것은 QEMU에 그대로 넘겨요
 //!   cargo run -- images            QEMU를 띄우지 않고 이미지 경로만 알려 줘요(USB에 쓸 때)
+//!   cargo run -- pvh               (22단계) 펌웨어·부트로더 없이 커널 파일을 바로 켜요(QEMU -kernel, PVH).
+//!                                  장치는 bios/uefi와 같아요(ATA 데이터 디스크, virtio-net, CPU 4개).
+//!   cargo run -- microvm           (22단계) Firecracker처럼 장치가 아주 적은 QEMU microvm 기계로 PVH 부팅.
+//!                                  PCI도 디스크도 네트워크도 없고 시리얼만 있어요. 부팅 시간 재기용이에요.
+//!
+//! (22단계) MYOS_ACCEL=kvm이면 KVM(하드웨어 가상화)으로 켜요(-accel kvm -cpu host). 기본은 지금까지처럼 KVM 없이(TCG).
 //!
 //! OVMF(UEFI 펌웨어) 파일은 흔히 설치되는 곳에서 찾아요. 다른 곳에 있으면 환경 변수로 알려 주세요.
 //!   OVMF_CODE=/경로/OVMF_CODE.fd  OVMF_VARS=/경로/OVMF_VARS.fd  cargo run
@@ -25,6 +31,8 @@ use std::process::{exit, Command};
 
 const UEFI_IMAGE: &str = env!("UEFI_IMAGE");
 const BIOS_IMAGE: &str = env!("BIOS_IMAGE");
+const VMLINUX: &str = env!("VMLINUX");
+const INITRD: &str = env!("INITRD");
 
 /// 데이터 디스크(5단계부터) 크기: 4 MiB
 const DISK_IMAGE_SIZE: u64 = 64 * 1024 * 1024; // (19단계) 4 MiB → 64 MiB
@@ -50,7 +58,7 @@ const OVMF_CANDIDATES: &[(&str, &str)] = &[
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let mode = match args.first().map(String::as_str) {
-        Some("bios") | Some("uefi") | Some("images") => args.remove(0),
+        Some("bios") | Some("uefi") | Some("images") | Some("pvh") | Some("microvm") => args.remove(0),
         _ => "uefi".to_string(),
     };
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -59,6 +67,8 @@ fn main() {
         println!("UEFI 이미지: {}", UEFI_IMAGE);
         println!("BIOS 이미지: {}", BIOS_IMAGE);
         println!("커널 ELF:    {}", env!("KERNEL_ELF"));
+        println!("PVH 커널:    {}", VMLINUX);
+        println!("램디스크:    {}", INITRD);
         return;
     }
 
@@ -81,7 +91,31 @@ fn main() {
 
     let qemu = env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into());
     let mut cmd = Command::new(&qemu);
-    let image = if mode == "bios" { BIOS_IMAGE } else { UEFI_IMAGE };
+    let image = match mode.as_str() {
+        "bios" => BIOS_IMAGE,
+        "pvh" | "microvm" => VMLINUX,
+        _ => UEFI_IMAGE,
+    };
+    let kvm = use_kvm();
+
+    if mode == "microvm" {
+        // (22단계) Firecracker를 흉내 내는 작은 기계: PCI, ACPI, 펌웨어 옵션 ROM 없음. 시리얼, PIC, PIT, RTC만.
+        cmd.args(["-M", "microvm,x-option-roms=off,isa-serial=on,rtc=on,pit=on,pic=on,acpi=off,pcie=off", "-nodefaults", "-no-user-config"]);
+        cmd.args(["-kernel", VMLINUX, "-initrd", INITRD]);
+        cmd.args(["-m", &env::var("MYOS_MEM").unwrap_or_else(|_| "512M".into())]);
+        cmd.args(["-serial", "stdio"]);
+        if !args.iter().any(|a| a == "-smp") {
+            cmd.args(["-smp", &env::var("MYOS_SMP").unwrap_or_else(|_| "1".into())]);
+        }
+        add_cpu(&mut cmd, &args, kvm);
+        cmd.args(&args);
+        eprintln!("[run] microvm으로 바로 켜기(PVH){}: {}", if kvm { ", KVM" } else { "" }, VMLINUX);
+        let status = cmd.status().unwrap_or_else(|e| {
+            eprintln!("[run] {}를 실행할 수 없어요: {}", qemu, e);
+            exit(1);
+        });
+        exit(status.code().unwrap_or(1));
+    }
 
     if mode == "uefi" {
         let (code, vars) = find_ovmf().unwrap_or_else(|| {
@@ -102,9 +136,15 @@ fn main() {
         cmd.arg("-drive").arg(format!("if=pflash,format=raw,file={}", vars_copy.display()));
     }
 
-    // 부팅 디스크: IDE 0번 자리(주 버스 마스터)
-    // snapshot=on: 부팅 이미지에 쓰는 것은 임시 파일로 가서 원본이 바뀌지 않고, QEMU 여러 대가 같이 열 수 있어요.
-    cmd.arg("-drive").arg(format!("format=raw,file={},index=0,media=disk,snapshot=on", image));
+    if mode == "pvh" {
+        // (22단계) 펌웨어(SeaBIOS)는 켜지지만 디스크에서 부트로더를 읽지 않아요. QEMU가 커널 파일의 "Xen" ELF 노트를 보고
+        // 커널과 램디스크를 메모리에 바로 넣은 뒤 32비트 진입 코드로 뛰어요.
+        cmd.args(["-kernel", VMLINUX, "-initrd", INITRD]);
+    } else {
+        // 부팅 디스크: IDE 0번 자리(주 버스 마스터)
+        // snapshot=on: 부팅 이미지에 쓰는 것은 임시 파일로 가서 원본이 바뀌지 않고, QEMU 여러 대가 같이 열 수 있어요.
+        cmd.arg("-drive").arg(format!("format=raw,file={},index=0,media=disk,snapshot=on", image));
+    }
     // 데이터 디스크: IDE 1번 자리(주 버스 슬레이브). 커널의 ATA 드라이버가 여기서 찾아요.
     cmd.arg("-drive").arg(format!("file={},format=raw,index=1,media=disk", disk.display()));
     cmd.args(["-m", "512M"]);
@@ -129,20 +169,35 @@ fn main() {
         let cpus = env::var("MYOS_SMP").unwrap_or_else(|_| "4".into());
         cmd.args(["-smp", &cpus]);
     }
-    // (14단계) CPU 종류: SMEP, UMIP 같은 보안 기능이 있는 모델. MYOS_CPU로 바꿀 수 있어요.
-    if !args.iter().any(|a| a == "-cpu") {
-        let cpu = env::var("MYOS_CPU").unwrap_or_else(|_| "qemu64,+smep,+umip".into());
-        cmd.args(["-cpu", &cpu]);
-    }
+    add_cpu(&mut cmd, &args, kvm);
     // 나머지 인자는 QEMU에 그대로 넘겨요.
     cmd.args(&args);
 
-    eprintln!("[run] {} 이미지로 부팅: {}", mode.to_uppercase(), image);
+    eprintln!("[run] {} 이미지로 부팅{}: {}", mode.to_uppercase(), if kvm { ", KVM" } else { "" }, image);
     let status = cmd.status().unwrap_or_else(|e| {
         eprintln!("[run] {}를 실행할 수 없어요: {}. QEMU를 설치했는지 확인하세요(README의 \"준비물\").", qemu, e);
         exit(1);
     });
     exit(status.code().unwrap_or(1));
+}
+
+/// (22단계) KVM을 쓸까요? MYOS_ACCEL=kvm일 때만 써요. 자동 테스트는 아직 KVM에서 돌려 보지 않아서 기본은 끔이에요.
+/// (tools/boot_time.py는 /dev/kvm이 있으면 이 값을 kvm으로 정해서 재요.)
+fn use_kvm() -> bool {
+    env::var("MYOS_ACCEL").as_deref() == Ok("kvm")
+}
+
+/// (14단계) CPU 종류: SMEP, UMIP 같은 보안 기능이 있는 모델. MYOS_CPU로 바꿀 수 있어요.
+/// (22단계) KVM이면 호스트 CPU를 그대로 보여 줘요(-cpu host). 인자에 -cpu가 있으면 그것을 따라요.
+fn add_cpu(cmd: &mut Command, args: &[String], kvm: bool) {
+    if kvm {
+        cmd.args(["-accel", "kvm"]);
+    }
+    if !args.iter().any(|a| a == "-cpu") {
+        let default = if kvm { "host" } else { "qemu64,+smep,+umip" };
+        let cpu = env::var("MYOS_CPU").unwrap_or_else(|_| default.into());
+        cmd.args(["-cpu", &cpu]);
+    }
 }
 
 /// OVMF 파일을 찾아요. 환경 변수가 먼저, 그다음 흔한 설치 위치.

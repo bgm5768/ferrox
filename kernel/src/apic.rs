@@ -130,10 +130,14 @@ pub fn calibrate() {
     let start = ticks() + 1;
     wait(start);
     write(REG_TIMER_INIT, u32::MAX);
+    let tsc_start = crate::net::rdtsc();
     wait(start + 5);
     let used = u32::MAX - read(REG_TIMER_CURRENT);
+    let tsc_cycles = crate::net::rdtsc() - tsc_start;
     write(REG_TIMER_INIT, 0);
     COUNT_PER_TICK.store((used / 5).max(1000), Ordering::Relaxed);
+    // (22단계) TSC 빠르기도 같은 50 ms 동안 함께 재요. 예전에는 net::calibrate_tsc가 50 ms를 따로 기다렸어요.
+    crate::net::set_tsc_per_us(tsc_cycles / 50_000);
 }
 
 pub fn count_per_tick() -> u32 {

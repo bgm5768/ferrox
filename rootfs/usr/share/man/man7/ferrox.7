@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-15 "Ferrox 21" "Ferrox Manual"
+.TH FERROX 7 2026-12-16 "Ferrox 22" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -9,7 +9,10 @@ BusyBox, bash, nano, mandoc (this
 .BR man ),
 sudo, Lua and pigz.
 .PP
-It boots with BIOS or UEFI, uses every CPU it is given (SMP), drives
+It boots with BIOS or UEFI, or directly from the virtual machine manager
+with no firmware at all (PVH, the entry point Firecracker and QEMU
+.B -kernel
+use), uses every CPU it is given (SMP), drives
 e1000 and virtio-net network cards, and keeps files on a RAM disk
 (/) and on a small disk (/disk).
 .SH LOGGING IN
@@ -124,6 +127,17 @@ www server on port 8081. Its self-signed certificate is
 .B curl
 checks servers against the Mozilla root certificates in
 .BR /etc/ssl/certs/ca-certificates.crt .
+.SH BOOT TIME
+The kernel prints one line when it starts the first program:
+.PP
+.EX
+[boot] kernel entry -> first program: 342.000 ms, memory in use ...
+.EE
+.PP
+The time is counted from the first instruction of the kernel with the
+CPU's time stamp counter.
+.B dmesg | grep boot
+shows it again.
 .SH FERROX COMMANDS
 .TP
 .B lockstat

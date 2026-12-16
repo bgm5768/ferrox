@@ -13,13 +13,13 @@
 <p align="center">
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
-  <img alt="Boots with UEFI and BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS-2f6fb0">
-  <img alt="239 automated tests" src="https://img.shields.io/badge/tests-239%20automated-2ea44f">
+  <img alt="Boots with UEFI, BIOS and PVH" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
+  <img alt="242 automated tests" src="https://img.shields.io/badge/tests-242%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** is an x86_64 operating system written from scratch in Rust. It started as a bootloader printing one line of text and grew, one stage at a time, into a multi-core kernel that runs unmodified Linux programs, serves web pages, restarts crashed services and installs only signed packages. Since stage 20 it greets you like a Linux box: a login prompt, real GNU bash, `sudo` and `su`, `nano` and `man`, on top of BusyBox's 400 everyday commands such as `ls -al`, `vi`, `top`, `grep`, `tar` and `ping`. Since stage 21 you can also `ssh` in from your own computer, copy files with `scp` and `sftp`, and serve pages over HTTPS; `curl` checks certificates with mbedTLS. The whole kernel is about 28,700 lines, small enough for one person to read.
+**Ferrox** is an x86_64 operating system written from scratch in Rust. It started as a bootloader printing one line of text and grew, one stage at a time, into a multi-core kernel that runs unmodified Linux programs, serves web pages, restarts crashed services and installs only signed packages. Since stage 20 it greets you like a Linux box: a login prompt, real GNU bash, `sudo` and `su`, `nano` and `man`, on top of BusyBox's 400 everyday commands such as `ls -al`, `vi`, `top`, `grep`, `tar` and `ping`. Since stage 21 you can also `ssh` in from your own computer, copy files with `scp` and `sftp`, and serve pages over HTTPS; `curl` checks certificates with mbedTLS. Since stage 22 a virtual machine manager can also start the kernel directly, with no firmware or bootloader (PVH, the way Firecracker starts a guest), and the kernel reports its own boot time. The whole kernel is about 29,100 lines, small enough for one person to read.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,13 +43,13 @@ $ cargo run          # builds the OS and boots it in QEMU with 4 CPUs
 | 💾 **Your files stay** | `/disk` is a real on-disk file system. What you write there is still there after a reboot, with no backup lists to maintain. |
 | 🔁 **Services that come back** | The service manager `svd` starts your servers at boot, restarts them if they crash (1, 2, 4 … 30 s backoff) and keeps their logs in `/var/log`. Control it with `svc`. |
 | ⚡ **Built for many cores** | SMP with per-CPU run queues and work stealing, per-connection TCP locks, and virtio-net with one receive queue and MSI-X interrupt per CPU. A built-in lock-order checker reports 0 violations under load. |
-| ✅ **Tested at every step** | 239 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS and UEFI, with 4 CPUs and 1 CPU. |
+| ✅ **Tested at every step** | 242 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS and UEFI, with 4 CPUs and 1 CPU. |
 
 ## At a glance
 
 | | |
 |---|---|
-| Kernel | about 28,700 lines of Rust |
+| Kernel | about 29,100 lines of Rust |
 | Boot image | about 11.6 MB (UEFI), 12 MB (BIOS) |
 | Memory | runs in 256 MB |
 | Programs included | bash, sudo, nano, man (mandoc), ssh, scp and sftp (dropbear), curl, BusyBox (about 400 commands), 25 native Rust tools, 24 C programs, Lua, pigz |
@@ -208,7 +208,7 @@ Ferrox is a learning and hobby project, not a Linux replacement yet.
 
 Next on the [roadmap](docs/ROADMAP.md): per-service users and serial login, Korean and other non-English text on screen, dynamic linking, more ported programs (git, Python), then virtio-blk with a journal, page faults outside the big lock, IOAPIC and real hardware.
 
-## Built in 21 stages
+## Built in 22 stages
 
 Every stage is one commit, so you can watch an OS grow from nothing. Click a commit to see the full source at that point (or `git checkout <commit>`). Detailed notes for each stage are in Korean in [docs/stages](docs/stages/README.md).
 

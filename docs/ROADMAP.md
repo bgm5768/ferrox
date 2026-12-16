@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **21단계**까지 왔어요. 커널은 약 28,700줄, 리눅스 시스템 호출은 약 182개이고, 자동 테스트 239개가 BIOS·UEFI, CPU 4개·1개에서 모두 통과해요.
+지금은 **22단계**까지 왔어요. 커널은 약 29,100줄, 리눅스 시스템 호출은 약 182개이고, 자동 테스트 242개가 BIOS·UEFI·PVH에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -43,6 +43,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | [19](stages/stage-19.md) | 리눅스 기본 명령어 전부: busybox 약 400개 명령, ash 로그인 셸(기록, 화살표, Tab, 작업 제어), termios, 진짜 stat, 사용자와 권한, 심볼릭·하드 링크, /proc, /dev, MyFS 버전 2(파일 하나 4 GiB), `dmesg`, `poweroff` |
 | [20](stages/stage-20.md) | 로그인 화면과 root 계정, SHA-512 비밀번호, setuid, `su`, `sudo`, 진짜 bash 5.3, nano, man(mandoc), 가상 터미널(pty), AF_UNIX 소켓 |
 | [21](stages/stage-21.md) | SSH 서버와 클라이언트(dropbear), scp와 SFTP, 처음 켤 때 만들어 디스크에 두는 호스트 키, mbedTLS로 만든 HTTPS 서버 `tlsd`(자체 서명 인증서), 인증서를 확인하는 curl 8.23과 모질라 루트 인증서, `execveat` |
+| [22](stages/stage-22.md) | 펌웨어·부트로더 없이 켜기(PVH, QEMU `-kernel`과 `microvm`), 커널이 재는 부팅 시간과 메모리(`[boot]` 줄), `tools/boot_time.py`, KVM 켜는 옵션 |
 
 ---
 
@@ -53,6 +54,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 ### A. microVM에서 켜기
 
 지금까지는 QEMU(KVM 없이)에서만 시험했어요. 에이전트 샌드박스는 KVM 위의 microVM에서 돌아요.
+
+**22단계에서 1번의 앞부분을 했어요.** PVH로 펌웨어 없이 켜지고, QEMU `microvm`(PCI·ACPI 없음)에서 로그인 화면까지 가고, 부팅 시간을 재서 자동 테스트에 넣었어요. KVM에서 재는 것은 KVM이 있는 컴퓨터가 필요해서 남았어요([22단계 기록](stages/stage-22.md)).
 
 1. **KVM에서 켜고 부팅 시간 재기**
    - QEMU + KVM에서 켜고, 전원을 넣은 때부터 첫 프로그램이 뜰 때까지 시간을 재요. 목표는 Firecracker가 약속하는 125ms 안쪽이에요.
@@ -122,8 +125,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 ### 에이전트 기능
 | 항목 | 왜 필요한가 | 상태 |
 |---|---|---|
-| KVM·Firecracker 부팅 | 에이전트 샌드박스는 microVM에서 돌아요 | 앞으로 (지금은 QEMU만) |
-| 부팅 시간 측정 | 샌드박스는 빨리 켜져야 해요 | 앞으로 |
+| KVM·Firecracker 부팅 | 에이전트 샌드박스는 microVM에서 돌아요 | **[22][일부]** PVH 진입(Firecracker와 같은 방식), QEMU `microvm`에서 켜짐. KVM과 Firecracker에서는 아직 안 켜 봄 |
+| 부팅 시간 측정 | 샌드박스는 빨리 켜져야 해요 | **[22]** 커널이 TSC로 재서 `[boot]` 줄로 알림, `tools/boot_time.py`, 자동 테스트의 예산 검사. KVM 숫자는 앞으로 |
 | 커널 기록(JSON) | 에이전트가 무엇을 했는지 나중에 확인 | 앞으로 |
 | 프로세스별 권한 정책 | 에이전트가 건드릴 범위 제한 | **[19][20][일부]** 사용자와 파일 권한까지. 경로·접속 정책은 앞으로 |
 | 명령 단위 되돌리기 | 잘못한 명령 취소 | 앞으로 |
