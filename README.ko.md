@@ -239,6 +239,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 23 | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) | Firecracker 같은 microVM: virtio-mmio 네트워크, ACPI 없이 MP 표로 CPU 찾기, RTC 없이 켜기, 시리얼 콘솔 로그인, 명령줄 `ip=`·`ferrox.time=` | [23단계](docs/stages/stage-23.md) |
 | 24 | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) | virtio-blk 디스크(PCI·virtio-mmio)로 microVM에서도 `/disk`에 파일 남기기, ATA와 virtio-blk를 한 디스크 층으로, ACPI 없이 `poweroff`로 VM 끝내기 | [24단계](docs/stages/stage-24.md) |
 | 25 | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) | PIT·PIC 없는 기계(Cloud Hypervisor 같은)에서 켜기: 로컬 APIC 타이머, I/O APIC 인터럽트, PIT 없이 TSC 재기, ACPI FADT로 `poweroff` | [25단계](docs/stages/stage-25.md) |
+| 26 | [`f987b64`](https://github.com/bgm5768/ferrox/tree/f987b641cda7d357606e657b85c704a68a30907d) | 동적 링크: 커널이 musl 로더 `/lib/ld-musl-x86_64.so.1`을 함께 올리고, `/lib`의 공유 라이브러리, `dlopen`, `ldd`, setuid 프로그램의 `AT_SECURE` | [26단계](docs/stages/stage-26.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 
