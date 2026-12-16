@@ -238,6 +238,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | 不经固件和引导程序直接启动（PVH、QEMU microvm），内核自己测量的启动时间和内存 | [阶段 22](docs/stages/stage-22.md) |
 | 23 | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) | Firecracker 式 microVM：virtio-mmio 网络、没有 ACPI 时从 MP 表找 CPU、没有 RTC 也能启动、串口控制台登录、命令行 `ip=` 和 `ferrox.time=` | [阶段 23](docs/stages/stage-23.md) |
 | 24 | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) | 通过 PCI 和 virtio-mmio 的 virtio-blk 磁盘，让 microVM 也能在 `/disk` 保存文件；ATA 和 virtio-blk 共用一个磁盘层；没有 ACPI 时 `poweroff` 也能结束 VM | [阶段 24](docs/stages/stage-24.md) |
+| 25 | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) | 在没有 PIT 和 PIC 的机器（如 Cloud Hypervisor）上启动：本地 APIC 定时器、I/O APIC 中断、不用 PIT 测量 TSC，通过 ACPI FADT `poweroff` | [阶段 25](docs/stages/stage-25.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 

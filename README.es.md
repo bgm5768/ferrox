@@ -238,6 +238,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | Arranque sin firmware ni cargador de arranque (PVH, QEMU microvm), tiempo de arranque y memoria medidos por el núcleo | [etapa 22](docs/stages/stage-22.md) |
 | 23 | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) | MicroVM al estilo de Firecracker: red virtio-mmio, CPU desde la tabla MP sin ACPI, arranque sin RTC, inicio de sesión por consola serie, `ip=` y `ferrox.time=` en la línea de órdenes | [etapa 23](docs/stages/stage-23.md) |
 | 24 | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) | Discos virtio-blk por PCI y virtio-mmio, para que una microVM guarde archivos en `/disk`; una sola capa de disco para ATA y virtio-blk; `poweroff` termina la VM sin ACPI | [etapa 24](docs/stages/stage-24.md) |
+| 25 | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) | Arranca en máquinas sin PIT ni PIC (como Cloud Hypervisor): temporizador del APIC local, interrupciones por el I/O APIC, TSC medido sin PIT; `poweroff` por la FADT de ACPI | [etapa 25](docs/stages/stage-25.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 

@@ -8,6 +8,7 @@ Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 25 | [PIT·PIC 없는 기계(Cloud Hypervisor)에서 켜기](stage-25.md) | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) |
 | 24 | [virtio-blk 디스크](stage-24.md) | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) |
 | 23 | [Firecracker 같은 microVM에서 켜기 준비](stage-23.md) | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) |
 | 22 | [펌웨어 없이 켜기(PVH)와 부팅 시간 재기](stage-22.md) | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) |

@@ -238,6 +238,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | ファームウェアもブートローダーもなしで起動 (PVH、QEMU microvm)、カーネルが測る起動時間とメモリ | [段階 22](docs/stages/stage-22.md) |
 | 23 | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) | Firecracker のような microVM: virtio-mmio ネットワーク、ACPI なしで MP テーブルから CPU を検出、RTC なしで起動、シリアルコンソールでログイン、コマンドラインの `ip=` と `ferrox.time=` | [段階 23](docs/stages/stage-23.md) |
 | 24 | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) | PCI と virtio-mmio の virtio-blk ディスクで microVM でも `/disk` にファイルを保存、ATA と virtio-blk を一つのディスク層に、ACPI なしで `poweroff` により VM を終了 | [段階 24](docs/stages/stage-24.md) |
+| 25 | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) | PIT と PIC のないマシン（Cloud Hypervisor など）で起動：ローカル APIC タイマー、I/O APIC 割り込み、PIT なしで TSC を測定、ACPI FADT で `poweroff` | [段階 25](docs/stages/stage-25.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 
