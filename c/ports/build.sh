@@ -1,9 +1,10 @@
 #!/bin/sh
-# (20단계) bash, nano, man(mandoc), sudo, (21단계) dropbear(ssh), sftp-server, mbedTLS, curl, tlsd(HTTPS)를
+# (20단계) bash, nano, man(mandoc), sudo, (21단계) dropbear(ssh), sftp-server, mbedTLS, curl, tlsd(HTTPS),
+# (27단계) git, Python(libffi, SQLite)을
 # musl로 정적 링크해서 만들어요. 인증서 묶음(ca-certificates.crt)도 모질라 원본 목록에서 직접 만들어요.
 # 이 폴더의 bin/ 파일들은 이 스크립트로 만든 거예요. 그대로 써도 되고, 직접 다시 만들어도 돼요.
 #
-#   sh c/ports/build.sh            (musl-gcc, make, xz, wget 또는 curl, 리눅스 커널 헤더가 필요해요)
+#   sh c/ports/build.sh            (musl-gcc, make, xz, wget 또는 curl, 리눅스 커널 헤더, python은 tclsh도 필요해요)
 #   sh c/ports/build.sh bash       (하나만)
 #
 # 소스: 우분투 보관소의 원본 압축 파일(.orig.tar). 각 프로젝트가 낸 파일 그대로이고, SHA-256으로 확인해요.
@@ -216,8 +217,71 @@ build_tlsd() {
     strip -o "$HERE/bin/tlsd" tlsd
 }
 
+build_git() {
+    # (27단계) git. 로컬 저장소(init, add, commit, log, diff, branch, merge...)를 위한 것이라
+    # HTTPS(curl), Perl·Python·Tcl 도구, 번역은 빼요. 하위 명령 대부분은 git 하나 안에 들어 있어요.
+    zlib
+    fetch git_2.43.0.orig.tar.xz $UB/main/g/git/git_2.43.0.orig.tar.xz \
+        5446603e73d911781d259e565750dcd277a42836c8e392cac91cf137aa9b76ec
+    rm -rf git-2.43.0 && tar xJf git_2.43.0.orig.tar.xz && cd git-2.43.0
+    make -j"$(nproc)" CC=musl-gcc prefix=/usr CFLAGS="-Os -I$SYS/usr/include" LDFLAGS="-static -L$SYS/usr/lib" \
+        NO_OPENSSL=1 NO_CURL=1 NO_EXPAT=1 NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_ICONV=1 \
+        NO_REGEX=NeedsStartEnd NO_INSTALL_HARDLINKS=1 git > /dev/null
+    strip -o "$HERE/bin/git" git
+    cd "$WORK"
+}
+
+libffi() {
+    [ -f "$SYS/usr/lib/libffi.a" ] && return
+    fetch libffi-3.4.6.tar.gz https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz \
+        b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e
+    rm -rf libffi-3.4.6 && tar xzf libffi-3.4.6.tar.gz && cd libffi-3.4.6
+    CC=musl-gcc CFLAGS="-Os -fPIC -idirafter $KH" ./configure --prefix=/usr --disable-shared --enable-static \
+        --disable-docs --disable-multi-os-directory > /dev/null
+    make -j"$(nproc)" > /dev/null && make install DESTDIR="$SYS" > /dev/null
+    cd "$WORK"
+}
+
+sqlite() {
+    # SQLite는 한 파일(sqlite3.c)로 합쳐서 써요. 합치는 데 tclsh가 필요해요.
+    [ -f "$SYS/usr/lib/libsqlite3.a" ] && return
+    fetch sqlite3_3.45.1.orig.tar.xz $UB/main/s/sqlite3/sqlite3_3.45.1.orig.tar.xz \
+        e32e817f7b4166a301f60b14a711871bfab7d35c1d7e29b585dfc479ae150aa4
+    rm -rf sqlite3-3.45.1 sqlite-build && tar xJf sqlite3_3.45.1.orig.tar.xz && mkdir sqlite-build && cd sqlite-build
+    ../sqlite3-3.45.1/configure > /dev/null && make sqlite3.c > /dev/null
+    musl-gcc -Os -fPIC -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS \
+        -c sqlite3.c -o sqlite3.o
+    ar rcs "$SYS/usr/lib/libsqlite3.a" sqlite3.o && cp sqlite3.h "$SYS/usr/include/"
+    cd "$WORK"
+}
+
+build_python() {
+    # (27단계) Python 3.12. 확장 모듈(ctypes, sqlite3, zlib, hashlib의 md5/sha, json, socket, select ...)을
+    # 모두 python3 안에 넣고(*static*), C 라이브러리만 musl 동적 링크로 써요(26단계). 그래야 ctypes가
+    # dlopen(NULL)로 자기 자신을 열 수 있어요. ssl(OpenSSL), readline, lzma, bz2, curses, tkinter는 빼요.
+    zlib; libffi; sqlite
+    fetch python3.12_3.12.3.orig.tar.xz $UB/main/p/python3.12/python3.12_3.12.3.orig.tar.xz \
+        56bfef1fdfc1221ce6720e43a661e3eb41785dd914ce99698d8c7896af4bdaa1
+    rm -rf Python-3.12.3 && tar xJf python3.12_3.12.3.orig.tar.xz && cd Python-3.12.3
+    # musl-gcc가 우분투 gcc의 multiarch(x86_64-linux-gnu)를 알려 주면 configure가 멈춰서, 그 질문만 비워요.
+    printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = --print-multiarch ] && exit 0; done\nexec musl-gcc "$@"\n' > "$WORK/mcc"
+    chmod +x "$WORK/mcc"
+    CC="$WORK/mcc" CXX=false PKG_CONFIG=false CFLAGS=-Os CPPFLAGS="-I$SYS/usr/include" LDFLAGS="-L$SYS/usr/lib" \
+        LIBFFI_CFLAGS="-I$SYS/usr/include" LIBFFI_LIBS=-lffi LIBSQLITE3_CFLAGS="-I$SYS/usr/include" LIBSQLITE3_LIBS="-lsqlite3 -lm" \
+        py_cv_module_readline=n/a py_cv_module__uuid=n/a py_cv_module__lzma=n/a py_cv_module__bz2=n/a \
+        py_cv_module__dbm=n/a py_cv_module__gdbm=n/a py_cv_module__crypt=n/a py_cv_module_nis=n/a \
+        ./configure --prefix=/usr --disable-shared --without-ensurepip --disable-test-modules > /dev/null
+    sed -i 's/^\*shared\*/*static*/' Modules/Setup.stdlib
+    make -j"$(nproc)" > /dev/null
+    strip -o "$HERE/bin/python3" python
+    rm -rf "$WORK/pyroot" && make install DESTDIR="$WORK/pyroot" > /dev/null
+    ./python -I "$HERE/src/pyzip.py" "$WORK/pyroot/usr/lib/python3.12" "$HERE/bin/python312.zip"
+    cp Misc/python.man "$HERE/man/python3.1"
+    cd "$WORK"
+}
+
 mkdir -p "$HERE/man"
-for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd}; do
+for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd git python}; do
     echo "== $p"
     "build_$p"
 done

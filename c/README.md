@@ -57,7 +57,8 @@ sudo apt install musl-tools      # musl-gcc (Debian, Ubuntu)
 | `pigz` | (13단계) 진짜 pthread 프로그램: 병렬 gzip. `pigz -p 4 -k 파일` |
 | `cpty` | (20단계) 가상 터미널 검사 20가지: `posix_openpt`, `openpty`, 자식 셸의 `tty`와 창 크기, 줄 편집, 에코, Ctrl+C, 끝 코드, `EIO`, 주인 쪽을 닫으면 `SIGHUP`, raw 모드 |
 | `cunix` | (20단계) AF_UNIX 소켓 검사 35가지: `socketpair`, 경로와 추상 이름, `listen`/`accept`, `SCM_RIGHTS`로 파일 넘기기, `SO_PEERCRED`, `SOCK_DGRAM`/`SOCK_SEQPACKET`, 1 MiB 보내기 |
+| `cshm [anon\|file\|sem\|private\|all]` | (27단계) 공유 메모리 검사: `MAP_SHARED` 익명 메모리를 `fork`한 자식과 나누기, 파일을 두 번 `MAP_SHARED`로 열어 `read`/`write`와 맞는지, 공유 메모리 위 프로세스 공유 세마포어 8000번, `MAP_PRIVATE`는 따로 노는지 |
 
 ## 라이선스
 
-Lua는 MIT 라이선스예요(`lua/doc/readme.html` 끝). busybox는 GPL 버전 2예요(`busybox/README.md`). pigz와 zlib은 zlib 라이선스예요(`pigz/README.md`). bash와 nano는 GPL 버전 3, mandoc과 sudo는 ISC 라이선스예요(`ports/README.md`). musl도 MIT 라이선스이고, `prebuilt/`의 파일에는 musl이 정적으로 들어 있어요. (26단계) `/lib/ld-musl-x86_64.so.1`은 빌드하는 컴퓨터의 musl `libc.so`(동적 로더이자 C 라이브러리)를 그대로 넣은 거예요. 없으면 `prebuilt/ld-musl-x86_64.so.1`(musl 1.2.4)을 써요. 다른 곳에 있으면 `MYOS_MUSL_LDSO=경로`로 알려 주세요. 동적 링크 프로그램은 같은 musl 버전의 로더와 함께 써야 해요.
+Lua는 MIT 라이선스예요(`lua/doc/readme.html` 끝). busybox는 GPL 버전 2예요(`busybox/README.md`). pigz와 zlib은 zlib 라이선스예요(`pigz/README.md`). bash와 nano는 GPL 버전 3, mandoc과 sudo는 ISC 라이선스예요(`ports/README.md`). (27단계) git은 GPL 버전 2, Python은 PSF 라이선스예요(`ports/README.md`). musl도 MIT 라이선스이고, `prebuilt/`의 파일에는 musl이 정적으로 들어 있어요. (26단계) `/lib/ld-musl-x86_64.so.1`은 빌드하는 컴퓨터의 musl `libc.so`(동적 로더이자 C 라이브러리)를 그대로 넣은 거예요. 없으면 `prebuilt/ld-musl-x86_64.so.1`(musl 1.2.4)을 써요. 다른 곳에 있으면 `MYOS_MUSL_LDSO=경로`로 알려 주세요. 동적 링크 프로그램은 같은 musl 버전의 로더와 함께 써야 해요.

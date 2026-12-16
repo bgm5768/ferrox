@@ -40,6 +40,8 @@ pub const NO_CACHE: u64 = 1 << 4;
 /// 쓰려고 하면 페이지 폴트가 나고, 폴트 처리 함수가 이 비트를 보고 "진짜 잘못"이 아니라
 /// "이제 복사할 때"라는 걸 알아요.
 pub const COPY_ON_WRITE: u64 = 1 << 9;
+/// (27단계) MAP_SHARED로 붙인 페이지(CPU가 안 쓰는 비트). fork가 copy-on-write로 바꾸지 않고 그대로 나눠요(shm.rs).
+pub const SHARED_MAP: u64 = 1 << 10;
 /// 칸에서 다음 테이블(또는 프레임)의 물리 주소가 들어 있는 비트(12~51번).
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
@@ -404,12 +406,12 @@ pub static COW_COPIES: AtomicU64 = AtomicU64::new(0);
 pub static COW_REUSES: AtomicU64 = AtomicU64::new(0);
 
 /// 나눠 쓰는 사람을 한 명 늘려요.
-fn share_frame(frame: u64) {
+pub fn share_frame(frame: u64) {
     *SHARED.lock().entry(frame).or_insert(1) += 1;
 }
 
 /// 한 주소 공간이 이 프레임을 더 이상 안 써요. 마지막 사용자였으면 반납하고 true.
-fn release_frame(frame: u64) -> bool {
+pub fn release_frame(frame: u64) -> bool {
     {
         let mut shared = SHARED.lock();
         if let Some(count) = shared.get_mut(&frame) {
@@ -475,7 +477,8 @@ pub fn fork_address_space(parent_l4: u64) -> Option<(u64, usize)> {
                         let page = ((slot as u64) << 39) | ((i3 as u64) << 30) | ((i2 as u64) << 21) | ((i1 as u64) << 12);
                         // 쓰기 가능하던 페이지: 부모 쪽도 읽기 전용 + COW 표시로 바꿔요.
                         // 읽기 전용(코드, 상수) 페이지는 원래 아무도 못 쓰니 그냥 나눠 써요.
-                        if *entry & WRITABLE != 0 {
+                        // (27단계) MAP_SHARED 페이지는 둘이 같은 프레임을 계속 같이 써야 하니 그대로 둬요.
+                        if *entry & WRITABLE != 0 && *entry & SHARED_MAP == 0 {
                             *entry = (*entry & !WRITABLE) | COPY_ON_WRITE;
                         }
                         let frame = *entry & ADDRESS_MASK;
@@ -532,6 +535,13 @@ pub fn break_cow(l4: u64, address: u64) -> bool {
     true
 }
 
+/// (27단계) addr이 MAP_SHARED 페이지 안이면 그 물리 주소(futex 열쇠로 써요).
+pub fn shared_phys(l4: u64, addr: u64) -> Option<u64> {
+    let page = addr & !(PAGE_SIZE - 1);
+    let entry = *l1_entry(l4, page)?;
+    (entry & PRESENT != 0 && entry & SHARED_MAP != 0).then(|| (entry & ADDRESS_MASK) | (addr & (PAGE_SIZE - 1)))
+}
+
 /// (11단계) 매핑된 사용자 페이지의 권한(USER/WRITABLE/NO_EXECUTE). copy-on-write 페이지는 "쓰기 가능"으로 쳐요.
 pub fn page_flags(l4: u64, page: u64) -> Option<u64> {
     let entry = *l1_entry(l4, page)?;
@@ -567,8 +577,10 @@ pub fn protect_user(l4: u64, page: u64, flags: u64) -> bool {
         return false;
     }
     let frame = *entry & ADDRESS_MASK;
-    let mut new = frame | PRESENT | (flags & (USER | NO_EXECUTE));
-    if flags & WRITABLE != 0 {
+    let mut new = frame | PRESENT | (flags & (USER | NO_EXECUTE)) | (*entry & SHARED_MAP);
+    if flags & WRITABLE != 0 && *entry & SHARED_MAP != 0 {
+        new |= WRITABLE; // (27단계) MAP_SHARED: 다 같이 쓰는 페이지라 복사하면 안 돼요.
+    } else if flags & WRITABLE != 0 {
         let shared = SHARED.lock().contains_key(&frame);
         if shared {
             new |= COPY_ON_WRITE;

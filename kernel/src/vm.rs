@@ -25,6 +25,8 @@ pub enum Kind {
     Brk,
     /// mmap으로 받은 메모리
     Mmap,
+    /// (27단계) MAP_SHARED: 붙일 페이지는 mmap할 때 다 붙여요. 여기서 폴트가 나면(파일 끝 뒤) 진짜 잘못이에요.
+    Shared,
 }
 
 /// 구역 하나: [start, end) 범위, 붙일 때 쓸 페이지 권한.
@@ -142,10 +144,10 @@ fn fault_in_locked(address: u64, write: bool, exec: bool) -> bool {
         let user = t.user.as_ref()?;
         let mm = user.mm();
         let r = mm.regions.iter().find(|r| r.start <= address && address < r.end)?;
-        Some((user.l4, r.flags))
+        Some((user.l4, r.flags, r.kind))
     });
-    let Some((l4, flags)) = found else { return false };
-    if flags == 0 || (write && flags & WRITABLE == 0) || (exec && flags & NO_EXECUTE != 0) {
+    let Some((l4, flags, kind)) = found else { return false };
+    if kind == Kind::Shared || flags == 0 || (write && flags & WRITABLE == 0) || (exec && flags & NO_EXECUTE != 0) {
         return false;
     }
     if memory::translate(l4, page).is_some() {

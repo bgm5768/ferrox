@@ -116,6 +116,8 @@ pub mod rank {
     pub const FD_TABLE: u8 = 52;
     pub const MM: u8 = 54;
     pub const KSTACK: u8 = 60;
+    /// (27단계) MAP_SHARED 파일 페이지 표. 램디스크 락 안에서 잡고, 이 안에서 fork 나눔 표(SHARED)를 잡아요.
+    pub const SHM: u8 = 61;
     pub const SHARED: u8 = 62;
     pub const FRAMES: u8 = 64;
     /// (17단계) 카드의 보내기 링. 문 두드리기(TDT 쓰기)는 이 락 밖에서 해요.
@@ -126,7 +128,7 @@ pub mod rank {
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 28] {
+pub fn classes() -> [&'static LockClass; 29] {
     [
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
@@ -155,6 +157,7 @@ pub fn classes() -> [&'static LockClass; 28] {
         &crate::net::LOOPBACK_CLASS,
         &crate::vfs::DISK_CLASS,
         &crate::fs::FS_CLASS,
+        &crate::shm::CACHE_CLASS,
         &OTHER,
     ]
 }

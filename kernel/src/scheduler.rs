@@ -1729,7 +1729,7 @@ pub fn futex_wake(l4: u64, addr: u64, n: u64) -> u64 {
 /// FUTEX_REQUEUE: addr에서 기다리는 스레드를 wake개 깨우고, 그다음 move개는 깨우지 않고 addr2로 옮겨요.
 /// (pthread_cond_broadcast가 써요: 모두 깨우면 한꺼번에 뮤텍스로 몰려드니, 하나만 깨우고 나머지는 뮤텍스 줄로 옮겨요.)
 /// (깨운 수, 옮긴 수)를 돌려줘요.
-pub fn futex_requeue(l4: u64, addr: u64, wake_n: u64, addr2: u64, mv: u64) -> (u64, u64) {
+pub fn futex_requeue(l4: u64, addr: u64, wake_n: u64, l4b: u64, addr2: u64, mv: u64) -> (u64, u64) {
     let mut guard = SCHED.lock();
     let Some(s) = guard.as_mut() else { return (0, 0) };
     let (mut woken, mut moved) = (0, 0);
@@ -1741,7 +1741,7 @@ pub fn futex_requeue(l4: u64, addr: u64, wake_n: u64, addr2: u64, mv: u64) -> (u
                     wake(t);
                     woken += 1;
                 } else if moved < mv {
-                    t.state = State::WaitingForFutex { l4, addr: addr2, until };
+                    t.state = State::WaitingForFutex { l4: l4b, addr: addr2, until };
                     moved += 1;
                 } else {
                     break;

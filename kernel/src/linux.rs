@@ -1482,31 +1482,45 @@ const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 
 /// mmap: 메모리를 받아요. 익명(MAP_ANONYMOUS)이면 0으로 찬 메모리, 아니면 파일 내용.
 /// 익명 메모리는 페이지를 바로 붙이지 않고 쓸 때 붙여요(vm.rs). 그래서 커다랗게 받아도 쓴 만큼만 들어요.
-/// 파일은 지금 바로 복사해 넣어요(MAP_PRIVATE: 바꿔도 파일은 그대로). MAP_SHARED로 파일을 쓰는 건 아직 못 해요.
+/// 파일은 지금 바로 복사해 넣어요(MAP_PRIVATE: 바꿔도 파일은 그대로).
+/// (27단계) MAP_SHARED는 shm.rs: 램디스크 파일이면 파일 페이지의 프레임을 모두가 같이 붙이고,
+/// 익명이면 0으로 찬 프레임을 지금 다 붙여서 fork한 자식과 같이 써요. 디스크 파일의 쓰기 가능 MAP_SHARED는 아직 못 해요.
 fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> SysResult {
     if len == 0 || offset % PAGE_SIZE != 0 {
         return Err(SysError::Invalid);
     }
     let len = vm::page_up(len);
     let anonymous = flags & MAP_ANONYMOUS != 0;
+    let shared = flags & MAP_SHARED != 0;
     let file = if anonymous {
         None
     } else {
         match syscall::handle(fd)? {
             Handle::File { file, writable } => {
-                if flags & MAP_SHARED != 0 && prot & 2 != 0 {
-                    // 공유 쓰기 매핑: 쓴 내용이 파일로 돌아가야 하는데, 그걸 아직 못 해요.
-                    let _ = writable;
-                    return Err(SysError::NoDevice);
+                if shared && prot & 2 != 0 {
+                    if !matches!(file, vfs::FileId::Ram(_)) {
+                        // 공유 쓰기 매핑: 쓴 내용이 디스크 파일로 돌아가야 하는데, 그걸 아직 못 해요.
+                        return Err(SysError::NoDevice);
+                    }
+                    if !writable {
+                        return Err(SysError::Access);
+                    }
                 }
                 Some(file)
             }
             _ => return Err(SysError::NoDevice),
         }
     };
+    // 같이 쓰는 매핑: 익명이거나 램디스크 파일
+    let shm_ino = match file {
+        Some(vfs::FileId::Ram(i)) if shared => Some(i),
+        _ => None,
+    };
+    let shared_kind = shared && (anonymous || shm_ino.is_some());
     crate::security::check_wx(prot, "mmap")?;
     let page_flags = vm::prot_to_flags(prot);
-    let region = |start: u64| Region { start, end: start + len, flags: page_flags, kind: Kind::Mmap };
+    let kind = if shared_kind { Kind::Shared } else { Kind::Mmap };
+    let region = |start: u64| Region { start, end: start + len, flags: page_flags, kind };
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
     let (l4, start) = if fixed {
         if addr % PAGE_SIZE != 0 || addr < USER_START || addr.checked_add(len).map_or(true, |e| e > USER_STACK_GUARD) {
@@ -1533,6 +1547,39 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
         })
         .ok_or(SysError::NoMemory)?
     };
+    if shared_kind {
+        // PROT_NONE도 프레임은 붙여 둬요(USER 비트 없이). 나중에 mprotect로 열면 같은 프레임이 보여요.
+        let map_flags = if page_flags == 0 { memory::NO_EXECUTE } else { page_flags } | memory::SHARED_MAP;
+        let size = match file {
+            Some(f) => vfs::size(f)? as u64,
+            None => u64::MAX,
+        };
+        let mut page = start;
+        let mut added = 0;
+        while page < start + len {
+            let file_at = offset + (page - start);
+            if file_at >= size {
+                break; // 파일 끝 뒤: 붙이지 않아요(건드리면 잘못된 접근).
+            }
+            let frame = match shm_ino {
+                Some(ino) => crate::shm::file_page(ino, file_at / PAGE_SIZE),
+                None => crate::shm::anon_page(),
+            };
+            let Some(frame) = frame else {
+                sys_munmap(start, len)?;
+                return Err(SysError::NoMemory);
+            };
+            if memory::map(l4, page, frame, map_flags).is_err() {
+                memory::release_frame(frame);
+                sys_munmap(start, len)?;
+                return Err(SysError::NoMemory);
+            }
+            added += 1;
+            page += PAGE_SIZE;
+        }
+        scheduler::with_current(|t| t.user.as_ref().unwrap().mm().pages += added);
+        return Ok(start);
+    }
     if let Some(file) = file {
         // 파일 내용을 지금 복사해 넣어요. 페이지를 붙일 땐 쓰기 가능으로 붙였다가 끝나고 원래 권한으로 바꿔요.
         let size = vfs::size(file)? as u64;
@@ -2131,6 +2178,16 @@ fn sys_arch_prctl(code: u64, addr: u64) -> SysResult {
 ///   FUTEX_WAIT_BITSET(9), FUTEX_WAKE_BITSET(10): 시간 제한이 절대 시각이에요. 비트 집합은 "모두"로만 봐요.
 /// FUTEX_PRIVATE_FLAG(128)는 "이 프로세스 안에서만"이라는 뜻인데, 우리는 언제나 (주소 공간, 주소)로 구별해서 같아요.
 /// 기다리는 스레드는 주소 공간(L4)과 가상 주소로 찾아요. 같은 프로세스의 스레드는 L4가 같아요.
+/// (27단계) futex의 "누구를 기다리나" 열쇠. 보통은 (주소 공간, 가상 주소)예요. MAP_SHARED 페이지면
+/// 프로세스마다 가상 주소가 달라도 같은 프레임이니 (0, 물리 주소)로 해요. 그래야 다른 프로세스의
+/// sem_post(FUTEX_WAKE)가 sem_wait(FUTEX_WAIT)로 자는 프로세스를 깨워요(Python multiprocessing의 잠금).
+fn futex_key(l4: u64, addr: u64) -> (u64, u64) {
+    match memory::shared_phys(l4, addr) {
+        Some(phys) => (0, phys),
+        None => (l4, addr),
+    }
+}
+
 fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) -> SysResult {
     const FUTEX_CLOCK_REALTIME: u64 = 256;
     let cmd = op & 0x7f;
@@ -2175,7 +2232,7 @@ fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) 
                     if crate::interrupts::TICKS.load(Ordering::Relaxed) >= until {
                         return Err(SysError::TimedOut);
                     }
-                    Ok(Some(scheduler::futex_sleep(l4, addr, until)))
+                    Ok(Some({ let (k, a) = futex_key(l4, addr); scheduler::futex_sleep(k, a, until) }))
                 })?;
                 if r == Some(true) {
                     return Ok(0);
@@ -2198,7 +2255,7 @@ fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) 
             if cmd == 10 && val3 as u32 == 0 {
                 return Err(SysError::Invalid);
             }
-            Ok(scheduler::futex_wake(l4, addr, val.min(i32::MAX as u64)))
+            { let (k, a) = futex_key(l4, addr); Ok(scheduler::futex_wake(k, a, val.min(i32::MAX as u64))) }
         }
         3 | 4 => {
             // val2(옮길 수)는 timeout 자리로 와요.
@@ -2211,7 +2268,8 @@ fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) 
                     return Err(SysError::Again);
                 }
             }
-            let (woken, moved) = scheduler::futex_requeue(l4, addr, val.min(i32::MAX as u64), addr2, timeout.min(i32::MAX as u64));
+            let ((k, a), (k2, a2)) = (futex_key(l4, addr), futex_key(l4, addr2));
+            let (woken, moved) = scheduler::futex_requeue(k, a, val.min(i32::MAX as u64), k2, a2, timeout.min(i32::MAX as u64));
             Ok(if cmd == 4 { woken + moved } else { woken })
         }
         5 => {
@@ -2242,7 +2300,7 @@ fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) 
                 b.copy_from_slice(&new.to_le_bytes());
                 Ok(old)
             })?;
-            let mut woken = scheduler::futex_wake(l4, addr, val.min(i32::MAX as u64));
+            let mut woken = { let (k, a) = futex_key(l4, addr); scheduler::futex_wake(k, a, val.min(i32::MAX as u64)) };
             let ok = match cmp {
                 0 => old == cmparg,
                 1 => old != cmparg,
@@ -2253,7 +2311,7 @@ fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) 
                 _ => return Err(SysError::NoSys),
             };
             if ok {
-                woken += scheduler::futex_wake(l4, addr2, timeout.min(i32::MAX as u64));
+                woken += { let (k, a) = futex_key(l4, addr2); scheduler::futex_wake(k, a, timeout.min(i32::MAX as u64)) };
             }
             Ok(woken)
         }

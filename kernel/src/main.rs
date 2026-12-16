@@ -81,6 +81,7 @@ mod signal;
 mod smp;
 mod socket;
 mod serial;
+mod shm;
 mod syscall;
 mod task;
 mod vfs;

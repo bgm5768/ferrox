@@ -344,8 +344,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (26.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 26.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (27.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 27.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -849,7 +849,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 26.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 27.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1276,7 +1276,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n26.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n27.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1718,6 +1718,55 @@ def stage23_tests(check):
               bool(secs) and 1800000000 <= int(secs.group(1)) < 1800000000 + 600, out or "")
     finally:
         m.quit()
+
+
+def stage27_tests(m, check):
+    """(27단계) git과 Python, 그리고 그 둘에 필요했던 공유 메모리(MAP_SHARED)."""
+    out = m.run("rm -rf /disk/g && mkdir /disk/g && cd /disk/g && git init -q && git config user.name T && git config user.email t@ferrox && "
+                "echo a > f && git add f && git commit -qm one && git checkout -qb side && echo b >> f && git commit -qam two && "
+                "git checkout -q main && git merge -q side && git log --format=%s | cat && git branch --show-current && "
+                "git gc -q && git fsck && git count-objects -v | grep in-pack; echo rc=$?; cd /", timeout=60) or ""
+    check("git: init, commit, branch, merge, gc and fsck on /disk (default branch main from /etc/gitconfig)",
+          "two\none\n" in out.replace("\r", "") and "main" in out and "in-pack: 6" in out and "rc=0" in out, out)
+    out = m.run("rm -rf /tmp/g2 && git clone -q /disk/g /tmp/g2 && cd /tmp/g2 && echo c >> f && git diff --stat | cat && git stash -q && "
+                "git status --short | wc -l && git log --oneline | wc -l; echo rc=$?; cd /; rm -rf /tmp/g2 /disk/g", timeout=60) or ""
+    check("git: clone a local repository, diff --stat, stash",
+          "1 file changed, 1 insertion(+)" in out and "rc=0" in out and out.replace("\r", "").count("\n2\n") + out.replace("\r", "").count("\n0\n") >= 2, out)
+    out = m.run("python3 -c 'import sys, json, zlib, hashlib; print(sys.version.split()[0], json.dumps({\"a\": 1}), "
+                "len(zlib.decompress(zlib.compress(b\"x\" * 1000))), hashlib.sha256(b\"abc\").hexdigest()[:8])'; echo rc=$?") or ""
+    check("python: Python 3.12 starts from /usr/lib/python312.zip (json, zlib, hashlib)",
+          '3.12.3 {"a": 1} 1000 ba7816bf' in out and "rc=0" in out, out)
+    out = m.run("python3 -c 'import sqlite3; c = sqlite3.connect(\"/disk/t.db\"); c.execute(\"create table t(x)\"); "
+                "c.executemany(\"insert into t values(?)\", [(i,) for i in range(100)]); c.commit(); "
+                "print(c.execute(\"select sum(x) from t\").fetchone()[0], sqlite3.sqlite_version)'; rm -f /disk/t.db; echo rc=$?") or ""
+    check("python: sqlite3 writes a database file on /disk", "4950 3.45.1" in out and "rc=0" in out, out)
+    out = m.run("python3 -c 'import ctypes, os; libc = ctypes.CDLL(None); g = ctypes.CDLL(\"libgreet.so\"); "
+                "print(libc.strlen(b\"ferrox\"), libc.getpid() == os.getpid(), ctypes.c_int.in_dll(g, \"greet_calls\").value)'; echo rc=$?") or ""
+    check("python: ctypes calls into the C library and dlopens /lib/libgreet.so", "6 True 0" in out and "rc=0" in out, out)
+    out = m.run("python3 -c 'import subprocess, threading, asyncio; r = subprocess.run([\"echo\", \"hi\"], capture_output=True, text=True); "
+                "t = [threading.Thread(target=lambda: None) for _ in range(4)]; [x.start() for x in t]; [x.join() for x in t]; "
+                "print(r.stdout.strip(), asyncio.run(asyncio.sleep(0.01, result=\"async\")))'; echo rc=$?") or ""
+    check("python: subprocess, threads and asyncio", "hi async" in out and "rc=0" in out, out)
+    out = m.run("python3 -c 'import http.server, threading, urllib.request; "
+                "s = http.server.HTTPServer((\"127.0.0.1\", 0), http.server.SimpleHTTPRequestHandler); "
+                "threading.Thread(target=s.serve_forever, daemon=True).start(); "
+                "print(urllib.request.urlopen(\"http://127.0.0.1:%d/etc/hostname\" % s.server_port).status)'; echo rc=$?", timeout=60) or ""
+    check("python: http.server and urllib talk over 127.0.0.1", "200" in out and "rc=0" in out, out)
+    out = m.run("readlink /dev/shm; python3 -c 'import multiprocessing as mp\n"
+                "def add(v):\n    for _ in range(100):\n        with v.get_lock(): v.value += 1\n"
+                "v = mp.Value(\"i\", 0); ps = [mp.Process(target=add, args=(v,)) for _ in range(3)]; [p.start() for p in ps]; [p.join() for p in ps]\n"
+                "q = mp.Queue(); mp.Process(target=q.put, args=(\"queued\",)).start()\n"
+                "with mp.Pool(2) as pool: r = pool.map(abs, [-1, -2, -3])\n"
+                "from multiprocessing import shared_memory\n"
+                "sm = shared_memory.SharedMemory(create=True, size=16); sm.buf[:3] = b\"abc\"\n"
+                "def show(n):\n    s = shared_memory.SharedMemory(n); print(bytes(s.buf[:3]).decode()); s.close()\n"
+                "p = mp.Process(target=show, args=(sm.name,)); p.start(); p.join(); sm.close(); sm.unlink()\n"
+                "print(v.value, q.get(timeout=20), r)'; echo rc=$?", timeout=120) or ""
+    check("python: multiprocessing Value (lock in shared memory), Queue, Pool and shared_memory across processes",
+          "/run/shm" in out and "abc" in out and "300 queued [1, 2, 3]" in out and "rc=0" in out, out)
+    out = m.run("cshm all; echo rc=$?", timeout=60) or ""
+    check("shared memory: MAP_SHARED anonymous and file mappings across fork, coherent with read/write, process-shared semaphores",
+          "sem: count=8000" in out and "\nok" in out.replace("\r", "") and "rc=0" in out, out)
 
 
 def stage26_tests(m, check):
@@ -2209,6 +2258,9 @@ def main():
 
         # ---- (26단계) 동적 링크 ---------------------------------------------------------
         stage26_tests(m, check)
+
+        # ---- (27단계) git, Python, 공유 메모리 ---------------------------------------------
+        stage27_tests(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

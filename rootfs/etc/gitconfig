@@ -1,0 +1,3 @@
+# /etc/gitconfig: (27단계) 모든 사용자의 git 기본값
+[init]
+	defaultBranch = main

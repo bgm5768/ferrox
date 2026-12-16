@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 26!
+Welcome to Ferrox stage 27!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -193,6 +193,16 @@ libraries in /lib, maps them with mmap and links them. Try:
   cdynlib            uses /lib/libgreet.so
   cdlopen            loads libgreet.so at run time with dlopen
   ldd /bin/cdynlib   lists the shared libraries a program needs
+
+New in stage 27: git and Python 3.12. Both are the real programs, not
+rewrites. git keeps repositories on /disk like on Linux (no https clone
+yet: there is no OpenSSL). Python has its standard library in
+/usr/lib/python312.zip, with sqlite3, ctypes, asyncio and multiprocessing.
+mmap(MAP_SHARED) is now real shared memory, so processes can share a lock
+or a buffer (/dev/shm). Try:
+  git init /disk/notes      start a repository
+  python3                   the Python prompt (exit() to leave)
+  python3 -m http.server    serve the current folder on port 8000
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

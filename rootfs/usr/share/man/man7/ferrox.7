@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-16 "Ferrox 26" "Ferrox Manual"
+.TH FERROX 7 2026-12-16 "Ferrox 27" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -133,6 +133,20 @@ www server on port 8081. Its self-signed certificate is
 .B curl
 checks servers against the Mozilla root certificates in
 .BR /etc/ssl/certs/ca-certificates.crt .
+.SH GIT AND PYTHON
+.B git
+(2.43) and
+.B python3
+(3.12) are the real programs. git has no https transport (there is no
+OpenSSL): it clones local paths and over ssh. Python's standard library is
+.BR /usr/lib/python312.zip ;
+sqlite3, ctypes, asyncio, threads and multiprocessing work, ssl, readline,
+lzma, bz2 and curses are left out.
+.BR mmap (2)
+with MAP_SHARED is shared memory between processes;
+.B /dev/shm
+points to
+.BR /run/shm .
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -202,7 +216,7 @@ ssh host keys and the HTTPS key and certificate.
 .B /README.txt
 notes for every stage.
 .SH LIMITS
-No dynamic linking, no IPv6, no eventfd,
+No IPv6, no eventfd, no https in git or Python,
 no mounting of new file systems, and the console font has no Korean
 characters.
 .SH SEE ALSO
@@ -210,6 +224,7 @@ characters.
 .BR dropbear (8),
 .BR dbclient (1),
 .BR nano (1),
+.BR python3 (1),
 .BR man (1),
 .BR sudo (8),
 .BR sudoers (5),

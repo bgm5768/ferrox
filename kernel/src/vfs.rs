@@ -840,7 +840,12 @@ const DISK_CHUNK: usize = 64 * 1024;
 
 pub fn read(id: FileId, offset: usize, buf: &mut [u8]) -> Result<usize, SysError> {
     match id {
-        FileId::Ram(i) => ram(|r| r.read(i, offset, buf)),
+        FileId::Ram(i) => {
+            // (27단계) MAP_SHARED로 붙인 페이지가 있으면 그 프레임이 진짜 내용이에요.
+            let n = ram(|r| r.read(i, offset, buf))?;
+            crate::shm::overlay_read(i, offset, &mut buf[..n]);
+            Ok(n)
+        }
         FileId::Disk(i) => {
             let mut done = 0;
             while done < buf.len() {
@@ -867,9 +872,18 @@ pub fn read(id: FileId, offset: usize, buf: &mut [u8]) -> Result<usize, SysError
     }
 }
 
+/// (27단계) 램디스크 파일 내용 그대로(MAP_SHARED 페이지를 덮지 않고). shm.rs가 새 페이지를 채울 때 써요.
+pub fn read_ram_raw(ino: usize, offset: usize, buf: &mut [u8]) -> Result<usize, SysError> {
+    ram(|r| r.read(ino, offset, buf))
+}
+
 pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
     match id {
-        FileId::Ram(i) => ram(|r| r.write(i, offset, bytes)),
+        FileId::Ram(i) => {
+            let n = ram(|r| r.write(i, offset, bytes))?;
+            crate::shm::write_through(i, offset, &bytes[..n]);
+            Ok(n)
+        }
         FileId::Disk(i) => {
             let mut done = 0;
             while done < bytes.len() {
@@ -902,7 +916,11 @@ fn let_interrupts_in() {
 
 pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
     match id {
-        FileId::Ram(i) => ram(|r| r.set_size(i, len as usize)),
+        FileId::Ram(i) => {
+            ram(|r| r.set_size(i, len as usize))?;
+            crate::shm::truncate(i, len as usize);
+            Ok(())
+        }
         FileId::Disk(i) => disk(|d| d.set_size(i, len)),
         FileId::Dev(_) => Ok(()),
         FileId::Proc(_) => Err(SysError::Perm),
@@ -1097,7 +1115,8 @@ const DEV_TABLE: &[(u16, &str, u32, u64)] = &[
     (DEV_HDB, "hdb", S_IFBLK | 0o660, 0x340),
     (DEV_PTS, "pts", S_IFDIR | 0o755, 0),
     (DEV_PTMX, "ptmx", S_IFCHR | 0o666, 0x502),
-    (DEV_SHM, "shm", S_IFDIR | 0o1777, 0),
+    // (27단계) /dev/shm -> /run/shm: musl의 sem_open과 shm_open이 여기에 파일을 만들어요(램디스크라 MAP_SHARED가 돼요).
+    (DEV_SHM, "shm", S_IFLNK | 0o777, 0),
     (DEV_STDIN, "stdin", S_IFLNK | 0o777, 0),
     (DEV_STDOUT, "stdout", S_IFLNK | 0o777, 0),
     (DEV_STDERR, "stderr", S_IFLNK | 0o777, 0),
@@ -1131,7 +1150,7 @@ fn dev_lookup(dir: u16, name: &str) -> Result<u16, SysError> {
         };
     }
     if dir != DEV_ROOT {
-        return Err(if dir == DEV_PTS || dir == DEV_SHM { SysError::NotFound } else { SysError::NotDir });
+        return Err(if dir == DEV_PTS { SysError::NotFound } else { SysError::NotDir });
     }
     DEV_TABLE.iter().find(|e| e.1 == name).map(|e| e.0).ok_or(SysError::NotFound)
 }
@@ -1199,7 +1218,6 @@ fn dev_readdir(d: u16) -> Result<Vec<DirEnt>, SysError> {
             v.insert(0, DirEnt { name: String::from("ptmx"), ino: 2, mode: S_IFCHR });
             Ok(v)
         }
-        DEV_SHM => Ok(Vec::new()),
         _ => Err(SysError::NotDir),
     }
 }
@@ -1211,6 +1229,7 @@ fn dev_readlink(d: u16) -> Result<String, SysError> {
         DEV_STDERR => Ok(String::from("/proc/self/fd/2")),
         DEV_FD => Ok(String::from("/proc/self/fd")),
         DEV_LOG => Ok(String::from("/run/log")),
+        DEV_SHM => Ok(String::from("/run/shm")),
         _ => Err(SysError::Invalid),
     }
 }
@@ -1227,7 +1246,7 @@ fn dev_read(d: u16, buf: &mut [u8]) -> Result<usize, SysError> {
             Ok(buf.len())
         }
         DEV_KMSG => Ok(0),
-        DEV_ROOT | DEV_PTS | DEV_SHM => Err(SysError::IsDir),
+        DEV_ROOT | DEV_PTS => Err(SysError::IsDir),
         _ => Err(SysError::NoDevice),
     }
 }

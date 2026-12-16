@@ -163,6 +163,28 @@ fn main() {
             Err(_) => println!("cargo:warning=c/ports/bin/{} is missing: {} is left out (run sh c/ports/build.sh)", name, path),
         }
     }
+    // (27단계) git: 하위 명령은 대부분 git 안에 있어요. ssh로 clone/push할 때 상대가 부르는 이름도 git으로 이어요.
+    match fs::read(ports.join("git")) {
+        Ok(data) => {
+            entries.insert("/usr/bin/git".to_string(), file(0o755, data));
+            for link in ["/usr/bin/git-upload-pack", "/usr/bin/git-receive-pack", "/usr/bin/git-upload-archive"] {
+                entries.insert(link.to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"git".to_vec() });
+            }
+        }
+        Err(_) => println!("cargo:warning=c/ports/bin/git is missing: git is left out (run sh c/ports/build.sh git)"),
+    }
+    // (27단계) Python 3.12: 확장 모듈을 모두 안에 넣은 정적 python3 하나와, 미리 컴파일한 표준 라이브러리 zip이에요.
+    // python3는 /usr/lib/python312.zip을 보고 자기 자리(prefix=/usr)를 알아요.
+    match (fs::read(ports.join("python3")), fs::read(ports.join("python312.zip"))) {
+        (Ok(bin), Ok(zip)) => {
+            entries.insert("/usr/bin/python3".to_string(), file(0o755, bin));
+            entries.insert("/usr/lib/python312.zip".to_string(), file(0o644, zip));
+            for link in ["/usr/bin/python", "/usr/bin/python3.12"] {
+                entries.insert(link.to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"python3".to_vec() });
+            }
+        }
+        _ => println!("cargo:warning=c/ports/bin/python3 or python312.zip is missing: python is left out (run sh c/ports/build.sh python)"),
+    }
     match fs::read(ports.join("ca-certificates.crt")) {
         Ok(data) => {
             entries.insert("/etc/ssl/certs/ca-certificates.crt".to_string(), file(0o644, data));
@@ -221,7 +243,10 @@ fn main() {
     // 폴더: 일반 사용자 user(1000)의 집, 그 밖의 표준 폴더
     for (dir, mode, uid) in [("/home/user", 0o755, 1000), ("/usr/local/bin", 0o755, 0), ("/var/run", 0o755, 0),
                              ("/run", 0o755, 0), ("/etc/profile.d", 0o755, 0), ("/opt", 0o755, 0), ("/srv", 0o755, 0),
-                             ("/var/db/sudo", 0o700, 0), ("/var/db/sudo/lectured", 0o700, 0), ("/usr/share/man", 0o755, 0)] {
+                             ("/var/db/sudo", 0o700, 0), ("/var/db/sudo/lectured", 0o700, 0), ("/usr/share/man", 0o755, 0),
+                             // (27단계) python3는 lib-dynload가 있어야 exec_prefix를 찾았다고 봐요(빈 폴더). git init은 templates를 봐요.
+                             ("/usr/lib/python3.12", 0o755, 0), ("/usr/lib/python3.12/lib-dynload", 0o755, 0), ("/run/shm", 0o1777, 0),
+                             ("/usr/share/git-core", 0o755, 0), ("/usr/share/git-core/templates", 0o755, 0)] {
         entries.insert(dir.to_string(), Entry { mode: S_IFDIR | mode, uid, gid: uid, data: Vec::new() });
     }
     // (10단계) 패키지 서명을 확인할 공개 키. 공개 키(.pub)만 넣어요. 비밀 키(.secret)는 절대 넣지 않아요.

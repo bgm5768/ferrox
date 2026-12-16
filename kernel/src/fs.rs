@@ -59,6 +59,10 @@ pub struct FileSystem {
     nodes: Vec<Option<Inode>>,
     /// 빈 칸 번호들(다시 쓸 자리)
     free: Vec<usize>,
+    /// (27단계) 칸마다 몇 번 다시 쓰였나. stat의 아이노드 번호에 섞어서, 지운 파일의 번호가 곧바로
+    /// 새 파일에 다시 나오지 않게 해요. musl의 sem_open은 (장치, 아이노드)가 같으면 이미 붙인 세마포어를
+    /// 돌려줘서, 지웠지만 아직 붙어 있는 세마포어와 새 세마포어가 섞였어요(Python multiprocessing이 멈췄어요).
+    gens: Vec<u32>,
     /// 파일 내용의 총 바이트 수
     total: usize,
 }
@@ -83,7 +87,7 @@ pub struct ListEntry {
 /// 옛 형식("MYOSINIT", 모드 칸 없음)도 읽어요(모두 보통 파일, 0755).
 pub fn init(image: &[u8]) -> Result<(usize, usize), &'static str> {
     let now = Time::now();
-    let mut fs = FileSystem { nodes: Vec::new(), free: Vec::new(), total: 0 };
+    let mut fs = FileSystem { nodes: Vec::new(), free: Vec::new(), gens: Vec::new(), total: 0 };
     fs.nodes.push(Some(Inode::new(Kind::Dir(Vec::new()), 0o755, 0, 0, now)));
     let mut reader = Reader { bytes: image, pos: 0 };
     let magic = reader.take(8)?;
@@ -255,6 +259,11 @@ impl FileSystem {
                 self.total -= d.len();
             }
             self.nodes[ino] = None;
+            if self.gens.len() <= ino {
+                self.gens.resize(ino + 1, 0);
+            }
+            self.gens[ino] = self.gens[ino].wrapping_add(1);
+            crate::shm::forget(ino); // (27단계) MAP_SHARED 페이지 표의 몫도 내려놔요.
             self.free.push(ino);
         }
     }
@@ -446,9 +455,15 @@ impl FileSystem {
             rdev: 0,
             blocks: size.div_ceil(4096) * 8,
             blksize: 4096,
-            ino: ino as u64 + 1,
+            ino: self.stat_ino(ino),
             dev: crate::vfs::DEV_RAM,
         })
+    }
+
+    /// stat과 getdents가 보여 줄 아이노드 번호: 칸 번호 + 1, 그 칸을 다시 쓴 횟수는 위 32비트에.
+    fn stat_ino(&self, ino: usize) -> u64 {
+        let gen = self.gens.get(ino).copied().unwrap_or(0) as u64;
+        (ino as u64 + 1) | (gen << 32)
     }
 
     pub fn is_dir(&self, ino: usize) -> Result<bool, SysError> {
@@ -592,7 +607,7 @@ impl FileSystem {
         let mut out = Vec::new();
         for (name, child) in self.entries(dir)? {
             let mode = self.inode(*child).map(|n| n.type_bits()).unwrap_or(S_IFREG);
-            out.push(DirEnt { name: name.clone(), ino: *child as u64 + 1, mode });
+            out.push(DirEnt { name: name.clone(), ino: self.stat_ino(*child), mode });
         }
         Ok(out)
     }

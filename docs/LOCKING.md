@@ -32,6 +32,7 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 52 | fd-table | 프로세스의 열린 파일 표 | `task.rs` |
 | 54 | mm | 프로세스의 주소 공간 장부(영역 목록, brk) | `task.rs` |
 | 60 | kstack | 커널 스택 모음 | `kstack.rs` |
+| 61 | shm | (27단계) MAP_SHARED로 붙인 램디스크 파일 페이지 표 (inode, 페이지) → 프레임 | `shm.rs` |
 | 62 | cow-shared | copy-on-write로 나눠 쓰는 페이지의 사용 수 | `memory.rs` |
 | 64 | frames | 물리 메모리 프레임 할당 | `memory.rs` |
 | 70 | nic-tx | e1000 보내기 링(빈 칸, 꼬리) | `e1000.rs` |
