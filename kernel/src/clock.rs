@@ -19,10 +19,57 @@ fn cmos(reg: u8) -> u8 {
     }
 }
 
-fn read_raw() -> [u8; 7] {
+fn read_raw() -> Option<[u8; 7]> {
     // 0x0A 칸의 비트 7 = 시계가 지금 값을 바꾸는 중. 끝날 때까지 기다려요.
-    while cmos(0x0a) & 0x80 != 0 {}
-    [cmos(0x00), cmos(0x02), cmos(0x04), cmos(0x07), cmos(0x08), cmos(0x09), cmos(0x32)]
+    // (23단계) RTC가 없는 기계(Firecracker)에서는 포트가 0xFF를 돌려줘서 이 비트가 늘 1이에요. 끝없이 기다리지 않아요
+    // (바꾸는 중 표시는 2 ms 안에 꺼져요).
+    let mut tries = 0u32;
+    while cmos(0x0a) & 0x80 != 0 {
+        tries += 1;
+        if tries > 200_000 {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+    Some([cmos(0x00), cmos(0x02), cmos(0x04), cmos(0x07), cmos(0x08), cmos(0x09), cmos(0x32)])
+}
+
+/// (23단계) 시각을 어디서 얻었나요?
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Rtc,
+    /// 커널 명령줄의 `ferrox.time=<유닉스 시간>` (RTC가 없는 microVM에서 호스트가 알려 줘요)
+    Cmdline,
+    /// 아무 데서도 못 얻었어요. 1970년부터 시작해요.
+    None,
+}
+
+/// 부팅 때 한 번: RTC를 읽고, 없거나 이상하면 명령줄의 ferrox.time=을 써요. (시각, 출처)를 돌려줘요.
+pub fn init_any() -> (u64, Source) {
+    if let Some(epoch) = read_rtc() {
+        set_boot_epoch(epoch);
+        return (epoch, Source::Rtc);
+    }
+    let given = crate::pvh::cmdline()
+        .split_ascii_whitespace()
+        .find_map(|w| w.strip_prefix("ferrox.time="))
+        .and_then(|v| v.parse::<u64>().ok());
+    match given {
+        Some(epoch) => {
+            set_boot_epoch(epoch);
+            (epoch, Source::Cmdline)
+        }
+        None => {
+            set_boot_epoch(0);
+            (0, Source::None)
+        }
+    }
+}
+
+fn set_boot_epoch(epoch: u64) {
+    // 부팅 뒤 이미 지난 틱만큼 빼서 "틱 0일 때의 시각"으로 적어 둬요.
+    let ticks = crate::interrupts::TICKS.load(Ordering::Relaxed);
+    BOOT_EPOCH.store(epoch.saturating_sub(ticks / crate::pic::TIMER_HZ as u64), Ordering::Relaxed);
 }
 
 /// 그레고리력 날짜를 1970-01-01부터 며칠째인지로 바꿔요.
@@ -36,16 +83,21 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// 부팅 때 한 번 RTC를 읽어요. 읽은 시각(유닉스 시간)을 돌려줘요.
-pub fn init() -> u64 {
+/// RTC를 읽어 유닉스 시간으로. RTC가 없거나 값이 말이 안 되면 None.
+fn read_rtc() -> Option<u64> {
     // 두 번 같은 값이 나올 때까지 읽어요(읽는 도중에 초가 넘어갈 수 있어서요).
-    let mut a = read_raw();
-    loop {
-        let b = read_raw();
+    let mut a = read_raw()?;
+    let mut same = false;
+    for _ in 0..10 {
+        let b = read_raw()?;
         if a == b {
+            same = true;
             break;
         }
         a = b;
+    }
+    if !same || a.iter().all(|&v| v == 0xff) {
+        return None;
     }
     let status_b = cmos(0x0b);
     let bcd = status_b & 0x04 == 0; // 비트 2가 0이면 숫자가 BCD(0x59 = 59)로 들어 있어요.
@@ -66,12 +118,11 @@ pub fn init() -> u64 {
     let mut year = conv(a[5]) as i64;
     let century = conv(a[6]) as i64;
     year += if (19..=21).contains(&century) { century * 100 } else { 2000 };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
     let epoch = days_from_civil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec;
-    let epoch = epoch.max(0) as u64;
-    // 부팅 뒤 이미 지난 틱만큼 빼서 "틱 0일 때의 시각"으로 적어 둬요.
-    let ticks = crate::interrupts::TICKS.load(Ordering::Relaxed);
-    BOOT_EPOCH.store(epoch.saturating_sub(ticks / crate::pic::TIMER_HZ as u64), Ordering::Relaxed);
-    epoch
+    Some(epoch.max(0) as u64)
 }
 
 /// 부팅 뒤 지난 시간(나노초). 타이머 틱이 10 ms라서 10 ms 단위로 늘어요.

@@ -165,6 +165,63 @@ fn checksum_ok(address: u64, len: usize) -> bool {
 }
 
 /// MADT에서 켤 수 있는 CPU들의 로컬 APIC ID를 모아요.
+/// (23단계) ACPI가 없을 때(QEMU microvm acpi=off, 옛 Firecracker): 인텔 MP 표에서 CPU의 로컬 APIC ID를 찾아요.
+/// "_MP_" 떠 있는 포인터(16바이트 경계)를 EBDA 첫 1 KiB, 기본 메모리 마지막 1 KiB, 0xF0000~0xFFFFF에서 찾고,
+/// 그것이 가리키는 "PCMP" 설정 표에서 프로세서 칸(종류 0, 20바이트, 켜짐 비트)을 모아요.
+pub fn mp_table_cpus() -> Result<Vec<u32>, &'static str> {
+    let ebda = (phys::<u16>(0x40e) as u64) << 4;
+    let mut areas: Vec<(u64, u64)> = Vec::new();
+    if (0x80000..0xa0000).contains(&ebda) {
+        areas.push((ebda, 1024));
+    }
+    areas.push((0x9fc00, 1024));
+    areas.push((0xf0000, 0x10000));
+    let mut fp = None;
+    'search: for (start, len) in areas {
+        let mut a = start;
+        while a + 16 <= start + len {
+            if phys::<[u8; 4]>(a) == *b"_MP_" && phys::<u8>(a + 8) == 1 && checksum_ok(a, 16) {
+                fp = Some(a);
+                break 'search;
+            }
+            a += 16;
+        }
+    }
+    let fp = fp.ok_or("no MP floating pointer")?;
+    let table = phys::<u32>(fp + 4) as u64;
+    if table == 0 {
+        return Err("MP default configuration (no table)");
+    }
+    if phys::<[u8; 4]>(table) != *b"PCMP" {
+        return Err("bad MP table signature");
+    }
+    let len = phys::<u16>(table + 4) as u64;
+    if !checksum_ok(table, len as usize) {
+        return Err("bad MP table checksum");
+    }
+    // 칸 수(34번 칸)는 0으로 두는 만드는 쪽도 있어서(QEMU microvm) 표 길이 끝까지 읽어요.
+    let mut ids = Vec::new();
+    let mut at = table + 44;
+    while at < table + len {
+        match phys::<u8>(at) {
+            0 => {
+                let id = phys::<u8>(at + 1);
+                let flags = phys::<u8>(at + 3);
+                if flags & 1 != 0 {
+                    ids.push(id as u32);
+                }
+                at += 20;
+            }
+            1..=4 => at += 8,
+            _ => return Err("unknown MP table entry"),
+        }
+    }
+    if ids.is_empty() {
+        return Err("no processors in the MP table");
+    }
+    Ok(ids)
+}
+
 pub fn madt_cpus(rsdp: u64) -> Result<Vec<u32>, &'static str> {
     let sig: [u8; 8] = phys(rsdp);
     if &sig != b"RSD PTR " {

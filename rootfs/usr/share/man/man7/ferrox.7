@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-16 "Ferrox 22" "Ferrox Manual"
+.TH FERROX 7 2026-12-16 "Ferrox 23" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -13,7 +13,8 @@ It boots with BIOS or UEFI, or directly from the virtual machine manager
 with no firmware at all (PVH, the entry point Firecracker and QEMU
 .B -kernel
 use), uses every CPU it is given (SMP), drives
-e1000 and virtio-net network cards, and keeps files on a RAM disk
+e1000 and virtio-net network cards (on PCI, or virtio-mmio in a microVM
+with no PCI), and keeps files on a RAM disk
 (/) and on a small disk (/disk).
 .SH LOGGING IN
 The kernel starts
@@ -138,6 +139,19 @@ The time is counted from the first instruction of the kernel with the
 CPU's time stamp counter.
 .B dmesg | grep boot
 shows it again.
+.SH KERNEL COMMAND LINE
+In a microVM the machine manager passes a command line
+.RB ( "cat /proc/cmdline" ).
+The kernel reads:
+.TP
+.B virtio_mmio.device=SIZE@ADDR:IRQ
+a virtio-mmio device (written by Firecracker and QEMU microvm).
+.TP
+.B ip=ADDR::GATEWAY:MASK::eth0:off[:DNS]
+a fixed network address instead of DHCP.
+.TP
+.B ferrox.time=SECONDS
+the time (seconds since 1970) when the machine has no RTC.
 .SH FERROX COMMANDS
 .TP
 .B lockstat

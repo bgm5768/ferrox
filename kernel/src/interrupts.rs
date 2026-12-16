@@ -594,6 +594,39 @@ extern "x86-interrupt" fn nic_handler(_frame: InterruptStackFrame) {
     scheduler::preempt_idle();
 }
 
+/// (23단계) 시리얼(COM1, IRQ 4)로 들어온 글자를 키보드 글자처럼 터미널에 넘겨요.
+/// microVM(Firecracker, QEMU microvm)에는 키보드가 없어서 시리얼이 유일한 입력이에요.
+pub fn enable_serial_input() {
+    let vector = pic::PIC1_OFFSET + 4;
+    without_interrupts(|| unsafe {
+        let idt = &mut *(&raw mut IDT);
+        idt[vector as usize] = IdtEntry::new(serial_handler as *const () as u64, 0);
+    });
+    crate::serial::enable_input();
+    pic::unmask(4);
+}
+
+extern "x86-interrupt" fn serial_handler(_frame: InterruptStackFrame) {
+    let mut buf = [0u8; 64];
+    let n = crate::serial::read_pending(&mut buf);
+    pic::end_of_interrupt(pic::PIC1_OFFSET + 4);
+    if n == 0 {
+        return;
+    }
+    {
+        // 키보드 처리 함수와 같은 규칙: 터미널 줄 규칙은 큰 커널 잠금 안에서 불러요.
+        let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_KEYBOARD);
+        let outcome = crate::tty::receive(&buf[..n]);
+        if outcome.wake || outcome.signal.is_some() {
+            scheduler::wake_key_waiters();
+        }
+        if let Some(sig) = outcome.signal {
+            crate::tty::signal_foreground(sig);
+        }
+    }
+    scheduler::preempt_idle();
+}
+
 /// 33번: 키보드. 키를 누르거나 뗄 때마다 와요.
 /// 0x60번 포트에서 "스캔 코드"(어느 키가 눌렸는지를 나타내는 숫자)를 꼭 읽어야
 /// 키보드가 다음 키를 보내 줘요.

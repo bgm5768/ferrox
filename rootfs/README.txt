@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 22!
+Welcome to Ferrox stage 23!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -164,6 +164,15 @@ machine (no PCI, no ACPI) Ferrox reaches the login prompt in well under
 a second even without hardware virtualization. The kernel prints how
 long it took from its first instruction to the first program:
   dmesg | grep boot
+
+New in stage 23: microVMs like Firecracker. With no PCI bus, network
+cards come as virtio-mmio devices that the machine manager lists on the
+kernel command line (cat /proc/cmdline). Without ACPI the CPUs come from
+the MP table. The serial port is a console you can type on (there is no
+keyboard), and these command line words are understood:
+  ip=ADDR::GATEWAY:MASK::eth0:off[:DNS]   a fixed address (no DHCP)
+  ferrox.time=SECONDS                     the time when there is no RTC
+With no network card at all, 127.0.0.1 still works.
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

@@ -48,6 +48,69 @@ const QUEUE_DESC: u64 = 0x20;
 const QUEUE_DRIVER: u64 = 0x28;
 const QUEUE_DEVICE: u64 = 0x30;
 
+// (23단계) virtio-mmio(버전 2) 레지스터 칸. 모두 32비트로 읽고 써요.
+const MMIO_MAGIC: u64 = 0x000; // "virt"
+const MMIO_VERSION: u64 = 0x004;
+const MMIO_DEVICE_ID: u64 = 0x008;
+const MMIO_DEVICE_FEATURES: u64 = 0x010;
+const MMIO_DEVICE_FEATURES_SEL: u64 = 0x014;
+const MMIO_DRIVER_FEATURES: u64 = 0x020;
+const MMIO_DRIVER_FEATURES_SEL: u64 = 0x024;
+const MMIO_QUEUE_SEL: u64 = 0x030;
+const MMIO_QUEUE_NUM_MAX: u64 = 0x034;
+const MMIO_QUEUE_NUM: u64 = 0x038;
+const MMIO_QUEUE_READY: u64 = 0x044;
+const MMIO_QUEUE_NOTIFY: u64 = 0x050;
+const MMIO_INTERRUPT_STATUS: u64 = 0x060;
+const MMIO_INTERRUPT_ACK: u64 = 0x064;
+const MMIO_STATUS: u64 = 0x070;
+const MMIO_QUEUE_DESC_LOW: u64 = 0x080;
+const MMIO_QUEUE_DRIVER_LOW: u64 = 0x090;
+const MMIO_QUEUE_DEVICE_LOW: u64 = 0x0a0;
+const MMIO_CONFIG: u64 = 0x100;
+
+/// (23단계) 커널 명령줄의 `virtio_mmio.device=<크기>@<주소>:<IRQ>` 하나.
+/// Firecracker와 QEMU microvm은 virtio 장치를 PCI 대신 이렇게 알려 줘요(리눅스와 같은 형식).
+/// 크기는 512, 4K, 0x200처럼 와요. 주소는 0x로 시작해요.
+#[derive(Clone, Copy, Debug)]
+pub struct MmioDevice {
+    pub phys: u64,
+    pub size: u64,
+    pub irq: u8,
+}
+
+fn parse_num(s: &str) -> Option<u64> {
+    let (digits, mult) = match s.as_bytes().last()? {
+        b'K' | b'k' => (&s[..s.len() - 1], 1024),
+        b'M' | b'm' => (&s[..s.len() - 1], 1024 * 1024),
+        _ => (s, 1),
+    };
+    let v = if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()?
+    } else {
+        digits.parse::<u64>().ok()?
+    };
+    v.checked_mul(mult)
+}
+
+/// 명령줄에서 virtio-mmio 장치들을 찾아요.
+pub fn mmio_devices(cmdline: &str) -> Vec<MmioDevice> {
+    let mut out = Vec::new();
+    for word in cmdline.split_ascii_whitespace() {
+        let Some(spec) = word.strip_prefix("virtio_mmio.device=") else { continue };
+        let Some((size, rest)) = spec.split_once('@') else { continue };
+        // <주소>:<IRQ>[:<장치 번호>]
+        let mut parts = rest.split(':');
+        let (Some(addr), Some(irq)) = (parts.next(), parts.next()) else { continue };
+        if let (Some(size), Some(phys), Some(irq)) = (parse_num(size), parse_num(addr), parse_num(irq)) {
+            if size > 0 && irq < 256 {
+                out.push(MmioDevice { phys, size, irq: irq as u8 });
+            }
+        }
+    }
+    out
+}
+
 // 장치 상태 비트
 pub const STATUS_ACKNOWLEDGE: u8 = 1;
 pub const STATUS_DRIVER: u8 = 2;
@@ -76,9 +139,12 @@ pub enum Error {
     Queue(&'static str),
 }
 
-/// 현대식 virtio PCI 장치 하나와 이야기하는 통로
+/// virtio 장치 하나와 이야기하는 통로.
+/// (23단계) PCI(현대식)와 MMIO(virtio-mmio 버전 2, Firecracker·QEMU microvm) 두 가지예요. mmio가 0이 아니면 MMIO예요.
 pub struct Transport {
-    pub dev: Device,
+    pub dev: Option<Device>,
+    /// (23단계) virtio-mmio 레지스터가 매핑된 가상 주소(PCI면 0)
+    mmio: u64,
     common: u64,
     notify: u64,
     notify_mult: u32,
@@ -179,14 +245,60 @@ impl Transport {
         if common == 0 || notify == 0 {
             return Err(Error::NoCapability("no modern virtio capabilities"));
         }
-        Ok(Transport { dev, common, notify, notify_mult, device_cfg, msix_cap, msix_table, msix_count })
+        Ok(Transport { dev: Some(dev), mmio: 0, common, notify, notify_mult, device_cfg, msix_cap, msix_table, msix_count })
+    }
+
+    /// (23단계) virtio-mmio 장치 하나. phys는 레지스터 구역의 물리 주소, size는 그 크기예요.
+    /// 버전 2(현대식)만 받아요. QEMU는 `-global virtio-mmio.force-legacy=false`를 줘야 버전 2를 내놓아요.
+    pub fn new_mmio(phys: u64, size: u64) -> Result<Transport, Error> {
+        let base = memory::map_mmio(phys, size.max(0x200)).map_err(Error::Map)?;
+        if r32(base + MMIO_MAGIC) != 0x7472_6976 {
+            return Err(Error::NoCapability("no virtio-mmio magic"));
+        }
+        if r32(base + MMIO_VERSION) != 2 {
+            return Err(Error::NoCapability("virtio-mmio version is not 2 (legacy device)"));
+        }
+        Ok(Transport {
+            dev: None,
+            mmio: base,
+            common: 0,
+            notify: base + MMIO_QUEUE_NOTIFY,
+            notify_mult: 0,
+            device_cfg: base + MMIO_CONFIG,
+            msix_cap: 0,
+            msix_table: 0,
+            msix_count: 0,
+        })
+    }
+
+    /// (23단계) virtio-mmio 장치 종류(1 = 네트워크, 2 = 블록). PCI면 0.
+    pub fn mmio_device_id(&self) -> u32 {
+        if self.mmio == 0 { 0 } else { r32(self.mmio + MMIO_DEVICE_ID) }
+    }
+
+    /// (23단계) virtio-mmio: 인터럽트 원인을 읽고 "받았어요"라고 알려요. 그래야 장치가 인터럽트 선을 내려요.
+    pub fn mmio_ack_interrupt(&self) -> u32 {
+        if self.mmio == 0 {
+            return 0;
+        }
+        let status = r32(self.mmio + MMIO_INTERRUPT_STATUS);
+        if status != 0 {
+            w32(self.mmio + MMIO_INTERRUPT_ACK, status);
+        }
+        status
     }
 
     pub fn status(&self) -> u8 {
+        if self.mmio != 0 {
+            return r32(self.mmio + MMIO_STATUS) as u8;
+        }
         r8(self.common + DEVICE_STATUS)
     }
 
     pub fn set_status(&self, s: u8) {
+        if self.mmio != 0 {
+            return w32(self.mmio + MMIO_STATUS, s as u32);
+        }
         w8(self.common + DEVICE_STATUS, s);
     }
 
@@ -203,6 +315,13 @@ impl Transport {
 
     /// 장치가 내놓은 기능 64비트
     pub fn device_features(&self) -> u64 {
+        if self.mmio != 0 {
+            w32(self.mmio + MMIO_DEVICE_FEATURES_SEL, 0);
+            let lo = r32(self.mmio + MMIO_DEVICE_FEATURES) as u64;
+            w32(self.mmio + MMIO_DEVICE_FEATURES_SEL, 1);
+            let hi = r32(self.mmio + MMIO_DEVICE_FEATURES) as u64;
+            return lo | (hi << 32);
+        }
         w32(self.common + DEVICE_FEATURE_SELECT, 0);
         let lo = r32(self.common + DEVICE_FEATURE) as u64;
         w32(self.common + DEVICE_FEATURE_SELECT, 1);
@@ -212,10 +331,17 @@ impl Transport {
 
     /// 쓸 기능을 알리고 FEATURES_OK를 켜요. 장치가 받아들이지 않으면 Err.
     pub fn set_features(&self, features: u64) -> Result<(), Error> {
-        w32(self.common + DRIVER_FEATURE_SELECT, 0);
-        w32(self.common + DRIVER_FEATURE, features as u32);
-        w32(self.common + DRIVER_FEATURE_SELECT, 1);
-        w32(self.common + DRIVER_FEATURE, (features >> 32) as u32);
+        if self.mmio != 0 {
+            w32(self.mmio + MMIO_DRIVER_FEATURES_SEL, 0);
+            w32(self.mmio + MMIO_DRIVER_FEATURES, features as u32);
+            w32(self.mmio + MMIO_DRIVER_FEATURES_SEL, 1);
+            w32(self.mmio + MMIO_DRIVER_FEATURES, (features >> 32) as u32);
+        } else {
+            w32(self.common + DRIVER_FEATURE_SELECT, 0);
+            w32(self.common + DRIVER_FEATURE, features as u32);
+            w32(self.common + DRIVER_FEATURE_SELECT, 1);
+            w32(self.common + DRIVER_FEATURE, (features >> 32) as u32);
+        }
         self.set_status(self.status() | STATUS_FEATURES_OK);
         if self.status() & STATUS_FEATURES_OK == 0 {
             return Err(Error::Features);
@@ -223,26 +349,34 @@ impl Transport {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn num_queues(&self) -> u16 {
+        if self.mmio != 0 {
+            return 0; // MMIO에는 이 칸이 없어요.
+        }
         r16(self.common + NUM_QUEUES)
     }
 
-    /// 설정이 바뀌었다는 인터럽트는 받지 않아요.
+    /// 설정이 바뀌었다는 인터럽트는 받지 않아요. (MMIO는 인터럽트 선이 하나라 끌 칸이 없어요.)
     pub fn disable_config_interrupt(&self) {
+        if self.mmio != 0 {
+            return;
+        }
         w16(self.common + MSIX_CONFIG, NO_VECTOR);
     }
 
     /// MSI-X를 켜요(표의 칸들은 처음에 모두 가려 둬요).
     pub fn enable_msix(&self) -> bool {
+        let Some(dev) = self.dev else { return false };
         if self.msix_cap == 0 || self.msix_table == 0 {
             return false;
         }
         for i in 0..self.msix_count as u64 {
             w32(self.msix_table + i * 16 + 12, 1);
         }
-        let head = self.dev.read32(self.msix_cap);
+        let head = dev.read32(self.msix_cap);
         let control = ((head >> 16) as u16 | 0x8000) & !0x4000; // 켜기, 전체 가리기 끄기
-        self.dev.write32(self.msix_cap, (head & 0xffff) | ((control as u32) << 16));
+        dev.write32(self.msix_cap, (head & 0xffff) | ((control as u32) << 16));
         true
     }
 
@@ -263,6 +397,9 @@ impl Transport {
     /// 줄 하나를 만들어 장치에 알려요. size는 장치가 허락하는 최대보다 크지 않은 2의 거듭제곱.
     /// msix: 이 줄의 인터럽트가 쓸 MSI-X 칸(없으면 NO_VECTOR). 장치가 거절하면 NO_VECTOR로 돌아와요.
     pub fn setup_queue(&self, index: u16, want: u16, msix: u16, event_idx: bool) -> Result<(Queue, u16), Error> {
+        if self.mmio != 0 {
+            return self.setup_queue_mmio(index, want, event_idx);
+        }
         w16(self.common + QUEUE_SELECT, index);
         let max = r16(self.common + QUEUE_SIZE);
         if max == 0 {
@@ -297,12 +434,60 @@ impl Transport {
             last_used: 0,
             added: 0,
             event_idx,
+            notify_wide: false,
         };
         Ok((q, got))
     }
 
+    /// (23단계) virtio-mmio 줄 만들기: 줄 번호를 고르고 크기와 세 구역의 물리 주소를 64비트를 32비트 둘로 나눠 써요.
+    fn setup_queue_mmio(&self, index: u16, want: u16, event_idx: bool) -> Result<(Queue, u16), Error> {
+        let b = self.mmio;
+        w32(b + MMIO_QUEUE_SEL, index as u32);
+        if r32(b + MMIO_QUEUE_READY) != 0 {
+            return Err(Error::Queue("queue already in use"));
+        }
+        let max = r32(b + MMIO_QUEUE_NUM_MAX).min(u16::MAX as u32) as u16;
+        if max == 0 {
+            return Err(Error::Queue("queue not available"));
+        }
+        let mut size = want.min(max);
+        while !size.is_power_of_two() {
+            size -= 1;
+        }
+        if size as usize * 16 > memory::PAGE_SIZE as usize {
+            return Err(Error::Queue("queue too big"));
+        }
+        w32(b + MMIO_QUEUE_NUM, size as u32);
+        let desc = memory::alloc_zeroed_frame().ok_or(Error::NoMemory)?;
+        let avail = memory::alloc_zeroed_frame().ok_or(Error::NoMemory)?;
+        let used = memory::alloc_zeroed_frame().ok_or(Error::NoMemory)?;
+        for (lo, addr) in [(MMIO_QUEUE_DESC_LOW, desc), (MMIO_QUEUE_DRIVER_LOW, avail), (MMIO_QUEUE_DEVICE_LOW, used)] {
+            w32(b + lo, addr as u32);
+            w32(b + lo + 4, (addr >> 32) as u32);
+        }
+        let q = Queue {
+            index,
+            size,
+            desc: memory::phys_to_virt(desc),
+            avail: memory::phys_to_virt(avail),
+            used: memory::phys_to_virt(used),
+            notify_addr: b + MMIO_QUEUE_NOTIFY,
+            avail_idx: 0,
+            last_used: 0,
+            added: 0,
+            event_idx,
+            notify_wide: true,
+        };
+        Ok((q, NO_VECTOR))
+    }
+
     /// 줄을 켜요(DRIVER_OK 전에).
     pub fn enable_queue(&self, index: u16) {
+        if self.mmio != 0 {
+            w32(self.mmio + MMIO_QUEUE_SEL, index as u32);
+            w32(self.mmio + MMIO_QUEUE_READY, 1);
+            return;
+        }
         w16(self.common + QUEUE_SELECT, index);
         w16(self.common + QUEUE_ENABLE, 1);
     }
@@ -332,9 +517,29 @@ pub struct Queue {
     pub last_used: u16,
     added: u16,
     event_idx: bool,
+    /// (23단계) 두드리기를 32비트로 써야 하나요? (virtio-mmio의 QueueNotify는 32비트 칸이에요)
+    notify_wide: bool,
 }
 
 unsafe impl Send for Queue {}
+
+/// (23단계) 장치 두드리기에 필요한 것: 주소, 줄 번호, 폭. 락 밖에서 send()해요.
+#[derive(Clone, Copy)]
+pub struct Kick {
+    addr: u64,
+    index: u16,
+    wide: bool,
+}
+
+impl Kick {
+    pub fn send(self) {
+        if self.wide {
+            w32(self.addr, self.index as u32);
+        } else {
+            w16(self.addr, self.index);
+        }
+    }
+}
 
 /// EVENT_IDX 규칙: 상대가 "event 번호를 넘으면 알려 줘"라고 했을 때, old → new로 넘어가며 그 번호를 지났나요?
 #[inline]
@@ -388,8 +593,8 @@ impl Queue {
     }
 
     /// 장치를 두드려요(이 줄 번호를 notify 주소에 쓰기). QEMU로 빠져나가요. 락 밖에서 불러도 돼요.
-    pub fn notify_addr(&self) -> (u64, u16) {
-        (self.notify_addr, self.index)
+    pub fn notify_addr(&self) -> Kick {
+        Kick { addr: self.notify_addr, index: self.index, wide: self.notify_wide }
     }
 
     /// 장치가 돌려준(used) 칸이 있나요?
@@ -430,10 +635,6 @@ impl Queue {
     }
 }
 
-/// 두드리기: notify 주소에 줄 번호(16비트)를 써요.
-pub fn notify(addr: u64, index: u16) {
-    w16(addr, index);
-}
 
 /// DMA용 프레임 하나: (물리, 가상)
 pub fn dma_frame() -> Option<(u64, u64)> {

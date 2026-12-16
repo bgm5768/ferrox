@@ -1261,7 +1261,7 @@ fn sys_arp_list(out: u64, max: u64) -> SysResult {
     let size = core::mem::size_of::<ArpEntry>() as u64;
     let buf = user_bytes_mut(out, max.checked_mul(size).ok_or(SysError::Fault)?)?;
     let now = net::now_ticks();
-    if !net::present() {
+    if !net::stack_up() {
         return Err(SysError::NoDevice);
     }
     let entries: alloc::vec::Vec<ArpEntry> = net::arp::with(|a| {
@@ -1377,7 +1377,7 @@ fn sys_tcp_connect(ip: u64, port: u64, timeout_ms: u64) -> SysResult {
     }
     let owner = scheduler::current_tgid();
     let remote = wire::u32_to_ip(ip as u32);
-    if !net::present() {
+    if !net::stack_up() {
         return Err(SysError::NoDevice);
     }
     let conn = tcp::connect(owner, 0, remote, port as u16)?;

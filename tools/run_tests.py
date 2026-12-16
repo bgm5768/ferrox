@@ -344,8 +344,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (22.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 22.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (23.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 23.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -849,7 +849,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 22.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 23.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1276,7 +1276,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n22.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n23.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1614,6 +1614,106 @@ def stage22_tests(mode, check, log):
               % (a, budget[0], budget[1], budget[2] // 1024),
               login <= budget[0] and kernel <= budget[1] and mem <= budget[2],
               "login %.3f s, kernel %.1f ms, memory %d KiB" % (login, kernel, mem))
+
+
+class SerialMachine(Machine):
+    """(23단계) 키보드가 없는 QEMU microvm. 글자를 QEMU 표준 입력(시리얼)으로 보내요(Firecracker의 콘솔과 같아요)."""
+
+    def __init__(self, extra, env_extra):
+        self.shots = None
+        self.mon_path = os.path.join(ROOT, "target", "test-monitor23.sock")
+        if os.path.exists(self.mon_path):
+            os.remove(self.mon_path)
+        env = dict(os.environ, MYOS_DISK=os.path.join(ROOT, "target", "test-disk23.img"), **env_extra)
+        args = ["cargo", "run", "-q", "--", "microvm", "-display", "none",
+                "-monitor", "unix:%s,server,nowait" % self.mon_path] + extra
+        self.proc = subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.log = ""
+        self.lock = threading.Lock()
+        self.live = open(os.path.join(ROOT, "target", "test-serial23.log"), "w", encoding="utf-8")
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        threading.Thread(target=self._collect, daemon=True).start()
+        for _ in range(600):
+            if os.path.exists(self.mon_path):
+                break
+            time.sleep(0.1)
+        self.mon = socket.socket(socket.AF_UNIX)
+        self.mon.connect(self.mon_path)
+        self.mon.settimeout(0.02)
+
+    def type(self, text):
+        # 시리얼 터미널처럼 Enter는 \r로 보내요(커널의 터미널 규칙 ICRNL이 \n으로 바꿔요).
+        self.proc.stdin.write(text.replace("\n", "\r").encode())
+        self.proc.stdin.flush()
+
+
+def stage23_tests(check):
+    """(23단계) Firecracker 같은 microVM: virtio-mmio 네트워크, ACPI 없이 MP 표로 CPU 찾기,
+    카드 없이 127.0.0.1, RTC 없이 명령줄로 시각 받기, 시리얼 콘솔 입력."""
+    import urllib.request
+    # 1. virtio-mmio 네트워크 카드 + CPU 2개(ACPI 없음 -> MP 표)
+    m = SerialMachine(["-smp", "2"], {})
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("microvm: virtio-mmio network card found from the kernel command line (virtio_mmio.device=...)",
+              "[virtio-net] mmio 0x" in boot and "virtio-net NIC (virtio-mmio)" in boot,
+              "\n".join(l for l in boot.split("\n") if "virtio" in l or "pvh]" in l))
+        check("microvm: DHCP over virtio-mmio with its interrupt line",
+              "DHCP: 10.0.2.15" in boot and "(interrupts)" in boot,
+              "\n".join(l for l in boot.split("\n") if "DHCP" in l or "dhcp" in l))
+        check("microvm: no ACPI, so the CPUs come from the MP table (2 CPUs online)",
+              "MP 표를 봤어요" in boot and "SMP: 2 CPU(s) online" in boot,
+              "\n".join(l for l in boot.split("\n") if "smp" in l.lower()))
+        check("microvm: root logs in over the serial console (no keyboard)", bool(up), boot[-1500:])
+        out = m.run("nproc; cat /proc/cmdline") if up else ""
+        check("microvm: nproc says 2 and /proc/cmdline shows the virtio-mmio device",
+              bool(out) and re.search(r"^2$", out, re.M) is not None and "virtio_mmio.device=" in out, out or "")
+        got = ""
+        if up and m.wait_for(r"TCP 포트 8080", 0, 30):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:%d/" % FWD_WEB, timeout=10) as r:
+                    got = r.read().decode(errors="replace")
+            except OSError as e:
+                got = str(e)
+        check("microvm: the host reaches the web server inside through virtio-mmio (hostfwd)",
+              "hello from my_os" in got, got)
+    finally:
+        m.quit()
+
+    # 2. DHCP 없이 명령줄 ip=로 고정 주소(Firecracker 방식)
+    m = SerialMachine(["-append", "ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off:10.0.2.3"], {})
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("microvm: ip= on the kernel command line sets a static address without DHCP",
+              "static address (ip= on the command line): 10.0.2.15/255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3" in boot
+              and "[dhcp]" not in boot,
+              "\n".join(l for l in boot.split("\n") if "net]" in l or "dhcp" in l.lower() or "static" in l))
+        out = m.run("ping -c 1 10.0.2.2") if up else ""
+        check("microvm: the static address reaches the gateway (ping 10.0.2.2)", "1 packets received" in (out or ""), out or "")
+    finally:
+        m.quit()
+
+    # 3. 카드 없음, RTC 없음: 127.0.0.1과 ferrox.time=
+    m = SerialMachine(["-M", "microvm,rtc=off", "-append", "ferrox.time=1800000000"], {"MYOS_NET": ""})
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("microvm without a network card: the stack still runs for 127.0.0.1",
+              "network: no card, loopback 127.0.0.1 only" in boot, boot[-1500:])
+        check("microvm without an RTC: the clock comes from ferrox.time= on the command line (no hang)",
+              "명령줄의 ferrox.time=을 썼어요: 유닉스 시간 1800000000초" in boot,
+              "\n".join(l for l in boot.split("\n") if "clock" in l))
+        out = m.run("svc; date +%s; wget -qO- http://127.0.0.1:8080/") if up and m.wait_for(r"TCP 포트 8080", 0, 30) else ""
+        secs = re.search(r"^(\d{10})$", out or "", re.M)
+        check("microvm without a card: svd's services run and talk over 127.0.0.1",
+              bool(out) and re.search(r"^web\s+running", out, re.M) is not None and "hello from my_os" in out, out or "")
+        check("microvm without an RTC: date counts on from ferrox.time=",
+              bool(secs) and 1800000000 <= int(secs.group(1)) < 1800000000 + 600, out or "")
+    finally:
+        m.quit()
 
 
 def stage18_other_nics(mode, check, cpus):
@@ -2007,6 +2107,7 @@ def main():
 
     # ---- (22단계) 펌웨어 없이 켜기와 부팅 시간 ------------------------------------------------
     stage22_tests(mode, check, log_all)
+    stage23_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

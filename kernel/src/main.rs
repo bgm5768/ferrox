@@ -191,10 +191,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     ok("IDT loaded, int 0x80 open for user programs");
     pic::init();
     interrupts::enable();
-    ok("PIC remapped to 32-47, timer at 100 Hz, keyboard on");
-    let now = clock::init();
-    random::seed(now);
-    serial_println!("[clock] RTC: 유닉스 시간 {}초", now);
+    // (23단계) 시리얼 콘솔에서 치는 글자도 받아요(키보드가 없는 microVM의 유일한 입력).
+    interrupts::enable_serial_input();
+    ok("PIC remapped to 32-47, timer at 100 Hz, keyboard and serial input on");
+    let (now, source) = clock::init_any();
+    random::seed(now ^ net::rdtsc());
+    match source {
+        clock::Source::Rtc => serial_println!("[clock] RTC: 유닉스 시간 {}초", now),
+        clock::Source::Cmdline => serial_println!("[clock] RTC가 없어서 명령줄의 ferrox.time=을 썼어요: 유닉스 시간 {}초", now),
+        clock::Source::None => serial_println!("[clock] RTC도 ferrox.time=도 없어요. 1970년 1월 1일부터 셈해요"),
+    }
 
     // --- 2. 물리 메모리와 페이징 ---------------------------------------------
     let physical_memory_offset = boot_info.physical_memory_offset.into_option().expect("bootloader did not map physical memory");
@@ -330,7 +336,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 }
                 let config = net::with_stack(|s| s.config).unwrap();
                 if config.configured() {
-                    ok_fmt(format_args!("DHCP: {}/{} gateway {} dns {} ({})",
+                    // (23단계) 명령줄 ip=로 정한 고정 주소면 DHCP가 아니에요.
+                    ok_fmt(format_args!("{}: {}/{} gateway {} dns {} ({})",
+                        if config.how == net::How::Static { "static address (ip= on the command line)" } else { "DHCP" },
                         net::wire::IpFmt(config.ip), net::wire::IpFmt(config.mask), net::wire::IpFmt(config.gateway),
                         net::wire::IpFmt(config.dns), if net::uses_irq() { "interrupts" } else { "polling" }));
                 } else {
@@ -339,6 +347,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                     WRITER.lock().set_color(Color::LightGray, Color::Black);
                 }
             }
+            Err(e) => println!("[!!] network stack did not start: {}", e),
+        }
+    } else {
+        // (23단계) 카드가 없어도 127.0.0.1은 써요(svd가 띄우는 서비스들이 루프백으로 이야기해요).
+        match net::init() {
+            Ok(()) => ok("network: no card, loopback 127.0.0.1 only"),
             Err(e) => println!("[!!] network stack did not start: {}", e),
         }
     }
@@ -353,7 +367,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             ok_fmt(format_args!("SMP: {} CPU(s) online (local APIC at {:#x}, AP timer {} counts per 10 ms tick)",
                 cpus, physical, apic::count_per_tick()));
             // (18단계) 로컬 APIC가 켜졌으니 virtio-net 받기 줄 인터럽트(MSI-X)를 CPU들에게 나눠 줘요.
-            if virtio_net::present() {
+            if virtio_net::present() && virtio_net::MSIX.load(core::sync::atomic::Ordering::Relaxed) {
                 net::start_msix();
                 ok_fmt(format_args!("virtio-net: {} RX queue interrupt(s) via MSI-X, handled on CPU {}",
                     virtio_net::pairs(),

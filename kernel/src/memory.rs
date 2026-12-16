@@ -304,9 +304,10 @@ static MMIO_NEXT: AtomicU64 = AtomicU64::new(MMIO_START);
 /// 레지스터에는 명령을 둘 일이 없으니 실행도 금지해요.
 pub fn map_mmio(physical: u64, size: u64) -> Result<u64, &'static str> {
     prepare_kernel_slot(MMIO_START)?;
-    let pages = size.div_ceil(PAGE_SIZE);
-    let virt = MMIO_NEXT.fetch_add(pages * PAGE_SIZE, Ordering::Relaxed);
     let base = physical & !(PAGE_SIZE - 1);
+    // 페이지 중간에서 시작하는 구역(virtio-mmio의 0x...e00 같은)도 끝까지 덮어요.
+    let pages = (physical - base + size).div_ceil(PAGE_SIZE);
+    let virt = MMIO_NEXT.fetch_add(pages * PAGE_SIZE, Ordering::Relaxed);
     for i in 0..pages {
         map(kernel_l4(), virt + i * PAGE_SIZE, base + i * PAGE_SIZE, WRITABLE | NO_CACHE | WRITE_THROUGH | NO_EXECUTE)?;
     }

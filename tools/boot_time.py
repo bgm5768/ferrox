@@ -17,6 +17,7 @@ KVM이 없으면 QEMU가 CPU를 소프트웨어로 흉내 내서(TCG) 훨씬 느
 import os
 import re
 import select
+import signal
 import statistics
 import subprocess
 import sys
@@ -53,16 +54,21 @@ def accel():
         return "tcg"
 
 
-def boot_once(mode, timeout=120):
+def boot_once(mode, timeout=120, extra=(), env_extra=None):
     """한 번 켜서 (login까지 초, 커널 ms, 메모리 KiB, 전체 시리얼 출력)을 돌려줘요. 실패하면 앞의 셋이 None."""
     disk = tempfile.NamedTemporaryFile(prefix="boottime-", suffix=".img", delete=False)
     disk.close()
     os.remove(disk.name)  # 러너가 빈 디스크를 새로 만들어요
     # 다른 QEMU(자동 테스트)와 포트가 겹치지 않게 포트 전달 없는 네트워크를 써요.
-    env = dict(os.environ, MYOS_ACCEL=accel(), MYOS_DISK=disk.name, MYOS_NET="-netdev user,id=n0 -device virtio-net-pci,netdev=n0")
+    # 포트 전달 없는 네트워크 카드(다른 QEMU와 호스트 포트가 겹치지 않게). (23단계) microvm은 PCI가 없어서 virtio-mmio 카드예요.
+    nic = "virtio-net-device" if mode == "microvm" else "virtio-net-pci"
+    env = dict(os.environ, MYOS_ACCEL=accel(), MYOS_DISK=disk.name, MYOS_NET="-netdev user,id=n0 -device %s,netdev=n0" % nic)
+    env.update(env_extra or {})
     start = time.monotonic()
-    proc = subprocess.Popen([RUNNER, mode, "-display", "none"], cwd=ROOT, env=env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # (23단계) 새 프로세스 묶음으로 띄워서 끝날 때 실행기와 QEMU를 같이 끝내요(실행기만 끝내면 QEMU가 남아 돌았어요).
+    proc = subprocess.Popen([RUNNER, mode, "-display", "none", *extra], cwd=ROOT, env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True)
     out = b""
     login = kernel = mem = None
     try:
@@ -86,19 +92,22 @@ def boot_once(mode, timeout=120):
                 login = time.monotonic() - start
                 break
     finally:
-        proc.kill()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         proc.wait()
         if os.path.exists(disk.name):
             os.remove(disk.name)
     return login, kernel, mem, out.decode(errors="replace")
 
 
-def measure(mode, runs=3):
+def measure(mode, runs=3, extra=(), env_extra=None):
     """여러 번 켜서 중앙값을 돌려줘요: (login 초, 커널 ms, 메모리 KiB, 성공 횟수, 마지막 출력)."""
     logins, kernels, mems = [], [], []
     last = ""
     for _ in range(runs):
-        login, kernel, mem, last = boot_once(mode)
+        login, kernel, mem, last = boot_once(mode, extra=extra, env_extra=env_extra)
         if login is None or kernel is None:
             continue
         logins.append(login)

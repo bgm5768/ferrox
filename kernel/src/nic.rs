@@ -45,6 +45,23 @@ pub fn init(devices: &[Device]) -> Result<alloc::string::String, alloc::string::
         Err(virtio_net::InitError::NotFound) => {}
         Err(e) => crate::serial_println!("[nic] virtio-net did not start: {:?}, trying e1000", e),
     }
+    // (23단계) PCI가 없는 microVM(Firecracker, QEMU microvm): 커널 명령줄이 알려 준 virtio-mmio 장치
+    let mmio = crate::virtio::mmio_devices(crate::pvh::cmdline());
+    if !mmio.is_empty() {
+        match virtio_net::init_mmio(&mmio, virtio_net::MAX_PAIRS) {
+            Ok(irq) => {
+                KIND.store(2, Ordering::Relaxed);
+                return Ok(format!(
+                    "virtio-net NIC (virtio-mmio): MAC {}, IRQ {}, {} queue pair(s) (256 RX + 256 TX each)",
+                    crate::net::wire::MacFmt(virtio_net::mac()),
+                    irq,
+                    virtio_net::pairs()
+                ));
+            }
+            Err(virtio_net::InitError::NotFound) => {}
+            Err(e) => return Err(format!("virtio-mmio net: {:?}", e)),
+        }
+    }
     match e1000::init(devices) {
         Ok(()) => {
             KIND.store(1, Ordering::Relaxed);
@@ -71,11 +88,27 @@ pub fn mac() -> Option<[u8; 6]> {
     }
 }
 
-/// 옛 PIC IRQ 번호(e1000). virtio-net은 MSI-X라서 None.
+/// 옛 PIC IRQ 번호(e1000, (23단계) virtio-mmio). PCI virtio-net은 MSI-X라서 None.
 pub fn legacy_irq() -> Option<u8> {
     match kind() {
         Kind::E1000 => e1000::NIC.lock().as_ref().map(|n| n.irq).filter(|&i| i < 16),
-        _ => None,
+        Kind::Virtio => Some(virtio_net::MMIO_IRQ.load(Ordering::Relaxed)).filter(|&i| i != 0 && i < 16),
+        Kind::None => None,
+    }
+}
+
+/// 옛 IRQ 선 인터럽트: 카드의 원인 레지스터를 읽어 선을 내려요(인터럽트 안, 락 없이 또는 짧게).
+pub fn ack_legacy_interrupt() {
+    match kind() {
+        Kind::E1000 => {
+            e1000::take_interrupt_cause();
+        }
+        Kind::Virtio => {
+            if virtio_net::ack_mmio_interrupt() != 0 {
+                virtio_net::INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Kind::None => {}
     }
 }
 

@@ -27,6 +27,30 @@ pub fn init() {
     }
 }
 
+/// (23단계) 시리얼로 들어오는 글자도 받아요. Firecracker 같은 microVM에는 키보드가 없고 시리얼 콘솔만 있어요.
+/// "받은 글자가 있어요" 인터럽트(IRQ 4)를 켜요. 처리 함수는 interrupts.rs의 serial_handler예요.
+pub fn enable_input() {
+    unsafe {
+        while inb(COM1 + 5) & 1 != 0 {
+            inb(COM1); // 켜기 전에 쌓인 글자는 버려요.
+        }
+        outb(COM1 + 4, 0x0b); // DTR, RTS, OUT2(OUT2가 켜져야 인터럽트가 PIC로 가요)
+        outb(COM1 + 1, 0x01); // 받기 인터럽트만 켜기
+    }
+}
+
+/// (23단계) 받은 글자를 다 꺼내요(인터럽트 안에서 불러요). 몇 개 꺼냈는지 돌려줘요.
+pub fn read_pending(buf: &mut [u8]) -> usize {
+    let mut n = 0;
+    unsafe {
+        while n < buf.len() && inb(COM1 + 5) & 1 != 0 {
+            buf[n] = inb(COM1);
+            n += 1;
+        }
+    }
+    n
+}
+
 impl Serial {
     pub fn write_byte(&mut self, byte: u8) {
         unsafe {

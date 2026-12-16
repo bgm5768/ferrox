@@ -366,7 +366,7 @@ fn route(config: &Config, dst: Ipv4, mut frame: Vec<u8>) -> Result<(), SysError>
         send_ready_frame(BROADCAST_MAC, ETH_IPV4, &mut frame);
         return Ok(());
     }
-    if !config.configured() {
+    if !config.configured() && dst[0] != 127 {
         return Err(SysError::NetUnreachable);
     }
     if dst == config.ip || dst[0] == 127 {
@@ -481,6 +481,13 @@ pub fn present() -> bool {
     MAC_BITS.load(Ordering::Relaxed) != 0
 }
 
+/// (23단계) 스택이 켜졌나요? 카드가 없어도 127.0.0.1용 스택은 켜져요.
+pub fn stack_up() -> bool {
+    STACK_UP.load(Ordering::Relaxed)
+}
+
+static STACK_UP: AtomicBool = AtomicBool::new(false);
+
 /// (16단계) 써 둔 보내기 프레임을 카드에 알려요. 락 밖에서 불러요: 카드 레지스터 쓰기는 가상 기계에서
 /// 느린 일이라, 락을 쥔 채로 하면 다른 CPU가 그동안 그 락을 기다려요.
 /// (17단계) 카드 락도 잡지 않아요(e1000::doorbell). 알릴 것이 없으면 원자 변수 두 개만 보고 끝나요.
@@ -505,8 +512,10 @@ pub fn kick() {
 // ---------------------------------------------------------------------------
 
 /// 카드를 찾았으면 스택을 만들고, net 태스크를 띄우고, DHCP를 시작해요.
+/// (23단계) 카드가 없으면(네트워크 없는 microVM) 127.0.0.1만 쓰는 스택을 만들어요. 서비스들이 서로 이야기할 수 있게요.
 pub fn init() -> Result<(), &'static str> {
-    let mac = nic::mac().ok_or("no network card")?;
+    let card = nic::mac();
+    let mac = card.unwrap_or([0; 6]);
     // (22단계) 로컬 APIC를 재면서 TSC도 이미 쟀으면 다시 기다리지 않아요(부팅이 50 ms 빨라져요).
     if TSC_PER_US.load(Ordering::Relaxed) <= 1 {
         calibrate_tsc();
@@ -517,7 +526,11 @@ pub fn init() -> Result<(), &'static str> {
     IP_ID.store(rdtsc() as u32 & 0xffff, Ordering::Relaxed);
     *NET.lock() = Some(Stack {
         mac,
-        config: Config { ip: ZERO_IP, mask: ZERO_IP, gateway: ZERO_IP, dns: ZERO_IP, how: How::None },
+        config: if card.is_some() {
+            Config { ip: ZERO_IP, mask: ZERO_IP, gateway: ZERO_IP, dns: ZERO_IP, how: How::None }
+        } else {
+            Config { ip: [127, 0, 0, 1], mask: [255, 0, 0, 0], gateway: ZERO_IP, dns: ZERO_IP, how: How::Static }
+        },
         icmp: icmp::Icmp::new(),
         udp: udp::Udp::new(),
         dhcp: dhcp::Dhcp::new(),
@@ -530,10 +543,53 @@ pub fn init() -> Result<(), &'static str> {
         crate::interrupts::set_nic_irq(irq);
         USE_IRQ.store(true, Ordering::Relaxed);
     }
+    // (23단계) 명령줄에 리눅스식 `ip=주소::게이트웨이:마스크::장치:off[:DNS]`가 있으면 DHCP 없이 그 주소를 써요.
+    // Firecracker에는 DHCP 서버가 없어서 호스트가 이렇게 알려 줘요.
+    let fixed = if card.is_some() { cmdline_ip(crate::pvh::cmdline()) } else { None };
+    if let Some(c) = fixed {
+        locked(|s| s.config = c);
+        serial_println!("[net] 명령줄 ip=: 고정 주소 {}/{} 게이트웨이 {} DNS {}",
+            wire::IpFmt(c.ip), wire::IpFmt(c.mask), wire::IpFmt(c.gateway), wire::IpFmt(c.dns));
+    }
     let id = scheduler::spawn_kernel("net", net_task, 0).ok_or("cannot start the net task")?;
     scheduler::set_net_task(id);
-    start_dhcp();
+    STACK_UP.store(true, Ordering::Relaxed);
+    if card.is_some() && fixed.is_none() {
+        start_dhcp();
+    }
     Ok(())
+}
+
+fn parse_ip(s: &str) -> Option<Ipv4> {
+    let mut ip = [0u8; 4];
+    let mut parts = s.split('.');
+    for b in ip.iter_mut() {
+        *b = parts.next()?.parse().ok()?;
+    }
+    if parts.next().is_some() { None } else { Some(ip) }
+}
+
+/// (23단계) `ip=<내 주소>:<서버>:<게이트웨이>:<마스크>:<이름>:<장치>:<자동 설정>:<DNS0>`(리눅스 nfsroot 형식).
+/// 내 주소가 있고 자동 설정이 off/none(또는 비어 있음)일 때만 고정 주소로 써요. `ip=dhcp`면 None(DHCP).
+pub fn cmdline_ip(cmdline: &str) -> Option<Config> {
+    let spec = cmdline.split_ascii_whitespace().find_map(|w| w.strip_prefix("ip="))?;
+    let f: Vec<&str> = spec.split(':').collect();
+    let ip = parse_ip(f.first()?)?;
+    if ip == ZERO_IP || ip[0] == 127 || ip[0] >= 224 {
+        return None;
+    }
+    let field = |i: usize| f.get(i).copied().unwrap_or("");
+    if !matches!(field(6), "" | "off" | "none" | "static") {
+        return None;
+    }
+    let gateway = parse_ip(field(2)).unwrap_or(ZERO_IP);
+    let mask = parse_ip(field(3)).unwrap_or(match ip[0] {
+        0..=127 => [255, 0, 0, 0],
+        128..=191 => [255, 255, 0, 0],
+        _ => [255, 255, 255, 0],
+    });
+    let dns = parse_ip(field(7)).unwrap_or(ZERO_IP);
+    Some(Config { ip, mask, gateway, dns, how: How::Static })
 }
 
 pub fn start_dhcp() {
@@ -611,7 +667,7 @@ fn net_task(_: usize) {
 /// 카드의 인터럽트 처리 함수(interrupts.rs)가 불러요. 인터럽트는 꺼져 있어요.
 /// (17단계) 락 없이 ICR만 읽어요.
 pub fn on_interrupt() {
-    crate::e1000::take_interrupt_cause(); // 읽어야 카드가 인터럽트 선을 내려요.
+    nic::ack_legacy_interrupt(); // 읽어야 카드가 인터럽트 선을 내려요.
 }
 
 // ---------------------------------------------------------------------------

@@ -120,6 +120,44 @@ pub fn init(devices: &[Device], want_pairs: usize) -> Result<(), InitError> {
         .find(|d| d.vendor == virtio::VENDOR && (d.device == DEVICE_TRANSITIONAL || d.device == DEVICE_MODERN))
         .ok_or(InitError::NotFound)?;
     let t = Transport::new(dev)?;
+    let place = alloc::format!("{:02x}:{:02x}.{}", dev.bus, dev.slot, dev.function);
+    start(t, want_pairs, &place)
+}
+
+/// (23단계) virtio-mmio 장치들(커널 명령줄에서 찾은 것) 가운데 네트워크 카드를 켜요.
+/// MSI-X가 없어서 인터럽트 선 하나(옛 PIC IRQ)를 써요. 켠 장치의 IRQ를 돌려줘요.
+pub fn init_mmio(devices: &[virtio::MmioDevice], want_pairs: usize) -> Result<u8, InitError> {
+    for d in devices {
+        let t = match Transport::new_mmio(d.phys, d.size) {
+            Ok(t) => t,
+            Err(e) => {
+                serial_println!("[virtio-mmio] {:#x}: {:?}", d.phys, e);
+                continue;
+            }
+        };
+        if t.mmio_device_id() != 1 {
+            continue; // 네트워크 카드가 아니에요(2는 블록 장치).
+        }
+        let place = alloc::format!("mmio {:#x} irq {}", d.phys, d.irq);
+        start(t, want_pairs, &place)?;
+        MMIO_IRQ.store(d.irq, Ordering::Relaxed);
+        return Ok(d.irq);
+    }
+    Err(InitError::NotFound)
+}
+
+/// (23단계) virtio-mmio 카드의 IRQ(0이면 PCI 카드이거나 카드 없음)
+pub static MMIO_IRQ: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// (23단계) virtio-mmio 카드가 인터럽트 선을 올렸으면 원인을 읽고 내려요. 원인 비트(1 = 줄, 2 = 설정)를 돌려줘요.
+pub fn ack_mmio_interrupt() -> u32 {
+    if MMIO_IRQ.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    TRANSPORT.lock().as_ref().map_or(0, |t| t.mmio_ack_interrupt())
+}
+
+fn start(t: Transport, want_pairs: usize, place: &str) -> Result<(), InitError> {
     // 1. 리셋 -> "알아봤어요" -> "드라이버 있어요"
     t.reset();
     t.set_status(virtio::STATUS_ACKNOWLEDGE);
@@ -196,8 +234,8 @@ pub fn init(devices: &[Device], want_pairs: usize) -> Result<(), InitError> {
     t.set_status(t.status() | virtio::STATUS_DRIVER_OK);
     // 받기 버퍼를 줬다고 알려요.
     for q in 0..pairs {
-        let (addr, idx) = RX[q].lock().as_ref().unwrap().q.notify_addr();
-        virtio::notify(addr, idx);
+        let kick = RX[q].lock().as_ref().unwrap().q.notify_addr();
+        kick.send();
     }
     if let Some(mut c) = ctrl {
         set_queue_pairs(&mut c, pairs as u16)?;
@@ -208,8 +246,8 @@ pub fn init(devices: &[Device], want_pairs: usize) -> Result<(), InitError> {
     HAS_STATUS.store(features & F_STATUS != 0, Ordering::Relaxed);
     MSIX.store(msix, Ordering::Relaxed);
     serial_println!(
-        "[virtio-net] {:02x}:{:02x}.{} features {:#x}, {} of {} queue pairs, MSI-X {} ({} entries), event_idx {}",
-        dev.bus, dev.slot, dev.function, features, pairs, max_pairs, msix, t.msix_count, event_idx
+        "[virtio-net] {} features {:#x}, {} of {} queue pairs, MSI-X {} ({} entries), event_idx {}",
+        place, features, pairs, max_pairs, msix, t.msix_count, event_idx
     );
     *TRANSPORT.lock() = Some(t);
     PAIRS.store(pairs, Ordering::Release);
@@ -231,8 +269,7 @@ fn set_queue_pairs(c: &mut Queue, pairs: u16) -> Result<(), InitError> {
     c.set_desc(2, p + 4, 1, DESC_WRITE, 0);
     c.push(0);
     c.publish();
-    let (addr, idx) = c.notify_addr();
-    virtio::notify(addr, idx);
+    c.notify_addr().send();
     for _ in 0..50_000_000u64 {
         if c.pop_used().is_some() {
             let ack = unsafe { core::ptr::read_volatile((v + 4) as *const u8) };
@@ -294,9 +331,9 @@ pub fn transmit(frame: &[u8]) -> bool {
     if ok {
         TX_STAT.fetch_add(1, Ordering::Relaxed);
     }
-    if let Some((addr, idx)) = kick {
+    if let Some(kick) = kick {
         NOTIFIES.fetch_add(1, Ordering::Relaxed);
-        virtio::notify(addr, idx);
+        kick.send();
     }
     ok
 }
@@ -327,9 +364,9 @@ pub fn receive_batch(q: usize, max: usize) -> Vec<Vec<u8>> {
         }
     };
     RX_STAT.fetch_add(frames.len() as u64, Ordering::Relaxed);
-    if let Some((addr, idx)) = kick {
+    if let Some(kick) = kick {
         NOTIFIES.fetch_add(1, Ordering::Relaxed);
-        virtio::notify(addr, idx);
+        kick.send();
     }
     frames
 }

@@ -363,7 +363,7 @@ pub fn sys_socket(domain: u64, ty: u64, protocol: u64) -> SysResult {
         SOCK_STREAM | SOCK_DGRAM => return Err(SysError::ProtoNoSupport),
         _ => return Err(SysError::ProtoNoSupport), // 그 밖의 raw 소켓
     };
-    if !net::present() {
+    if !net::stack_up() {
         return Err(SysError::NoDevice);
     }
     let sock = Socket::new(kind);

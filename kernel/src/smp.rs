@@ -507,18 +507,29 @@ pub static AP_RESULT: AtomicUsize = AtomicUsize::new(0);
 pub fn start_aps(memory_map: &[bootloader_api::info::MemoryRegion], rsdp: Option<u64>, max: usize) -> usize {
     APIC_IDS[0].store(apic::id(), Ordering::Relaxed);
     note_l4(memory::current_l4());
-    let Some(rsdp) = rsdp else {
-        serial_println!("[smp] ACPI RSDP가 없어요. CPU 하나로 돌아요");
-        return 1;
+    let ids = match rsdp {
+        Some(rsdp) => match apic::madt_cpus(rsdp) {
+            Ok(ids) => {
+                serial_println!("[smp] ACPI MADT: 로컬 APIC {:?}, 나는 {}", ids.as_slice(), apic::id());
+                ids
+            }
+            Err(e) => {
+                serial_println!("[smp] ACPI MADT를 읽지 못했어요({}). CPU 하나로 돌아요", e);
+                return 1;
+            }
+        },
+        // (23단계) ACPI가 없는 microVM: MP 표를 봐요.
+        None => match apic::mp_table_cpus() {
+            Ok(ids) => {
+                serial_println!("[smp] ACPI가 없어서 MP 표를 봤어요: 로컬 APIC {:?}, 나는 {}", ids.as_slice(), apic::id());
+                ids
+            }
+            Err(e) => {
+                serial_println!("[smp] ACPI도 MP 표도 없어요({}). CPU 하나로 돌아요", e);
+                return 1;
+            }
+        },
     };
-    let ids = match apic::madt_cpus(rsdp) {
-        Ok(ids) => ids,
-        Err(e) => {
-            serial_println!("[smp] ACPI MADT를 읽지 못했어요({}). CPU 하나로 돌아요", e);
-            return 1;
-        }
-    };
-    serial_println!("[smp] ACPI MADT: 로컬 APIC {:?}, 나는 {}", ids.as_slice(), apic::id());
     // 트램펄린을 둘 1 MiB 아래의 빈 페이지(메모리 지도에서 Usable인 곳)를 찾아요.
     use bootloader_api::info::MemoryRegionKind;
     let page = (0x1000u64..0x9f000).step_by(0x1000).find(|&p| {

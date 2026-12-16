@@ -104,6 +104,10 @@ fn main() {
         cmd.args(["-kernel", VMLINUX, "-initrd", INITRD]);
         cmd.args(["-m", &env::var("MYOS_MEM").unwrap_or_else(|_| "512M".into())]);
         cmd.args(["-serial", "stdio"]);
+        // (23단계) PCI가 없어서 장치는 virtio-mmio로 붙어요. QEMU가 커널 명령줄에 `virtio_mmio.device=...`를 적어 줘요.
+        // QEMU는 기본이 옛(버전 1) virtio-mmio라서 Firecracker처럼 버전 2를 쓰게 해요.
+        cmd.args(["-global", "virtio-mmio.force-legacy=false"]);
+        add_net(&mut cmd, "virtio-net-device");
         if !args.iter().any(|a| a == "-smp") {
             cmd.args(["-smp", &env::var("MYOS_SMP").unwrap_or_else(|_| "1".into())]);
         }
@@ -152,18 +156,7 @@ fn main() {
     cmd.args(["-serial", "stdio"]);
     // 네트워크 카드(18단계부터 기본 virtio-net, MYOS_NIC=e1000이면 e1000)와 QEMU의 사용자 모드 네트워크(10.0.2.0/24).
     // 호스트의 UDP 5555를 OS의 7번(에코)으로, TCP 5577/5580/5581/5582를 OS의 7777/80/8080/8081로 전달해요.
-    match env::var("MYOS_NET") {
-        Ok(net) => {
-            cmd.args(net.split_whitespace());
-        }
-        Err(_) => {
-            let device = match env::var("MYOS_NIC").as_deref() {
-                Ok("e1000") => "e1000,netdev=net0",
-                _ => "virtio-net-pci,netdev=net0",
-            };
-            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7,hostfwd=tcp::5577-:7777,hostfwd=tcp::5580-:80,hostfwd=tcp::5581-:8080,hostfwd=tcp::5582-:8081,hostfwd=tcp::5522-:22,hostfwd=tcp::5543-:443", "-device", device]);
-        }
-    }
+    add_net(&mut cmd, "virtio-net-pci");
     // (14단계) CPU 수: MYOS_SMP(기본 4). 인자에 -smp가 있으면 그것을 따라요.
     if !args.iter().any(|a| a == "-smp") {
         let cpus = env::var("MYOS_SMP").unwrap_or_else(|_| "4".into());
@@ -179,6 +172,24 @@ fn main() {
         exit(1);
     });
     exit(status.code().unwrap_or(1));
+}
+
+/// 네트워크 카드와 QEMU 사용자 모드 네트워크. MYOS_NET이 있으면 그것을 통째로 써요.
+/// virtio는 PC에서는 virtio-net-pci, (23단계) microvm에서는 virtio-net-device(virtio-mmio)예요.
+fn add_net(cmd: &mut Command, virtio: &str) {
+    match env::var("MYOS_NET") {
+        Ok(net) => {
+            cmd.args(net.split_whitespace());
+        }
+        Err(_) => {
+            let device = match env::var("MYOS_NIC").as_deref() {
+                Ok("e1000") => "e1000,netdev=net0".to_string(),
+                _ => format!("{},netdev=net0", virtio),
+            };
+            cmd.args(["-netdev", "user,id=net0,hostfwd=udp::5555-:7,hostfwd=tcp::5577-:7777,hostfwd=tcp::5580-:80,hostfwd=tcp::5581-:8080,hostfwd=tcp::5582-:8081,hostfwd=tcp::5522-:22,hostfwd=tcp::5543-:443", "-device"]);
+            cmd.arg(device);
+        }
+    }
 }
 
 /// (22단계) KVM을 쓸까요? MYOS_ACCEL=kvm일 때만 써요. 자동 테스트는 아직 KVM에서 돌려 보지 않아서 기본은 끔이에요.

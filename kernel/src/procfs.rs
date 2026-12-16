@@ -153,8 +153,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "22.0-ferrox";
-pub const VERSION_TEXT: &str = "#22 SMP Ferrox stage 22 (hobby OS in Rust)";
+pub const RELEASE: &str = "23.0-ferrox";
+pub const VERSION_TEXT: &str = "#23 SMP Ferrox stage 23 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -702,7 +702,16 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
             let _ = writeln!(s, "Linux version {} (ferrox@build) (rustc nightly, musl userland) {}", RELEASE, VERSION_TEXT);
         }
         K_FILESYSTEMS => s.push_str("nodev\tramfs\nnodev\tproc\nnodev\tdevtmpfs\n\tmyfs\n"),
-        K_CMDLINE => s.push_str("console=tty1 root=/dev/ram0 init=/bin/init\n"),
+        K_CMDLINE => {
+            // (23단계) PVH로 켜졌으면 VMM(QEMU, Firecracker)이 준 진짜 명령줄을 보여 줘요.
+            let given = crate::pvh::cmdline().trim();
+            if given.is_empty() {
+                s.push_str("console=tty1 root=/dev/ram0 init=/bin/init\n");
+            } else {
+                s.push_str(given);
+                s.push('\n');
+            }
+        }
         K_DEVICES => s.push_str("Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n\nBlock devices:\n  3 ide0\n"),
         K_PARTITIONS => {
             s.push_str("major minor  #blocks  name\n\n");
