@@ -236,6 +236,7 @@ Every stage is one commit, so you can watch an OS grow from nothing. Click a com
 | 20 | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) | Login, root, setuid, `su`, `sudo`, real bash, nano, `man`, pseudo-terminals, AF_UNIX sockets | [stage 20](docs/stages/stage-20.md) |
 | 21 | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) | SSH server and client (dropbear), scp and SFTP, HTTPS server on mbedTLS, curl with the Mozilla root certificates | [stage 21](docs/stages/stage-21.md) |
 | 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | Booting with no firmware or bootloader (PVH, QEMU microvm), boot time and memory measured by the kernel | [stage 22](docs/stages/stage-22.md) |
+| 23 | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) | Firecracker-style microVM: virtio-mmio networking, CPUs from the MP table without ACPI, no RTC needed, serial console login, `ip=` and `ferrox.time=` on the command line | [stage 23](docs/stages/stage-23.md) |
 
 More reading (Korean): [locking design](docs/LOCKING.md) · [roadmap](docs/ROADMAP.md)
 

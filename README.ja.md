@@ -236,6 +236,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 20 | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) | ログイン、root、setuid、`su`、`sudo`、本物の bash、nano、`man`、疑似端末、AF_UNIX ソケット | [段階 20](docs/stages/stage-20.md) |
 | 21 | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) | SSH サーバーとクライアント (dropbear)、scp と SFTP、mbedTLS による HTTPS サーバー、Mozilla のルート証明書を使う curl | [段階 21](docs/stages/stage-21.md) |
 | 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | ファームウェアもブートローダーもなしで起動 (PVH、QEMU microvm)、カーネルが測る起動時間とメモリ | [段階 22](docs/stages/stage-22.md) |
+| 23 | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) | Firecracker のような microVM: virtio-mmio ネットワーク、ACPI なしで MP テーブルから CPU を検出、RTC なしで起動、シリアルコンソールでログイン、コマンドラインの `ip=` と `ferrox.time=` | [段階 23](docs/stages/stage-23.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 

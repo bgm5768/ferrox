@@ -236,6 +236,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 20 | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) | 로그인, root, setuid, `su`, `sudo`, 진짜 bash, nano, `man`, 가상 터미널, AF_UNIX 소켓 | [20단계](docs/stages/stage-20.md) |
 | 21 | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) | SSH 서버와 클라이언트(dropbear), scp와 SFTP, mbedTLS로 만든 HTTPS 서버, 모질라 루트 인증서를 쓰는 curl | [21단계](docs/stages/stage-21.md) |
 | 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | 펌웨어·부트로더 없이 켜기(PVH, QEMU microvm), 커널이 재는 부팅 시간과 메모리 | [22단계](docs/stages/stage-22.md) |
+| 23 | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) | Firecracker 같은 microVM: virtio-mmio 네트워크, ACPI 없이 MP 표로 CPU 찾기, RTC 없이 켜기, 시리얼 콘솔 로그인, 명령줄 `ip=`·`ferrox.time=` | [23단계](docs/stages/stage-23.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 
