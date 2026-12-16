@@ -235,6 +235,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 19 | [`e1177a9`](https://github.com/bgm5768/ferrox/tree/e1177a91da892aaabf7a9913ff4a3ea95ab20040) | Órdenes básicas de Linux: BusyBox y ash, tty, permisos, enlaces, `/proc` | [etapa 19](docs/stages/stage-19.md) |
 | 20 | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) | Inicio de sesión, root, setuid, `su`, `sudo`, bash de verdad, nano, `man`, pseudoterminales, sockets AF_UNIX | [etapa 20](docs/stages/stage-20.md) |
 | 21 | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) | Servidor y cliente SSH (dropbear), scp y SFTP, servidor HTTPS con mbedTLS, curl con los certificados raíz de Mozilla | [etapa 21](docs/stages/stage-21.md) |
+| 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | Arranque sin firmware ni cargador de arranque (PVH, QEMU microvm), tiempo de arranque y memoria medidos por el núcleo | [etapa 22](docs/stages/stage-22.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 

@@ -235,6 +235,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 19 | [`e1177a9`](https://github.com/bgm5768/ferrox/tree/e1177a91da892aaabf7a9913ff4a3ea95ab20040) | Linux 基本命令：BusyBox 与 ash、tty、权限、链接、`/proc` | [阶段 19](docs/stages/stage-19.md) |
 | 20 | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) | 登录、root、setuid、`su`、`sudo`、真正的 bash、nano、`man`、伪终端、AF_UNIX 套接字 | [阶段 20](docs/stages/stage-20.md) |
 | 21 | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) | SSH 服务器和客户端（dropbear）、scp 和 SFTP、基于 mbedTLS 的 HTTPS 服务器、使用 Mozilla 根证书的 curl | [阶段 21](docs/stages/stage-21.md) |
+| 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | 不经固件和引导程序直接启动（PVH、QEMU microvm），内核自己测量的启动时间和内存 | [阶段 22](docs/stages/stage-22.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 

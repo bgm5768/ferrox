@@ -8,6 +8,7 @@ Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 22 | [펌웨어 없이 켜기(PVH)와 부팅 시간 재기](stage-22.md) | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) |
 | 21 | [ssh, scp, sftp, HTTPS, curl](stage-21.md) | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) |
 | 20 | [로그인, root, su, sudo, bash, nano, man](stage-20.md) | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) |
 | 19 | [리눅스 기본 명령어 전부](stage-19.md) | [`e1177a9`](https://github.com/bgm5768/ferrox/tree/e1177a91da892aaabf7a9913ff4a3ea95ab20040) |

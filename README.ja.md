@@ -235,6 +235,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 19 | [`e1177a9`](https://github.com/bgm5768/ferrox/tree/e1177a91da892aaabf7a9913ff4a3ea95ab20040) | Linux の基本コマンド: BusyBox と ash、tty、権限、リンク、`/proc` | [段階 19](docs/stages/stage-19.md) |
 | 20 | [`8a60121`](https://github.com/bgm5768/ferrox/tree/8a60121784d324b3f3427e9dc6722949d39e76fa) | ログイン、root、setuid、`su`、`sudo`、本物の bash、nano、`man`、疑似端末、AF_UNIX ソケット | [段階 20](docs/stages/stage-20.md) |
 | 21 | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) | SSH サーバーとクライアント (dropbear)、scp と SFTP、mbedTLS による HTTPS サーバー、Mozilla のルート証明書を使う curl | [段階 21](docs/stages/stage-21.md) |
+| 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | ファームウェアもブートローダーもなしで起動 (PVH、QEMU microvm)、カーネルが測る起動時間とメモリ | [段階 22](docs/stages/stage-22.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 
