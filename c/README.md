@@ -10,6 +10,7 @@
 | `busybox/` | (12단계) busybox 1.36.1 실행 파일과 다시 만드는 `build.sh`. `/bin/busybox`가 돼요 (`busybox/README.md`) |
 | `pigz/` | (13단계) pigz 2.8(스레드로 나눠 압축) 실행 파일과 다시 만드는 `build.sh`. `/bin/pigz`가 돼요 (`pigz/README.md`) |
 | `ports/` | (20단계) bash 5.3, nano 9.3, mandoc 1.14.6(man), sudo 1.9.17p2 실행 파일, 설명서, 다시 만드는 `build.sh` (`ports/README.md`) |
+| `lib/*.c` | (26단계) 공유 라이브러리. `lib/이름.c` → `/lib/lib이름.so` (`-shared -fPIC`) |
 | `prebuilt/` | 미리 빌드해 둔 결과. musl C 컴파일러가 없는 컴퓨터에서 `cargo build`하면 이걸 써요 |
 
 ## 필요한 것
@@ -42,7 +43,9 @@ sudo apt install musl-tools      # musl-gcc (Debian, Ubuntu)
 | `cfile [폴더]` | `fopen`/`fgets`/`fseek`, `stat`, `mkdir`, `readdir`, `rename`, `unlink` (`/tmp`와 `/disk`) |
 | `cproc` | `fork`, `waitpid`, `pipe`, `dup2`, `execve`, `system`, `popen` |
 | `ccrash` | NULL 포인터에 써서 죽어요. 이 프로그램만 끝나고 셸은 살아 있어요 |
-| `cdynamic` | 일부러 **동적 링크**로 빌드해요. 커널이 "-static으로 다시 빌드하세요"라고 거절해요 |
+| `cdynamic` | 일부러 **동적 링크**로 빌드해요. 11단계에서는 커널이 거절했고, 26단계부터 동적 로더로 돌아요 |
+| `cdynlib` | (26단계) 공유 라이브러리 `/lib/libgreet.so`를 링크해서 써요(`ldd /bin/cdynlib`) |
+| `cdlopen` | (26단계) `dlopen`, `dlsym`, `dlclose`로 실행 중에 `libgreet.so`를 불러요 |
 | `lua` | 진짜 프로그램: Lua 5.4 인터프리터. `lua /home/hello.lua`, 그냥 `lua`는 대화형 |
 | `csignal` | (12단계) 시그널 처리 함수, 막기, `sigsuspend`, `alarm`, `SIGCHLD`, `SIGPIPE`, `EINTR`, `sigaltstack`. `csignal ctrlc`는 Ctrl+C를 세 번 잡아요 |
 | `cnettest` | (12단계) 소켓 검사 52가지(127.0.0.1): TCP, UDP, `poll`, `select`, 기다리지 않는 소켓, 옵션 |
@@ -57,4 +60,4 @@ sudo apt install musl-tools      # musl-gcc (Debian, Ubuntu)
 
 ## 라이선스
 
-Lua는 MIT 라이선스예요(`lua/doc/readme.html` 끝). busybox는 GPL 버전 2예요(`busybox/README.md`). pigz와 zlib은 zlib 라이선스예요(`pigz/README.md`). bash와 nano는 GPL 버전 3, mandoc과 sudo는 ISC 라이선스예요(`ports/README.md`). musl도 MIT 라이선스이고, `prebuilt/`의 파일에는 musl이 정적으로 들어 있어요.
+Lua는 MIT 라이선스예요(`lua/doc/readme.html` 끝). busybox는 GPL 버전 2예요(`busybox/README.md`). pigz와 zlib은 zlib 라이선스예요(`pigz/README.md`). bash와 nano는 GPL 버전 3, mandoc과 sudo는 ISC 라이선스예요(`ports/README.md`). musl도 MIT 라이선스이고, `prebuilt/`의 파일에는 musl이 정적으로 들어 있어요. (26단계) `/lib/ld-musl-x86_64.so.1`은 빌드하는 컴퓨터의 musl `libc.so`(동적 로더이자 C 라이브러리)를 그대로 넣은 거예요. 없으면 `prebuilt/ld-musl-x86_64.so.1`(musl 1.2.4)을 써요. 다른 곳에 있으면 `MYOS_MUSL_LDSO=경로`로 알려 주세요. 동적 링크 프로그램은 같은 musl 버전의 로더와 함께 써야 해요.

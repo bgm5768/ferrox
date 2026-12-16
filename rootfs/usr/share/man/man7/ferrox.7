@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-16 "Ferrox 25" "Ferrox Manual"
+.TH FERROX 7 2026-12-16 "Ferrox 26" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -18,6 +18,9 @@ with no PCI), and keeps files on a RAM disk
 (/) and on a small disk (/disk): an IDE disk, or a virtio-blk disk on PCI
 or virtio-mmio. It also boots on machines with no PIT and no PIC (like
 Cloud Hypervisor), using the I/O APIC and the local APIC timer.
+Linux programs can be static or dynamically linked against musl: the
+kernel loads \fI/lib/ld-musl-x86_64.so.1\fR, which loads the shared
+libraries in \fI/lib\fR.
 .SH LOGGING IN
 The kernel starts
 .BR login (1)

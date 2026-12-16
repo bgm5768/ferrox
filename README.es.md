@@ -14,12 +14,12 @@
   <img alt="Escrito en Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Arranca con UEFI y BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="270 pruebas automáticas" src="https://img.shields.io/badge/tests-270%20automated-2ea44f">
+  <img alt="277 pruebas automáticas" src="https://img.shields.io/badge/tests-277%20automated-2ea44f">
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Estado: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. Desde la etapa 20 te recibe como un Linux: una pantalla de inicio de sesión, GNU bash de verdad, `sudo` y `su`, `nano` y `man`, además de las unas 400 órdenes de BusyBox de siempre, como `ls -al`, `vi`, `top`, `grep`, `tar` y `ping`. Desde la etapa 21 también puedes entrar por `ssh` desde tu propio ordenador, copiar archivos con `scp` y `sftp` y servir páginas por HTTPS; `curl` comprueba los certificados con mbedTLS. Desde la etapa 22 un gestor de máquinas virtuales también puede arrancar el núcleo directamente, sin firmware ni cargador de arranque (PVH, como arranca Firecracker a sus invitados), y el núcleo informa de su propio tiempo de arranque. Desde la etapa 23 también funciona con los pocos dispositivos de una microVM al estilo de Firecracker: red virtio-mmio, una consola serie en la que puedes iniciar sesión, y la dirección IP, la hora y los dispositivos tomados de la línea de órdenes del núcleo. Desde la etapa 24 `/disk` también puede estar en un disco virtio-blk, el único tipo de disco que ofrece Firecracker. Desde la etapa 25 también arranca en máquinas sin el chip temporizador del PC ni el viejo controlador de interrupciones (sin PIT ni PIC), como Cloud Hypervisor: funciona con el I/O APIC y el temporizador del APIC local y se apaga mediante ACPI de hardware reducido. El núcleo completo tiene unas 30.000 líneas: una sola persona puede leerlo entero.
+**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. Desde la etapa 20 te recibe como un Linux: una pantalla de inicio de sesión, GNU bash de verdad, `sudo` y `su`, `nano` y `man`, además de las unas 400 órdenes de BusyBox de siempre, como `ls -al`, `vi`, `top`, `grep`, `tar` y `ping`. Desde la etapa 21 también puedes entrar por `ssh` desde tu propio ordenador, copiar archivos con `scp` y `sftp` y servir páginas por HTTPS; `curl` comprueba los certificados con mbedTLS. Desde la etapa 22 un gestor de máquinas virtuales también puede arrancar el núcleo directamente, sin firmware ni cargador de arranque (PVH, como arranca Firecracker a sus invitados), y el núcleo informa de su propio tiempo de arranque. Desde la etapa 23 también funciona con los pocos dispositivos de una microVM al estilo de Firecracker: red virtio-mmio, una consola serie en la que puedes iniciar sesión, y la dirección IP, la hora y los dispositivos tomados de la línea de órdenes del núcleo. Desde la etapa 24 `/disk` también puede estar en un disco virtio-blk, el único tipo de disco que ofrece Firecracker. Desde la etapa 25 también arranca en máquinas sin el chip temporizador del PC ni el viejo controlador de interrupciones (sin PIT ni PIC), como Cloud Hypervisor: funciona con el I/O APIC y el temporizador del APIC local y se apaga mediante ACPI de hardware reducido. Desde la etapa 26 también funcionan los programas enlazados dinámicamente: el núcleo carga el cargador de musl `/lib/ld-musl-x86_64.so.1`, que enlaza las bibliotecas compartidas de `/lib`, `dlopen` incluido. El núcleo completo tiene unas 30.000 líneas: una sola persona puede leerlo entero.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -38,12 +38,12 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 |---|---|
 | 🦀 **Núcleo con memoria segura** | Al estar escrito en Rust, el propio lenguaje descarta clases enteras de errores típicos de los núcleos en C (desbordamientos de búfer, uso tras liberar). `unsafe` solo aparece donde se toca el hardware. |
 | 🛡️ **Endurecido de serie** | W^X obligatorio: ningún programa puede mapear memoria que sea a la vez escribible y ejecutable (Linux lo permite por defecto). Además, ASLR para pila, montículo y mmap, NX, SMEP y UMIP. |
-| 🐧 **Ejecuta programas de Linux tal cual** | Unas 180 llamadas al sistema de Linux x86_64. Los programas enlazados estáticamente con musl funcionan sin cambios: BusyBox, con unas 400 órdenes, es el espacio de usuario por defecto, y además Lua 5.4 y pigz con 4 hilos, con una salida idéntica a la de Linux. Una tty real (termios, control de trabajos), propietarios y permisos de archivos, enlaces simbólicos, `/proc` y `/dev` hacen que `vi`, `top` o `ps` se sientan como en casa. |
+| 🐧 **Ejecuta programas de Linux tal cual** | Unas 180 llamadas al sistema de Linux x86_64. Los programas enlazados con musl, de forma estática o dinámica, funcionan sin cambios: BusyBox, con unas 400 órdenes, es el espacio de usuario por defecto, y además Lua 5.4 y pigz con 4 hilos, con una salida idéntica a la de Linux. Una tty real (termios, control de trabajos), propietarios y permisos de archivos, enlaces simbólicos, `/proc` y `/dev` hacen que `vi`, `top` o `ps` se sientan como en casa. |
 | 🔏 **Paquetes firmados** | El gestor de paquetes `pkg` solo acepta repositorios firmados con claves Ed25519 en las que el sistema confía. Cada paquete se verifica con SHA-256, se rechazan los índices antiguos (protección contra la reversión) y las claves se pueden rotar. |
 | 💾 **Tus archivos se quedan** | `/disk` es un sistema de archivos real en disco. Lo que escribes ahí sigue ahí después de reiniciar, sin listas de copias de seguridad que mantener. |
 | 🔁 **Servicios que vuelven** | El gestor de servicios `svd` arranca tus servidores al iniciar, los reinicia si fallan (esperas de 1, 2, 4 … 30 s) y guarda sus registros en `/var/log`. Se controla con `svc`. |
 | ⚡ **Pensado para muchos núcleos** | SMP con colas de ejecución por CPU y robo de trabajo, bloqueos por conexión TCP y virtio-net con una cola de recepción e interrupción MSI-X por CPU. Un verificador del orden de bloqueos integrado informa de 0 infracciones bajo carga. |
-| ✅ **Probado en cada etapa** | 270 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS, UEFI y PVH, con 4 CPU y con 1 CPU, y en una microvm de QEMU. |
+| ✅ **Probado en cada etapa** | 277 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS, UEFI y PVH, con 4 CPU y con 1 CPU, y en una microvm de QEMU. |
 
 ## De un vistazo
 
@@ -52,7 +52,7 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 | Núcleo | unas 30.000 líneas de Rust |
 | Imagen de arranque | unos 11,6 MB (UEFI), 12 MB (BIOS) |
 | Memoria | funciona con 256 MB |
-| Programas incluidos | bash, sudo, nano, man (mandoc), BusyBox (unas 400 órdenes), 25 herramientas nativas en Rust, 24 programas en C, Lua, pigz |
+| Programas incluidos | bash, sudo, nano, man (mandoc), BusyBox (unas 400 órdenes), 25 herramientas nativas en Rust, 26 programas en C, Lua, pigz |
 | Red | pila TCP/IP propia, controladores virtio-net (multicola) y e1000 |
 | Servidor web | unas 9.200 peticiones/s con 4 CPU (QEMU sin KVM, red tap, 32 conexiones) |
 
@@ -199,16 +199,16 @@ Ferrox es un proyecto personal para aprender; todavía no sustituye a Linux.
 
 - **Solo se ha probado en QEMU.** El arranque desde USB en un PC real está documentado, pero no se ha comprobado en hardware real.
 - **Solo consola de texto.** Todavía no hay gráficos ni ratón.
-- **Los programas de Linux deben estar enlazados estáticamente.** Aún no hay enlace dinámico ni IPv6.
+- **El enlace dinámico es solo con musl.** Los programas compilados con glibc (la mayoría de distribuciones de Linux) aún no funcionan, ni hay IPv6.
 - **BusyBox, no GNU coreutils.** bash, nano, man y sudo son los de verdad, pero `ls`, `grep` y compañía son los de BusyBox, así que pueden faltar opciones poco comunes de GNU. Ya está `curl`; `git` y Python todavía no.
 - **Todavía sin diario (journal).** `/disk` (MyFS v2) admite archivos de hasta 4 GiB, pero un corte de luz en mitad de una escritura puede dejarlo inconsistente.
 - **Una sola pantalla, contraseñas públicas.** Se inicia sesión en la pantalla de QEMU o por SSH (todavía sin segunda terminal), las contraseñas por defecto son públicas (SSH solo se reenvía a 127.0.0.1), el certificado HTTPS es autofirmado y los servicios aún se ejecutan como root.
 - **Los fallos de página siguen tomando el gran bloqueo del núcleo,** así que los servidores que hacen muchos fork aún no escalan con más CPU.
 - Las mediciones se hicieron en QEMU sin KVM. En hardware real los números serán distintos.
 
-Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): arrancar en KVM sobre Firecracker, Cloud Hypervisor y Kata de verdad, el sistema de archivos raíz desde una imagen de disco, después enlazado dinámico, Python y git, y después un registro de cada orden escrito por el núcleo, permisos por proceso y deshacer para agentes.
+Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): arrancar en KVM sobre Firecracker, Cloud Hypervisor y Kata de verdad, el sistema de archivos raíz desde una imagen de disco, después Python y git, y después un registro de cada orden escrito por el núcleo, permisos por proceso y deshacer para agentes.
 
-## Construido en 25 etapas
+## Construido en 26 etapas
 
 Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo desde cero. Haz clic en un commit para ver todo el código en ese momento (o usa `git checkout <commit>`). Las notas detalladas de cada etapa están en coreano en [docs/stages](docs/stages/README.md).
 

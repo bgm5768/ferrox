@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **25단계**까지 왔어요. 커널은 약 30,600줄, 리눅스 시스템 호출은 약 182개이고, 자동 테스트 270개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **26단계**까지 왔어요. 커널은 약 30,700줄, 리눅스 시스템 호출은 약 182개이고, 자동 테스트 277개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -47,6 +47,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | [23](stages/stage-23.md) | Firecracker 같은 microVM 준비: virtio-mmio 네트워크, 명령줄 `virtio_mmio.device=`·`ip=`·`ferrox.time=`, ACPI 없이 MP 표로 CPU 찾기, RTC 없이 켜기, 시리얼 콘솔 입력, 카드 없이 127.0.0.1 |
 | [24](stages/stage-24.md) | virtio-blk 디스크(PCI와 virtio-mmio), ATA·virtio-blk를 같이 보는 `Disk`, ACPI 없는 기계의 `poweroff`(Firecracker 방식) |
 | [25](stages/stage-25.md) | PIT·PIC 없는 기계(Cloud Hypervisor 방식): I/O APIC으로 장치 인터럽트, 0번 CPU도 로컬 APIC 타이머, kvmclock·RTC·CPUID로 TSC 재기, ACPI FADT로 전원 끄기(축소 하드웨어 ACPI의 잠자기 레지스터) |
+| [26](stages/stage-26.md) | 동적 링크: 커널이 PT_INTERP의 musl 로더(`/lib/ld-musl-x86_64.so.1`)를 함께 올리고 AT_BASE를 알려 줌, 공유 라이브러리(`/lib/libgreet.so`), `dlopen`, `ldd` |
 
 ---
 
@@ -80,6 +81,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 ### B. 에이전트 도구 돌리기
 
 에이전트가 가장 많이 부르는 도구는 bash, git, Python이에요.
+
+**26단계에서 5번을 했어요.** 동적 링크한 musl 프로그램이 고치지 않고 돌아요. 커널은 로더만 함께 올리고, 공유 라이브러리를 찾아 mmap으로 올리고 이어 붙이는 일은 musl의 로더가 해요. `dlopen`과 `ldd`도 돼요. glibc로 만든 프로그램(대부분의 배포판)은 아직이고, 공유 라이브러리를 프로세스끼리 나눠 쓰지 않아서 실행이 정적 프로그램보다 느려요([26단계 기록](stages/stage-26.md)).
 
 5. **동적 링크(ld.so)**: musl 동적 로더부터. 배포판 프로그램 대부분이 동적 링크예요.
 6. **프로그램 더 옮겨 오기**: Python, git, GNU coreutils, 나중에 gcc. 옮기다 모자란 시스템 호출(eventfd 등)을 채워요.
@@ -166,7 +169,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | /proc, /dev | `ps`, `top`, `free` 같은 도구 | **[19]** |
 | epoll | nginx 같은 서버 프로그램 | **[14]** |
 | AF_UNIX 소켓 | 프로그램끼리 통신 | **[20]** stream/dgram/seqpacket, `socketpair`, 경로·추상 이름, `SCM_RIGHTS`, `SO_PEERCRED`, `/dev/log` |
-| 동적 링크(ld.so) | 배포판 프로그램 대부분 | 앞으로 |
+| 동적 링크(ld.so) | 배포판 프로그램 대부분 | **[26][일부]** musl 로더(`/lib/ld-musl-x86_64.so.1`), 공유 라이브러리, `dlopen`, `ldd`. glibc 로더와 라이브러리 페이지 나눠 쓰기는 앞으로 |
 | eventfd | 이벤트 루프를 쓰는 프로그램(curl은 파이프로 대신해요) | 앞으로 |
 | TCP 강화 | 느린 회선과 많은 접속 | 앞으로 |
 | IPv6 | 요즘 클라우드 | 앞으로 |

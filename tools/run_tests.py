@@ -344,8 +344,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (25.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 25.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (26.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 26.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -372,8 +372,8 @@ def stage11_tests(m, check):
     out = m.run("sh -c 'echo hi from sh'") or ""
     check("sh -c runs one command line", out.strip() == "hi from sh", out)
 
-    out = m.run("cdynamic") or ""
-    check("a dynamically linked program is refused with a clear message", "-static" in out and "dynamic linking works" not in out, out)
+    out = m.run("cdynamic; echo rc=$?") or ""
+    check("a dynamically linked program runs through the loader /lib/ld-musl-x86_64.so.1 (26)", "dynamic linking works" in out and "rc=0" in out, out)
 
     out = m.run("ccrash; echo rc=$?") or ""
     check("C: a NULL pointer write ends only that program (signal 11)", "Segmentation fault" in out and "rc=139" in out, out)
@@ -849,7 +849,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 25.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 26.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1276,7 +1276,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n25.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n26.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1718,6 +1718,39 @@ def stage23_tests(check):
               bool(secs) and 1800000000 <= int(secs.group(1)) < 1800000000 + 600, out or "")
     finally:
         m.quit()
+
+
+def stage26_tests(m, check):
+    """(26단계) 동적 링크: 커널이 PT_INTERP의 로더(musl ld.so)를 함께 올리고, 로더가 공유 라이브러리를 불러요."""
+    import re
+    out = m.run("cdynamic; echo rc=$?; cdynamic") or ""
+    bases = re.findall(r"loader at (0x[0-9a-f]+)", out)
+    check("dynamic linking: the kernel loads the musl loader next to the program and passes AT_BASE (loader near 0x7f00000000, moved by ASLR)",
+          "rc=0" in out and len(bases) == 2 and all(0x7f00000000 <= int(b, 16) < 0x7f02000000 for b in bases) and bases[0] != bases[1], out)
+    out = m.run("cdynlib Ferrox; echo rc=$?") or ""
+    check("dynamic linking: a program linked with libgreet.so (DT_NEEDED) finds /lib/libgreet.so, runs its constructor and shares its data",
+          "hello, Ferrox, from libgreet.so (ready=42, call 1)" in out and "greet_calls seen from the program: 2" in out and "rc=0" in out, out)
+    out = m.run("cdlopen; echo rc=$?") or ""
+    check("dynamic linking: dlopen/dlsym/dlclose at run time, and dlerror for a missing library",
+          "dlopen(libnothere.so): Error loading shared library libnothere.so: No such file or directory" in out
+          and "hello, dlopen, from libgreet.so (ready=42, call 1)" in out and "dlsym(greet_calls) = 1" in out
+          and "dlclose: 0" in out and "rc=0" in out, out)
+    out = m.run("ldd /bin/cdynlib") or ""
+    check("dynamic linking: ldd (the musl loader by another name) lists libgreet.so and libc.so",
+          "libgreet.so => /lib/libgreet.so" in out and "libc.so => /lib/ld-musl-x86_64.so.1" in out, out)
+    out = m.run("/lib/ld-musl-x86_64.so.1 /bin/cdynlib direct; echo rc=$?") or ""
+    check("dynamic linking: the loader runs a program when started by itself",
+          "hello, direct, from libgreet.so" in out and "rc=0" in out, out)
+    out = m.run("mv /lib/ld-musl-x86_64.so.1 /tmp/ldso && cdynamic; echo rc=$?; mv /tmp/ldso /lib/ld-musl-x86_64.so.1; cdynamic > /dev/null; echo rc2=$?") or ""
+    check("dynamic linking: a missing loader gives a clear message and 'not found' (127), like Linux",
+          "loader /lib/ld-musl-x86_64.so.1 is missing" in out and "rc=127" in out and "rc2=0" in out, out)
+    # setuid 프로그램: 커널이 AT_SECURE=1을 주고, 로더는 사용자가 준 LD_LIBRARY_PATH를 무시해요.
+    out = m.run("cp /bin/cdynamic /tmp/csu && cp /bin/cdynlib /tmp/clsu && chmod 4755 /tmp/csu /tmp/clsu && mkdir -p /tmp/l && mv /lib/libgreet.so /tmp/l/ && "
+                "su user -c '/tmp/csu; LD_LIBRARY_PATH=/tmp/l /bin/cdynlib plain; LD_LIBRARY_PATH=/tmp/l /tmp/clsu setuid; echo rc=$?'; "
+                "mv /tmp/l/libgreet.so /lib/; rm -f /tmp/csu /tmp/clsu; cdynamic | grep secure", timeout=40) or ""
+    check("dynamic linking: a setuid program gets AT_SECURE=1, so the loader ignores the user's LD_LIBRARY_PATH (plain programs still use it)",
+          "secure=1 uid=1000 euid=0" in out and "hello, plain, from libgreet.so" in out and "hello, setuid" not in out
+          and "Error loading shared library libgreet.so" in out and "secure=0 uid=0 euid=0" in out, out)
 
 
 def stage25_tests(check):
@@ -2173,6 +2206,9 @@ def main():
 
         # ---- (11단계) 리눅스용 C 프로그램 ------------------------------------------
         stage11_tests(m, check)
+
+        # ---- (26단계) 동적 링크 ---------------------------------------------------------
+        stage26_tests(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

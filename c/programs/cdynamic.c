@@ -1,8 +1,14 @@
-/* 11단계: 일부러 "동적 링크"로 빌드하는 프로그램(build.rs가 이 파일만 -static 없이 빌드해요).
- * 이 OS에는 동적 로더(ld.so)와 .so 파일이 없어서, 커널이 알기 쉬운 말로 거절해야 해요. */
+/* 11단계, 26단계: 일부러 "동적 링크"로 빌드하는 프로그램(build.rs의 DYNAMIC_PROGRAMS).
+ * 11단계에서는 커널이 알기 쉬운 말로 거절했어요. 26단계부터는 커널이 동적 로더
+ * /lib/ld-musl-x86_64.so.1을 함께 올리고, 로더가 C 라이브러리를 이어 붙여서 돌아요. */
 #include <stdio.h>
+#include <sys/auxv.h>
 
 int main(void) {
+    unsigned long base = getauxval(AT_BASE);
     printf("if you can read this, dynamic linking works\n");
-    return 0;
+    printf("loader at %#lx, main at %p, printf at %p\n", base, (void *)main, (void *)printf);
+    /* 26단계: setuid/setgid로 권한이 바뀌었으면 커널이 AT_SECURE=1을 줘요. 로더는 그때 LD_ 환경 변수를 무시해요. */
+    printf("secure=%lu uid=%lu euid=%lu\n", getauxval(AT_SECURE), getauxval(AT_UID), getauxval(AT_EUID));
+    return base != 0 ? 0 : 1;
 }

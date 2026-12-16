@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 25!
+Welcome to Ferrox stage 26!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -185,6 +185,14 @@ KVM, the CMOS clock or CPUID, runs the 100 Hz clock on the local APIC
 timer, and takes device interrupts through the I/O APIC (dmesg | grep
 ioapic). poweroff reads the ACPI FADT: on reduced-hardware ACPI (Cloud
 Hypervisor) it writes the sleep control register.
+
+New in stage 26: dynamic linking. A program built without -static asks
+for the loader /lib/ld-musl-x86_64.so.1 (musl's libc.so). The kernel
+loads that loader next to the program, and the loader finds the shared
+libraries in /lib, maps them with mmap and links them. Try:
+  cdynlib            uses /lib/libgreet.so
+  cdlopen            loads libgreet.so at run time with dlopen
+  ldd /bin/cdynlib   lists the shared libraries a program needs
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

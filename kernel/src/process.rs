@@ -49,6 +49,9 @@ pub const HEAP_MAX: u64 = 16 * 1024 * 1024;
 /// (11단계) 위치 독립 실행 파일(ELF 종류 ET_DYN)을 올리는 곳. 2 MiB 경계예요.
 /// 리눅스도 이런 파일을 0x5555_5555_4000 근처에 올려요. 그 흉내예요.
 pub const PIE_BASE: u64 = 0x0000_0055_5560_0000;
+/// (26단계) 동적 로더(PT_INTERP에 적힌 /lib/ld-musl-x86_64.so.1)를 올리는 곳. 리눅스 프로그램(PIE_BASE)과
+/// 우리 OS 프로그램(0x80_0000_0000) 사이예요. ASLR로 0~32 MiB 무작위로 띄워요.
+pub const INTERP_BASE: u64 = 0x0000_007f_0000_0000;
 /// (11단계) 리눅스식 brk 힙의 최대 크기
 pub const BRK_MAX: u64 = 256 * 1024 * 1024;
 /// (11단계) 인자와 환경 변수를 합친 최대 크기. 넘으면 E2BIG.
@@ -315,15 +318,18 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         cmdline.push(0);
     }
     let l4 = memory::new_address_space().ok_or(SysError::NoMemory)?;
-    let result = load_elf(l4, &file, &resolved).and_then(|elf| {
+    let result = load_elf(l4, &file, &resolved, PIE_BASE).and_then(|mut elf| {
         drop(file);
-        let (sp, arg_ptr, stack_pages) = setup_stack(l4, &args, &resolved, &elf)?;
+        if elf.interp.is_some() {
+            load_interp(l4, &mut elf, &resolved)?;
+        }
+        let (sp, arg_ptr, stack_pages) = setup_stack(l4, &args, &resolved, &elf, &cred)?;
         Ok(Built {
             path: resolved.clone(),
             cred,
             cmdline,
             exe,
-            entry: elf.entry,
+            entry: elf.start(),
             stack_pointer: sp,
             arg_ptr,
             arg_len: args.line.len() as u64,
@@ -373,6 +379,18 @@ struct Elf {
     pages: usize,
     /// 프로그램 끝 다음 페이지 (리눅스식 brk 힙이 여기서 시작해요)
     brk_start: u64,
+    /// (26단계) PT_INTERP에 적힌 동적 로더 경로 (정적 프로그램이면 None)
+    interp: Option<String>,
+    /// (26단계) 동적 로더를 올린 곳(AT_BASE)과 그 진입점. 동적 로더가 없으면 0이에요.
+    interp_base: u64,
+    interp_entry: u64,
+}
+
+impl Elf {
+    /// 처음 실행할 곳: 동적 로더가 있으면 로더, 없으면 프로그램 자신
+    fn start(&self) -> u64 {
+        if self.interp_entry != 0 { self.interp_entry } else { self.entry }
+    }
 }
 
 /// ELF 파일을 주소 공간 l4에 올려요.
@@ -384,8 +402,10 @@ struct Elf {
 ///   ET_DYN:  어디에 올려도 되는 위치 독립 실행 파일(`-static-pie`, Rust의 linux-musl 기본값).
 ///            PIE_BASE에 올리고 모든 주소에 PIE_BASE를 더해요. 주소를 고쳐 쓰는(재배치) 일은
 ///            프로그램이 시작하자마자 스스로 해요(musl의 rcrt1.o). 커널은 AT_PHDR만 정확히 알려 주면 돼요.
-/// 동적 링크 프로그램(PT_INTERP, "공유 라이브러리를 불러 줄 프로그램"이 따로 있는 것)은 아직 못 돌려요.
-fn load_elf(l4: u64, elf: &[u8], path: &str) -> Result<Elf, SysError> {
+/// (26단계) 동적 링크 프로그램(PT_INTERP, "공유 라이브러리를 불러 줄 프로그램"이 따로 있는 것)은
+///            로더 경로를 Elf.interp에 담아 돌려줘요. 로더를 올리는 일은 build()가 해요.
+/// dyn_base: ET_DYN 파일을 올릴 곳 (프로그램은 PIE_BASE, 동적 로더는 INTERP_BASE 근처)
+fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysError> {
     // ELF 헤더: 0x7f 'E' 'L' 'F', 64비트(2), 리틀 엔디언(1), 실행 파일(2) 또는 위치 독립(3), x86_64(0x3e)
     if elf.get(0..4) != Some(b"\x7fELF") || elf.get(4) != Some(&2) || elf.get(5) != Some(&1) {
         return Err(SysError::BadExec);
@@ -394,7 +414,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str) -> Result<Elf, SysError> {
     if (kind != ET_EXEC && kind != ET_DYN) || read_u16(elf, 18)? != 0x3e {
         return Err(SysError::BadExec);
     }
-    let bias = if kind == ET_DYN { PIE_BASE } else { 0 };
+    let bias = if kind == ET_DYN { dyn_base } else { 0 };
     let entry = read_u64(elf, 24)?.checked_add(bias).ok_or(SysError::BadExec)?;
     let ph_offset = read_u64(elf, 32)? as usize;
     let ph_size = read_u16(elf, 54)? as usize;
@@ -406,14 +426,25 @@ fn load_elf(l4: u64, elf: &[u8], path: &str) -> Result<Elf, SysError> {
     let mut pages = 0;
     let mut highest = 0;
     let mut phdr = None;
+    let mut interp = None;
     for i in 0..ph_count {
         let ph = ph_offset + i * ph_size;
         let kind = read_u32(elf, ph)?;
         if kind == PT_INTERP {
-            // 화면과 시리얼 둘 다에 알려요(셸의 "bad ELF"만으로는 왜인지 알 수 없으니까요).
-            let text = alloc::format!("{}: dynamically linked (needs a shared-library loader /lib/ld-*.so, which my_os does not have). rebuild it with -static\n", path);
-            crate::console::console_write(text.as_bytes());
-            return Err(SysError::BadExec);
+            // (26단계) 로더 경로: 파일 안의 글자(끝에 NUL). 절대 경로만 받아요.
+            let offset = read_u64(elf, ph + 8)? as usize;
+            let size = read_u64(elf, ph + 32)? as usize;
+            if size < 2 || size > 256 {
+                return Err(SysError::BadExec);
+            }
+            let bytes = elf.get(offset..offset + size).ok_or(SysError::BadExec)?;
+            let text = core::str::from_utf8(bytes.split(|&b| b == 0).next().unwrap_or(b"")).map_err(|_| SysError::BadExec)?;
+            if !text.starts_with('/') {
+                return Err(SysError::BadExec);
+            }
+            let _ = path;
+            interp = Some(String::from(text));
+            continue;
         }
         if kind == PT_PHDR {
             phdr = Some(read_u64(elf, ph + 16)? + bias);
@@ -494,7 +525,38 @@ fn load_elf(l4: u64, elf: &[u8], path: &str) -> Result<Elf, SysError> {
         phnum: ph_count as u64,
         pages,
         brk_start: vm::page_up(highest),
+        interp,
+        interp_base: 0,
+        interp_entry: 0,
     })
+}
+
+/// (26단계) 동적 링크 프로그램의 로더(ld.so)를 같은 주소 공간에 올려요.
+/// 로더는 위치 독립(ET_DYN)이어야 하고, 로더가 또 로더를 부르면 거절해요(리눅스와 같아요).
+/// 그다음 일(공유 라이브러리 찾기, mmap으로 올리기, 주소 고치기)은 로더가 사용자 공간에서 해요.
+fn load_interp(l4: u64, main: &mut Elf, path: &str) -> Result<(), SysError> {
+    let interp = main.interp.clone().ok_or(SysError::BadExec)?;
+    let data = match vfs::read_all(&interp) {
+        Ok(d) => d,
+        Err(e) => {
+            // 화면과 시리얼 둘 다에 알려요(셸의 "not found"만으로는 무엇이 없는지 알 수 없으니까요).
+            let text = alloc::format!("{}: dynamically linked, but its loader {} is missing\n", path, interp);
+            crate::console::console_write(text.as_bytes());
+            return Err(e);
+        }
+    };
+    if read_u16(&data, 16)? != ET_DYN {
+        return Err(SysError::BadExec);
+    }
+    let base = INTERP_BASE + crate::security::random_pages(8192);
+    let loaded = load_elf(l4, &data, &interp, base)?;
+    if loaded.interp.is_some() {
+        return Err(SysError::BadExec);
+    }
+    main.interp_base = base;
+    main.interp_entry = loaded.entry;
+    main.pages += loaded.pages;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -536,7 +598,7 @@ const AT_EXECFN: u64 = 31;
 /// C 프로그램의 _start는 rsp에서 argc를 읽고, 그 위의 배열들을 따라가요.
 /// 우리 OS 프로그램(ulib)은 10단계까지처럼 rdi = 인자 한 줄의 주소, rsi = 길이를 받아요.
 /// 둘 다 같은 스택을 받아서, 커널은 어느 쪽 프로그램인지 구별할 필요가 없어요.
-fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf) -> Result<(u64, u64, usize), SysError> {
+fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::Cred) -> Result<(u64, u64, usize), SysError> {
     let total: usize = args.argv.iter().chain(args.envp.iter()).map(|a| a.len() + 1 + 8).sum::<usize>() + args.line.len() + path.len();
     if total > MAX_ARG_BYTES || args.argv.is_empty() {
         return Err(SysError::TooBig);
@@ -571,11 +633,14 @@ fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf) -> Result<(u64, u64,
     words.extend(envp_at.iter().map(|&a| addr(a)));
     words.push(0);
     let hwcap = unsafe { core::arch::x86_64::__cpuid(1).edx } as u64;
+    // (26단계) AT_SECURE: setuid/setgid로 권한이 바뀐 프로그램이면 1. 그러면 C 라이브러리와 동적 로더가
+    // LD_PRELOAD, LD_LIBRARY_PATH 같은 환경 변수를 믿지 않아요(사용자가 root 프로그램에 자기 라이브러리를 끼우지 못하게).
+    let secure = (cred.euid != cred.uid || cred.egid != cred.gid) as u64;
     for (k, v) in [
         (AT_PHDR, elf.phdr), (AT_PHENT, elf.phent), (AT_PHNUM, elf.phnum),
-        (AT_PAGESZ, PAGE_SIZE), (AT_BASE, 0), (AT_FLAGS, 0), (AT_ENTRY, elf.entry),
-        (AT_UID, 0), (AT_EUID, 0), (AT_GID, 0), (AT_EGID, 0),
-        (AT_HWCAP, hwcap), (AT_CLKTCK, crate::pic::TIMER_HZ as u64), (AT_SECURE, 0),
+        (AT_PAGESZ, PAGE_SIZE), (AT_BASE, elf.interp_base), (AT_FLAGS, 0), (AT_ENTRY, elf.entry),
+        (AT_UID, cred.uid as u64), (AT_EUID, cred.euid as u64), (AT_GID, cred.gid as u64), (AT_EGID, cred.egid as u64),
+        (AT_HWCAP, hwcap), (AT_CLKTCK, crate::pic::TIMER_HZ as u64), (AT_SECURE, secure),
         (AT_RANDOM, addr(random_at)), (AT_EXECFN, addr(execfn_at)), (AT_NULL, 0),
     ] {
         words.push(k);

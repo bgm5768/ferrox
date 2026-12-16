@@ -77,6 +77,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MYOS_PKG_KEYS");
     println!("cargo:rerun-if-changed={}", keys_dir.display());
     println!("cargo:rerun-if-env-changed=MYOS_CC");
+    println!("cargo:rerun-if-env-changed=MYOS_MUSL_LDSO");
 
     // --- 1. 사용자 프로그램 ----------------------------------------------------
     // 사용자 프로그램은 크기가 작은 게 좋아서 언제나 release로 빌드해요.
@@ -114,6 +115,10 @@ fn main() {
     }
     for (path, data) in files.drain(..) {
         entries.insert(path, file(0o755, data));
+    }
+    // (26단계) musl의 동적 로더는 ldd라는 이름으로 부르면 프로그램이 쓰는 공유 라이브러리를 보여 줘요.
+    if entries.contains_key("/lib/ld-musl-x86_64.so.1") {
+        entries.insert("/usr/bin/ldd".to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/lib/ld-musl-x86_64.so.1".to_vec() });
     }
     // (20단계) bash, nano, man(mandoc), sudo: c/ports/build.sh로 만든 고치지 않은 프로그램이에요.
     // sudo는 setuid root(4755)라야 다른 사람 권한으로 명령을 돌릴 수 있어요.
@@ -397,7 +402,7 @@ fn build_c_programs(root: &Path, out_dir: &Path, files: &mut Vec<(String, Vec<u8
             .collect();
         sources.sort();
         // LUA_USE_POSIX: 리눅스에서 쓰는 POSIX 함수(popen, mkstemp 등)를 써요.
-        // LUA_USE_LINUX와 달리 동적 라이브러리 읽기(dlopen)는 빼요. 이 OS에는 동적 링크가 없어요.
+        // LUA_USE_LINUX와 달리 동적 라이브러리 읽기(dlopen)는 빼요. lua는 정적 링크라 dlopen을 못 써요.
         jobs.push(("lua".to_string(), sources, vec!["-DLUA_USE_POSIX".to_string(), "-lm".to_string()]));
     }
     if jobs.is_empty() {
@@ -405,14 +410,20 @@ fn build_c_programs(root: &Path, out_dir: &Path, files: &mut Vec<(String, Vec<u8
     }
 
     let compiler = find_c_compiler();
-    for (name, sources, extra) in jobs {
+    // (26단계) 동적 링크: musl의 동적 로더(= musl의 libc.so)와 c/lib/*.c로 만든 공유 라이브러리를 /lib에 넣어요.
+    build_shared_libraries(&c_dir, &build_dir, compiler.as_deref(), files);
+    for (name, sources, mut extra) in jobs {
         let output = build_dir.join(&name);
         let data = match &compiler {
             Some(cc) => {
                 let mut cmd = Command::new(cc);
-                // cdynamic만 일부러 동적 링크로 만들어요. 커널이 그런 프로그램을 알기 쉽게 거절하는지 보는 시험용이에요.
-                if name != "cdynamic" {
+                // (26단계) DYNAMIC_PROGRAMS만 동적 링크로 만들어요(/lib/ld-musl-x86_64.so.1이 공유 라이브러리를 불러요).
+                // 나머지는 예전처럼 정적 링크예요.
+                if !DYNAMIC_PROGRAMS.contains(&name.as_str()) {
                     cmd.arg("-static");
+                } else if name == "cdynlib" {
+                    extra.push(format!("-L{}", build_dir.display()));
+                    extra.push("-lgreet".to_string());
                 }
                 cmd.args(["-O2", "-s", "-std=gnu99", "-Wall", "-o"]).arg(&output);
                 cmd.args(&sources);
@@ -436,6 +447,56 @@ fn build_c_programs(root: &Path, out_dir: &Path, files: &mut Vec<(String, Vec<u8
     }
     if compiler.is_none() {
         println!("cargo:warning=no musl C compiler found: using the prebuilt C programs in c/prebuilt/ (install musl-tools to build them from c/)");
+    }
+}
+
+/// (26단계) 동적 링크로 만드는 C 프로그램들
+const DYNAMIC_PROGRAMS: [&str; 3] = ["cdynamic", "cdynlib", "cdlopen"];
+
+/// (26단계) /lib/ld-musl-x86_64.so.1(musl의 동적 로더이자 C 라이브러리)과 c/lib/이름.c → /lib/lib이름.so.
+/// 로더는 컴파일러와 같은 musl의 libc.so여야 해요. 컴파일러가 없으면 c/prebuilt/의 것을 써요.
+fn build_shared_libraries(c_dir: &Path, build_dir: &Path, compiler: Option<&str>, files: &mut Vec<(String, Vec<u8>)>) {
+    const LOADER: &str = "ld-musl-x86_64.so.1";
+    let prebuilt = c_dir.join("prebuilt");
+    let loader = match compiler {
+        Some(_) => {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(p) = env::var("MYOS_MUSL_LDSO") {
+                candidates.push(PathBuf::from(p));
+            }
+            for p in ["/lib/ld-musl-x86_64.so.1", "/usr/lib/musl/lib/libc.so", "/lib/x86_64-linux-musl/libc.so", "/usr/local/musl/lib/libc.so"] {
+                candidates.push(PathBuf::from(p));
+            }
+            candidates.iter().find_map(|p| fs::read(p).ok())
+        }
+        None => None,
+    };
+    match loader.or_else(|| fs::read(prebuilt.join(LOADER)).ok()) {
+        Some(data) => files.push((format!("/lib/{}", LOADER), data)),
+        None => println!("cargo:warning=no musl dynamic loader (libc.so) found: /lib/{} is left out, dynamically linked programs will not run", LOADER),
+    }
+    let mut libs: Vec<PathBuf> = fs::read_dir(c_dir.join("lib"))
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "c").unwrap_or(false)).collect())
+        .unwrap_or_default();
+    libs.sort();
+    for path in libs {
+        let name = format!("lib{}.so", path.file_stem().unwrap().to_string_lossy());
+        let output = build_dir.join(&name);
+        let data = match compiler {
+            Some(cc) => {
+                let result = Command::new(cc).args(["-shared", "-fPIC", "-O2", "-s", "-std=gnu99", "-Wall", "-o"]).arg(&output).arg(&path)
+                    .output().unwrap_or_else(|e| panic!("could not run the C compiler {}: {}", cc, e));
+                if !result.status.success() {
+                    panic!("building the shared library {} with {} failed:\n{}", name, cc, String::from_utf8_lossy(&result.stderr));
+                }
+                fs::read(&output).unwrap()
+            }
+            None => match fs::read(prebuilt.join(&name)) {
+                Ok(data) => data,
+                Err(_) => continue,
+            },
+        };
+        files.push((format!("/lib/{}", name), data));
     }
 }
 
