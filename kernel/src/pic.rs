@@ -31,8 +31,21 @@ fn io_wait() {
     unsafe { outb(0x80, 0) };
 }
 
+/// (25단계) 어떤 방식으로 켰는지
+pub enum Mode {
+    Pic,
+    /// PIT이 돌지 않아요. 메모리와 힙이 준비된 뒤 ioapic::start로 I/O APIC과 로컬 APIC 타이머를 켜요.
+    NoPit,
+}
+
 /// PIC 두 개를 초기화하고, 타이머와 키보드 인터럽트만 켜요.
-pub fn init() {
+/// (25단계) PIT이 돌지 않으면(Cloud Hypervisor처럼 PIC·PIT이 없는 기계) NoPit을 돌려줘요.
+pub fn init() -> Mode {
+    init_legacy();
+    if crate::ioapic::pit_works() { Mode::Pic } else { Mode::NoPit }
+}
+
+fn init_legacy() {
     unsafe {
         // ICW1: "초기화를 시작할게요, ICW4도 보낼게요."
         outb(PIC1_COMMAND, 0x11);
@@ -76,6 +89,10 @@ fn set_timer_frequency(hz: u32) {
 
 /// "인터럽트 처리 끝났어요"(EOI) 신호. 이걸 안 보내면 PIC가 다음 인터럽트를 보내지 않아요.
 pub fn end_of_interrupt(vector: u8) {
+    if crate::ioapic::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::apic::eoi();
+        return;
+    }
     unsafe {
         // 보조 PIC에서 온 인터럽트라면 둘 다에게 알려야 해요.
         if vector >= PIC2_OFFSET {
@@ -87,6 +104,10 @@ pub fn end_of_interrupt(vector: u8) {
 
 /// (6단계) IRQ 선 하나를 켜요. 보조 PIC(8~15)의 선이라면 주 PIC의 2번 선(연결선)도 켜야 해요.
 pub fn unmask(irq: u8) {
+    if crate::ioapic::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::ioapic::enable(irq, PIC1_OFFSET + irq);
+        return;
+    }
     unsafe {
         if irq < 8 {
             outb(PIC1_DATA, inb(PIC1_DATA) & !(1 << irq));

@@ -225,6 +225,10 @@ pub fn set_tsc_per_us(per_us: u64) {
     TSC_PER_US.store(per_us.max(1), Ordering::Relaxed);
 }
 
+pub fn tsc_per_us() -> u64 {
+    TSC_PER_US.load(Ordering::Relaxed)
+}
+
 /// 타이머(10 ms 틱)로 TSC의 빠르기를 재요. 틱 경계에서 시작해서 5틱(50 ms) 동안 센 값으로 나눠요.
 pub fn calibrate_tsc() {
     let wait_tick = |t: u64| {

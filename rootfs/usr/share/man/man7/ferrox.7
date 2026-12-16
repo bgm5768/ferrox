@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-16 "Ferrox 24" "Ferrox Manual"
+.TH FERROX 7 2026-12-16 "Ferrox 25" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -16,7 +16,8 @@ use), uses every CPU it is given (SMP), drives
 e1000 and virtio-net network cards (on PCI, or virtio-mmio in a microVM
 with no PCI), and keeps files on a RAM disk
 (/) and on a small disk (/disk): an IDE disk, or a virtio-blk disk on PCI
-or virtio-mmio.
+or virtio-mmio. It also boots on machines with no PIT and no PIC (like
+Cloud Hypervisor), using the I/O APIC and the local APIC timer.
 .SH LOGGING IN
 The kernel starts
 .BR login (1)

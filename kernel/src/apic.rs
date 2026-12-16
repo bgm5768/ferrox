@@ -55,6 +55,10 @@ pub fn present() -> bool {
 /// 0번 CPU: 로컬 APIC 레지스터를 매핑하고 켜요.
 pub fn init_bsp() -> Result<u64, &'static str> {
     let physical = rdmsr(0x1b) & 0xf_ffff_f000;
+    // (25단계) PIT이 없는 기계에서는 ioapic::start가 부팅 초기에 이미 켰어요. 두 번째로 켜면 타이머가 멈춰요.
+    if present() {
+        return Ok(physical);
+    }
     let virt = memory::map_mmio(physical, 0x1000)?;
     BASE.store(virt, Ordering::Relaxed);
     enable_local(true);
@@ -140,6 +144,27 @@ pub fn calibrate() {
     crate::net::set_tsc_per_us(tsc_cycles / 50_000);
 }
 
+/// (25단계) PIT 없이: TSC 빠르기(사이클/µs)를 알 때 로컬 APIC 타이머가 10 ms에 몇을 세는지 TSC로 재요.
+pub fn calibrate_with_tsc(tsc_per_us: u64) {
+    write(REG_TIMER_DIVIDE, 0x3);
+    write(REG_LVT_TIMER, MASKED);
+    write(REG_TIMER_INIT, u32::MAX);
+    let start = crate::net::rdtsc();
+    while crate::net::rdtsc() - start < tsc_per_us * 10_000 {
+        core::hint::spin_loop();
+    }
+    let used = u32::MAX - read(REG_TIMER_CURRENT);
+    write(REG_TIMER_INIT, 0);
+    COUNT_PER_TICK.store(used.max(1000), Ordering::Relaxed);
+}
+
+/// (25단계) 0번 CPU도 로컬 APIC 타이머로 100 Hz를 울려요(PIT 대신). vector는 PIT과 같은 32번이에요.
+pub fn start_bsp_timer(vector: u8) {
+    write(REG_TIMER_DIVIDE, 0x3);
+    write(REG_LVT_TIMER, (1 << 17) | vector as u32);
+    write(REG_TIMER_INIT, COUNT_PER_TICK.load(Ordering::Relaxed));
+}
+
 pub fn count_per_tick() -> u32 {
     COUNT_PER_TICK.load(Ordering::Relaxed)
 }
@@ -169,6 +194,33 @@ fn checksum_ok(address: u64, len: usize) -> bool {
 /// "_MP_" 떠 있는 포인터(16바이트 경계)를 EBDA 첫 1 KiB, 기본 메모리 마지막 1 KiB, 0xF0000~0xFFFFF에서 찾고,
 /// 그것이 가리키는 "PCMP" 설정 표에서 프로세서 칸(종류 0, 20바이트, 켜짐 비트)을 모아요.
 pub fn mp_table_cpus() -> Result<Vec<u32>, &'static str> {
+    let table = mp_table()?;
+    let len = phys::<u16>(table + 4) as u64;
+    // 칸 수(34번 칸)는 0으로 두는 만드는 쪽도 있어서(QEMU microvm) 표 길이 끝까지 읽어요.
+    let mut ids = Vec::new();
+    let mut at = table + 44;
+    while at < table + len {
+        match phys::<u8>(at) {
+            0 => {
+                let id = phys::<u8>(at + 1);
+                let flags = phys::<u8>(at + 3);
+                if flags & 1 != 0 {
+                    ids.push(id as u32);
+                }
+                at += 20;
+            }
+            1..=4 => at += 8,
+            _ => return Err("unknown MP table entry"),
+        }
+    }
+    if ids.is_empty() {
+        return Err("no processors in the MP table");
+    }
+    Ok(ids)
+}
+
+/// MP 설정 표("PCMP")의 물리 주소
+fn mp_table() -> Result<u64, &'static str> {
     let ebda = (phys::<u16>(0x40e) as u64) << 4;
     let mut areas: Vec<(u64, u64)> = Vec::new();
     if (0x80000..0xa0000).contains(&ebda) {
@@ -199,27 +251,81 @@ pub fn mp_table_cpus() -> Result<Vec<u32>, &'static str> {
     if !checksum_ok(table, len as usize) {
         return Err("bad MP table checksum");
     }
-    // 칸 수(34번 칸)는 0으로 두는 만드는 쪽도 있어서(QEMU microvm) 표 길이 끝까지 읽어요.
-    let mut ids = Vec::new();
+    Ok(table)
+}
+
+/// (25단계) RSDT/XSDT에서 이름(sig)이 같은 ACPI 표의 물리 주소를 찾아요.
+pub fn find_table(rsdp: u64, want: &[u8; 4]) -> Result<u64, &'static str> {
+    let sig: [u8; 8] = phys(rsdp);
+    if &sig != b"RSD PTR " {
+        return Err("bad RSDP signature");
+    }
+    let revision: u8 = phys(rsdp + 15);
+    let (table, entry_size) = if revision >= 2 {
+        let xsdt: u64 = phys(rsdp + 24);
+        if xsdt != 0 { (xsdt, 8) } else { (phys::<u32>(rsdp + 16) as u64, 4) }
+    } else {
+        (phys::<u32>(rsdp + 16) as u64, 4)
+    };
+    let len: u32 = phys(table + 4);
+    if len < 36 || !checksum_ok(table, len as usize) {
+        return Err("bad RSDT/XSDT");
+    }
+    let count = (len as u64 - 36) / entry_size;
+    for i in 0..count {
+        let at = table + 36 + i * entry_size;
+        let sdt = if entry_size == 8 { phys::<u64>(at) } else { phys::<u32>(at) as u64 };
+        let sig: [u8; 4] = phys(sdt);
+        if &sig == want {
+            return Ok(sdt);
+        }
+    }
+    Err("no such ACPI table")
+}
+
+/// (25단계) MADT의 첫 I/O APIC(주소, 첫 GSI)과 ISA IRQ 바꿔 끼우기 칸들(IRQ, GSI, 극성·트리거 비트).
+pub fn madt_ioapic(rsdp: u64) -> Result<(u64, u32, Vec<(u8, u32, u16)>), &'static str> {
+    let sdt = find_table(rsdp, b"APIC")?;
+    let mlen: u32 = phys(sdt + 4);
+    let mut ioapic = None;
+    let mut overrides = Vec::new();
+    let mut p = sdt + 44;
+    while p + 2 <= sdt + mlen as u64 {
+        let kind: u8 = phys(p);
+        let elen: u8 = phys(p + 1);
+        if elen < 2 {
+            break;
+        }
+        if kind == 1 && elen >= 12 && ioapic.is_none() {
+            ioapic = Some((phys::<u32>(p + 4) as u64, phys::<u32>(p + 8)));
+        } else if kind == 2 && elen >= 10 {
+            overrides.push((phys::<u8>(p + 3), phys::<u32>(p + 4), phys::<u16>(p + 8)));
+        }
+        p += elen as u64;
+    }
+    let (address, gsi) = ioapic.ok_or("no I/O APIC in the MADT")?;
+    Ok((address, gsi, overrides))
+}
+
+/// (25단계) ACPI가 없을 때: MP 표의 I/O APIC 칸(종류 2)에서 주소를 찾아요.
+pub fn mp_table_ioapic() -> Result<(u64, u32, Vec<(u8, u32, u16)>), &'static str> {
+    let table = mp_table()?;
+    let len = phys::<u16>(table + 4) as u64;
     let mut at = table + 44;
     while at < table + len {
         match phys::<u8>(at) {
-            0 => {
-                let id = phys::<u8>(at + 1);
-                let flags = phys::<u8>(at + 3);
-                if flags & 1 != 0 {
-                    ids.push(id as u32);
+            0 => at += 20,
+            2 => {
+                if phys::<u8>(at + 3) & 1 != 0 {
+                    return Ok((phys::<u32>(at + 4) as u64, 0, Vec::new()));
                 }
-                at += 20;
+                at += 8;
             }
-            1..=4 => at += 8,
-            _ => return Err("unknown MP table entry"),
+            1 | 3 | 4 => at += 8,
+            _ => break,
         }
     }
-    if ids.is_empty() {
-        return Err("no processors in the MP table");
-    }
-    Ok(ids)
+    Err("no I/O APIC in the MP table")
 }
 
 pub fn madt_cpus(rsdp: u64) -> Result<Vec<u32>, &'static str> {
@@ -273,5 +379,105 @@ pub fn madt_cpus(rsdp: u64) -> Result<Vec<u32>, &'static str> {
         return Ok(ids);
     }
     Err("no MADT")
+}
+
+// ---------------------------------------------------------------------------
+// (25단계) ACPI 전원 끄기
+// ---------------------------------------------------------------------------
+
+/// 부팅 때 받은 RSDP 물리 주소(없으면 0)
+static RSDP: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_rsdp(rsdp: Option<u64>) {
+    RSDP.store(rsdp.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// DSDT에서 \_S5_ 패키지의 첫 값(SLP_TYP)을 찾아요. AML을 다 해석하지 않고 흔한 모양만 읽어요:
+/// `_S5_` 12(PackageOp) 길이 개수 값...  값은 0A xx(바이트), 00(Zero), 01(One) 중 하나예요.
+fn s5_sleep_type(dsdt: u64) -> Option<u8> {
+    let len: u32 = phys(dsdt + 4);
+    if !(36..0x10_0000).contains(&len) {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(memory::phys_to_virt(dsdt) as *const u8, len as usize) };
+    let at = bytes.windows(4).position(|w| w == b"_S5_")?;
+    let mut i = at + 4;
+    if *bytes.get(i)? != 0x12 {
+        return None;
+    }
+    i += 1;
+    let lead = *bytes.get(i)?;
+    i += 1 + (lead >> 6) as usize; // 패키지 길이(1~4바이트)
+    i += 1; // 원소 개수
+    match *bytes.get(i)? {
+        0x0a => bytes.get(i + 1).copied(),
+        0x00 => Some(0),
+        0x01 => Some(1),
+        v if v < 8 => Some(v),
+        _ => None,
+    }
+}
+
+/// ACPI 일반 주소(GAS, 12바이트)에 1바이트를 써요. 공간 0 = 메모리, 1 = I/O 포트.
+fn gas_write_u8(gas: u64, value: u8) -> bool {
+    let space: u8 = phys(gas);
+    let address: u64 = phys(gas + 4);
+    if address == 0 {
+        return false;
+    }
+    match space {
+        0 => match memory::map_mmio(address, 1) {
+            Ok(v) => {
+                unsafe { (v as *mut u8).write_volatile(value) };
+                true
+            }
+            Err(_) => false,
+        },
+        1 => {
+            unsafe { crate::port::outb(address as u16, value) };
+            true
+        }
+        _ => false,
+    }
+}
+
+/// FADT를 보고 S5(전원 끄기)로 들어가요. 돌아오면 실패예요.
+/// - 축소 하드웨어 ACPI(Cloud Hypervisor, QEMU microvm acpi=on): 잠자기 제어 레지스터에 SLP_TYP<<2 | SLP_EN(1<<5).
+/// - 보통 PC: PM1a 제어 블록에 SLP_TYP<<10 | SLP_EN(1<<13).
+pub fn acpi_power_off() -> Option<&'static str> {
+    let rsdp = RSDP.load(Ordering::Relaxed);
+    if rsdp == 0 {
+        return None;
+    }
+    let fadt = find_table(rsdp, b"FACP").ok()?;
+    let len: u32 = phys(fadt + 4);
+    let flags: u32 = if len >= 116 { phys(fadt + 112) } else { 0 };
+    let mut dsdt = phys::<u32>(fadt + 40) as u64;
+    if len >= 148 {
+        let x: u64 = phys(fadt + 140);
+        if x != 0 {
+            dsdt = x;
+        }
+    }
+    let hw_reduced = flags & (1 << 20) != 0;
+    let typ = if dsdt != 0 { s5_sleep_type(dsdt) } else { None };
+    crate::serial_println!("[acpi] FADT {:#x} (길이 {}), 축소 하드웨어 {}, _S5_ SLP_TYP {:?}", fadt, len, hw_reduced, typ);
+    if hw_reduced && len >= 256 {
+        let typ = typ.unwrap_or(5);
+        // 쓰는 순간 VM이 꺼질 수 있어서 먼저 적어요.
+        crate::serial_println!("[my_os] ACPI sleep control register로 끄기를 보내요(공간 {}, 주소 {:#x}, 값 {:#x})",
+            phys::<u8>(fadt + 244), phys::<u64>(fadt + 248), ((typ & 7) << 2) | (1 << 5));
+        if gas_write_u8(fadt + 244, ((typ & 7) << 2) | (1 << 5)) {
+            return Some("ACPI sleep control register");
+        }
+    }
+    let pm1a = if len >= 68 { phys::<u32>(fadt + 64) } else { 0 };
+    if pm1a != 0 && pm1a <= 0xffff {
+        let typ = typ.unwrap_or(0) as u16;
+        crate::serial_println!("[my_os] ACPI PM1a control block {:#x}로 끄기를 보내요(값 {:#x})", pm1a, ((typ & 7) << 10) | (1 << 13));
+        unsafe { crate::port::outw(pm1a as u16, ((typ & 7) << 10) | (1 << 13)) };
+        return Some("ACPI PM1a control block");
+    }
+    None
 }
 

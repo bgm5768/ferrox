@@ -1115,6 +1115,15 @@ pub(crate) fn power_off(reboot: bool) -> SysResult {
             port::outb(0xCF9, 0x06);
         }
     }
+    // (25단계) ACPI 표(FADT)를 읽어 끄기. Cloud Hypervisor처럼 축소 하드웨어 ACPI면 잠자기 제어 레지스터를 써요.
+    if let Some(how) = crate::apic::acpi_power_off() {
+        // VM 관리자가 끄는 데 조금 걸려요(QEMU는 다음 차례에 끝내요). 1초 기다려도 켜져 있으면 다른 방법으로 가요.
+        let start = crate::net::rdtsc();
+        while crate::net::tsc_to_us(crate::net::rdtsc() - start) < 1_000_000 {
+            core::hint::spin_loop();
+        }
+        crate::serial_println!("[my_os] {}에 썼는데 아직 켜져 있어요", how);
+    }
     unsafe {
         // ACPI 전원 끄기. 원래는 ACPI 표를 읽어 포트와 값을 알아내야 하지만, QEMU의 PC는
         // 0x604 포트에 0x2000을 쓰면 꺼진다고 정해져 있어요. 0xB004는 옛날 QEMU와 Bochs용이에요.

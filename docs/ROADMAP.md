@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **24단계**까지 왔어요. 커널은 약 30,000줄, 리눅스 시스템 호출은 약 182개이고, 자동 테스트 262개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **25단계**까지 왔어요. 커널은 약 30,600줄, 리눅스 시스템 호출은 약 182개이고, 자동 테스트 270개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -46,6 +46,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | [22](stages/stage-22.md) | 펌웨어·부트로더 없이 켜기(PVH, QEMU `-kernel`과 `microvm`), 커널이 재는 부팅 시간과 메모리(`[boot]` 줄), `tools/boot_time.py`, KVM 켜는 옵션 |
 | [23](stages/stage-23.md) | Firecracker 같은 microVM 준비: virtio-mmio 네트워크, 명령줄 `virtio_mmio.device=`·`ip=`·`ferrox.time=`, ACPI 없이 MP 표로 CPU 찾기, RTC 없이 켜기, 시리얼 콘솔 입력, 카드 없이 127.0.0.1 |
 | [24](stages/stage-24.md) | virtio-blk 디스크(PCI와 virtio-mmio), ATA·virtio-blk를 같이 보는 `Disk`, ACPI 없는 기계의 `poweroff`(Firecracker 방식) |
+| [25](stages/stage-25.md) | PIT·PIC 없는 기계(Cloud Hypervisor 방식): I/O APIC으로 장치 인터럽트, 0번 CPU도 로컬 APIC 타이머, kvmclock·RTC·CPUID로 TSC 재기, ACPI FADT로 전원 끄기(축소 하드웨어 ACPI의 잠자기 레지스터) |
 
 ---
 
@@ -62,6 +63,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 **23단계에서 2번을 QEMU `microvm`으로 할 수 있는 만큼 했어요.** virtio-mmio 네트워크, 명령줄로 장치·주소·시각 받기, MP 표로 CPU 찾기, RTC 없이 켜기, 시리얼 콘솔 로그인이 돼요. 진짜 Firecracker는 KVM이 있어야 해서 아직 못 켜 봤어요([23단계 기록](stages/stage-23.md)).
 
 **24단계에서 3번의 앞부분을 했어요.** virtio-blk(PCI와 virtio-mmio)로 `/disk`를 쓰고, 전체 시험을 virtio-blk 디스크로도 돌려요. 루트 파일 시스템을 디스크 이미지로 받는 일과 페이지 캐시는 남았어요([24단계 기록](stages/stage-24.md)).
+
+**25단계에서 4번을 QEMU로 흉내 낼 수 있는 만큼 했어요.** Cloud Hypervisor에는 옛 PC의 타이머 칩(PIT)과 인터럽트 칩(PIC)이 없어요. QEMU `microvm`에서 둘을 빼고(`MYOS_LEGACY=off`), 축소 하드웨어 ACPI도 켜서(`MYOS_ACPI=on`) 로그인, 네트워크, 디스크, 전원 끄기까지 돼요. 진짜 Cloud Hypervisor와 Kata는 KVM이 있어야 해서 아직 못 켜 봤어요([25단계 기록](stages/stage-25.md)).
 
 1. **KVM에서 켜고 부팅 시간 재기**
    - QEMU + KVM에서 켜고, 전원을 넣은 때부터 첫 프로그램이 뜰 때까지 시간을 재요. 목표는 Firecracker가 약속하는 125ms 안쪽이에요.
@@ -115,7 +118,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 - **사람용 화면과 로그인**: 한글 콘솔(UTF-8, 한글 글꼴, 지금은 ■로 보여요), 시리얼 콘솔 따로 로그인, Alt+F2 같은 터미널 여러 개, `who`·`last`, 그래픽 모드, 마우스, USB 키보드
 - **CPU 여러 개에서 더 빠르게**: 페이지 폴트·fork/exec·파일 시스템을 BKL 밖으로, EPOLLEXCLUSIVE, RFS/aRFS, fork 뒤 `MAP_SHARED` 익명 메모리 나눠 쓰기. 작은 VM에서 먼저 잘 돌게 한 뒤에 해요.
 - **IOAPIC**: 나머지 장치 인터럽트를 여러 CPU로
-- **진짜 PC에서 켜기**: NVMe, 진짜 ACPI 전원 끄기(S5)
+- **진짜 PC에서 켜기**: NVMe, ACPI 전체(AML 해석기)
 - **네트워크**: IPv6, TCP 강화(혼잡 제어, 순서가 바뀐 조각 다시 맞추기, TIME_WAIT), 이름 풀이 다듬기(`nslookup localhost`가 아직 안 돼요)
 - **파일 시스템**: 저널, 새 파일 시스템 `mount`, 여러 디스크, ext2 읽기
 - **메모리**: 메모리 부족 대처(OOM), 스왑
@@ -131,7 +134,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 ### 에이전트 기능
 | 항목 | 왜 필요한가 | 상태 |
 |---|---|---|
-| KVM·Firecracker 부팅 | 에이전트 샌드박스는 microVM에서 돌아요 | **[22][23][24][일부]** PVH 진입, virtio-mmio, MP 표, RTC 없이, 시리얼 콘솔, virtio-blk, ACPI 없는 poweroff(Firecracker와 같은 방식). QEMU `microvm`에서 네트워크와 디스크까지 됨. KVM과 진짜 Firecracker에서는 아직 안 켜 봄 |
+| KVM·Firecracker 부팅 | 에이전트 샌드박스는 microVM에서 돌아요 | **[22][23][24][25][일부]** PVH 진입, virtio-mmio, MP 표, RTC 없이, 시리얼 콘솔, virtio-blk, ACPI 없는 poweroff(Firecracker와 같은 방식), PIT·PIC 없이(Cloud Hypervisor와 같은 방식). QEMU `microvm`에서 네트워크와 디스크까지 됨. KVM과 진짜 Firecracker·Cloud Hypervisor에서는 아직 안 켜 봄 |
 | 부팅 시간 측정 | 샌드박스는 빨리 켜져야 해요 | **[22]** 커널이 TSC로 재서 `[boot]` 줄로 알림, `tools/boot_time.py`, 자동 테스트의 예산 검사. KVM 숫자는 앞으로 |
 | 커널 기록(JSON) | 에이전트가 무엇을 했는지 나중에 확인 | 앞으로 |
 | 프로세스별 권한 정책 | 에이전트가 건드릴 범위 제한 | **[19][20][일부]** 사용자와 파일 권한까지. 경로·접속 정책은 앞으로 |
@@ -143,12 +146,12 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | 항목 | 왜 필요한가 | 상태 |
 |---|---|---|
 | CPU 여러 개(SMP) | 서버 CPU는 여러 개예요 | **[14][23]** ACPI MADT로 CPU 찾기(23단계부터 ACPI가 없으면 MP 표), AP 깨우기, CPU별 스케줄링, TLB 맞추기 |
-| 로컬 APIC 타이머, IPI | CPU마다 시간 나누기, CPU끼리 부르기 | **[14]** |
-| IOAPIC, MSI-X | 장치 인터럽트를 여러 CPU로 | **[18][일부]** virtio-net은 MSI-X. 나머지 장치는 아직 PIC(0번 CPU만) |
+| 로컬 APIC 타이머, IPI | CPU마다 시간 나누기, CPU끼리 부르기 | **[14][25]** 25단계부터 PIT이 없으면 0번 CPU의 100 Hz 시계도 로컬 APIC 타이머. 빠르기는 kvmclock, 하이퍼바이저 CPUID, RTC 1024 Hz, CPUID 0x15 순으로 재요 |
+| IOAPIC, MSI-X | 장치 인터럽트를 여러 CPU로 | **[18][25][일부]** virtio-net은 MSI-X. 25단계부터 PIT이 없는 기계에서는 I/O APIC(ISA 바꿔 끼우기 칸 읽음). PIT이 있는 PC는 아직 PIC, 장치 인터럽트는 0번 CPU만 |
 | virtio-net | 클라우드 VM의 기본 네트워크 | **[18][23]** 1.0 modern PCI, 여러 대기열, MSI-X, EVENT_IDX, 기본 카드. 23단계부터 virtio-mmio(버전 2, 대기열 한 짝, IRQ 선 하나)도 |
 | virtio-blk | 클라우드 VM의 빠른 디스크 | **[24][일부]** PCI와 virtio-mmio, 읽기·쓰기·FLUSH. 한 번에 요청 하나, 폴링. 루트 파일 시스템은 아직 램디스크 |
 | NVMe | 요즘 클라우드 디스크 | 앞으로 |
-| 전원 끄기, 재부팅 | 서버를 원격으로 끄고 켜기 | **[19][일부]** `poweroff`, `reboot`, `shutdown -h now`. 진짜 ACPI(S5)는 앞으로 |
+| 전원 끄기, 재부팅 | 서버를 원격으로 끄고 켜기 | **[19][24][25][일부]** `poweroff`, `reboot`, `shutdown -h now`. 24단계부터 ACPI 없는 microVM은 i8042 리셋, 25단계부터 FADT를 읽어 S5(PM1a 또는 축소 하드웨어의 잠자기 레지스터, `_S5_` 값은 DSDT에서). AML은 해석하지 않아요 |
 | 시리얼 콘솔 | 화면 없는 서버 관리 | **[23][일부]** 23단계부터 시리얼 입력(IRQ 4)이 키보드와 같은 tty로 들어가서, 화면과 같은 로그인 화면을 써요. 따로 된 로그인은 앞으로 |
 
 ### 커널

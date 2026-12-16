@@ -27,6 +27,8 @@
 //! (24단계) 데이터 디스크 고르기:
 //!   MYOS_BLK=virtio     virtio-blk-pci (bios, uefi, pvh). 기본은 IDE 디스크(ATA)예요. microvm은 언제나 virtio-blk.
 //!   MYOS_DISK=""        microvm을 디스크 없이 켜기
+//!   MYOS_LEGACY=off     (25단계) microvm을 PIT·PIC 없이(Cloud Hypervisor처럼). 커널은 I/O APIC과 로컬 APIC 타이머를 써요.
+//!   MYOS_ACPI=on        (25단계) microvm에 ACPI 표를 줘요(축소 하드웨어 ACPI, 전원은 ACPI 잠자기 레지스터로 꺼요).
 
 use std::env;
 use std::fs;
@@ -107,7 +109,13 @@ fn main() {
 
     if mode == "microvm" {
         // (22단계) Firecracker를 흉내 내는 작은 기계: PCI, ACPI, 펌웨어 옵션 ROM 없음. 시리얼, PIC, PIT, RTC만.
-        cmd.args(["-M", "microvm,x-option-roms=off,isa-serial=on,rtc=on,pit=on,pic=on,acpi=off,pcie=off", "-nodefaults", "-no-user-config"]);
+        // (25단계) MYOS_LEGACY=off: PIT·PIC 없이(Cloud Hypervisor처럼). MYOS_ACPI=on: ACPI 표를 줘요(축소 하드웨어 ACPI).
+        let legacy = if env::var("MYOS_LEGACY").as_deref() == Ok("off") { "off" } else { "on" };
+        let acpi = if env::var("MYOS_ACPI").as_deref() == Ok("on") { "on" } else { "off" };
+        // ACPI 표는 펌웨어(qboot)의 옵션 ROM이 메모리에 놓아 줘서, acpi=on이면 옵션 ROM을 켜요.
+        // 이때 virtio-mmio 장치는 명령줄이 아니라 ACPI(DSDT)에 적혀서 Ferrox는 아직 못 찾아요.
+        let roms = if acpi == "on" { "on" } else { "off" };
+        cmd.args(["-M", &format!("microvm,x-option-roms={roms},isa-serial=on,rtc=on,pit={legacy},pic={legacy},acpi={acpi},pcie=off"), "-nodefaults", "-no-user-config"]);
         cmd.args(["-kernel", VMLINUX, "-initrd", INITRD]);
         cmd.args(["-m", &env::var("MYOS_MEM").unwrap_or_else(|_| "512M".into())]);
         cmd.args(["-serial", "stdio"]);

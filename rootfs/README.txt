@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 24!
+Welcome to Ferrox stage 25!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -178,6 +178,13 @@ New in stage 24: virtio-blk disks. In a microVM (and with MYOS_BLK=virtio
 on a PC) /disk lives on a virtio-blk disk, the only kind of disk
 Firecracker gives. poweroff in a machine with no ACPI ends the VM the
 Firecracker way (a CPU reset), after the disk is synced.
+
+New in stage 25: machines with no PIT and no PIC, like Cloud Hypervisor.
+When the old PC timer chip does not tick, Ferrox takes the CPU speed from
+KVM, the CMOS clock or CPUID, runs the 100 Hz clock on the local APIC
+timer, and takes device interrupts through the I/O APIC (dmesg | grep
+ioapic). poweroff reads the ACPI FADT: on reduced-hardware ACPI (Cloud
+Hypervisor) it writes the sleep control register.
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

@@ -344,8 +344,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (24.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 24.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (25.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 25.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -849,7 +849,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 24.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 25.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1276,7 +1276,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n24.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n25.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1716,6 +1716,69 @@ def stage23_tests(check):
               bool(out) and re.search(r"^web\s+running", out, re.M) is not None and "hello from my_os" in out, out or "")
         check("microvm without an RTC: date counts on from ferrox.time=",
               bool(secs) and 1800000000 <= int(secs.group(1)) < 1800000000 + 600, out or "")
+    finally:
+        m.quit()
+
+
+def stage25_tests(check):
+    """(25단계) PIT·PIC이 없는 기계(Cloud Hypervisor처럼): I/O APIC, 로컬 APIC 타이머, 축소 하드웨어 ACPI로 끄기."""
+    disk = os.path.join(ROOT, "target", "test-disk23.img")
+    if os.path.exists(disk):
+        os.remove(disk)
+    m = SerialMachine(["-smp", "2"], {"MYOS_LEGACY": "off"})
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("no PIT/PIC: PIT missing is noticed, TSC measured from the CMOS RTC, I/O APIC and local APIC timer on",
+              "PIT이 돌지 않아요" in boot and "no PIT/PIC: I/O APIC at 0xfec00000" in boot and "from RTC 1024 Hz" in boot,
+              "\n".join(l for l in boot.split("\n") if "PIT" in l or "ioapic" in l or "I/O APIC" in l))
+        check("no PIT/PIC: serial console login works (serial IRQ 4 through the I/O APIC)", up, boot[-600:])
+        check("no PIT/PIC: DHCP finished with interrupts (virtio-mmio card IRQ through the I/O APIC), 2 CPUs online",
+              "DHCP: 10.0.2.15" in boot and "(interrupts)" in boot and "SMP: 2 CPU(s) online" in boot,
+              "\n".join(l for l in boot.split("\n") if "DHCP" in l or "SMP" in l))
+        ok = False
+        detail = ""
+        if up:
+            start = time.monotonic()
+            out = m.run("sleep 3; echo slept-25", 30) or ""
+            took = time.monotonic() - start
+            ok = "slept-25" in out and 2.5 <= took <= 5.0
+            detail = "host saw %.2f s for 'sleep 3'" % took
+        check("no PIT/PIC: the 100 Hz clock keeps time ('sleep 3' takes about 3 s on the host clock)", ok, detail)
+        out = m.run("echo io-25 > /disk/f; cat /disk/f; nproc", 30) if up else ""
+        check("no PIT/PIC: /disk (virtio-blk) works and both CPUs run", "io-25" in (out or "") and "\n2" in (out or ""), out or "")
+        exited = False
+        if up:
+            m.type("poweroff\n")
+            try:
+                m.proc.wait(60)
+                exited = True
+            except subprocess.TimeoutExpired:
+                pass
+        check("no PIT/PIC: poweroff ends the VM", exited and "disk synced and marked clean" in m.output(), m.output()[-600:])
+    finally:
+        m.quit()
+    # 축소 하드웨어 ACPI(Cloud Hypervisor처럼): MADT로 CPU와 I/O APIC, FADT의 잠자기 제어 레지스터로 끄기.
+    # QEMU microvm은 acpi=on이면 virtio-mmio 장치를 DSDT에만 적어서 디스크와 카드 없이 켜요.
+    m = SerialMachine(["-smp", "2"], {"MYOS_LEGACY": "off", "MYOS_ACPI": "on", "MYOS_DISK": "", "MYOS_NET": "-nic none"})
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("no PIT/PIC + ACPI: CPUs and the I/O APIC come from the MADT, login works",
+              up and "ACPI MADT: 로컬 APIC [0, 1]" in boot and "no PIT/PIC: I/O APIC" in boot and "SMP: 2 CPU(s) online" in boot,
+              "\n".join(l for l in boot.split("\n") if "MADT" in l or "I/O APIC" in l or "SMP" in l))
+        exited = False
+        if up:
+            m.type("poweroff\n")
+            try:
+                m.proc.wait(60)
+                exited = True
+            except subprocess.TimeoutExpired:
+                pass
+        out = m.output()
+        check("no PIT/PIC + ACPI: poweroff goes through the FADT sleep control register and ends the VM",
+              exited and "ACPI sleep control register로 끄기를 보내요" in out and "아직 켜져 있어요" not in out and "i8042" not in out,
+              "\n".join(l for l in out.split("\n") if "acpi" in l.lower() or "끄기" in l)[-800:])
     finally:
         m.quit()
 
@@ -2175,6 +2238,7 @@ def main():
     stage22_tests(mode, check, log_all)
     stage23_tests(check)
     stage24_tests(check)
+    stage25_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

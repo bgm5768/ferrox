@@ -41,6 +41,7 @@ mod allocator;
 mod apic;
 mod ata;
 mod blockdev;
+mod ioapic;
 mod console;
 mod diskfs;
 mod diskfs1;
@@ -191,11 +192,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     interrupts::init();
     unsafe { asm!("int3", options(nomem, nostack)) };
     ok("IDT loaded, int 0x80 open for user programs");
-    pic::init();
+    // (25단계) PIT이 없으면(Cloud Hypervisor 같은 기계) 힙이 준비된 뒤 I/O APIC과 로컬 APIC 타이머로 켜요.
+    apic::set_rsdp(boot_info.rsdp_addr.into_option());
+    let irq_mode = pic::init();
     interrupts::enable();
-    // (23단계) 시리얼 콘솔에서 치는 글자도 받아요(키보드가 없는 microVM의 유일한 입력).
-    interrupts::enable_serial_input();
-    ok("PIC remapped to 32-47, timer at 100 Hz, keyboard and serial input on");
+    if let pic::Mode::Pic = irq_mode {
+        // (23단계) 시리얼 콘솔에서 치는 글자도 받아요(키보드가 없는 microVM의 유일한 입력).
+        interrupts::enable_serial_input();
+        ok("PIC remapped to 32-47, timer at 100 Hz, keyboard and serial input on");
+    } else {
+        serial_println!("[ioapic] PIT이 돌지 않아요. 메모리가 준비되면 I/O APIC과 로컬 APIC 타이머로 켜요");
+    }
     let (now, source) = clock::init_any();
     random::seed(now ^ net::rdtsc());
     match source {
@@ -233,6 +240,20 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     ok_fmt(format_args!("heap {} KiB, Box={} Vec sum={}",
         allocator::HEAP_SIZE / 1024, *boxed + 1, numbers.iter().sum::<u64>()));
     drop((boxed, numbers));
+    if let pic::Mode::NoPit = irq_mode {
+        match ioapic::start(boot_info.rsdp_addr.into_option()) {
+            Ok(()) => {
+                ioapic::enable(1, pic::KEYBOARD_VECTOR);
+                interrupts::enable_serial_input();
+                ok_fmt(format_args!("no PIT/PIC: I/O APIC at {:#x} ({} pins), local APIC timer at 100 Hz (TSC {} MHz from {}), serial input on",
+                    ioapic::physical(), ioapic::pins(), net::tsc_per_us(), ioapic::tsc_source()));
+            }
+            Err(e) => {
+                serial_println!("[!!] no PIT and no I/O APIC timer ({}). stopping.", e);
+                panic!("no timer: {}", e);
+            }
+        }
+    }
     kstack::init().expect("kernel stack area init failed");
     ok("kernel stacks: 32 KiB each with an unmapped guard page below");
 
@@ -323,7 +344,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // (22단계) 로컬 APIC를 켜고 타이머와 TSC 빠르기를 한 번에 재요(50 ms). 네트워크 스택도 이 TSC 값을 써요.
     let apic_result = apic::init_bsp();
-    if apic_result.is_ok() {
+    if apic_result.is_ok() && !ioapic::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
         apic::calibrate();
     }
 
