@@ -4,10 +4,11 @@
 
 Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨는지, 잰 숫자, 그때의 한계와 다음 계획이 들어 있어요. 앞 단계의 설명은 그 단계 때 쓴 그대로라서, 파일 경로나 명령이 지금과 조금 다를 수 있어요.
 
-> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-23-stages) show the full source at that point.
+> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-24-stages) show the full source at that point.
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 24 | [virtio-blk 디스크](stage-24.md) | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) |
 | 23 | [Firecracker 같은 microVM에서 켜기 준비](stage-23.md) | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) |
 | 22 | [펌웨어 없이 켜기(PVH)와 부팅 시간 재기](stage-22.md) | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) |
 | 21 | [ssh, scp, sftp, HTTPS, curl](stage-21.md) | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) |

@@ -237,6 +237,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 21 | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) | SSH 서버와 클라이언트(dropbear), scp와 SFTP, mbedTLS로 만든 HTTPS 서버, 모질라 루트 인증서를 쓰는 curl | [21단계](docs/stages/stage-21.md) |
 | 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | 펌웨어·부트로더 없이 켜기(PVH, QEMU microvm), 커널이 재는 부팅 시간과 메모리 | [22단계](docs/stages/stage-22.md) |
 | 23 | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) | Firecracker 같은 microVM: virtio-mmio 네트워크, ACPI 없이 MP 표로 CPU 찾기, RTC 없이 켜기, 시리얼 콘솔 로그인, 명령줄 `ip=`·`ferrox.time=` | [23단계](docs/stages/stage-23.md) |
+| 24 | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) | virtio-blk 디스크(PCI·virtio-mmio)로 microVM에서도 `/disk`에 파일 남기기, ATA와 virtio-blk를 한 디스크 층으로, ACPI 없이 `poweroff`로 VM 끝내기 | [24단계](docs/stages/stage-24.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

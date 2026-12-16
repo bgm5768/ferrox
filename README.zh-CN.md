@@ -237,6 +237,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 21 | [`a408edf`](https://github.com/bgm5768/ferrox/tree/a408edf2c2fc985c410b686e8852ad02d93f3063) | SSH 服务器和客户端（dropbear）、scp 和 SFTP、基于 mbedTLS 的 HTTPS 服务器、使用 Mozilla 根证书的 curl | [阶段 21](docs/stages/stage-21.md) |
 | 22 | [`93e5368`](https://github.com/bgm5768/ferrox/tree/93e53687557288d0bbe00f8512d0738841f7ae65) | 不经固件和引导程序直接启动（PVH、QEMU microvm），内核自己测量的启动时间和内存 | [阶段 22](docs/stages/stage-22.md) |
 | 23 | [`e284cbd`](https://github.com/bgm5768/ferrox/tree/e284cbd8488f97930baa220a0d5b01e6ab3e52a8) | Firecracker 式 microVM：virtio-mmio 网络、没有 ACPI 时从 MP 表找 CPU、没有 RTC 也能启动、串口控制台登录、命令行 `ip=` 和 `ferrox.time=` | [阶段 23](docs/stages/stage-23.md) |
+| 24 | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) | 通过 PCI 和 virtio-mmio 的 virtio-blk 磁盘，让 microVM 也能在 `/disk` 保存文件；ATA 和 virtio-blk 共用一个磁盘层；没有 ACPI 时 `poweroff` 也能结束 VM | [阶段 24](docs/stages/stage-24.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 
