@@ -4,10 +4,11 @@
 
 Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨는지, 잰 숫자, 그때의 한계와 다음 계획이 들어 있어요. 앞 단계의 설명은 그 단계 때 쓴 그대로라서, 파일 경로나 명령이 지금과 조금 다를 수 있어요.
 
-> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-27-stages) show the full source at that point.
+> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-28-stages) show the full source at that point.
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 28 | [GNU coreutils와 eventfd](stage-28.md) | [`163d197`](https://github.com/bgm5768/ferrox/tree/163d1978f10295b5a46ceb67fc293d33eee12e0d) |
 | 27 | [git과 Python, 진짜 공유 메모리](stage-27.md) | [`f8ce86a`](https://github.com/bgm5768/ferrox/tree/f8ce86a1a40a43d4b6ae4bcf88b86eafa7d81f50) |
 | 26 | [동적 링크(musl 로더, 공유 라이브러리)](stage-26.md) | [`f987b64`](https://github.com/bgm5768/ferrox/tree/f987b641cda7d357606e657b85c704a68a30907d) |
 | 25 | [PIT·PIC 없는 기계(Cloud Hypervisor)에서 켜기](stage-25.md) | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) |

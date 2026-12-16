@@ -241,6 +241,7 @@ Every stage is one commit, so you can watch an OS grow from nothing. Click a com
 | 25 | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) | Boots on machines with no PIT and no PIC (like Cloud Hypervisor): timer from the local APIC, device interrupts through the I/O APIC, TSC measured without the PIT; `poweroff` through the ACPI FADT | [stage 25](docs/stages/stage-25.md) |
 | 26 | [`f987b64`](https://github.com/bgm5768/ferrox/tree/f987b641cda7d357606e657b85c704a68a30907d) | Dynamic linking: the kernel loads musl's loader `/lib/ld-musl-x86_64.so.1` for programs that ask for it, shared libraries in `/lib`, `dlopen`, `ldd`, and `AT_SECURE` for setuid programs | [stage 26](docs/stages/stage-26.md) |
 | 27 | [`f8ce86a`](https://github.com/bgm5768/ferrox/tree/f8ce86a1a40a43d4b6ae4bcf88b86eafa7d81f50) | git 2.43 and Python 3.12 (sqlite3, ctypes, asyncio, multiprocessing) run unchanged; real shared memory: `mmap` with `MAP_SHARED`, futexes shared between processes, `/dev/shm` | [stage 27](docs/stages/stage-27.md) |
+| 28 | [`163d197`](https://github.com/bgm5768/ferrox/tree/163d1978f10295b5a46ceb67fc293d33eee12e0d) | GNU coreutils 9.7 (`ls`, `cp`, `sort`, `date`, `df` and about ninety more) as one program with a link per name; `eventfd` in the kernel; `/proc/self/mountinfo` | [stage 28](docs/stages/stage-28.md) |
 
 More reading (Korean): [locking design](docs/LOCKING.md) · [roadmap](docs/ROADMAP.md)
 

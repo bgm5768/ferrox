@@ -241,6 +241,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 25 | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) | 在没有 PIT 和 PIC 的机器（如 Cloud Hypervisor）上启动：本地 APIC 定时器、I/O APIC 中断、不用 PIT 测量 TSC，通过 ACPI FADT `poweroff` | [阶段 25](docs/stages/stage-25.md) |
 | 26 | [`f987b64`](https://github.com/bgm5768/ferrox/tree/f987b641cda7d357606e657b85c704a68a30907d) | 动态链接：内核同时加载 musl 加载器 `/lib/ld-musl-x86_64.so.1`，`/lib` 中的共享库、`dlopen`、`ldd`，以及 setuid 程序的 `AT_SECURE` | [阶段 26](docs/stages/stage-26.md) |
 | 27 | [`f8ce86a`](https://github.com/bgm5768/ferrox/tree/f8ce86a1a40a43d4b6ae4bcf88b86eafa7d81f50) | 原样运行 git 2.43 和 Python 3.12（sqlite3、ctypes、asyncio、multiprocessing）；真正的共享内存：`mmap` 的 `MAP_SHARED`、进程间 futex、`/dev/shm` | [阶段 27](docs/stages/stage-27.md) |
+| 28 | [`163d197`](https://github.com/bgm5768/ferrox/tree/163d1978f10295b5a46ceb67fc293d33eee12e0d) | GNU coreutils 9.7（`ls`、`cp`、`sort`、`date`、`df` 等约 90 个命令）合为一个程序，每个名字一个链接；内核加入 `eventfd`；`/proc/self/mountinfo` | [阶段 28](docs/stages/stage-28.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 
