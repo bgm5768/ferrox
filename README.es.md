@@ -240,6 +240,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 24 | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) | Discos virtio-blk por PCI y virtio-mmio, para que una microVM guarde archivos en `/disk`; una sola capa de disco para ATA y virtio-blk; `poweroff` termina la VM sin ACPI | [etapa 24](docs/stages/stage-24.md) |
 | 25 | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) | Arranca en máquinas sin PIT ni PIC (como Cloud Hypervisor): temporizador del APIC local, interrupciones por el I/O APIC, TSC medido sin PIT; `poweroff` por la FADT de ACPI | [etapa 25](docs/stages/stage-25.md) |
 | 26 | [`f987b64`](https://github.com/bgm5768/ferrox/tree/f987b641cda7d357606e657b85c704a68a30907d) | Enlazado dinámico: el núcleo carga el cargador de musl `/lib/ld-musl-x86_64.so.1`, bibliotecas compartidas en `/lib`, `dlopen`, `ldd` y `AT_SECURE` para programas setuid | [etapa 26](docs/stages/stage-26.md) |
+| 27 | [`f8ce86a`](https://github.com/bgm5768/ferrox/tree/f8ce86a1a40a43d4b6ae4bcf88b86eafa7d81f50) | git 2.43 y Python 3.12 (sqlite3, ctypes, asyncio, multiprocessing) sin modificar; memoria compartida de verdad: `mmap` con `MAP_SHARED`, futex entre procesos, `/dev/shm` | [etapa 27](docs/stages/stage-27.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 

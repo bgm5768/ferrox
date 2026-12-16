@@ -240,6 +240,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 24 | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) | PCI と virtio-mmio の virtio-blk ディスクで microVM でも `/disk` にファイルを保存、ATA と virtio-blk を一つのディスク層に、ACPI なしで `poweroff` により VM を終了 | [段階 24](docs/stages/stage-24.md) |
 | 25 | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) | PIT と PIC のないマシン（Cloud Hypervisor など）で起動：ローカル APIC タイマー、I/O APIC 割り込み、PIT なしで TSC を測定、ACPI FADT で `poweroff` | [段階 25](docs/stages/stage-25.md) |
 | 26 | [`f987b64`](https://github.com/bgm5768/ferrox/tree/f987b641cda7d357606e657b85c704a68a30907d) | 動的リンク: カーネルが musl のローダー `/lib/ld-musl-x86_64.so.1` を一緒に読み込み、`/lib` の共有ライブラリ、`dlopen`、`ldd`、setuid プログラムの `AT_SECURE` | [段階 26](docs/stages/stage-26.md) |
+| 27 | [`f8ce86a`](https://github.com/bgm5768/ferrox/tree/f8ce86a1a40a43d4b6ae4bcf88b86eafa7d81f50) | git 2.43 と Python 3.12 (sqlite3、ctypes、asyncio、multiprocessing) をそのまま実行。本物の共有メモリ: `mmap` の `MAP_SHARED`、プロセス間の futex、`/dev/shm` | [段階 27](docs/stages/stage-27.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 

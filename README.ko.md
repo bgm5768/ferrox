@@ -240,6 +240,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 24 | [`e545181`](https://github.com/bgm5768/ferrox/tree/e5451818a6423678dfa91ac236328a3f838a3a60) | virtio-blk 디스크(PCI·virtio-mmio)로 microVM에서도 `/disk`에 파일 남기기, ATA와 virtio-blk를 한 디스크 층으로, ACPI 없이 `poweroff`로 VM 끝내기 | [24단계](docs/stages/stage-24.md) |
 | 25 | [`dc16751`](https://github.com/bgm5768/ferrox/tree/dc16751e47efbee3bb86886ffba03d6e081db527) | PIT·PIC 없는 기계(Cloud Hypervisor 같은)에서 켜기: 로컬 APIC 타이머, I/O APIC 인터럽트, PIT 없이 TSC 재기, ACPI FADT로 `poweroff` | [25단계](docs/stages/stage-25.md) |
 | 26 | [`f987b64`](https://github.com/bgm5768/ferrox/tree/f987b641cda7d357606e657b85c704a68a30907d) | 동적 링크: 커널이 musl 로더 `/lib/ld-musl-x86_64.so.1`을 함께 올리고, `/lib`의 공유 라이브러리, `dlopen`, `ldd`, setuid 프로그램의 `AT_SECURE` | [26단계](docs/stages/stage-26.md) |
+| 27 | [`f8ce86a`](https://github.com/bgm5768/ferrox/tree/f8ce86a1a40a43d4b6ae4bcf88b86eafa7d81f50) | git 2.43과 Python 3.12(sqlite3, ctypes, asyncio, multiprocessing)를 고치지 않고 돌려요. 진짜 공유 메모리: `mmap`의 `MAP_SHARED`, 프로세스 사이 futex, `/dev/shm` | [27단계](docs/stages/stage-27.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 
