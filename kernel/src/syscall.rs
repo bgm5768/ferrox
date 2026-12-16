@@ -1122,6 +1122,17 @@ pub(crate) fn power_off(reboot: bool) -> SysResult {
         port::outw(0xB004, 0x2000);
         core::arch::asm!("cli");
     }
+    // (24단계) ACPI가 없는 microVM(Firecracker, QEMU microvm)에는 전원 끄기 장치가 없어요.
+    // Firecracker는 i8042 리셋(0x64에 0xFE)을 "게스트가 꺼졌다"로 받아요. 그래도 안 꺼지면 CPU를 일부러
+    // 세 번 겹친 예외(triple fault)로 리셋해요. QEMU는 -no-reboot이면 리셋 대신 끝나요(실행기가 붙여요).
+    if crate::smp::NO_ACPI.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::serial_println!("[my_os] ACPI가 없어요: i8042 리셋, 그다음 triple fault로 끝내요");
+        unsafe {
+            port::outb(0x64, 0xFE);
+            let empty: [u8; 10] = [0; 10]; // 크기 0인 인터럽트 표
+            core::arch::asm!("lidt [{}]", "int3", in(reg) empty.as_ptr(), options(noreturn));
+        }
+    }
     console::kernel_message(format_args!("power-off did not work. it is now safe to turn off the computer."));
     loop {
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };

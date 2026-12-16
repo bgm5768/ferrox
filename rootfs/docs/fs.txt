@@ -1,7 +1,7 @@
 Two file systems, one tree
 --------------------------
 /        RAM disk: nodes in kernel memory, gone at reboot.
-/disk    MyFS on the ATA disk (disk.img): kept across reboots.
+/disk    MyFS on the data disk (disk.img, ATA or virtio-blk): kept across reboots.
 
 Programs never see the difference. They ask the kernel:
   open(path, flags) -> fd     read(fd, buf)    write(fd, buf)

@@ -344,8 +344,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (23.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 23.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (24.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 24.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -849,7 +849,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 23.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 24.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1276,7 +1276,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n23.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n24.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1624,7 +1624,8 @@ class SerialMachine(Machine):
         self.mon_path = os.path.join(ROOT, "target", "test-monitor23.sock")
         if os.path.exists(self.mon_path):
             os.remove(self.mon_path)
-        env = dict(os.environ, MYOS_DISK=os.path.join(ROOT, "target", "test-disk23.img"), **env_extra)
+        env = dict(os.environ, MYOS_DISK=os.path.join(ROOT, "target", "test-disk23.img"))
+        env.update(env_extra)
         args = ["cargo", "run", "-q", "--", "microvm", "-display", "none",
                 "-monitor", "unix:%s,server,nowait" % self.mon_path] + extra
         self.proc = subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.PIPE,
@@ -1697,10 +1698,13 @@ def stage23_tests(check):
         m.quit()
 
     # 3. 카드 없음, RTC 없음: 127.0.0.1과 ferrox.time=
-    m = SerialMachine(["-M", "microvm,rtc=off", "-append", "ferrox.time=1800000000"], {"MYOS_NET": ""})
+    # (24단계) 디스크도 없이: 가장 작은 Firecracker 설정
+    m = SerialMachine(["-M", "microvm,rtc=off", "-append", "ferrox.time=1800000000"], {"MYOS_NET": "", "MYOS_DISK": ""})
     try:
         up = m.boot(120)
         boot = m.output()
+        check("microvm without any disk: boots to a login, files stay in RAM",
+              bool(up) and "no data disk" in boot and "[virtio-blk]" not in boot, boot[-1500:])
         check("microvm without a network card: the stack still runs for 127.0.0.1",
               "network: no card, loopback 127.0.0.1 only" in boot, boot[-1500:])
         check("microvm without an RTC: the clock comes from ferrox.time= on the command line (no hang)",
@@ -1714,6 +1718,68 @@ def stage23_tests(check):
               bool(secs) and 1800000000 <= int(secs.group(1)) < 1800000000 + 600, out or "")
     finally:
         m.quit()
+
+
+def stage24_tests(check):
+    """(24단계) virtio-blk: microvm(virtio-mmio, Firecracker와 같은 방식)과 PCI(virtio-blk-pci)의 /disk."""
+    disk = os.path.join(ROOT, "target", "test-disk23.img")
+    if os.path.exists(disk):
+        os.remove(disk)
+    write = ("echo persist-24 > /disk/p.txt; dd if=/dev/urandom of=/disk/big bs=4096 count=1024; "
+             "md5sum /disk/big > /disk/big.md5; sync")
+    m = SerialMachine([], {})
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("microvm: virtio-blk found over virtio-mmio, blank disk formatted and mounted on /disk",
+              "[virtio-blk] virtio-mmio 0x" in boot and "disk found: virtio-mmio" in boot
+              and "disk was blank, formatted it as MyFS" in boot and "mount #1" in boot,
+              "\n".join(l for l in boot.split("\n") if "disk" in l.lower() or "MyFS" in l))
+        out = m.run(write, 90) if up else ""
+        check("microvm: write 4 MiB to /disk through virtio-blk", "4194304 bytes" in (out or ""), out or "")
+        exited = False
+        if up:
+            m.type("poweroff\n")
+            try:
+                m.proc.wait(60)
+                exited = True
+            except subprocess.TimeoutExpired:
+                pass
+        check("microvm: poweroff without ACPI syncs the disk and ends the VM (like Firecracker)",
+              exited and "disk synced and marked clean" in m.output(), m.output()[-800:])
+    finally:
+        m.quit()
+    m = SerialMachine([], {})
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("microvm: the same disk mounts again cleanly (mount #2, no unclean warning)",
+              "mount #2" in boot and "not shut down cleanly" not in boot,
+              "\n".join(l for l in boot.split("\n") if "disk" in l.lower() or "MyFS" in l))
+        out = m.run("cat /disk/p.txt; md5sum -c /disk/big.md5") if up else ""
+        check("microvm: files written before poweroff are still there (md5sum -c)",
+              "persist-24" in (out or "") and "/disk/big: OK" in (out or ""), out or "")
+    finally:
+        m.quit()
+
+    # PCI: QEMU virtio-blk-pci (클라우드 VM의 디스크)
+    disk = os.path.join(ROOT, "target", "test-disk24.img")
+    if os.path.exists(disk):
+        os.remove(disk)
+    os.environ["MYOS_BLK"] = "virtio"
+    m = Machine("pvh", disk)
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("pvh + MYOS_BLK=virtio: virtio-blk-pci found and mounted on /disk",
+              "[virtio-blk] virtio-pci" in boot and "disk found: virtio-pci" in boot and "MyFS v2 mounted" in boot,
+              "\n".join(l for l in boot.split("\n") if "disk" in l.lower() or "MyFS" in l))
+        out = m.run(write + "; md5sum -c /disk/big.md5; cat /disk/p.txt", 90) if up else ""
+        check("pvh + virtio-blk-pci: 4 MiB written and read back (md5sum -c)",
+              "/disk/big: OK" in (out or "") and "persist-24" in (out or ""), out or "")
+    finally:
+        m.quit()
+        os.environ.pop("MYOS_BLK", None)
 
 
 def stage18_other_nics(mode, check, cpus):
@@ -2108,6 +2174,7 @@ def main():
     # ---- (22단계) 펌웨어 없이 켜기와 부팅 시간 ------------------------------------------------
     stage22_tests(mode, check, log_all)
     stage23_tests(check)
+    stage24_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 23!
+Welcome to Ferrox stage 24!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -173,6 +173,11 @@ keyboard), and these command line words are understood:
   ip=ADDR::GATEWAY:MASK::eth0:off[:DNS]   a fixed address (no DHCP)
   ferrox.time=SECONDS                     the time when there is no RTC
 With no network card at all, 127.0.0.1 still works.
+
+New in stage 24: virtio-blk disks. In a microVM (and with MYOS_BLK=virtio
+on a PC) /disk lives on a virtio-blk disk, the only kind of disk
+Firecracker gives. poweroff in a machine with no ACPI ends the VM the
+Firecracker way (a CPU reset), after the disk is synced.
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

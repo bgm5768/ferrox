@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **23단계**까지 왔어요. 커널은 약 29,600줄, 리눅스 시스템 호출은 약 182개이고, 자동 테스트 254개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **24단계**까지 왔어요. 커널은 약 30,000줄, 리눅스 시스템 호출은 약 182개이고, 자동 테스트 262개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -45,6 +45,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | [21](stages/stage-21.md) | SSH 서버와 클라이언트(dropbear), scp와 SFTP, 처음 켤 때 만들어 디스크에 두는 호스트 키, mbedTLS로 만든 HTTPS 서버 `tlsd`(자체 서명 인증서), 인증서를 확인하는 curl 8.23과 모질라 루트 인증서, `execveat` |
 | [22](stages/stage-22.md) | 펌웨어·부트로더 없이 켜기(PVH, QEMU `-kernel`과 `microvm`), 커널이 재는 부팅 시간과 메모리(`[boot]` 줄), `tools/boot_time.py`, KVM 켜는 옵션 |
 | [23](stages/stage-23.md) | Firecracker 같은 microVM 준비: virtio-mmio 네트워크, 명령줄 `virtio_mmio.device=`·`ip=`·`ferrox.time=`, ACPI 없이 MP 표로 CPU 찾기, RTC 없이 켜기, 시리얼 콘솔 입력, 카드 없이 127.0.0.1 |
+| [24](stages/stage-24.md) | virtio-blk 디스크(PCI와 virtio-mmio), ATA·virtio-blk를 같이 보는 `Disk`, ACPI 없는 기계의 `poweroff`(Firecracker 방식) |
 
 ---
 
@@ -59,6 +60,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 **22단계에서 1번의 앞부분을 했어요.** PVH로 펌웨어 없이 켜지고, QEMU `microvm`(PCI·ACPI 없음)에서 로그인 화면까지 가고, 부팅 시간을 재서 자동 테스트에 넣었어요. KVM에서 재는 것은 KVM이 있는 컴퓨터가 필요해서 남았어요([22단계 기록](stages/stage-22.md)).
 
 **23단계에서 2번을 QEMU `microvm`으로 할 수 있는 만큼 했어요.** virtio-mmio 네트워크, 명령줄로 장치·주소·시각 받기, MP 표로 CPU 찾기, RTC 없이 켜기, 시리얼 콘솔 로그인이 돼요. 진짜 Firecracker는 KVM이 있어야 해서 아직 못 켜 봤어요([23단계 기록](stages/stage-23.md)).
+
+**24단계에서 3번의 앞부분을 했어요.** virtio-blk(PCI와 virtio-mmio)로 `/disk`를 쓰고, 전체 시험을 virtio-blk 디스크로도 돌려요. 루트 파일 시스템을 디스크 이미지로 받는 일과 페이지 캐시는 남았어요([24단계 기록](stages/stage-24.md)).
 
 1. **KVM에서 켜고 부팅 시간 재기**
    - QEMU + KVM에서 켜고, 전원을 넣은 때부터 첫 프로그램이 뜰 때까지 시간을 재요. 목표는 Firecracker가 약속하는 125ms 안쪽이에요.
@@ -128,7 +131,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 ### 에이전트 기능
 | 항목 | 왜 필요한가 | 상태 |
 |---|---|---|
-| KVM·Firecracker 부팅 | 에이전트 샌드박스는 microVM에서 돌아요 | **[22][23][일부]** PVH 진입, virtio-mmio, MP 표, RTC 없이, 시리얼 콘솔(Firecracker와 같은 방식). QEMU `microvm`에서 네트워크까지 됨. KVM과 진짜 Firecracker에서는 아직 안 켜 봄 |
+| KVM·Firecracker 부팅 | 에이전트 샌드박스는 microVM에서 돌아요 | **[22][23][24][일부]** PVH 진입, virtio-mmio, MP 표, RTC 없이, 시리얼 콘솔, virtio-blk, ACPI 없는 poweroff(Firecracker와 같은 방식). QEMU `microvm`에서 네트워크와 디스크까지 됨. KVM과 진짜 Firecracker에서는 아직 안 켜 봄 |
 | 부팅 시간 측정 | 샌드박스는 빨리 켜져야 해요 | **[22]** 커널이 TSC로 재서 `[boot]` 줄로 알림, `tools/boot_time.py`, 자동 테스트의 예산 검사. KVM 숫자는 앞으로 |
 | 커널 기록(JSON) | 에이전트가 무엇을 했는지 나중에 확인 | 앞으로 |
 | 프로세스별 권한 정책 | 에이전트가 건드릴 범위 제한 | **[19][20][일부]** 사용자와 파일 권한까지. 경로·접속 정책은 앞으로 |
@@ -143,7 +146,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | 로컬 APIC 타이머, IPI | CPU마다 시간 나누기, CPU끼리 부르기 | **[14]** |
 | IOAPIC, MSI-X | 장치 인터럽트를 여러 CPU로 | **[18][일부]** virtio-net은 MSI-X. 나머지 장치는 아직 PIC(0번 CPU만) |
 | virtio-net | 클라우드 VM의 기본 네트워크 | **[18][23]** 1.0 modern PCI, 여러 대기열, MSI-X, EVENT_IDX, 기본 카드. 23단계부터 virtio-mmio(버전 2, 대기열 한 짝, IRQ 선 하나)도 |
-| virtio-blk | 클라우드 VM의 빠른 디스크 | 앞으로 |
+| virtio-blk | 클라우드 VM의 빠른 디스크 | **[24][일부]** PCI와 virtio-mmio, 읽기·쓰기·FLUSH. 한 번에 요청 하나, 폴링. 루트 파일 시스템은 아직 램디스크 |
 | NVMe | 요즘 클라우드 디스크 | 앞으로 |
 | 전원 끄기, 재부팅 | 서버를 원격으로 끄고 켜기 | **[19][일부]** `poweroff`, `reboot`, `shutdown -h now`. 진짜 ACPI(S5)는 앞으로 |
 | 시리얼 콘솔 | 화면 없는 서버 관리 | **[23][일부]** 23단계부터 시리얼 입력(IRQ 4)이 키보드와 같은 tty로 들어가서, 화면과 같은 로그인 화면을 써요. 따로 된 로그인은 앞으로 |

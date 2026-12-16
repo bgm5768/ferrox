@@ -29,7 +29,8 @@
 //!
 //! 버전 1 디스크를 마운트하면 내용을 모두 읽어서 버전 2로 새로 포맷한 뒤 다시 써 넣어요(한 번만).
 
-use crate::ata::{AtaDisk, AtaError, SECTOR_SIZE};
+use crate::ata::{AtaError, SECTOR_SIZE};
+use crate::blockdev::Disk;
 use crate::syscall::SysError;
 use crate::vfs::{DirEnt, Meta, SetAttr, Time, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use alloc::boxed::Box;
@@ -212,7 +213,7 @@ struct CacheEntry {
 
 /// 마운트된 디스크 파일 시스템
 pub struct DiskFs {
-    disk: AtaDisk,
+    disk: Disk,
     sb: SuperBlock,
     /// 블록 비트맵의 메모리 사본. 바뀔 때마다 그 블록을 바로 디스크에 써요.
     bitmap: Vec<u8>,
@@ -231,7 +232,7 @@ pub struct DiskFs {
 
 impl DiskFs {
     /// 디스크를 마운트해요. 빈 디스크면 포맷하고, 버전 1이면 옮겨 담아요.
-    pub fn mount(disk: AtaDisk) -> Result<(DiskFs, MountInfo), SysError> {
+    pub fn mount(disk: Disk) -> Result<(DiskFs, MountInfo), SysError> {
         let disk_blocks = disk.sectors / SECTORS_PER_BLOCK;
         let mut info = MountInfo { formatted: false, was_unclean: false, migrated: None, orphans: 0 };
         let mut first = vec![0u8; BLOCK_SIZE];
@@ -255,7 +256,7 @@ impl DiskFs {
         Self::finish_mount(disk, sb, info, old_files.take())
     }
 
-    fn finish_mount(disk: AtaDisk, sb: SuperBlock, mut info: MountInfo, old: Option<Vec<V1File>>)
+    fn finish_mount(disk: Disk, sb: SuperBlock, mut info: MountInfo, old: Option<Vec<V1File>>)
         -> Result<(DiskFs, MountInfo), SysError> {
         let mut fs = DiskFs {
             disk, sb, bitmap: Vec::new(), free_blocks: 0, free_inodes: 0, block_hint: sb.data_start, inode_hint: 2,
@@ -325,7 +326,7 @@ impl DiskFs {
         DiskFs::finish_mount(self.disk, sb, info, None).map(|(fs, _)| fs)
     }
 
-    pub fn disk(&self) -> &AtaDisk {
+    pub fn disk(&self) -> &Disk {
         &self.disk
     }
 
@@ -1074,7 +1075,7 @@ impl DiskFs {
 
 /// 빈 디스크에 MyFS 버전 2를 새로 만들어요.
 /// 크기 정하기: 블록 4개(16 KiB)에 아이노드 하나, 32의 배수로 맞춰요.
-fn format(disk: &AtaDisk) -> Result<SuperBlock, SysError> {
+fn format(disk: &Disk) -> Result<SuperBlock, SysError> {
     let total_blocks = disk.sectors / SECTORS_PER_BLOCK;
     if total_blocks < 32 {
         return Err(SysError::NoSpace); // 128 KiB보다 작은 디스크는 안 받아요.
@@ -1129,7 +1130,7 @@ struct V1File {
 }
 
 /// 버전 1 디스크를 모두 읽어요(디렉터리가 먼저 나오게 깊이 우선으로).
-fn read_v1(disk: AtaDisk) -> Result<(Vec<V1File>, AtaDisk), SysError> {
+fn read_v1(disk: Disk) -> Result<(Vec<V1File>, Disk), SysError> {
     let (mut old, _) = crate::diskfs1::DiskFs::mount(disk)?;
     let mut out = Vec::new();
     let mut stack = vec![String::from("/")];

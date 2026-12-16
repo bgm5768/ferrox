@@ -14,12 +14,12 @@
   <img alt="Escrito en Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Arranca con UEFI y BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="254 pruebas automáticas" src="https://img.shields.io/badge/tests-254%20automated-2ea44f">
+  <img alt="262 pruebas automáticas" src="https://img.shields.io/badge/tests-262%20automated-2ea44f">
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Estado: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. Desde la etapa 20 te recibe como un Linux: una pantalla de inicio de sesión, GNU bash de verdad, `sudo` y `su`, `nano` y `man`, además de las unas 400 órdenes de BusyBox de siempre, como `ls -al`, `vi`, `top`, `grep`, `tar` y `ping`. Desde la etapa 21 también puedes entrar por `ssh` desde tu propio ordenador, copiar archivos con `scp` y `sftp` y servir páginas por HTTPS; `curl` comprueba los certificados con mbedTLS. Desde la etapa 22 un gestor de máquinas virtuales también puede arrancar el núcleo directamente, sin firmware ni cargador de arranque (PVH, como arranca Firecracker a sus invitados), y el núcleo informa de su propio tiempo de arranque. Desde la etapa 23 también funciona con los pocos dispositivos de una microVM al estilo de Firecracker: red virtio-mmio, una consola serie en la que puedes iniciar sesión, y la dirección IP, la hora y los dispositivos tomados de la línea de órdenes del núcleo. El núcleo completo tiene unas 29.600 líneas: una sola persona puede leerlo entero.
+**Ferrox** es un sistema operativo x86_64 escrito desde cero en Rust. Empezó como un cargador de arranque que imprimía una sola línea de texto y fue creciendo, etapa por etapa, hasta convertirse en un núcleo multinúcleo que ejecuta programas de Linux sin modificarlos, sirve páginas web, reinicia los servicios que fallan e instala solo paquetes firmados. Desde la etapa 20 te recibe como un Linux: una pantalla de inicio de sesión, GNU bash de verdad, `sudo` y `su`, `nano` y `man`, además de las unas 400 órdenes de BusyBox de siempre, como `ls -al`, `vi`, `top`, `grep`, `tar` y `ping`. Desde la etapa 21 también puedes entrar por `ssh` desde tu propio ordenador, copiar archivos con `scp` y `sftp` y servir páginas por HTTPS; `curl` comprueba los certificados con mbedTLS. Desde la etapa 22 un gestor de máquinas virtuales también puede arrancar el núcleo directamente, sin firmware ni cargador de arranque (PVH, como arranca Firecracker a sus invitados), y el núcleo informa de su propio tiempo de arranque. Desde la etapa 23 también funciona con los pocos dispositivos de una microVM al estilo de Firecracker: red virtio-mmio, una consola serie en la que puedes iniciar sesión, y la dirección IP, la hora y los dispositivos tomados de la línea de órdenes del núcleo. Desde la etapa 24 `/disk` también puede estar en un disco virtio-blk, el único tipo de disco que ofrece Firecracker. El núcleo completo tiene unas 30.000 líneas: una sola persona puede leerlo entero.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,13 +43,13 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 | 💾 **Tus archivos se quedan** | `/disk` es un sistema de archivos real en disco. Lo que escribes ahí sigue ahí después de reiniciar, sin listas de copias de seguridad que mantener. |
 | 🔁 **Servicios que vuelven** | El gestor de servicios `svd` arranca tus servidores al iniciar, los reinicia si fallan (esperas de 1, 2, 4 … 30 s) y guarda sus registros en `/var/log`. Se controla con `svc`. |
 | ⚡ **Pensado para muchos núcleos** | SMP con colas de ejecución por CPU y robo de trabajo, bloqueos por conexión TCP y virtio-net con una cola de recepción e interrupción MSI-X por CPU. Un verificador del orden de bloqueos integrado informa de 0 infracciones bajo carga. |
-| ✅ **Probado en cada etapa** | 254 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS, UEFI y PVH, con 4 CPU y con 1 CPU, y en una microvm de QEMU. |
+| ✅ **Probado en cada etapa** | 262 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS, UEFI y PVH, con 4 CPU y con 1 CPU, y en una microvm de QEMU. |
 
 ## De un vistazo
 
 | | |
 |---|---|
-| Núcleo | unas 29.600 líneas de Rust |
+| Núcleo | unas 30.000 líneas de Rust |
 | Imagen de arranque | unos 11,6 MB (UEFI), 12 MB (BIOS) |
 | Memoria | funciona con 256 MB |
 | Programas incluidos | bash, sudo, nano, man (mandoc), BusyBox (unas 400 órdenes), 25 herramientas nativas en Rust, 24 programas en C, Lua, pigz |
@@ -206,9 +206,9 @@ Ferrox es un proyecto personal para aprender; todavía no sustituye a Linux.
 - **Los fallos de página siguen tomando el gran bloqueo del núcleo,** así que los servidores que hacen muchos fork aún no escalan con más CPU.
 - Las mediciones se hicieron en QEMU sin KVM. En hardware real los números serán distintos.
 
-Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): virtio-blk, arrancar en KVM y en Firecracker de verdad, después enlazado dinámico, Python y git, y después un registro de cada orden escrito por el núcleo, permisos por proceso y deshacer para agentes.
+Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): Cloud Hypervisor y Kata, arrancar en KVM y en Firecracker de verdad, después enlazado dinámico, Python y git, y después un registro de cada orden escrito por el núcleo, permisos por proceso y deshacer para agentes.
 
-## Construido en 23 etapas
+## Construido en 24 etapas
 
 Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo desde cero. Haz clic en un commit para ver todo el código en ese momento (o usa `git checkout <commit>`). Las notas detalladas de cada etapa están en coreano en [docs/stages](docs/stages/README.md).
 

@@ -14,12 +14,12 @@
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Boots with UEFI, BIOS and PVH" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="254 automated tests" src="https://img.shields.io/badge/tests-254%20automated-2ea44f">
+  <img alt="262 automated tests" src="https://img.shields.io/badge/tests-262%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** is an x86_64 operating system written from scratch in Rust. It started as a bootloader printing one line of text and grew, one stage at a time, into a multi-core kernel that runs unmodified Linux programs, serves web pages, restarts crashed services and installs only signed packages. Since stage 20 it greets you like a Linux box: a login prompt, real GNU bash, `sudo` and `su`, `nano` and `man`, on top of BusyBox's 400 everyday commands such as `ls -al`, `vi`, `top`, `grep`, `tar` and `ping`. Since stage 21 you can also `ssh` in from your own computer, copy files with `scp` and `sftp`, and serve pages over HTTPS; `curl` checks certificates with mbedTLS. Since stage 22 a virtual machine manager can also start the kernel directly, with no firmware or bootloader (PVH, the way Firecracker starts a guest), and the kernel reports its own boot time. Since stage 23 it also runs on the bare devices of a Firecracker-style microVM: virtio-mmio networking, a serial console you can log in on, and the IP address, clock and devices taken from the kernel command line. The whole kernel is about 29,600 lines, small enough for one person to read.
+**Ferrox** is an x86_64 operating system written from scratch in Rust. It started as a bootloader printing one line of text and grew, one stage at a time, into a multi-core kernel that runs unmodified Linux programs, serves web pages, restarts crashed services and installs only signed packages. Since stage 20 it greets you like a Linux box: a login prompt, real GNU bash, `sudo` and `su`, `nano` and `man`, on top of BusyBox's 400 everyday commands such as `ls -al`, `vi`, `top`, `grep`, `tar` and `ping`. Since stage 21 you can also `ssh` in from your own computer, copy files with `scp` and `sftp`, and serve pages over HTTPS; `curl` checks certificates with mbedTLS. Since stage 22 a virtual machine manager can also start the kernel directly, with no firmware or bootloader (PVH, the way Firecracker starts a guest), and the kernel reports its own boot time. Since stage 23 it also runs on the bare devices of a Firecracker-style microVM: virtio-mmio networking, a serial console you can log in on, and the IP address, clock and devices taken from the kernel command line. Since stage 24 `/disk` can also live on a virtio-blk disk, the only kind of disk Firecracker offers. The whole kernel is about 30,000 lines, small enough for one person to read.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,13 +43,13 @@ $ cargo run          # builds the OS and boots it in QEMU with 4 CPUs
 | 💾 **Your files stay** | `/disk` is a real on-disk file system. What you write there is still there after a reboot, with no backup lists to maintain. |
 | 🔁 **Services that come back** | The service manager `svd` starts your servers at boot, restarts them if they crash (1, 2, 4 … 30 s backoff) and keeps their logs in `/var/log`. Control it with `svc`. |
 | ⚡ **Built for many cores** | SMP with per-CPU run queues and work stealing, per-connection TCP locks, and virtio-net with one receive queue and MSI-X interrupt per CPU. A built-in lock-order checker reports 0 violations under load. |
-| ✅ **Tested at every step** | 254 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS, UEFI and PVH, with 4 CPUs and 1 CPU, and in a QEMU microvm. |
+| ✅ **Tested at every step** | 262 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS, UEFI and PVH, with 4 CPUs and 1 CPU, and in a QEMU microvm. |
 
 ## At a glance
 
 | | |
 |---|---|
-| Kernel | about 29,600 lines of Rust |
+| Kernel | about 30,000 lines of Rust |
 | Boot image | about 11.6 MB (UEFI), 12 MB (BIOS) |
 | Memory | runs in 256 MB |
 | Programs included | bash, sudo, nano, man (mandoc), ssh, scp and sftp (dropbear), curl, BusyBox (about 400 commands), 25 native Rust tools, 24 C programs, Lua, pigz |
@@ -206,9 +206,9 @@ Ferrox is a learning and hobby project, not a Linux replacement yet.
 - **Page faults still take the big kernel lock,** so fork-heavy servers do not scale with CPUs yet.
 - Benchmarks were measured in QEMU without KVM. Real hardware will differ.
 
-Next on the [roadmap](docs/ROADMAP.md): virtio-blk, booting under KVM and real Firecracker, then dynamic linking, Python and git, then a kernel-written log of every command, per-process permissions and undo for agents.
+Next on the [roadmap](docs/ROADMAP.md): Cloud Hypervisor and Kata, booting under KVM and real Firecracker, then dynamic linking, Python and git, then a kernel-written log of every command, per-process permissions and undo for agents.
 
-## Built in 23 stages
+## Built in 24 stages
 
 Every stage is one commit, so you can watch an OS grow from nothing. Click a commit to see the full source at that point (or `git checkout <commit>`). Detailed notes for each stage are in Korean in [docs/stages](docs/stages/README.md).
 

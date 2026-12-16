@@ -23,6 +23,10 @@
 //! (18단계) 네트워크 카드 고르기:
 //!   MYOS_NIC=virtio     virtio-net (기본). 가상 기계용 카드라 QEMU로 빠져나가는 일이 적어요.
 //!   MYOS_NIC=e1000      17단계까지 쓰던 인텔 e1000 흉내 카드
+//!
+//! (24단계) 데이터 디스크 고르기:
+//!   MYOS_BLK=virtio     virtio-blk-pci (bios, uefi, pvh). 기본은 IDE 디스크(ATA)예요. microvm은 언제나 virtio-blk.
+//!   MYOS_DISK=""        microvm을 디스크 없이 켜기
 
 use std::env;
 use std::fs;
@@ -75,7 +79,10 @@ fn main() {
     // 데이터 디스크가 없으면 빈 것을 만들어요. 있으면 절대 건드리지 않아요(저장한 파일이 있으니까요).
     let disk = env::var("MYOS_DISK").map(PathBuf::from).unwrap_or_else(|_| project.join("disk.img"));
     let disk_name = disk.file_stem().and_then(|n| n.to_str()).unwrap_or("disk").to_string();
-    if !disk.exists() {
+    // (24단계) MYOS_DISK=""면 데이터 디스크 없이 켜요(지금은 microvm만).
+    let no_disk = disk.as_os_str().is_empty();
+    if no_disk {
+    } else if !disk.exists() {
         let file = fs::File::create(&disk).expect("disk.img를 만들 수 없어요");
         file.set_len(DISK_IMAGE_SIZE).expect("disk.img 크기를 정할 수 없어요");
         eprintln!("[run] 빈 데이터 디스크를 만들었어요: {}", disk.display());
@@ -104,10 +111,18 @@ fn main() {
         cmd.args(["-kernel", VMLINUX, "-initrd", INITRD]);
         cmd.args(["-m", &env::var("MYOS_MEM").unwrap_or_else(|_| "512M".into())]);
         cmd.args(["-serial", "stdio"]);
+        // (24단계) Firecracker처럼 게스트가 리셋하면 VM이 끝나요(poweroff, reboot 모두).
+        cmd.arg("-no-reboot");
         // (23단계) PCI가 없어서 장치는 virtio-mmio로 붙어요. QEMU가 커널 명령줄에 `virtio_mmio.device=...`를 적어 줘요.
         // QEMU는 기본이 옛(버전 1) virtio-mmio라서 Firecracker처럼 버전 2를 쓰게 해요.
         cmd.args(["-global", "virtio-mmio.force-legacy=false"]);
         add_net(&mut cmd, "virtio-net-device");
+        // (24단계) 데이터 디스크도 virtio-mmio(virtio-blk)로 붙여요. Firecracker도 디스크는 virtio-blk뿐이에요.
+        // MYOS_DISK=""이면 디스크 없이 켜요.
+        if !no_disk {
+            cmd.arg("-drive").arg(format!("id=data,file={},format=raw,if=none", disk.display()));
+            cmd.args(["-device", "virtio-blk-device,drive=data"]);
+        }
         if !args.iter().any(|a| a == "-smp") {
             cmd.args(["-smp", &env::var("MYOS_SMP").unwrap_or_else(|_| "1".into())]);
         }
@@ -150,7 +165,13 @@ fn main() {
         cmd.arg("-drive").arg(format!("format=raw,file={},index=0,media=disk,snapshot=on", image));
     }
     // 데이터 디스크: IDE 1번 자리(주 버스 슬레이브). 커널의 ATA 드라이버가 여기서 찾아요.
-    cmd.arg("-drive").arg(format!("file={},format=raw,index=1,media=disk", disk.display()));
+    // (24단계) MYOS_BLK=virtio면 virtio-blk-pci로 붙여요(클라우드 VM처럼).
+    if env::var("MYOS_BLK").map(|v| v == "virtio").unwrap_or(false) {
+        cmd.arg("-drive").arg(format!("id=data,file={},format=raw,if=none", disk.display()));
+        cmd.args(["-device", "virtio-blk-pci,drive=data"]);
+    } else {
+        cmd.arg("-drive").arg(format!("file={},format=raw,index=1,media=disk", disk.display()));
+    }
     cmd.args(["-m", "512M"]);
     // 시리얼 포트를 이 터미널로 연결해요.
     cmd.args(["-serial", "stdio"]);

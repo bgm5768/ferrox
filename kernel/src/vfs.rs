@@ -14,6 +14,7 @@
 //! 시스템 호출(linux.rs, syscall.rs)과 프로그램 실행(process.rs)은 이 파일의 함수만 불러요.
 
 use crate::ata::{AtaDisk, Bus};
+use crate::blockdev::Disk;
 use crate::diskfs::{self, DiskFs, MountInfo};
 use crate::fs::{self, ListEntry, FS};
 use crate::lock::IrqLock;
@@ -211,25 +212,36 @@ pub fn mount_virtual() {
 }
 
 /// 부팅할 때 한 번: 데이터 디스크를 찾아 /disk에 붙여요.
-/// 주 IDE 버스의 슬레이브(QEMU의 -drive index=1)를 먼저 보고, 없으면 보조 버스의 마스터(index=2)를 봐요.
-pub fn mount_data_disk() -> Result<(String, u64, MountInfo), SysError> {
-    let mut found = None;
-    for (bus, slave, place) in [(Bus::Primary, true, "primary slave"), (Bus::Secondary, false, "secondary master")] {
-        match AtaDisk::probe(bus, slave) {
-            Ok(disk) => {
-                found = Some((disk, place));
-                break;
+/// (24단계) virtio-blk(커널 명령줄의 virtio-mmio, 그다음 PCI)를 먼저 보고, 없으면 ATA를 봐요.
+/// ATA는 주 IDE 버스의 슬레이브(QEMU의 -drive index=1)를 먼저 보고, 없으면 보조 버스의 마스터(index=2)를 봐요.
+pub fn mount_data_disk(pci: &[crate::pci::Device]) -> Result<(String, u64, MountInfo), SysError> {
+    let mmio = crate::virtio::mmio_devices(crate::pvh::cmdline());
+    let mut found = match crate::virtio_blk::probe(&mmio, pci) {
+        Ok(d) => Some(Disk::virtio(d)),
+        Err(crate::virtio_blk::InitError::NotFound) => None,
+        Err(e) => {
+            crate::serial_println!("[disk] virtio-blk: {:?}", e);
+            None
+        }
+    };
+    if found.is_none() {
+        for (bus, slave, place) in [(Bus::Primary, true, "primary slave"), (Bus::Secondary, false, "secondary master")] {
+            match AtaDisk::probe(bus, slave) {
+                Ok(disk) => {
+                    found = Some(Disk::ata(disk, place));
+                    break;
+                }
+                Err(e) => crate::serial_println!("[disk] {} 자리: {:?}", place, e),
             }
-            Err(e) => crate::serial_println!("[disk] {} 자리: {:?}", place, e),
         }
     }
-    let (found, place) = found.ok_or(SysError::NotFound)?;
+    let found = found.ok_or(SysError::NotFound)?;
     let (fs, info) = DiskFs::mount(found)?;
     let dir = ram(|r| match r.lookup(fs::ROOT, "disk") {
         Ok(i) => Ok(i),
         Err(_) => r.mkdir(fs::ROOT, "disk", 0o755, 0, 0),
     })?;
-    let model = alloc::format!("{}, {}", place, fs.disk().model);
+    let model = fs.disk().model.clone();
     let bytes = fs.disk().size_bytes();
     *DISK.lock() = Some(fs);
     MOUNTS.lock().disk = Some(dir);

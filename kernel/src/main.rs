@@ -40,6 +40,7 @@ extern crate alloc; // 힙이 있으니 Box, Vec, String을 쓸 수 있어요.
 mod allocator;
 mod apic;
 mod ata;
+mod blockdev;
 mod console;
 mod diskfs;
 mod diskfs1;
@@ -49,6 +50,7 @@ mod e1000;
 mod nic;
 mod virtio;
 mod virtio_net;
+mod virtio_blk;
 mod epoll;
 mod font;
 mod fs;
@@ -251,9 +253,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // --- 4-2. 디스크 --------------------------------------------------------
     // 두 번째 디스크(QEMU의 disk.img)를 찾아 /disk에 붙여요. 빈 디스크면 먼저 포맷해요.
     // 디스크가 없어도 커널은 계속 돌아요. /disk만 없을 뿐이에요.
-    match vfs::mount_data_disk() {
+    // (24단계) virtio-blk-pci를 찾으려고 PCI를 먼저 훑어요(장치 목록은 아래 4-3에서 씀).
+    let devices = pci::scan();
+    match vfs::mount_data_disk(&devices) {
         Ok((model, bytes, info)) => {
-            ok_fmt(format_args!("ATA disk found: {}, {} KiB", model, bytes / 1024));
+            ok_fmt(format_args!("disk found: {}, {} KiB", model, bytes / 1024));
             if info.formatted {
                 ok("disk was blank, formatted it as MyFS");
             }
@@ -276,6 +280,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Err(e) => {
             WRITER.lock().set_color(Color::Yellow, Color::Black);
             println!("[!!] no data disk ({:?}). files are kept in RAM only. see README.", e);
+            // (24단계) 화면이 없는 microVM에서도 보이게 시리얼에도 적어요.
+            serial_println!("[!!] no data disk ({:?}). files are kept in RAM only.", e);
             WRITER.lock().set_color(Color::LightGray, Color::Black);
         }
     }
@@ -283,7 +289,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // --- 4-3. PCI와 네트워크 카드 (6단계) -------------------------------------
     // PCI 버스를 훑어 장치 목록을 만들고, 그중 e1000 네트워크 카드를 켜요.
     // 카드가 없어도 커널은 계속 돌아요. 네트워크 명령만 "장치 없음"이라고 답해요.
-    let devices = pci::scan();
     ok_fmt(format_args!("PCI: {} devices found", devices.len()));
     // (18단계) virtio-net이 있으면 그것을, 없으면 e1000을 써요(nic.rs).
     let nic_result = nic::init(&devices);

@@ -38,7 +38,8 @@
 //! 느리지만, 쓰기 시스템 호출이 끝나면 데이터가 이미 디스크(정확히는 디스크의 캐시)에 있어서
 //! 언제 꺼도 그때까지 쓴 내용은 남아요. 저널은 없어서 "쓰는 도중"에 꺼지면 어긋날 수 있어요.
 
-use crate::ata::{AtaDisk, SECTOR_SIZE};
+use crate::ata::SECTOR_SIZE;
+use crate::blockdev::Disk;
 use crate::fs::ListEntry;
 use crate::syscall::SysError;
 use alloc::string::String;
@@ -188,7 +189,7 @@ pub struct DiskStats {
 
 /// 마운트된 디스크 파일 시스템
 pub struct DiskFs {
-    disk: AtaDisk,
+    disk: Disk,
     sb: SuperBlock,
     /// 블록 비트맵의 메모리 사본. 바뀔 때마다 그 블록을 바로 디스크에 써요.
     bitmap: Vec<u8>,
@@ -202,7 +203,7 @@ pub struct MountInfo {
 
 impl DiskFs {
     /// 디스크를 마운트해요. 슈퍼블록이 없으면(빈 디스크) 먼저 포맷해요.
-    pub fn mount(disk: AtaDisk) -> Result<(DiskFs, MountInfo), SysError> {
+    pub fn mount(disk: Disk) -> Result<(DiskFs, MountInfo), SysError> {
         let disk_blocks = disk.sectors / SECTORS_PER_BLOCK;
         let mut block = [0u8; BLOCK_SIZE];
         read_block(&disk, 0, &mut block)?;
@@ -237,11 +238,11 @@ impl DiskFs {
     }
 
     /// (19단계) 옮겨 담은 뒤 디스크를 돌려받아요.
-    pub fn into_disk(self) -> AtaDisk {
+    pub fn into_disk(self) -> Disk {
         self.disk
     }
 
-    pub fn disk(&self) -> &AtaDisk {
+    pub fn disk(&self) -> &Disk {
         &self.disk
     }
 
@@ -698,7 +699,7 @@ impl DiskFs {
 /// 크기 정하기: 블록 8개에 아이노드 하나(파일 평균 8 KiB 가정), 16의 배수로 맞춰요.
 /// 순서가 중요해요: 비트맵과 아이노드 표를 다 쓴 뒤 맨 마지막에 슈퍼블록을 써요.
 /// 도중에 꺼지면 슈퍼블록이 없으니 다음 부팅에 다시 포맷하게 돼요.
-fn format(disk: &AtaDisk) -> Result<SuperBlock, SysError> {
+fn format(disk: &Disk) -> Result<SuperBlock, SysError> {
     let total_blocks = disk.sectors / SECTORS_PER_BLOCK;
     if total_blocks < 64 {
         return Err(SysError::NoSpace); // 64 KiB보다 작은 디스크는 안 받아요.
@@ -746,11 +747,11 @@ fn format(disk: &AtaDisk) -> Result<SuperBlock, SysError> {
 }
 
 /// 블록 하나 = 섹터 2개를 명령 한 번으로 읽어요.
-fn read_block(disk: &AtaDisk, block: u32, buf: &mut Block) -> Result<(), SysError> {
+fn read_block(disk: &Disk, block: u32, buf: &mut Block) -> Result<(), SysError> {
     Ok(disk.read_sectors(block * SECTORS_PER_BLOCK, buf)?)
 }
 
-fn write_block(disk: &AtaDisk, block: u32, buf: &Block) -> Result<(), SysError> {
+fn write_block(disk: &Disk, block: u32, buf: &Block) -> Result<(), SysError> {
     Ok(disk.write_sectors(block * SECTORS_PER_BLOCK, buf)?)
 }
 

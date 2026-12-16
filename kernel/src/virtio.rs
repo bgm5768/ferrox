@@ -499,6 +499,11 @@ impl Transport {
     pub fn device_u16(&self, off: u64) -> u16 {
         r16(self.device_cfg + off)
     }
+
+    /// (24단계) 장치 설정의 32비트 칸. 64비트 값(virtio-blk의 용량)은 두 번 읽어요.
+    pub fn device_u32(&self, off: u64) -> u32 {
+        r32(self.device_cfg + off)
+    }
 }
 
 /// split virtqueue 하나. 메모리 모양은 규격이 정한 그대로예요.

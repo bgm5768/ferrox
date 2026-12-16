@@ -504,9 +504,13 @@ extern "C" fn ap_main(cpu: usize) -> ! {
 pub static AP_RESULT: AtomicUsize = AtomicUsize::new(0);
 
 /// 0번 CPU에서 불러요: ACPI 표에 있는 나머지 CPU를 하나씩 깨워요. 켜진 CPU 수를 돌려줘요.
+/// (24단계) ACPI 표가 없는 기계(microVM)인가요? 전원 끄기 방법을 고를 때 봐요.
+pub static NO_ACPI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub fn start_aps(memory_map: &[bootloader_api::info::MemoryRegion], rsdp: Option<u64>, max: usize) -> usize {
     APIC_IDS[0].store(apic::id(), Ordering::Relaxed);
     note_l4(memory::current_l4());
+    NO_ACPI.store(rsdp.is_none(), core::sync::atomic::Ordering::Relaxed);
     let ids = match rsdp {
         Some(rsdp) => match apic::madt_cpus(rsdp) {
             Ok(ids) => {
