@@ -285,11 +285,146 @@ extern "C" fn linux_dispatch(regs: &mut Registers) {
     // (15단계) 네트워크·파이프·epoll·시간처럼 자기 락으로 지키는 일은 잠금 없이 해요(needs_bkl 참고).
     let _bkl = needs_bkl(number, regs)
         .then(|| crate::smp::bkl_enter_at(crate::smp::SITE_LINUX + (number as usize).min(511)));
+    // (30단계) 커널 기록에 남길 호출이면 경로·주소를 먼저 풀어 두고, 끝난 뒤 결과와 함께 적어요.
+    let pending = audit_before(number, regs);
     let result = call(regs);
+    if let Some(p) = pending {
+        crate::audit::finish(p, &result);
+    }
     let interrupted = (result == Err(SysError::Interrupted)).then_some(number);
     set_result(regs, result);
     // (12단계) 사용자 모드로 돌아가기 전에, 처리할 시그널이 있으면 처리 함수로 보내요.
     crate::signal::deliver(regs, interrupted);
+}
+
+/// (30단계) 커널 기록: 파일을 바꾸거나 네트워크에 닿는 호출이면, 호출 전에 경로와 주소를 풀어 둬요.
+/// (지우기·이름 바꾸기는 호출 뒤에 경로가 사라지니까 먼저 풀어야 해요.) 실행(execve)은 process::exec가 적어요.
+fn audit_before(number: u64, regs: &Registers) -> Option<crate::audit::Pending> {
+    use crate::audit::{field, Pending, Post};
+    use core::fmt::Write;
+    let (a, b, c, d, e) = (regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8);
+    let path = |dirfd: i64, ptr: u64| -> Option<String> {
+        let p = lfs::path_at(dirfd, ptr).ok()?;
+        (!audit_skip(&p)).then_some(p)
+    };
+    let fd_path = |fd: u64| -> Option<String> {
+        let p = crate::procfs::describe_fd(&*syscall::file(fd).ok()?);
+        (p.starts_with('/') && !audit_skip(&p)).then_some(p)
+    };
+    let mut f = String::new();
+    let ev = match number {
+        nr::OPEN | nr::OPENAT | nr::CREAT => {
+            let (dirfd, ptr, flags) = match number {
+                nr::OPEN => (AT_FDCWD, a, b),
+                nr::OPENAT => (a as i32 as i64, b, c),
+                _ => (AT_FDCWD, a, lfs::O_CREAT | lfs::O_WRONLY | lfs::O_TRUNC),
+            };
+            if flags & (lfs::O_WRONLY | lfs::O_RDWR | lfs::O_CREAT | lfs::O_TRUNC) == 0 {
+                return None;
+            }
+            field(&mut f, "path", &path(dirfd, ptr)?);
+            let mut fl = String::new();
+            for (bit, ch) in [(lfs::O_WRONLY | lfs::O_RDWR, 'w'), (lfs::O_CREAT, 'c'), (lfs::O_TRUNC, 't'), (lfs::O_APPEND, 'a')] {
+                if flags & bit != 0 {
+                    fl.push(ch);
+                }
+            }
+            field(&mut f, "flags", &fl);
+            "open"
+        }
+        nr::MKDIR | nr::MKDIRAT | nr::MKNOD | nr::MKNODAT => {
+            let (dirfd, ptr, mode) = if matches!(number, nr::MKDIR | nr::MKNOD) { (AT_FDCWD, a, b) } else { (a as i32 as i64, b, c) };
+            field(&mut f, "path", &path(dirfd, ptr)?);
+            let _ = write!(f, ",\"mode\":\"{:04o}\"", mode & 0o7777);
+            if matches!(number, nr::MKDIR | nr::MKDIRAT) { "mkdir" } else { "mknod" }
+        }
+        nr::RMDIR | nr::UNLINK | nr::UNLINKAT => {
+            let (dirfd, ptr, flags) = match number {
+                nr::RMDIR => (AT_FDCWD, a, lfs::AT_REMOVEDIR),
+                nr::UNLINK => (AT_FDCWD, a, 0),
+                _ => (a as i32 as i64, b, c),
+            };
+            field(&mut f, "path", &path(dirfd, ptr)?);
+            if flags & lfs::AT_REMOVEDIR != 0 { "rmdir" } else { "unlink" }
+        }
+        nr::RENAME | nr::RENAMEAT | nr::RENAMEAT2 => {
+            let (od, op, nd, np) = if number == nr::RENAME { (AT_FDCWD, a, AT_FDCWD, b) } else { (a as i32 as i64, b, c as i32 as i64, d) };
+            field(&mut f, "path", &path(od, op)?);
+            field(&mut f, "to", &path(nd, np)?);
+            "rename"
+        }
+        nr::LINK | nr::LINKAT => {
+            let (od, op, nd, np) = if number == nr::LINK { (AT_FDCWD, a, AT_FDCWD, b) } else { (a as i32 as i64, b, c as i32 as i64, d) };
+            field(&mut f, "path", &path(nd, np)?);
+            field(&mut f, "target", &path(od, op)?);
+            "link"
+        }
+        nr::SYMLINK | nr::SYMLINKAT => {
+            let (target, nd, np) = if number == nr::SYMLINK { (a, AT_FDCWD, b) } else { (a, b as i32 as i64, c) };
+            field(&mut f, "path", &path(nd, np)?);
+            field(&mut f, "target", &String::from_utf8_lossy(&c_string(target, 4096).ok()?));
+            "symlink"
+        }
+        nr::CHMOD | nr::FCHMODAT | nr::FCHMOD => {
+            let (p, mode) = match number {
+                nr::CHMOD => (path(AT_FDCWD, a)?, b),
+                nr::FCHMODAT => (path(a as i32 as i64, b)?, c),
+                _ => (fd_path(a)?, b),
+            };
+            field(&mut f, "path", &p);
+            let _ = write!(f, ",\"mode\":\"{:04o}\"", mode & 0o7777);
+            "chmod"
+        }
+        nr::CHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FCHOWN => {
+            let (p, uid, gid) = match number {
+                nr::CHOWN | nr::LCHOWN => (path(AT_FDCWD, a)?, b, c),
+                nr::FCHOWNAT => (path(a as i32 as i64, b)?, c, d),
+                _ => (fd_path(a)?, b, c),
+            };
+            field(&mut f, "path", &p);
+            let _ = write!(f, ",\"owner\":{},\"group\":{}", uid as u32 as i32, gid as u32 as i32);
+            "chown"
+        }
+        nr::TRUNCATE | nr::FTRUNCATE => {
+            let p = if number == nr::TRUNCATE { path(AT_FDCWD, a)? } else { fd_path(a)? };
+            field(&mut f, "path", &p);
+            let _ = write!(f, ",\"size\":{}", b as i64);
+            "truncate"
+        }
+        nr::CONNECT | nr::BIND => {
+            field(&mut f, "proto", socket::audit_proto(a)?);
+            field(&mut f, "addr", &socket::audit_addr(b, c)?);
+            if number == nr::CONNECT { "connect" } else { "bind" }
+        }
+        nr::LISTEN => {
+            field(&mut f, "proto", socket::audit_proto(a)?);
+            return Some(Pending { ev: "listen", fields: f, post: Post::Listen(a) });
+        }
+        nr::ACCEPT | nr::ACCEPT4 => {
+            if socket::audit_proto(a)? != "tcp" {
+                return None;
+            }
+            field(&mut f, "proto", "tcp");
+            return Some(Pending { ev: "accept", fields: f, post: Post::Accept });
+        }
+        // 주소를 붙여 보내는 UDP·ICMP: 이 소켓에서 상대가 바뀔 때만 적어요(DNS 질문 하나하나를 다 적지는 않아요).
+        nr::SENDTO if e != 0 => {
+            let proto = socket::audit_proto(a)?;
+            if !matches!(proto, "udp" | "icmp") || !socket::audit_new_dest(a, e, regs.r9) {
+                return None;
+            }
+            field(&mut f, "proto", proto);
+            field(&mut f, "addr", &socket::audit_addr(e, regs.r9)?);
+            "sendto"
+        }
+        _ => return None,
+    };
+    Some(Pending { ev, fields: f, post: Post::Nothing })
+}
+
+/// (30단계) 장치·/proc·/sys는 파일 바꾸기로 적지 않아요(터미널 열기, /dev/null로 버리기가 너무 많아요).
+pub fn audit_skip(path: &str) -> bool {
+    path.starts_with("/dev/") || path.starts_with("/proc/") || path.starts_with("/sys/") || path == "/dev/null"
 }
 
 /// (15단계) 이 시스템 호출에 큰 커널 잠금이 필요한가요?
@@ -354,14 +489,14 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::READ => sys_read(a, b, c),
         nr::WRITE => sys_write(a, b, c),
         nr::OPEN => lfs::sys_openat(AT_FDCWD, a, b, c),
-        nr::OPENAT => lfs::sys_openat(a as i64, b, c, d),
+        nr::OPENAT => lfs::sys_openat(a as i32 as i64, b, c, d),
         nr::CREAT => lfs::sys_openat(AT_FDCWD, a, lfs::O_CREAT | lfs::O_WRONLY | lfs::O_TRUNC, b),
         nr::CLOSE => syscall::sys_close(a),
         nr::STAT => lfs::sys_stat(a, b, true),
         nr::LSTAT => lfs::sys_stat(a, b, false),
-        nr::NEWFSTATAT => lfs::sys_newfstatat(a as i64, b, c, d),
+        nr::NEWFSTATAT => lfs::sys_newfstatat(a as i32 as i64, b, c, d),
         nr::FSTAT => lfs::sys_fstat(a, b),
-        nr::STATX => lfs::sys_statx(a as i64, b, c, d, e),
+        nr::STATX => lfs::sys_statx(a as i32 as i64, b, c, d, e),
         nr::LSEEK => sys_lseek(a, b as i64, c),
         nr::PREAD64 => sys_pread(a, b, c, d),
         nr::PWRITE64 => sys_pwrite(a, b, c, d),
@@ -388,8 +523,8 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::SETITIMER => sys_setitimer(a, b, c),
         nr::IOCTL => sys_ioctl(a, b, c),
         nr::ACCESS => lfs::sys_faccessat(AT_FDCWD, a, b, 0),
-        nr::FACCESSAT => lfs::sys_faccessat(a as i64, b, c, 0),
-        nr::FACCESSAT2 => lfs::sys_faccessat(a as i64, b, c, d),
+        nr::FACCESSAT => lfs::sys_faccessat(a as i32 as i64, b, c, 0),
+        nr::FACCESSAT2 => lfs::sys_faccessat(a as i32 as i64, b, c, d),
         nr::PIPE => sys_pipe2(a, 0),
         nr::PIPE2 => sys_pipe2(a, b),
         nr::EPOLL_CREATE => if (a as i32) <= 0 { Err(SysError::Invalid) } else { crate::epoll::create(0) },
@@ -422,31 +557,31 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::CHDIR => lfs::sys_chdir(a),
         nr::FCHDIR => lfs::sys_fchdir(a),
         nr::MKDIR => lfs::sys_mkdirat(AT_FDCWD, a, b),
-        nr::MKDIRAT => lfs::sys_mkdirat(a as i64, b, c),
+        nr::MKDIRAT => lfs::sys_mkdirat(a as i32 as i64, b, c),
         nr::MKNOD => lfs::sys_mknodat(AT_FDCWD, a, b, c),
-        nr::MKNODAT => lfs::sys_mknodat(a as i64, b, c, d),
+        nr::MKNODAT => lfs::sys_mknodat(a as i32 as i64, b, c, d),
         nr::RMDIR => lfs::sys_unlinkat(AT_FDCWD, a, lfs::AT_REMOVEDIR),
         nr::UNLINK => lfs::sys_unlinkat(AT_FDCWD, a, 0),
-        nr::UNLINKAT => lfs::sys_unlinkat(a as i64, b, c),
+        nr::UNLINKAT => lfs::sys_unlinkat(a as i32 as i64, b, c),
         nr::RENAME => lfs::sys_renameat(AT_FDCWD, a, AT_FDCWD, b, 0),
-        nr::RENAMEAT => lfs::sys_renameat(a as i64, b, c as i64, d, 0),
-        nr::RENAMEAT2 => lfs::sys_renameat(a as i64, b, c as i64, d, e),
+        nr::RENAMEAT => lfs::sys_renameat(a as i32 as i64, b, c as i32 as i64, d, 0),
+        nr::RENAMEAT2 => lfs::sys_renameat(a as i32 as i64, b, c as i32 as i64, d, e),
         nr::READLINK => lfs::sys_readlinkat(AT_FDCWD, a, b, c),
-        nr::READLINKAT => lfs::sys_readlinkat(a as i64, b, c, d),
+        nr::READLINKAT => lfs::sys_readlinkat(a as i32 as i64, b, c, d),
         nr::LINK => lfs::sys_linkat(AT_FDCWD, a, AT_FDCWD, b, 0),
-        nr::LINKAT => lfs::sys_linkat(a as i64, b, c as i64, d, e),
+        nr::LINKAT => lfs::sys_linkat(a as i32 as i64, b, c as i32 as i64, d, e),
         nr::SYMLINK => lfs::sys_symlinkat(a, AT_FDCWD, b),
-        nr::SYMLINKAT => lfs::sys_symlinkat(a, b as i64, c),
+        nr::SYMLINKAT => lfs::sys_symlinkat(a, b as i32 as i64, c),
         nr::CHMOD => lfs::sys_fchmodat(AT_FDCWD, a, b, 0),
         nr::FCHMOD => lfs::sys_fchmod(a, b),
-        nr::FCHMODAT => lfs::sys_fchmodat(a as i64, b, c, 0),
+        nr::FCHMODAT => lfs::sys_fchmodat(a as i32 as i64, b, c, 0),
         nr::CHOWN => lfs::sys_fchownat(AT_FDCWD, a, b, c, 0),
         nr::LCHOWN => lfs::sys_fchownat(AT_FDCWD, a, b, c, lfs::AT_SYMLINK_NOFOLLOW),
         nr::FCHOWN => lfs::sys_fchown(a, b, c),
-        nr::FCHOWNAT => lfs::sys_fchownat(a as i64, b, c, d, e),
-        nr::UTIMENSAT => lfs::sys_utimensat(a as i64, b, c, d),
+        nr::FCHOWNAT => lfs::sys_fchownat(a as i32 as i64, b, c, d, e),
+        nr::UTIMENSAT => lfs::sys_utimensat(a as i32 as i64, b, c, d),
         nr::UTIMES => lfs::sys_utimes(AT_FDCWD, a, b),
-        nr::FUTIMESAT => lfs::sys_utimes(a as i64, b, c),
+        nr::FUTIMESAT => lfs::sys_utimes(a as i32 as i64, b, c),
         nr::UTIME => lfs::sys_utime(a, b),
         nr::UMASK => lfs::sys_umask(a),
         nr::TRUNCATE => lfs::sys_truncate(a, b),
@@ -533,7 +668,7 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::FORK | nr::VFORK => syscall::fork_with(regs, None, None),
         nr::CLONE => sys_clone(regs, a, b, c, d, e),
         nr::EXECVE => sys_execve(regs, a, b, c),
-        nr::EXECVEAT => sys_execveat(regs, a as i64, b, c, d, e),
+        nr::EXECVEAT => sys_execveat(regs, a as i32 as i64, b, c, d, e),
         // (13단계) exit는 스레드 하나만, exit_group은 프로세스 전체를 끝내요.
         nr::EXIT => scheduler::exit_thread((a & 0xff) as i64),
         nr::EXIT_GROUP => scheduler::exit_current((a & 0xff) as i64),

@@ -110,6 +110,8 @@ struct Inner {
     /// (19단계) 넷링크: 내 주소(pid)와 커널이 준 답(데이터그램)들
     nl_pid: u32,
     nl_queue: alloc::collections::VecDeque<Vec<u8>>,
+    /// (30단계) 커널 기록: 마지막으로 적은 sendto 상대(같은 상대에게 또 보내면 다시 적지 않아요)
+    audit_dest: Option<(Ipv4, u16)>,
 }
 
 pub struct Socket {
@@ -142,6 +144,7 @@ impl Socket {
                 raw: None,
                 nl_pid: 0,
                 nl_queue: alloc::collections::VecDeque::new(),
+                audit_dest: None,
             }),
             ux: None,
         }
@@ -1298,4 +1301,92 @@ pub fn pending(sock: &Socket) -> usize {
         }
     })
     .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// (30단계) 커널 기록(audit.rs)이 묻는 것들
+// ---------------------------------------------------------------------------
+
+fn ip_text(ip: Ipv4, port: u16) -> alloc::string::String {
+    alloc::format!("{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], port)
+}
+
+/// 소켓 종류 이름. 넷링크(ip, ifconfig가 커널에 묻는 통로)는 None: 적지 않아요.
+pub fn audit_proto(fd: u64) -> Option<&'static str> {
+    let sock = socket_of(fd).ok()?;
+    if sock.ux.is_some() {
+        return Some("unix");
+    }
+    match sock.kind() {
+        Kind::Stream => Some("tcp"),
+        Kind::Dgram => Some("udp"),
+        Kind::Raw => Some("icmp"),
+        Kind::Unix => Some("unix"),
+        Kind::Netlink => None,
+    }
+}
+
+/// struct sockaddr를 글자로: "1.2.3.4:80", "unix:/run/x.sock", 추상 이름은 "unix:@name".
+/// AF_UNSPEC(UDP 연결 풀기)이나 읽을 수 없는 주소는 None.
+pub fn audit_addr(ptr: u64, len: u64) -> Option<alloc::string::String> {
+    if ptr == 0 || len < 2 {
+        return None;
+    }
+    let b = syscall::user_bytes(ptr, len.min(110)).ok()?;
+    let family = u16::from_le_bytes([b[0], b[1]]);
+    match family {
+        AF_INET if b.len() >= 8 => Some(ip_text([b[4], b[5], b[6], b[7]], u16::from_be_bytes([b[2], b[3]]))),
+        1 => {
+            let path = &b[2..];
+            if path.is_empty() {
+                return Some(alloc::string::String::from("unix:"));
+            }
+            if path[0] == 0 {
+                let name = &path[1..];
+                return Some(alloc::format!("unix:@{}", alloc::string::String::from_utf8_lossy(name)));
+            }
+            let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+            Some(alloc::format!("unix:{}", alloc::string::String::from_utf8_lossy(&path[..end])))
+        }
+        _ => None,
+    }
+}
+
+/// listen 뒤: 이 소켓이 기다리는 TCP 포트
+pub fn audit_local_port(fd: u64) -> Option<u16> {
+    let sock = socket_of(fd).ok()?;
+    if sock.ux.is_some() {
+        return None;
+    }
+    let i = sock.inner.lock();
+    (i.port != 0).then_some(i.port)
+}
+
+/// accept 뒤: 새 연결의 상대 주소(TCP만)
+pub fn audit_peer(fd: u64) -> Option<alloc::string::String> {
+    let sock = socket_of(fd).ok()?;
+    if sock.ux.is_some() {
+        return None;
+    }
+    let conn = sock.inner.lock().tcp.clone()?;
+    let (_, _, remote, remote_port) = tcp::endpoints(&conn);
+    Some(ip_text(remote, remote_port))
+}
+
+/// sendto의 상대가 이 소켓에서 처음(바로 앞과 다른) 상대인가요? 맞으면 기억하고 true.
+pub fn audit_new_dest(fd: u64, ptr: u64, len: u64) -> bool {
+    let Ok(sock) = socket_of(fd) else { return false };
+    if sock.ux.is_some() || !matches!(sock.kind(), Kind::Dgram | Kind::Raw) {
+        return false;
+    }
+    let Ok((family, ip, port)) = read_addr(ptr, len) else { return false };
+    if family != AF_INET {
+        return false;
+    }
+    let mut i = sock.inner.lock();
+    if i.audit_dest == Some((ip, port)) {
+        return false;
+    }
+    i.audit_dest = Some((ip, port));
+    true
 }

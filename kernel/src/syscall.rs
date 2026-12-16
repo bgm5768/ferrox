@@ -195,6 +195,8 @@ extern "C" fn dispatch(regs: &mut Registers) {
     let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_INT80);
     scheduler::exit_if_dying();
     let (a, b, c, d, e) = (regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8);
+    // (30단계) 우리 OS 방식 호출도 리눅스 방식과 똑같이 커널 기록에 남겨요(이 입구로 돌아갈 수 없게).
+    let pending = audit_before(regs.rax, a, b, c, d);
     let result = match regs.rax {
         nr::EXIT => scheduler::exit_current(a as i64),
         nr::WRITE => sys_write(a, b, c),
@@ -258,12 +260,78 @@ extern "C" fn dispatch(regs: &mut Registers) {
         }
         _ => Err(SysError::NoSys),
     };
+    if let Some(p) = pending {
+        crate::audit::finish(p, &result);
+    }
     regs.rax = match result {
         Ok(value) => value,
         Err(e) => (-(e as i64)) as u64,
     };
     // (12단계) 막아 두었다 풀린 시그널 등이 있으면 여기서 처리해요(우리 프로그램은 처리 함수가 없어서 끝내기/무시뿐이에요).
     crate::signal::deliver(regs, None);
+}
+
+/// (30단계) 우리 OS 방식 호출 중 파일을 바꾸거나 네트워크에 닿는 것(실행은 process.rs가 적어요)
+fn audit_before(number: u64, a: u64, b: u64, c: u64, d: u64) -> Option<crate::audit::Pending> {
+    use crate::audit::{field, Pending, Post};
+    let ip_text = |ip: u32, port: u64| {
+        let ip = wire::u32_to_ip(ip);
+        alloc::format!("{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], port)
+    };
+    let mut f = alloc::string::String::new();
+    let ev = match number {
+        nr::OPEN | nr::MKDIR | nr::REMOVE => {
+            if number == nr::OPEN && c & (O_WRITE | O_CREATE | O_TRUNCATE) == 0 {
+                return None;
+            }
+            let path = user_path(a, b).ok()?;
+            if crate::linux::audit_skip(&path) {
+                return None;
+            }
+            field(&mut f, "path", &path);
+            match number {
+                nr::OPEN => {
+                    let mut fl = alloc::string::String::new();
+                    for (bit, ch) in [(O_WRITE, 'w'), (O_CREATE, 'c'), (O_TRUNCATE, 't'), (O_APPEND, 'a')] {
+                        if c & bit != 0 {
+                            fl.push(ch);
+                        }
+                    }
+                    field(&mut f, "flags", &fl);
+                    "open"
+                }
+                nr::MKDIR => "mkdir",
+                _ => "unlink",
+            }
+        }
+        nr::FORMAT => {
+            field(&mut f, "path", "/disk");
+            "format"
+        }
+        nr::TCP_CONNECT => {
+            field(&mut f, "proto", "tcp");
+            field(&mut f, "addr", &ip_text(a as u32, b));
+            "connect"
+        }
+        nr::UDP_BIND => {
+            field(&mut f, "proto", "udp");
+            field(&mut f, "addr", &ip_text(0, a));
+            "bind"
+        }
+        nr::UDP_SEND => {
+            field(&mut f, "proto", "udp");
+            field(&mut f, "addr", &ip_text((d >> 16) as u32, d & 0xffff));
+            "sendto"
+        }
+        nr::PING => {
+            field(&mut f, "proto", "icmp");
+            field(&mut f, "addr", &ip_text(a as u32, 0));
+            "sendto"
+        }
+        _ => return None,
+    };
+    let _ = d;
+    Some(Pending { ev, fields: f, post: Post::Nothing })
 }
 
 // ---------------------------------------------------------------------------

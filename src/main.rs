@@ -28,6 +28,7 @@
 //!   MYOS_BLK=virtio     virtio-blk-pci (bios, uefi, pvh). 기본은 IDE 디스크(ATA)예요. microvm은 언제나 virtio-blk.
 //!   MYOS_DISK=""        microvm을 디스크 없이 켜기
 //!   MYOS_LEGACY=off     (25단계) microvm을 PIT·PIC 없이(Cloud Hypervisor처럼). 커널은 I/O APIC과 로컬 APIC 타이머를 써요.
+//!   MYOS_AUDIT=파일      (30단계) 두 번째 시리얼(COM2)을 붙여 커널 기록(JSON 줄)을 VM 바깥 파일로 받기
 //!   MYOS_ACPI=on        (25단계) microvm에 ACPI 표를 줘요(축소 하드웨어 ACPI, 전원은 ACPI 잠자기 레지스터로 꺼요).
 
 use std::env;
@@ -119,6 +120,7 @@ fn main() {
         cmd.args(["-kernel", VMLINUX, "-initrd", INITRD]);
         cmd.args(["-m", &env::var("MYOS_MEM").unwrap_or_else(|_| "512M".into())]);
         cmd.args(["-serial", "stdio"]);
+        add_audit(&mut cmd);
         // (24단계) Firecracker처럼 게스트가 리셋하면 VM이 끝나요(poweroff, reboot 모두).
         cmd.arg("-no-reboot");
         // (23단계) PCI가 없어서 장치는 virtio-mmio로 붙어요. QEMU가 커널 명령줄에 `virtio_mmio.device=...`를 적어 줘요.
@@ -183,6 +185,7 @@ fn main() {
     cmd.args(["-m", "512M"]);
     // 시리얼 포트를 이 터미널로 연결해요.
     cmd.args(["-serial", "stdio"]);
+    add_audit(&mut cmd);
     // 네트워크 카드(18단계부터 기본 virtio-net, MYOS_NIC=e1000이면 e1000)와 QEMU의 사용자 모드 네트워크(10.0.2.0/24).
     // 호스트의 UDP 5555를 OS의 7번(에코)으로, TCP 5577/5580/5581/5582를 OS의 7777/80/8080/8081로 전달해요.
     add_net(&mut cmd, "virtio-net-pci");
@@ -229,6 +232,17 @@ fn use_kvm() -> bool {
 
 /// (14단계) CPU 종류: SMEP, UMIP 같은 보안 기능이 있는 모델. MYOS_CPU로 바꿀 수 있어요.
 /// (22단계) KVM이면 호스트 CPU를 그대로 보여 줘요(-cpu host). 인자에 -cpu가 있으면 그것을 따라요.
+/// (30단계) MYOS_AUDIT=파일: 두 번째 시리얼 포트(COM2, 0x2f8)를 붙여 커널 기록(JSON 줄)을 그 파일에 받아요.
+/// 커널은 COM2가 있으면 기록을 저절로 내보내요. VM 안에서는 끌 수 없고, 호스트가 붙일지 정해요.
+fn add_audit(cmd: &mut Command) {
+    if let Ok(path) = env::var("MYOS_AUDIT") {
+        if !path.is_empty() {
+            cmd.arg("-chardev").arg(format!("file,id=audit,path={}", path));
+            cmd.args(["-device", "isa-serial,chardev=audit,iobase=0x2f8,irq=3,index=1"]);
+        }
+    }
+}
+
 fn add_cpu(cmd: &mut Command, args: &[String], kvm: bool) {
     if kvm {
         cmd.args(["-accel", "kvm"]);

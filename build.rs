@@ -320,6 +320,12 @@ fn main() {
         }
         image.extend_from_slice(&e.data);
     }
+    // (30단계) 끝에 0을 붙여 크기를 4 KiB의 배수보다 조금 크게(남는 자리 2 KiB 이상) 맞춰요. QEMU microvm(PVH, acpi=on)은
+    // initrd를 RAM 맨 위 4 KiB 경계에 붙여 올리는데, 펌웨어가 그 맨 위 몇백 바이트에 ACPI 표를 먼저 써 둬요.
+    // 크기에 따라 initrd 끝이 MADT를 덮어서 CPU를 하나만 찾았어요. 항목 수를 앞에 적으니 끝의 0은 읽지 않아요.
+    while image.len() % 4096 == 0 || image.len() % 4096 > 2048 {
+        image.push(0);
+    }
     let initrd = out_dir.join("initrd.img");
     fs::write(&initrd, &image).expect("could not write initrd.img");
 

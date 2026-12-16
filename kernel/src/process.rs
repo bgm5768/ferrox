@@ -147,10 +147,20 @@ pub fn default_env() -> Vec<Vec<u8>> {
 pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
     let resolved = fs::resolve(cwd, path);
     let name = resolved.rsplit('/').next().unwrap_or("?");
-    let (l4, built) = build(cwd, path, Args::from_line(path, args))?;
+    let args = Args::from_line(path, args);
+    let argv = args.argv.clone();
+    let (l4, built) = match build(cwd, path, args) {
+        Ok(b) => b,
+        Err(e) => {
+            crate::audit::exec(&resolved, &argv, None, &Err(e));
+            return Err(e);
+        }
+    };
     let user = built.user_info(l4);
     match scheduler::add_user(name, user) {
         Some(pid) => {
+            // (30단계) 커널 기록: 새 프로세스 pid가 이 프로그램을 시작했어요.
+            crate::audit::exec(&resolved, &argv, Some(pid), &Ok(0));
             scheduler::with_each(|t| {
                 if t.id == pid {
                     t.cred = built.cred.clone();
@@ -189,7 +199,18 @@ pub struct NewImage {
 /// 새 주소 공간을 다 만든 다음에야 옛것을 버려요. 그래서 파일이 없거나 ELF가 잘못돼서 실패하면
 /// 옛 프로그램이 멀쩡히 남아 오류를 받아요(셸 자식이 "command not found"를 찍을 수 있어요).
 pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
-    let (l4, built) = build(cwd, path, args)?;
+    // (30단계) 커널 기록: 실행은 여기 한 곳을 지나요(리눅스 execve·execveat, 우리 OS의 exec 호출 모두).
+    let resolved = fs::resolve(cwd, path);
+    let argv = args.argv.clone();
+    let (l4, built) = match build(cwd, path, args) {
+        Ok(b) => b,
+        Err(e) => {
+            crate::audit::exec(&resolved, &argv, None, &Err(e));
+            return Err(e);
+        }
+    };
+    crate::audit::exec(&resolved, &argv, None, &Ok(0));
+    drop(argv);
     let name = String::from(built.path.rsplit('/').next().unwrap_or("?"));
 
     // (13단계) 스레드가 여럿인 프로세스가 exec하면 다른 스레드는 모두 사라져요(리눅스와 같아요).

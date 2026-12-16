@@ -42,6 +42,7 @@ import threading
 import time
 import atexit
 import codecs
+import json
 import shutil
 import glob
 
@@ -346,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (29.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 29.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (30.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 30.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -851,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 29.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 30.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1278,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n29.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n30.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1797,6 +1798,98 @@ def stage29_tests(check):
         out = m.run("su user -c 'adjtimex -o 1000'; echo rc=$?") or ""
         check("only root may change the clock (adjtimex as user: Operation not permitted)",
               "not permitted" in out and "rc=0" not in out, out)
+    finally:
+        m.quit()
+
+
+def audit_lines(text):
+    """(30단계) 커널 기록 줄들(JSON)을 읽어요. 읽을 수 없는 줄은 None으로 남겨요."""
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith('{"seq":'):
+            continue
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            out.append(None)
+    return out
+
+
+def audit_find(lines, **want):
+    return [l for l in lines if l is not None and all(l.get(k) == v for k, v in want.items())]
+
+
+def stage30_main(m, check):
+    """(30단계) 커널이 남기는 기록: 실행, 파일 바꾸기, 네트워크 접속을 JSON 한 줄씩. /proc/audit로 읽어요."""
+    out = m.run("cat /proc/audit_status; ls -l /proc/audit") or ""
+    check("audit log: /proc/audit_status counts lines, /proc/audit is root-only (-r--------), no COM2 here",
+          re.search(r"^lines\s+\d+", out, re.M) is not None and "com2\tno" in out and "-r--------" in out, out)
+    out = m.run("cd /tmp && /bin/true audit-probe-30 'two words' && echo x > a30.txt && mv a30.txt b30.txt"
+                " && chmod 600 b30.txt && rm b30.txt && mkdir d30 && rmdir d30; cd /; tail -n 30 /proc/audit", timeout=60) or ""
+    lines = audit_lines(out)
+    check("audit log: execve is recorded with the absolute path and every argument",
+          len(audit_find(lines, ev="exec", path="/bin/true", argv=["/bin/true", "audit-probe-30", "two words"], ret=0)) == 1, out)
+    ok_files = (audit_find(lines, ev="open", path="/tmp/a30.txt", flags="wct")
+                and audit_find(lines, ev="rename", path="/tmp/a30.txt", to="/tmp/b30.txt")
+                and audit_find(lines, ev="chmod", path="/tmp/b30.txt", mode="0600")
+                and audit_find(lines, ev="unlink", path="/tmp/b30.txt", comm="rm")
+                and audit_find(lines, ev="mkdir", path="/tmp/d30")
+                and audit_find(lines, ev="rmdir", path="/tmp/d30"))
+    check("audit log: file changes are recorded (open for writing, rename, chmod, unlink, mkdir, rmdir)", bool(ok_files), out)
+    out = m.run("wget -q -O /dev/null http://127.0.0.1:8081/; tail -n 12 /proc/audit", timeout=60) or ""
+    lines = audit_find(audit_lines(out), proto="tcp")
+    check("audit log: network access is recorded (wget's connect, httpd's accept with the peer address)",
+          bool(audit_find(lines, ev="connect", comm="wget", addr="127.0.0.1:8081"))
+          and any(l["ev"] == "accept" and l["addr"].startswith("127.0.0.1:") for l in lines), out)
+    out = m.run("su user -c 'echo x > /etc/audit30; cat /proc/audit'; tail -n 8 /proc/audit") or ""
+    check("audit log: a denied write is recorded too (uid 1000, ret -13), and a normal user cannot read /proc/audit",
+          bool(audit_find(audit_lines(out), ev="open", path="/etc/audit30", uid=1000, ret=-13))
+          and "ermission denied" in out, out)
+    out = m.run("grep '^lines' /proc/audit_status; echo off > /proc/audit; echo rc=$?; chmod 666 /proc/audit;"
+                " ls -l /proc/audit; /bin/true still-on-30; grep '^lines' /proc/audit_status; tail -n 3 /proc/audit") or ""
+    counts = [int(n) for n in re.findall(r"^lines\s+(\d+)", out, re.M)]
+    check("audit log: even root cannot turn it off (writing /proc/audit fails, chmod fails, lines keep coming)",
+          "rc=0" not in out and "-r--------" in out and len(counts) == 2 and counts[1] > counts[0]
+          and bool(audit_find(audit_lines(out), ev="exec", argv=["/bin/true", "still-on-30"])), out)
+    out = m.run("tail -n 150 /proc/audit", timeout=60) or ""
+    lines = audit_lines(out)
+    seqs = [l["seq"] for l in lines if l is not None]
+    check("audit log: every line is valid JSON and seq numbers have no gaps (last 150 lines)",
+          len(lines) >= 50 and None not in lines and seqs == list(range(seqs[0], seqs[0] + len(seqs))),
+          "%d lines, first %s" % (len(lines), seqs[:3]))
+
+
+def stage30_tests(check):
+    """(30단계) 두 번째 시리얼(COM2)로 VM 바깥 파일에 같은 기록이 쌓여요. 버퍼가 넘쳐도 바깥 파일엔 다 있어요."""
+    path = os.path.join(ROOT, "target", "test-audit30.jsonl")
+    if os.path.exists(path):
+        os.remove(path)
+    m = SerialMachine(["-smp", "2"], {"MYOS_AUDIT": path})
+    try:
+        m.boot(120)
+        m.run("/bin/true host-probe-30")
+        time.sleep(1)
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        lines = audit_lines(text)
+        seqs = [l["seq"] for l in lines if l is not None]
+        check("audit log goes outside the VM on COM2: the host file starts with the boot line, has no gaps, and has the command",
+              len(lines) > 10 and None not in lines and lines[0].get("ev") == "boot" and lines[0].get("com2") is True
+              and seqs == list(range(len(seqs)))
+              and bool(audit_find(lines, ev="exec", argv=["/bin/true", "host-probe-30"])), text[:600])
+        out = m.run("i=0; while [ $i -lt 2500 ]; do : > /tmp/flood30; i=$((i+1)); done;"
+                    " cat /proc/audit_status /proc/audit > /tmp/st30; head -n 8 /tmp/st30", timeout=240) or ""
+        time.sleep(1)
+        st = dict(re.findall(r"^(\w+)\s+(\d+)\s*$", out, re.M))
+        first = audit_lines(out)
+        with open(path, encoding="utf-8", errors="replace") as f:
+            host = audit_lines(f.read())
+        hseq = [l["seq"] for l in host if l is not None]
+        check("when the 256 KiB ring overflows it drops the oldest lines and counts them; the host file still has every line",
+              int(st.get("dropped", "0")) > 0 and first and first[0] is not None and first[0]["seq"] == int(st["dropped"])
+              and None not in host and hseq == list(range(len(hseq))) and len(hseq) >= int(st.get("lines", "0")),
+              out + "\nhost lines %d" % len(hseq))
     finally:
         m.quit()
 
@@ -2369,6 +2462,7 @@ def main():
         # ---- (28단계) eventfd, GNU coreutils --------------------------------------------
         stage28_tests(m, check)
         stage29_main(m, check)
+        stage30_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
@@ -2436,6 +2530,7 @@ def main():
     stage24_tests(check)
     stage25_tests(check)
     stage29_tests(check)
+    stage30_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

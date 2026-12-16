@@ -39,6 +39,7 @@ extern crate alloc; // 힙이 있으니 Box, Vec, String을 쓸 수 있어요.
 
 mod allocator;
 mod apic;
+mod audit;
 mod ata;
 mod blockdev;
 mod ioapic;
@@ -241,6 +242,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // --- 3. 힙과 커널 스택 영역 ----------------------------------------------
     allocator::init().expect("heap init failed");
+    // (30단계) 커널 기록(audit): 힙이 생기자마자 켜요. 사용자 프로그램이 뜨기 전이라 빠지는 일이 없어요.
+    audit::init();
     let boxed = Box::new(41);
     let numbers: Vec<u64> = (1..=10).collect();
     ok_fmt(format_args!("heap {} KiB, Box={} Vec sum={}",

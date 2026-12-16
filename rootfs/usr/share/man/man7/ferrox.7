@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-16 "Ferrox 29" "Ferrox Manual"
+.TH FERROX 7 2026-12-16 "Ferrox 30" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -185,6 +185,32 @@ also corrects it.
 and
 .BR clock_adjtime (2)
 step the clock at once; the kernel does not slew it.
+.SH AUDIT LOG
+The kernel writes one JSON line for every program started (exec, spawn),
+every file opened for writing, created, removed, renamed, linked,
+chmod-ed, chown-ed or truncated, and every network connect, bind, listen,
+accept and UDP send to a new address. Failed attempts that were refused
+(EACCES, EPERM) are written too. Each line has
+.BR seq ,
+the time
+.BR t ,
+.BR pid ,
+.BR ppid ,
+.BR uid ,
+.BR comm ,
+the event
+.B ev
+and its result
+.BR ret .
+There is no switch to turn it off, not even for root.
+.B /proc/audit
+(root only) holds the newest 256 KiB;
+.B /proc/audit_status
+counts the lines and how many the ring dropped.
+If the VM has a second serial port (COM2) every line is also sent there
+as it happens; with the QEMU runner set
+.B MYOS_AUDIT=FILE
+to collect them on the host.
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -256,6 +282,9 @@ ssh host keys and the HTTPS key and certificate.
 .TP
 .B /README.txt
 notes for every stage.
+.TP
+.B /proc/audit, /proc/audit_status
+the kernel's audit log and its counters.
 .SH LIMITS
 No IPv6, no https in git or Python,
 no mounting of new file systems, and the console font has no Korean

@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 29!
+Welcome to Ferrox stage 30!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -222,6 +222,15 @@ adjtimex(2) and clock_adjtime(2) are new. Try:
                              on the host (sntp -s also sets the clock)
   adjtimex                   what the kernel clock reports
   svc log time               what the time service did
+
+New in stage 30: the kernel keeps an audit log. Every program started,
+every file opened for writing, created, removed, renamed or chmod-ed,
+and every network connect, bind, listen and accept becomes one JSON line,
+written by the kernel itself, so nothing in the VM (not even root) can
+turn it off. root reads it in /proc/audit. If the VM has a second serial
+port (COM2), every line also goes out of the VM as it happens. Try:
+  tail -n 5 /proc/audit      the last five things that happened
+  cat /proc/audit_status     how many lines, how many were dropped
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

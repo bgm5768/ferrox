@@ -53,6 +53,9 @@ const K_PARTITIONS: u16 = 16;
 const K_SWAPS: u16 = 17;
 const K_INTERRUPTS: u16 = 18;
 const K_KMSG: u16 = 19;
+/// (30단계) 커널 기록
+const K_AUDIT: u16 = 20;
+const K_AUDIT_STATUS: u16 = 21;
 // /proc/net
 const K_NET_DEV: u16 = 30;
 const K_NET_ROUTE: u16 = 31;
@@ -110,6 +113,8 @@ const TOP: &[(u16, &str, u32)] = &[
     (K_SWAPS, "swaps", S_IFREG | 0o444),
     (K_INTERRUPTS, "interrupts", S_IFREG | 0o444),
     (K_KMSG, "kmsg", S_IFREG | 0o400),
+    (K_AUDIT, "audit", S_IFREG | 0o400),
+    (K_AUDIT_STATUS, "audit_status", S_IFREG | 0o444),
 ];
 
 const NET: &[(u16, &str, u32)] = &[
@@ -155,8 +160,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "29.0-ferrox";
-pub const VERSION_TEXT: &str = "#29 SMP Ferrox stage 29 (hobby OS in Rust)";
+pub const RELEASE: &str = "30.0-ferrox";
+pub const VERSION_TEXT: &str = "#30 SMP Ferrox stage 30 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -739,6 +744,8 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
             let _ = writeln!(s, "  0: {:10}   timer", crate::interrupts::TICKS.load(Ordering::Relaxed));
         }
         K_KMSG => return Ok(crate::klog::read_all()),
+        K_AUDIT => return Ok(crate::audit::read_all()),
+        K_AUDIT_STATUS => s.push_str(&crate::audit::status_text()),
         K_NET_DEV | K_NET_ROUTE | K_NET_TCP | K_NET_UDP | K_NET_ARP | K_NET_UNIX | K_NET_TCP6 | K_NET_UDP6 | K_NET_RAW | K_NET_RAW6 => crate::net::proc_text(id.kind - K_NET_DEV, &mut s),
         K_HOSTNAME => {
             s = hostname();
