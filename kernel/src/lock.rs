@@ -128,7 +128,7 @@ pub mod rank {
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 29] {
+pub fn classes() -> [&'static LockClass; 30] {
     [
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
@@ -158,6 +158,7 @@ pub fn classes() -> [&'static LockClass; 29] {
         &crate::vfs::DISK_CLASS,
         &crate::fs::FS_CLASS,
         &crate::shm::CACHE_CLASS,
+        &crate::eventfd::EVENTFD_CLASS,
         &OTHER,
     ]
 }

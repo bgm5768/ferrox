@@ -1,6 +1,6 @@
 #!/bin/sh
 # (20단계) bash, nano, man(mandoc), sudo, (21단계) dropbear(ssh), sftp-server, mbedTLS, curl, tlsd(HTTPS),
-# (27단계) git, Python(libffi, SQLite)을
+# (27단계) git, Python(libffi, SQLite), (28단계) GNU coreutils를
 # musl로 정적 링크해서 만들어요. 인증서 묶음(ca-certificates.crt)도 모질라 원본 목록에서 직접 만들어요.
 # 이 폴더의 bin/ 파일들은 이 스크립트로 만든 거예요. 그대로 써도 되고, 직접 다시 만들어도 돼요.
 #
@@ -280,8 +280,22 @@ build_python() {
     cd "$WORK"
 }
 
+build_coreutils() {
+    # (28단계) GNU coreutils. 프로그램 하나(coreutils)에 ls, sort, date, stat, timeout 같은 명령이 모두 들어 있고,
+    # 루트 파일 시스템에서는 각 이름이 이 파일을 가리키는 심볼릭 링크예요. SELinux·ACL·번역은 빼요.
+    fetch coreutils_9.7.orig.tar.xz $UB/main/c/coreutils/coreutils_9.7.orig.tar.xz \
+        e8bb26ad0293f9b5a1fc43fb42ba970e312c66ce92c1b0b16713d7500db251bf
+    rm -rf coreutils-9.7 && tar xJf coreutils_9.7.orig.tar.xz && cd coreutils-9.7
+    FORCE_UNSAFE_CONFIGURE=1 CC=musl-gcc CFLAGS="-Os -idirafter $KH" LDFLAGS=-static ./configure --prefix=/usr \
+        --enable-single-binary=symlinks --disable-nls --without-selinux --without-openssl --without-libgmp \
+        --disable-acl --disable-xattr --enable-no-install-program=stdbuf,kill,uptime,hostname > /dev/null
+    make -j"$(nproc)" > /dev/null
+    strip -o "$HERE/bin/coreutils" src/coreutils
+    cd "$WORK"
+}
+
 mkdir -p "$HERE/man"
-for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd git python}; do
+for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd git python coreutils}; do
     echo "== $p"
     "build_$p"
 done

@@ -30,6 +30,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// (28단계) GNU coreutils에서 쓰는 이름. busybox의 같은 이름 명령 대신 이걸 써요.
+/// 빠진 것: chcon, runcon(SELinux 없음), who, users, pinky(로그인 기록 utmp 없음), kill, uptime, hostname(busybox 것).
+const GNU_COREUTILS: &[&str] = &[
+    "[", "b2sum", "base32", "base64", "basename", "basenc", "cat", "chgrp", "chmod", "chown", "chroot", "cksum", "comm",
+    "cp", "csplit", "cut", "date", "dd", "df", "dir", "dircolors", "dirname", "du", "echo", "env", "expand", "expr",
+    "factor", "false", "fmt", "fold", "groups", "head", "hostid", "id", "install", "join", "link", "ln", "logname", "ls",
+    "md5sum", "mkdir", "mkfifo", "mknod", "mktemp", "mv", "nice", "nl", "nohup", "nproc", "numfmt", "od", "paste",
+    "pathchk", "pr", "printenv", "printf", "ptx", "pwd", "readlink", "realpath", "rm", "rmdir", "seq", "sha1sum",
+    "sha224sum", "sha256sum", "sha384sum", "sha512sum", "shred", "shuf", "sleep", "sort", "split", "stat", "stty",
+    "sum", "sync", "tac", "tail", "tee", "test", "timeout", "touch", "tr", "true", "truncate", "tsort", "tty", "uname",
+    "unexpand", "uniq", "unlink", "vdir", "wc", "whoami", "yes",
+];
+
 /// 사용자 프로그램 이름. user/src/bin/<이름>.rs 가 /bin/<이름> 이 돼요.
 /// (19단계) ls, cat, grep 같은 이름은 busybox의 진짜 리눅스 명령이 맡아요. 그래서 겹치는 Rust 프로그램은 뺐어요.
 const PROGRAMS: &[&str] = &[
@@ -173,7 +186,7 @@ fn main() {
         }
         Err(_) => println!("cargo:warning=c/ports/bin/git is missing: git is left out (run sh c/ports/build.sh git)"),
     }
-    // (27단계) Python 3.12: 확장 모듈을 모두 안에 넣은 정적 python3 하나와, 미리 컴파일한 표준 라이브러리 zip이에요.
+    // (27단계) Python 3.12: 확장 모듈을 모두 안에 넣은 python3 하나(musl 동적 링크)와, 미리 컴파일한 표준 라이브러리 zip이에요.
     // python3는 /usr/lib/python312.zip을 보고 자기 자리(prefix=/usr)를 알아요.
     match (fs::read(ports.join("python3")), fs::read(ports.join("python312.zip"))) {
         (Ok(bin), Ok(zip)) => {
@@ -184,6 +197,29 @@ fn main() {
             }
         }
         _ => println!("cargo:warning=c/ports/bin/python3 or python312.zip is missing: python is left out (run sh c/ports/build.sh python)"),
+    }
+    // (28단계) GNU coreutils: 프로그램 하나(/usr/bin/coreutils)가 부른 이름대로 ls, sort, date ...가 돼요.
+    // busybox와 이름이 겹치면 GNU가 이겨요(에이전트와 스크립트는 GNU의 옵션과 출력을 기대해요).
+    // 링크는 busybox가 쓰던 자리(/bin/ls, /usr/bin/sort ...)에 두고, 없던 이름은 /usr/bin에 둬요.
+    let mut gnu: Vec<&str> = Vec::new();
+    match fs::read(ports.join("coreutils")) {
+        Ok(data) => {
+            entries.insert("/usr/bin/coreutils".to_string(), file(0o755, data));
+            let applets = fs::read_to_string(root.join("c/busybox/applets.txt")).unwrap_or_default();
+            for name in GNU_COREUTILS {
+                let at = applets.lines().map(str::trim).find(|l| l.rsplit('/').next() == Some(*name));
+                let path = match at {
+                    Some(l) => format!("/{}", l.trim_start_matches('/')),
+                    None => format!("/usr/bin/{}", name),
+                };
+                if entries.contains_key(&path) {
+                    continue; // 같은 자리에 진짜 프로그램이 이미 있어요.
+                }
+                entries.insert(path, Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/usr/bin/coreutils".to_vec() });
+                gnu.push(name);
+            }
+        }
+        Err(_) => println!("cargo:warning=c/ports/bin/coreutils is missing: busybox gives ls, sort, date ... (run sh c/ports/build.sh coreutils)"),
     }
     match fs::read(ports.join("ca-certificates.crt")) {
         Ok(data) => {
@@ -228,7 +264,7 @@ fn main() {
             for line in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
                 let path = format!("/{}", line.trim_start_matches('/'));
                 let name = path.rsplit('/').next().unwrap();
-                if real.iter().any(|r| r == name) || FSH_COMMANDS.contains(&name) || entries.contains_key(&path) {
+                if real.iter().any(|r| r == name) || FSH_COMMANDS.contains(&name) || gnu.contains(&name) || entries.contains_key(&path) {
                     continue;
                 }
                 entries.insert(path, Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/bin/busybox".to_vec() });

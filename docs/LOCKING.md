@@ -19,6 +19,7 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 10 | epoll | epoll 하나의 등록 목록 | `epoll.rs` |
 | 20 | socket | 소켓 하나(받은 데이터, 상태) | `socket.rs` |
 | 25 | pipe | 파이프 하나의 버퍼 | `pipe.rs` |
+| 25 | eventfd | (28단계) eventfd 하나의 숫자 | `eventfd.rs` |
 | 28 | disk, ramfs | 디스크 파일 시스템, 램디스크 | `vfs.rs`, `fs.rs` |
 | 30 | net | (17단계부터) UDP 소켓, ICMP(ping), DHCP, 포트 고르기. TCP와 ARP는 이제 여기 없어요 | `net/mod.rs` |
 | 31 | tcp-listen | 듣는 소켓 목록(포트 → 듣는 소켓), 쓰는 포트 수 | `net/tcp.rs` |

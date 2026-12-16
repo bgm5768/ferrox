@@ -1,11 +1,11 @@
-.TH FERROX 7 2026-12-16 "Ferrox 27" "Ferrox Manual"
+.TH FERROX 7 2026-12-16 "Ferrox 28" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
 Ferrox is a small x86_64 kernel written from scratch in Rust.
 It speaks the Linux system call interface, so ordinary Linux programs,
 built with musl and linked statically, run on it without changes:
-BusyBox, bash, nano, mandoc (this
+BusyBox, GNU coreutils, bash, nano, mandoc (this
 .BR man ),
 sudo, Lua and pigz.
 .PP
@@ -147,6 +147,23 @@ with MAP_SHARED is shared memory between processes;
 .B /dev/shm
 points to
 .BR /run/shm .
+.SH COREUTILS
+The everyday file and text commands
+.RB ( ls ,
+.BR cp ,
+.BR sort ,
+.BR date ,
+.BR df ,
+.BR stat ,
+.B timeout
+and about ninety more) are GNU coreutils 9.7: one program,
+.BR /usr/bin/coreutils ,
+and a symbolic link for each name. BusyBox still provides the shell
+.RB ( /bin/sh ),
+.BR vi ,
+the network tools and everything coreutils does not have.
+.BR eventfd (2)
+works for programs with an event loop.
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -216,7 +233,7 @@ ssh host keys and the HTTPS key and certificate.
 .B /README.txt
 notes for every stage.
 .SH LIMITS
-No IPv6, no eventfd, no https in git or Python,
+No IPv6, no https in git or Python,
 no mounting of new file systems, and the console font has no Korean
 characters.
 .SH SEE ALSO

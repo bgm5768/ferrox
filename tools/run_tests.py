@@ -181,6 +181,8 @@ class Machine:
             return None
         time.sleep(0.2)  # 프롬프트 뒤에 늦게 오는 커널 메시지를 기다려요(다음 명령에 섞이지 않게).
         body = self.output()[body_start: body_start + m.start()].replace("\r", "")
+        # (28단계) 프로세스가 끝날 때 나오는 커널 메시지가 줄 한가운데에 끼면("1[sched] #42 sh 정리...\n23") 그것만 빼요.
+        body = re.sub(r"(?<=[^\n])\[(?:sched|proc|pty)\] [^\n]*\n", "", body)
         lines = [l for l in body.split("\n") if not re.match(r"^\[[a-z]+\]", l)]
         # 셸이 친 명령을 되돌려 찍었다면(stty echo 상태) 첫 줄은 빼요.
         if lines and lines[0].strip().endswith(command.strip()):
@@ -344,8 +346,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (27.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 27.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (28.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 28.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -849,7 +851,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 27.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 28.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -858,7 +860,7 @@ def stage19_tests(m, check):
        "mount | head -n 3; dmesg | grep -c ok; env | grep ^HOME=; which ls; kill -l | head -n 1",
        ["proc on /proc", "HOME=/root", "/bin/ls", "HUP"])
     ok("system: top -b -n 1", "top -b -n 1 | head -n 4", ["Mem:", "CPU:", "PID"])
-    ok("system: sleep and timeout", "time sleep 0.3; timeout 1 sleep 5; echo rc=$?", ["real\t0m 0.3", "rc=143"], timeout=40)
+    ok("system: sleep and timeout", "time sleep 0.3; timeout 1 sleep 5; echo rc=$?", ["real\t0m 0.3", "rc=124"], timeout=40)
 
     # 사용자와 권한
     ok("users: su to another user, permissions are checked",
@@ -1276,7 +1278,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n27.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n28.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1718,6 +1720,29 @@ def stage23_tests(check):
               bool(secs) and 1800000000 <= int(secs.group(1)) < 1800000000 + 600, out or "")
     finally:
         m.quit()
+
+
+def stage28_tests(m, check):
+    """(28단계) eventfd와 GNU coreutils(프로그램 하나, 이름마다 심볼릭 링크)."""
+    out = m.run("ceventfd; echo rc=$?", timeout=60) or ""
+    check("eventfd: counter and semaphore modes, EFD_NONBLOCK, overflow limit, poll, blocking read woken by another thread",
+          "all ok" in out and "FAIL" not in out and "rc=0" in out, out)
+    out = m.run("python3 -c 'import os; fd = os.eventfd(3); os.eventfd_write(fd, 4); print(\"efd\", os.eventfd_read(fd))'; echo rc=$?") or ""
+    check("eventfd: Python os.eventfd works", "efd 7" in out and "rc=0" in out, out)
+    out = m.run("readlink /bin/ls /usr/bin/sort; ls --version | head -1; sort --version | head -1") or ""
+    check("GNU coreutils: ls and sort are links to the single coreutils program (9.7)",
+          out.count("/usr/bin/coreutils") == 2 and "ls (GNU coreutils) 9.7" in out and "sort (GNU coreutils) 9.7" in out, out)
+    out = m.run("printf '10\\n9\\n1.10\\n1.9\\n' | sort -V | paste -sd,; numfmt --to=iec 1048576; "
+                "date -u -d '2026-01-01 + 3 days' +%F; factor 360; stat -c '%n %s %F' /etc/hostname") or ""
+    check("GNU coreutils: sort -V, numfmt, date -d, factor, stat -c",
+          "1.9,1.10,9,10" in out and "1.0M" in out and "2026-01-04" in out and "360: 2 2 2 3 3 5" in out
+          and "/etc/hostname" in out and "regular file" in out, out)
+    out = m.run("timeout 1 sleep 5; echo rc=$?; rm -rf /disk/cu && cp -a /etc /disk/cu && mv /disk/cu /disk/cu2 && "
+                "du -s /disk/cu2 > /dev/null && rm -r /disk/cu2 && echo copied") or ""
+    check("GNU coreutils: timeout kills with 124; cp -a, mv, du, rm -r on /disk", "rc=124" in out and "copied" in out, out)
+    out = m.run("df -h; cat /proc/self/mountinfo | head -1") or ""
+    check("GNU coreutils: df reads /proc/self/mountinfo and statfs", "rootfs" in out and "Mounted on" in out
+          and "Use%" in out and "20 1 0:20 / / rw" in out, out)
 
 
 def stage27_tests(m, check):
@@ -2261,6 +2286,9 @@ def main():
 
         # ---- (27단계) git, Python, 공유 메모리 ---------------------------------------------
         stage27_tests(m, check)
+
+        # ---- (28단계) eventfd, GNU coreutils --------------------------------------------
+        stage28_tests(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

@@ -1,4 +1,4 @@
-# ports: bash, nano, man, sudo (20단계), ssh, sftp, curl, TLS (21단계), git, Python (27단계)
+# ports: bash, nano, man, sudo (20단계), ssh, sftp, curl, TLS (21단계), git, Python (27단계), GNU coreutils (28단계)
 
 리눅스에서 쓰는 프로그램들을 **고치지 않고** musl로 정적 링크한 파일이에요(`bin/`). Python만 musl 동적 링크예요(26단계).
 OS 이미지를 만들 때 `build.rs`가 이 파일들을 넣어요.
@@ -17,6 +17,7 @@ OS 이미지를 만들 때 `build.rs`가 이 파일들을 넣어요.
 | `bin/ca-certificates.crt` | `/etc/ssl/certs/ca-certificates.crt` | 모질라 루트 인증서 112개 (우분투 ca-certificates 20261130의 certdata.txt를 변환) | 0.2 MB |
 | `bin/git` | `/usr/bin/git`, `git-upload-pack`, `git-receive-pack`, `git-upload-archive` | git 2.43.0 (27단계, zlib을 안에 넣음) | 3.0 MB |
 | `bin/python3` | `/usr/bin/python3`, `python`, `python3.12` | CPython 3.12.3 (27단계, 확장 모듈 86개를 안에 넣음, libffi 3.4.6·SQLite 3.45.1·zlib 포함) | 10.2 MB |
+| `bin/coreutils` | `/usr/bin/coreutils`, 그리고 `ls`, `cp`, `sort`, `date`, `df`, `stat`, `timeout` 등 98개 이름의 심볼릭 링크 | GNU coreutils 9.7 (28단계, 프로그램 하나에 모두) | 1.4 MB |
 | `bin/python312.zip` | `/usr/lib/python312.zip` | CPython 3.12.3 표준 라이브러리 513개 모듈(.pyc, `src/pyzip.py`로 묶음) | 4.2 MB |
 
 `man/`에는 각 프로그램이 함께 내는 설명서 원본(`bash.1`, `nano.1`, `man.1`, `sudo.8`, `sudoers.5`, `visudo.8` ...)이 있어요.
@@ -45,6 +46,8 @@ musl-gcc, make, xz, wget(또는 curl), 리눅스 커널 헤더가 필요해요. 
 - **git**: `NO_OPENSSL NO_CURL NO_EXPAT NO_PERL NO_PYTHON NO_TCLTK NO_GETTEXT NO_ICONV`. 그래서 `git clone https://...`은 아직 못 하고, 로컬 저장소와 `file://`, ssh(dropbear)로 옮겨요. SHA-1은 git 안의 것을 써요. `NO_REGEX=NeedsStartEnd`로 git 안의 정규식을 써요(musl에 `REG_STARTEND`가 없어요).
 - **Python**: `--disable-shared --without-ensurepip`, `Modules/Setup.stdlib`의 `*shared*`를 `*static*`으로 바꿔 확장 모듈을 모두 `python3` 안에 넣어요. 그래도 실행 파일은 musl 동적 링크예요. ctypes가 `dlopen(NULL)`로 자기 안의 함수를 찾기 때문이에요. libffi(ctypes)와 SQLite(sqlite3)는 정적 라이브러리로 먼저 만들어요. 빠진 것: ssl·hashlib의 OpenSSL 부분(md5, sha1, sha2, sha3, blake2는 있어요), readline, lzma, bz2, curses, tkinter, uuid. 표준 라이브러리는 `.py`를 `.pyc`로 컴파일해서 zip 하나로 묶어요(시험·IDLE·tkinter 빼고). 소스와 견주지 않는 `.pyc`라 zip 안에 `.py`가 없어도 돼요. musl-gcc가 우분투의 multiarch 이름을 알려 주면 configure가 멈춰서, 그 질문에만 빈 답을 주는 작은 셸 스크립트를 CC로 써요.
 
+- **GNU coreutils**: `--enable-single-binary=symlinks`로 명령 전부를 프로그램 하나에 넣어요. 프로그램은 자기가 불린 이름(`argv[0]`)을 보고 그 명령이 돼요. `--without-selinux --disable-acl --disable-xattr --without-openssl --without-libgmp --disable-nls`. `stdbuf`(공유 라이브러리를 끼워 넣는 방식이라 정적으로 못 써요), `kill`, `uptime`, `hostname`은 빼요(BusyBox 것을 써요). SELinux 명령(`chcon`, `runcon`)과 로그인 기록을 읽는 `who`, `users`, `pinky`도 `build.rs`가 링크를 만들지 않아요. root로 빌드하면 configure가 멈춰서 `FORCE_UNSAFE_CONFIGURE=1`을 줘요.
+
 ## 라이선스와 소스
 
 이 파일들을 남에게 나눠 줄 때는 각 라이선스를 따라야 해요. GPL 프로그램은 소스를 얻을 수 있는 곳도 함께 알려 줘야 해요.
@@ -67,6 +70,7 @@ musl-gcc, make, xz, wget(또는 curl), 리눅스 커널 헤더가 필요해요. 
 | CPython 3.12.3 | PSF License 버전 2 (자세히는 소스의 `LICENSE`) | http://archive.ubuntu.com/ubuntu/pool/main/p/python3.12/python3.12_3.12.3.orig.tar.xz (`56bfef1fdfc1221ce6720e43a661e3eb41785dd914ce99698d8c7896af4bdaa1`) |
 | libffi 3.4.6 (Python 안에) | MIT | https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz (`b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e`) |
 | SQLite 3.45.1 (Python 안에) | 공개 도메인 | http://archive.ubuntu.com/ubuntu/pool/main/s/sqlite3/sqlite3_3.45.1.orig.tar.xz (`e32e817f7b4166a301f60b14a711871bfab7d35c1d7e29b585dfc479ae150aa4`) |
+| GNU coreutils 9.7 | GPL 버전 3 이상 | http://archive.ubuntu.com/ubuntu/pool/main/c/coreutils/coreutils_9.7.orig.tar.xz (`e8bb26ad0293f9b5a1fc43fb42ba970e312c66ce92c1b0b16713d7500db251bf`) |
 | musl (모든 파일 안에) | MIT | 빌드하는 컴퓨터의 musl-tools |
 
 각 소스 압축 파일 안의 `COPYING`, `LICENSE` 파일에 라이선스 전문이 있어요. 설명서(`man/`)도 각 프로그램의 라이선스를 따라요.

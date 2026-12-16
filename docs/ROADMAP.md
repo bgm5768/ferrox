@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **27단계**까지 왔어요. 커널은 약 30,900줄, 리눅스 시스템 호출은 약 182개이고, 자동 테스트 286개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **28단계**까지 왔어요. 커널은 약 31,100줄, 리눅스 시스템 호출은 약 184개이고, 자동 테스트 292개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -84,7 +84,9 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 
 **26단계에서 5번을 했어요.** 동적 링크한 musl 프로그램이 고치지 않고 돌아요. 커널은 로더만 함께 올리고, 공유 라이브러리를 찾아 mmap으로 올리고 이어 붙이는 일은 musl의 로더가 해요. `dlopen`과 `ldd`도 돼요. glibc로 만든 프로그램(대부분의 배포판)은 아직이고, 공유 라이브러리를 프로세스끼리 나눠 쓰지 않아서 실행이 정적 프로그램보다 느려요([26단계 기록](stages/stage-26.md)).
 
-**27단계에서 6번의 앞부분을 했어요.** git 2.43과 Python 3.12(sqlite3, ctypes, asyncio, multiprocessing)가 고치지 않고 돌아요. Python의 `multiprocessing` 때문에 커널에 진짜 공유 메모리(`MAP_SHARED`)와 프로세스 사이 futex를 넣었어요. 둘 다 OpenSSL 없이 만들어서 https는 아직이고, 램디스크가 커져서 부팅이 microvm TCG에서 0.19초 늦어졌어요([27단계 기록](stages/stage-27.md)). GNU coreutils와 eventfd는 남았어요.
+**27단계에서 6번의 앞부분을 했어요.** git 2.43과 Python 3.12(sqlite3, ctypes, asyncio, multiprocessing)가 고치지 않고 돌아요. Python의 `multiprocessing` 때문에 커널에 진짜 공유 메모리(`MAP_SHARED`)와 프로세스 사이 futex를 넣었어요. 둘 다 OpenSSL 없이 만들어서 https는 아직이고, 램디스크가 커져서 부팅이 microvm TCG에서 0.19초 늦어졌어요([27단계 기록](stages/stage-27.md)).
+
+**28단계에서 6번의 나머지를 했어요.** `ls`, `cp`, `sort`, `date`, `df`, `stat`, `timeout` 등 98개 명령이 GNU coreutils 9.7(프로그램 하나에 이름마다 링크)로 바뀌었고, 커널에 `eventfd`를 넣었어요. GNU `df`가 읽는 `/proc/self/mountinfo`도 생겼어요. `grep`, `sed`, `awk`, `find`, `tar`와 셸은 아직 BusyBox예요([28단계 기록](stages/stage-28.md)). gcc는 뒤로 미뤄요.
 
 5. **동적 링크(ld.so)**: musl 동적 로더부터. 배포판 프로그램 대부분이 동적 링크예요.
 6. **프로그램 더 옮겨 오기**: Python, git, GNU coreutils, 나중에 gcc. 옮기다 모자란 시스템 호출(eventfd 등)을 채워요.
@@ -173,7 +175,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | AF_UNIX 소켓 | 프로그램끼리 통신 | **[20]** stream/dgram/seqpacket, `socketpair`, 경로·추상 이름, `SCM_RIGHTS`, `SO_PEERCRED`, `/dev/log` |
 | 동적 링크(ld.so) | 배포판 프로그램 대부분 | **[26][일부]** musl 로더(`/lib/ld-musl-x86_64.so.1`), 공유 라이브러리, `dlopen`, `ldd`. glibc 로더와 라이브러리 페이지 나눠 쓰기는 앞으로 |
 | 공유 메모리 | Python `multiprocessing`, 세마포어, `shm_open` | **[27][일부]** 익명·램디스크 파일 `MAP_SHARED`, fork 뒤에도 같은 페이지, 물리 주소로 찾는 futex, `/dev/shm`. `/disk` 파일은 페이지 캐시와 함께 앞으로 |
-| eventfd | 이벤트 루프를 쓰는 프로그램(curl은 파이프로 대신해요) | 앞으로 |
+| eventfd | 이벤트 루프를 쓰는 프로그램 | **[28]** 숫자 세기·세마포어 모드, `EFD_NONBLOCK`, `poll`·`epoll`, `/proc/self/fd`에 `anon_inode:[eventfd]`. 21단계에 만든 curl은 아직 파이프를 써요 |
 | TCP 강화 | 느린 회선과 많은 접속 | 앞으로 |
 | IPv6 | 요즘 클라우드 | 앞으로 |
 | OOM, 스왑 | 오래 돌아도 멈추지 않게 | 앞으로 |
@@ -182,7 +184,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 ### 사용자 공간과 운영
 | 항목 | 왜 필요한가 | 상태 |
 |---|---|---|
-| 셸과 기본 명령어 | 리눅스처럼 쓰기 | **[19]** busybox ash(기록, 화살표, Tab, 작업 제어, 따옴표, `2>`, `&&`)와 약 400개 명령 **[20]** 진짜 bash 5.3, nano, man, sudo. GNU판 도구는 앞으로 |
+| 셸과 기본 명령어 | 리눅스처럼 쓰기 | **[19]** busybox ash(기록, 화살표, Tab, 작업 제어, 따옴표, `2>`, `&&`)와 약 400개 명령 **[20]** 진짜 bash 5.3, nano, man, sudo **[28]** GNU coreutils 9.7(98개 명령). GNU grep·sed·findutils·tar는 앞으로 |
 | init와 서비스 관리 | 서비스를 켜고, 죽으면 다시 살리기 | **[14]** `svd`와 `svc` |
 | 로그 | 문제를 나중에 찾기 | **[14][19]** `/var/log/이름.log`(크면 돌려 쓰기), 커널 기록 `dmesg`. 램디스크라 재부팅하면 사라져요 |
 | 패키지와 업데이트 | 보안 수정 받기 | **[9][10][일부]** 서명된 패키지. 커널 업데이트는 앞으로 |

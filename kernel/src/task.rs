@@ -260,6 +260,8 @@ pub enum Handle {
     /// (20단계) 가상 터미널의 주인 쪽(/dev/ptmx)과 하인 쪽(/dev/pts/N)
     PtyMaster(Arc<crate::tty::Terminal>),
     PtySlave(Arc<crate::tty::Terminal>),
+    /// (28단계) eventfd: 숫자 하나로 깨우는 알림 통로
+    EventFd(Arc<crate::eventfd::EventFd>),
 }
 
 /// (8단계) "열린 파일" 하나. 파일 디스크립터 표의 칸은 이걸 가리키는 Arc예요.

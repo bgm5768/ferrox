@@ -399,6 +399,10 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
             drop(open);
             pipe_write(fd, bytes)
         }
+        Handle::EventFd(_) => {
+            drop(open);
+            eventfd_write(fd, bytes)
+        }
         // (12단계) 리눅스식 소켓
         Handle::Socket(sock) => {
             let nonblock = open.nonblocking();
@@ -452,6 +456,11 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             pipe_read(fd, buf)
         }
         Handle::PipeWrite(_) | Handle::Epoll(_) => Err(SysError::BadFd),
+        // (28단계) eventfd: 8바이트 숫자 하나
+        Handle::EventFd(_) => {
+            drop(open);
+            eventfd_read(fd, buf)
+        }
         Handle::Dir { .. } => Err(SysError::IsDir),
         Handle::Null => Ok(0),
         Handle::Socket(sock) => {
@@ -906,6 +915,54 @@ pub(crate) fn pipe_read(fd: u64, buf: &mut [u8]) -> SysResult {
     }
 }
 
+/// (28단계) eventfd 읽기: 8바이트보다 작으면 EINVAL. 카운터가 0이면 잠들었다가 다시 봐요.
+pub(crate) fn eventfd_read(fd: u64, buf: &mut [u8]) -> SysResult {
+    if buf.len() < 8 {
+        return Err(SysError::Invalid);
+    }
+    loop {
+        let seq = scheduler::poll_seq();
+        let (progress, id) = match handle(fd)? {
+            Handle::EventFd(ev) => (ev.try_read(), ev.id),
+            _ => return Err(SysError::BadFd),
+        };
+        match progress {
+            crate::eventfd::Try::Done(v) => {
+                buf[..8].copy_from_slice(&v.to_le_bytes());
+                return Ok(8);
+            }
+            _ if scheduler::signal_pending() => return Err(SysError::Interrupted),
+            _ if nonblocking(fd) => return Err(SysError::Again),
+            _ => scheduler::wait_for_pipe(id, seq),
+        }
+    }
+}
+
+/// (28단계) eventfd 쓰기: 8바이트 숫자를 카운터에 더해요. 0xffff_ffff_ffff_ffff는 EINVAL,
+/// 넘칠 것 같으면 누가 읽어 갈 때까지 기다려요.
+pub(crate) fn eventfd_write(fd: u64, bytes: &[u8]) -> SysResult {
+    if bytes.len() < 8 {
+        return Err(SysError::Invalid);
+    }
+    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    if n == u64::MAX {
+        return Err(SysError::Invalid);
+    }
+    loop {
+        let seq = scheduler::poll_seq();
+        let (progress, id) = match handle(fd)? {
+            Handle::EventFd(ev) => (ev.try_write(n), ev.id),
+            _ => return Err(SysError::BadFd),
+        };
+        match progress {
+            crate::eventfd::Try::Done(_) => return Ok(8),
+            _ if scheduler::signal_pending() => return Err(SysError::Interrupted),
+            _ if nonblocking(fd) => return Err(SysError::Again),
+            _ => scheduler::wait_for_pipe(id, seq),
+        }
+    }
+}
+
 /// 파이프에 써요. 다 넣을 때까지 자리가 나기를 기다려요.
 /// 읽는 쪽이 없으면 이 프로세스를 끝내요(유닉스의 SIGPIPE와 같은 기본 동작).
 pub(crate) fn pipe_write(fd: u64, bytes: &[u8]) -> SysResult {
@@ -962,6 +1019,7 @@ fn sys_fd_kind(fd: u64) -> SysResult {
         Ok(Handle::PipeRead(_) | Handle::PipeWrite(_)) => 4,
         Ok(Handle::Udp { .. } | Handle::Tcp { .. } | Handle::Socket(_)) => 5,
         Ok(Handle::Epoll(_)) => 6,
+        Ok(Handle::EventFd(_)) => 7,
         Ok(Handle::PtySlave(_)) => 2,
         Ok(Handle::PtyMaster(_)) => 4,
     })

@@ -88,6 +88,7 @@ const K_PROOT: u16 = 111;
 const K_PMOUNTS: u16 = 113;
 const K_PTASK: u16 = 114;
 const K_PMAPS: u16 = 115;
+const K_PMOUNTINFO: u16 = 116;
 
 /// (번호, 이름, 종류)
 const TOP: &[(u16, &str, u32)] = &[
@@ -146,6 +147,7 @@ const PID: &[(u16, &str, u32)] = &[
     (K_PFD, "fd", S_IFDIR | 0o500),
     (K_PMOUNTS, "mounts", S_IFREG | 0o444),
     (K_PMAPS, "maps", S_IFREG | 0o444),
+    (K_PMOUNTINFO, "mountinfo", S_IFREG | 0o444),
     (K_PTASK, "task", S_IFDIR | 0o555),
 ];
 
@@ -153,8 +155,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "27.0-ferrox";
-pub const VERSION_TEXT: &str = "#27 SMP Ferrox stage 27 (hobby OS in Rust)";
+pub const RELEASE: &str = "28.0-ferrox";
+pub const VERSION_TEXT: &str = "#28 SMP Ferrox stage 28 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -308,6 +310,7 @@ pub fn describe_fd(f: &crate::task::OpenFile) -> String {
         Handle::Tcp { .. } => String::from("socket:[tcp]"),
         Handle::Socket(s) => format!("socket:[{}]", s.as_ref() as *const _ as usize as u64 % 100_000_000),
         Handle::Epoll(_) => String::from("anon_inode:[eventpoll]"),
+        Handle::EventFd(_) => String::from("anon_inode:[eventfd]"),
     }
 }
 
@@ -697,6 +700,18 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         }
         K_CPUINFO => cpuinfo(&mut s),
         K_MOUNTS | K_PMOUNTS => s = crate::vfs::mounts_text(),
+        // (28단계) GNU df·findmnt가 읽는 꼴: 번호 부모 장치 뿌리 자리 옵션 - 종류 원본 옵션
+        K_PMOUNTINFO => {
+            for (i, line) in crate::vfs::mounts_text().lines().enumerate() {
+                let f: Vec<&str> = line.split(' ').collect();
+                if f.len() < 4 {
+                    continue;
+                }
+                let id = 20 + i;
+                let parent = if i == 0 { 1 } else { 20 };
+                let _ = writeln!(s, "{} {} 0:{} / {} {} - {} {} {}", id, parent, 20 + i, f[1], f[3], f[2], f[0], f[3]);
+            }
+        }
         K_STAT => stat(&mut s),
         K_VERSION => {
             let _ = writeln!(s, "Linux version {} (ferrox@build) (rustc nightly, musl userland) {}", RELEASE, VERSION_TEXT);

@@ -204,6 +204,8 @@ mod nr {
     pub const EPOLL_CTL: u64 = 233;
     pub const EPOLL_PWAIT: u64 = 281;
     pub const EPOLL_CREATE1: u64 = 291;
+    pub const EVENTFD: u64 = 284;
+    pub const EVENTFD2: u64 = 290;
     pub const PRLIMIT64: u64 = 302;
     pub const RENAMEAT2: u64 = 316;
     pub const GETRANDOM: u64 = 318;
@@ -314,7 +316,7 @@ fn needs_bkl(number: u64, regs: &Registers) -> bool {
         nr::SOCKET | nr::BIND | nr::LISTEN | nr::ACCEPT | nr::ACCEPT4 | nr::CONNECT | nr::SENDTO | nr::RECVFROM
         | nr::SENDMSG | nr::RECVMSG | nr::SHUTDOWN | nr::SETSOCKOPT | nr::GETSOCKOPT | nr::GETSOCKNAME
         | nr::GETPEERNAME | nr::SOCKETPAIR | nr::EPOLL_CREATE | nr::EPOLL_CREATE1 | nr::EPOLL_CTL | nr::EPOLL_WAIT
-        | nr::EPOLL_PWAIT | nr::POLL | nr::PPOLL | nr::SELECT | nr::PSELECT6 | nr::PIPE | nr::PIPE2 => false,
+        | nr::EPOLL_PWAIT | nr::POLL | nr::PPOLL | nr::SELECT | nr::PSELECT6 | nr::PIPE | nr::PIPE2 | nr::EVENTFD | nr::EVENTFD2 => false,
         nr::READ | nr::WRITE | nr::READV | nr::WRITEV | nr::CLOSE | nr::FCNTL | nr::IOCTL | nr::FSTAT => {
             !fd_has_own_lock(regs.rdi)
         }
@@ -336,7 +338,7 @@ fn fd_has_own_lock(fd: u64) -> bool {
     syscall::file(fd).is_ok_and(|f| {
         matches!(
             f.handle,
-            Handle::Socket(_) | Handle::PipeRead(_) | Handle::PipeWrite(_) | Handle::Epoll(_) | Handle::Null
+            Handle::Socket(_) | Handle::PipeRead(_) | Handle::PipeWrite(_) | Handle::Epoll(_) | Handle::Null | Handle::EventFd(_)
                 | Handle::Tcp { .. } | Handle::Udp { .. }
         )
     })
@@ -390,6 +392,9 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::PIPE2 => sys_pipe2(a, b),
         nr::EPOLL_CREATE => if (a as i32) <= 0 { Err(SysError::Invalid) } else { crate::epoll::create(0) },
         nr::EPOLL_CREATE1 => crate::epoll::create(a),
+        // (28단계) eventfd
+        nr::EVENTFD => sys_eventfd2(a, 0),
+        nr::EVENTFD2 => sys_eventfd2(a, b),
         nr::EPOLL_CTL => crate::epoll::ctl(a, b, c, d),
         nr::EPOLL_WAIT => crate::epoll::wait(a, b, c, c_int(d), 0),
         nr::EPOLL_PWAIT => crate::epoll::wait(a, b, c, c_int(d), e),
@@ -874,6 +879,27 @@ fn sys_lseek(fd: u64, offset: i64, whence: u64) -> SysResult {
     Ok(new as u64)
 }
 
+/// (28단계) eventfd2(처음 값, 깃발): EFD_SEMAPHORE(1), EFD_NONBLOCK(O_NONBLOCK), EFD_CLOEXEC(O_CLOEXEC)
+fn sys_eventfd2(initial: u64, flags: u64) -> SysResult {
+    const EFD_SEMAPHORE: u64 = 1;
+    let nb = crate::task::O_NONBLOCK as u64;
+    if flags & !(EFD_SEMAPHORE | nb | O_CLOEXEC) != 0 {
+        return Err(SysError::Invalid);
+    }
+    // 처음 값은 unsigned int(32비트)예요.
+    let ev = alloc::sync::Arc::new(crate::eventfd::EventFd::new(initial & 0xffff_ffff, flags & EFD_SEMAPHORE != 0));
+    let fd = syscall::alloc_fd(crate::task::OpenFile::new(Handle::EventFd(ev)))?;
+    if flags & O_CLOEXEC != 0 {
+        set_cloexec(fd, true);
+    }
+    if flags & nb != 0 {
+        if let Ok(open) = syscall::file(fd) {
+            open.flags.fetch_or(nb as u32, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    Ok(fd)
+}
+
 fn sys_pipe2(out: u64, flags: u64) -> SysResult {
     c_out(out, 8)?;
     let mut fds = [0u64; 2];
@@ -1244,6 +1270,11 @@ pub(crate) fn fd_revents(fd: u64, events: u16) -> u16 {
         }
         Handle::Socket(sock) => crate::socket::poll_bits(sock),
         Handle::Epoll(ep) => if ep.any_ready() { POLLIN } else { 0 },
+        // (28단계) 카운터가 0이 아니면 읽기, 더할 자리가 있으면 쓰기
+        Handle::EventFd(ev) => {
+            let (r, w) = ev.poll_state();
+            (if r { POLLIN } else { 0 }) | if w { POLLOUT } else { 0 }
+        }
         Handle::Udp { id } => {
             let id = *id;
             POLLOUT | if crate::net::with_stack(|s| crate::net::udp::peek_len(s, id)).flatten().is_some() { POLLIN } else { 0 }

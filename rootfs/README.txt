@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 27!
+Welcome to Ferrox stage 28!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -203,6 +203,15 @@ or a buffer (/dev/shm). Try:
   git init /disk/notes      start a repository
   python3                   the Python prompt (exit() to leave)
   python3 -m http.server    serve the current folder on port 8000
+
+New in stage 28: GNU coreutils 9.7. ls, cp, sort, date, df, stat, timeout
+and about ninety more are now the GNU programs (one file,
+/usr/bin/coreutils, with a link for each name), so their options work
+like on Linux. BusyBox is still the shell and the rest. eventfd(2) is new
+for programs with an event loop. Try:
+  ls --version               says GNU coreutils
+  df -h                      disk space on / and /disk
+  date -d 'next friday'      dates from words
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

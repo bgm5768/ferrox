@@ -70,6 +70,7 @@ mod netif;
 mod pci;
 mod pic;
 mod pipe;
+mod eventfd;
 mod pty;
 mod unix;
 mod port;
