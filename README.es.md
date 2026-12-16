@@ -243,6 +243,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 27 | [`f8ce86a`](https://github.com/bgm5768/ferrox/tree/f8ce86a1a40a43d4b6ae4bcf88b86eafa7d81f50) | git 2.43 y Python 3.12 (sqlite3, ctypes, asyncio, multiprocessing) sin modificar; memoria compartida de verdad: `mmap` con `MAP_SHARED`, futex entre procesos, `/dev/shm` | [etapa 27](docs/stages/stage-27.md) |
 | 28 | [`163d197`](https://github.com/bgm5768/ferrox/tree/163d1978f10295b5a46ceb67fc293d33eee12e0d) | GNU coreutils 9.7 (`ls`, `cp`, `sort`, `date`, `df` y unas noventa más) en un solo programa con un enlace por nombre; `eventfd` en el núcleo; `/proc/self/mountinfo` | [etapa 28](docs/stages/stage-28.md) |
 | 29 | [`256b398`](https://github.com/bgm5768/ferrox/tree/256b398488e1af67c91516765bd1d1241c11dc35) | Reloj sincronizado con el anfitrión: `sntp` y `ntpd` al arrancar con `ferrox.ntp=`, `adjtimex` y `clock_adjtime`, un reloj de nanosegundos y el reloj de pared de kvmclock en KVM | [etapa 29](docs/stages/stage-29.md) |
+| 30 | [`cf9f88e`](https://github.com/bgm5768/ferrox/tree/cf9f88e0d489f35e4cd6dc7eff44cbe982c7af56) | Registro de auditoría del núcleo: cada programa iniciado, archivo cambiado y conexión de red como una línea JSON, en `/proc/audit` y fuera de la VM por un segundo puerto serie, sin forma de apagarlo | [etapa 30](docs/stages/stage-30.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 
