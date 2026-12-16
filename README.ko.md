@@ -242,6 +242,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 26 | [`f987b64`](https://github.com/bgm5768/ferrox/tree/f987b641cda7d357606e657b85c704a68a30907d) | 동적 링크: 커널이 musl 로더 `/lib/ld-musl-x86_64.so.1`을 함께 올리고, `/lib`의 공유 라이브러리, `dlopen`, `ldd`, setuid 프로그램의 `AT_SECURE` | [26단계](docs/stages/stage-26.md) |
 | 27 | [`f8ce86a`](https://github.com/bgm5768/ferrox/tree/f8ce86a1a40a43d4b6ae4bcf88b86eafa7d81f50) | git 2.43과 Python 3.12(sqlite3, ctypes, asyncio, multiprocessing)를 고치지 않고 돌려요. 진짜 공유 메모리: `mmap`의 `MAP_SHARED`, 프로세스 사이 futex, `/dev/shm` | [27단계](docs/stages/stage-27.md) |
 | 28 | [`163d197`](https://github.com/bgm5768/ferrox/tree/163d1978f10295b5a46ceb67fc293d33eee12e0d) | GNU coreutils 9.7(`ls`, `cp`, `sort`, `date`, `df` 등 90여 개)을 프로그램 하나와 이름마다 링크로, 커널에 `eventfd`, `/proc/self/mountinfo` | [28단계](docs/stages/stage-28.md) |
+| 29 | [`256b398`](https://github.com/bgm5768/ferrox/tree/256b398488e1af67c91516765bd1d1241c11dc35) | 호스트 시계에 맞추기: `ferrox.ntp=`로 부팅 때 `sntp`와 `ntpd`, `adjtimex`·`clock_adjtime`, 나노초 시계, KVM에서 kvmclock 벽시계 | [29단계](docs/stages/stage-29.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

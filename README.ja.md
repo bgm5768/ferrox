@@ -242,6 +242,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 26 | [`f987b64`](https://github.com/bgm5768/ferrox/tree/f987b641cda7d357606e657b85c704a68a30907d) | 動的リンク: カーネルが musl のローダー `/lib/ld-musl-x86_64.so.1` を一緒に読み込み、`/lib` の共有ライブラリ、`dlopen`、`ldd`、setuid プログラムの `AT_SECURE` | [段階 26](docs/stages/stage-26.md) |
 | 27 | [`f8ce86a`](https://github.com/bgm5768/ferrox/tree/f8ce86a1a40a43d4b6ae4bcf88b86eafa7d81f50) | git 2.43 と Python 3.12 (sqlite3、ctypes、asyncio、multiprocessing) をそのまま実行。本物の共有メモリ: `mmap` の `MAP_SHARED`、プロセス間の futex、`/dev/shm` | [段階 27](docs/stages/stage-27.md) |
 | 28 | [`163d197`](https://github.com/bgm5768/ferrox/tree/163d1978f10295b5a46ceb67fc293d33eee12e0d) | GNU coreutils 9.7 (`ls`、`cp`、`sort`、`date`、`df` など約 90) を 1 つのプログラムと名前ごとのリンクで。カーネルに `eventfd`、`/proc/self/mountinfo` | [段階 28](docs/stages/stage-28.md) |
+| 29 | [`256b398`](https://github.com/bgm5768/ferrox/tree/256b398488e1af67c91516765bd1d1241c11dc35) | ホストに時計を合わせる: `ferrox.ntp=` で起動時に `sntp` と `ntpd`、`adjtimex`・`clock_adjtime`、ナノ秒の時計、KVM では kvmclock の壁時計 | [段階 29](docs/stages/stage-29.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 
