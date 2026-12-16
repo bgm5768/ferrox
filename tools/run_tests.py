@@ -346,8 +346,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (28.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 28.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (29.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 29.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -851,7 +851,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 28.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 29.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1278,7 +1278,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n28.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n29.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1718,6 +1718,85 @@ def stage23_tests(check):
               bool(out) and re.search(r"^web\s+running", out, re.M) is not None and "hello from my_os" in out, out or "")
         check("microvm without an RTC: date counts on from ferrox.time=",
               bool(secs) and 1800000000 <= int(secs.group(1)) < 1800000000 + 600, out or "")
+    finally:
+        m.quit()
+
+
+def start_sntp_server():
+    """(29단계) 호스트에서 도는 작은 SNTP 서버(127.0.0.1, 빈 UDP 포트). 게스트에서는 10.0.2.2:포트예요.
+    받은 시각과 보낸 시각을 호스트 시계(time.time)로 적어 줘요. 포트를 돌려줘요."""
+    import struct
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+
+    def stamp(t):
+        whole = int(t)
+        return struct.pack("!II", whole + 2208988800, int((t - whole) * 2 ** 32))
+
+    def serve():
+        while True:
+            try:
+                data, addr = sock.recvfrom(512)
+            except OSError:
+                return
+            rx = time.time()
+            if len(data) < 48:
+                continue
+            version = (data[0] >> 3) & 7
+            head = struct.pack("!BBbb", (version << 3) | 4, 1, 6, -20) + struct.pack("!II", 0, 0) + b"LOCL"
+            sock.sendto(head + stamp(rx) + data[40:48] + stamp(rx) + stamp(time.time()), addr)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return sock.getsockname()[1]
+
+
+def sntp_offset(out):
+    """sntp 출력에서 offset(초)을 꺼내요. 없으면 None."""
+    found = re.findall(r"offset ([+-][0-9.]+) s", out or "")
+    return float(found[-1]) if found else None
+
+
+def stage29_main(m, check):
+    """(29단계) ferrox.ntp=이 없으면 time 서비스는 시계를 건드리지 않고 쉬어요. 시계는 나노초까지 읽혀요."""
+    out = m.run("svc status | grep '^time'; cat /var/log/time.log; date +%N; date +%N") or ""
+    nanos = re.findall(r"^(\d{9})\s*$", out, re.M)
+    check("time service without ferrox.ntp= stays idle; the clock reads finer than the 10 ms tick (date +%N)",
+          "running" in out and "no ferrox.ntp=" in out and len(nanos) == 2 and nanos[0] != nanos[1]
+          and not all(n.endswith("0000000") for n in nanos), out)
+
+
+def stage29_tests(check):
+    """(29단계) 시계 맞추기: 명령줄의 ferrox.ntp=로 부팅 때 sntp -s, 그 뒤 ntpd. adjtimex와 clock_adjtime."""
+    port = start_sntp_server()
+    server = "10.0.2.2:%d" % port
+    m = SerialMachine(["-smp", "2", "-append", "ferrox.ntp=" + server], {})
+    try:
+        m.boot(120)
+        log = ""
+        for _ in range(20):
+            log = m.run("cat /var/log/time.log") or ""
+            if "clock stepped by" in log:
+                break
+            time.sleep(1)
+        out = m.run("svc status | grep '^time'; pidof ntpd") or ""
+        check("time service: ferrox.ntp= on the command line makes sntp -s step the clock at boot, then ntpd keeps running",
+              "clock stepped by" in log and "running" in out and re.search(r"^\d+\s*$", out, re.M) is not None, log + out)
+        out = m.run("sntp %s" % server) or ""
+        off = sntp_offset(out)
+        check("after the boot-time sync the guest clock is within 0.2 s of the host (TCG)",
+              off is not None and abs(off) < 0.2 and "4 of 4 answers" in out, out)
+        out = m.run("adjtimex -o 300000 > /dev/null; sntp %s" % server) or ""
+        moved = sntp_offset(out)
+        check("adjtimex ADJ_OFFSET (busybox adjtimex -o 300000 us) moves the clock forward by 0.3 s",
+              off is not None and moved is not None and abs((off - moved) - 0.3) < 0.1, out)
+        out = m.run("sntp -s %s; sntp %s; adjtimex | grep -i status" % (server, server)) or ""
+        after = sntp_offset(out)
+        check("sntp -s (clock_adjtime ADJ_SETOFFSET) brings the clock back within 0.05 s and leaves microsecond units",
+              "clock stepped by" in out and after is not None and abs(after) < 0.05 and re.search(r"status:\s*\d+", out) is not None
+              and "nano" not in out.lower(), out)
+        out = m.run("su user -c 'adjtimex -o 1000'; echo rc=$?") or ""
+        check("only root may change the clock (adjtimex as user: Operation not permitted)",
+              "not permitted" in out and "rc=0" not in out, out)
     finally:
         m.quit()
 
@@ -2289,6 +2368,7 @@ def main():
 
         # ---- (28단계) eventfd, GNU coreutils --------------------------------------------
         stage28_tests(m, check)
+        stage29_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
@@ -2355,6 +2435,7 @@ def main():
     stage23_tests(check)
     stage24_tests(check)
     stage25_tests(check)
+    stage29_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

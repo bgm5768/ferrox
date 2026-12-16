@@ -216,6 +216,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // --- 2. 물리 메모리와 페이징 ---------------------------------------------
     let physical_memory_offset = boot_info.physical_memory_offset.into_option().expect("bootloader did not map physical memory");
     unsafe { memory::init(physical_memory_offset, &boot_info.memory_regions) };
+    // (29단계) KVM이면 kvmclock으로 호스트 시각을 나노초까지 맞춰요(RTC는 초 단위).
+    if let Some(delta) = clock::sync_from_kvmclock() {
+        serial_println!("[clock] kvmclock: 호스트 시각에 맞췄어요 ({:+} µs)", delta / 1000);
+    }
     // 사용자 공간으로 쓸 L4 칸 1번이 정말 비어 있는지 확인해요. 부트로더가 뭔가 넣어 뒀다면
     // 사용자 프로그램이 그걸 덮어쓸 테니 일찍 멈추는 게 나아요.
     // (11단계) 사용자 공간은 L4 칸 0번과 1번이에요. 0번 칸에는 부트로더가 남긴 제자리 매핑이 있어서 지워요.

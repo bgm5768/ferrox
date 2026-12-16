@@ -10,7 +10,8 @@
 use crate::port::{inb, outb};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// "부팅 순간(틱 0)"의 시각, 유닉스 시간 나노초. (29단계) 초에서 나노초로 바꿨어요. NTP가 맞춘 1초 아래 값을 잃지 않게요.
+static BOOT_EPOCH_NS: AtomicU64 = AtomicU64::new(0);
 
 fn cmos(reg: u8) -> u8 {
     unsafe {
@@ -46,7 +47,8 @@ pub enum Source {
 
 /// 부팅 때 한 번: RTC를 읽고, 없거나 이상하면 명령줄의 ferrox.time=을 써요. (시각, 출처)를 돌려줘요.
 pub fn init_any() -> (u64, Source) {
-    if let Some(epoch) = read_rtc() {
+    let rtc = read_rtc();
+    if let Some(epoch) = rtc {
         set_boot_epoch(epoch);
         return (epoch, Source::Rtc);
     }
@@ -66,10 +68,25 @@ pub fn init_any() -> (u64, Source) {
     }
 }
 
+/// (29단계) 메모리가 준비된 뒤 한 번: KVM이면 kvmclock으로 호스트 시각을 나노초까지 읽어 시계를 다시 맞춰요
+/// (RTC는 초 단위라 1초 가까이 틀릴 수 있어요). 2020년 뒤이고, 지금 시계가 2020년 뒤라면 그것과 5초 안으로
+/// 맞을 때만 믿어요. 맞췄으면 바뀐 양(나노초)을 돌려줘요.
+pub fn sync_from_kvmclock() -> Option<i64> {
+    let ns = crate::ioapic::kvm_wall_clock_ns()?;
+    const Y2020: u64 = 1_577_836_800_000_000_000;
+    let current = now_ns();
+    if ns < Y2020 || (current >= Y2020 && current.abs_diff(ns) > 5_000_000_000) {
+        return None;
+    }
+    set_now(ns);
+    Some(ns as i64 - current as i64)
+}
+
 fn set_boot_epoch(epoch: u64) {
     // 부팅 뒤 이미 지난 틱만큼 빼서 "틱 0일 때의 시각"으로 적어 둬요.
     let ticks = crate::interrupts::TICKS.load(Ordering::Relaxed);
-    BOOT_EPOCH.store(epoch.saturating_sub(ticks / crate::pic::TIMER_HZ as u64), Ordering::Relaxed);
+    let up = ticks * (1_000_000_000 / crate::pic::TIMER_HZ as u64);
+    BOOT_EPOCH_NS.store(epoch.saturating_mul(1_000_000_000).saturating_sub(up), Ordering::Relaxed);
 }
 
 /// 그레고리력 날짜를 1970-01-01부터 며칠째인지로 바꿔요.
@@ -163,7 +180,7 @@ pub fn tick() -> u64 {
 
 /// 지금 시각(유닉스 시간, 나노초)
 pub fn now_ns() -> u64 {
-    BOOT_EPOCH.load(Ordering::Relaxed) * 1_000_000_000 + uptime_ns()
+    BOOT_EPOCH_NS.load(Ordering::Relaxed) + uptime_ns()
 }
 
 static TSC_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -192,5 +209,12 @@ pub fn tsc_mhz() -> u64 {
 /// (19단계) 시각 맞추기(date -s, settimeofday, clock_settime). ns는 유닉스 시간(나노초).
 pub fn set_now(ns: u64) {
     let up = uptime_ns();
-    BOOT_EPOCH.store(ns.saturating_sub(up) / 1_000_000_000, Ordering::Relaxed);
+    BOOT_EPOCH_NS.store(ns.saturating_sub(up), Ordering::Relaxed);
+}
+
+/// (29단계) 지금 시각을 delta_ns만큼 옮겨요(adjtimex의 ADJ_SETOFFSET, ADJ_OFFSET). CLOCK_MONOTONIC은 그대로예요.
+pub fn step(delta_ns: i64) {
+    let _ = BOOT_EPOCH_NS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+        Some(if delta_ns >= 0 { b.saturating_add(delta_ns as u64) } else { b.saturating_sub(delta_ns.unsigned_abs()) })
+    });
 }

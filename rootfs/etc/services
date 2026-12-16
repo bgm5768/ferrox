@@ -14,3 +14,5 @@ ssh     /sbin/sshd-start
 # (21단계) https: tlsd가 443번에서 TLS를 풀어 www(8081)로 넘겨요. 인증서는 /disk/etc/ssl/ferrox.crt
 # 호스트에서 https://127.0.0.1:5543/ (자체 서명이라 브라우저가 처음에 경고해요)
 https   /sbin/https-start
+# (29단계) time: 커널 명령줄에 ferrox.ntp=서버[:포트]가 있으면 시계를 맞추고 ntpd로 계속 지켜요. 없으면 쉬어요.
+time    /sbin/timesync-start

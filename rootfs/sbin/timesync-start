@@ -1,0 +1,17 @@
+#!/bin/sh
+# (29단계) 시계를 호스트(또는 NTP 서버)에 맞춰요. 서비스 관리자 svd가 /etc/services의 time 줄로 불러요.
+#
+# 커널 명령줄에 ferrox.ntp=서버[:포트]가 있으면:
+#   1. sntp -s로 한 번에 맞춰요(1초보다 작은 차이도 고쳐요).
+#   2. 그다음 busybox ntpd가 계속 붙어서 벌어지는 차이를 고쳐요.
+# QEMU(slirp)에서는 호스트가 10.0.2.2예요. 예: ferrox.ntp=10.0.2.2:12300
+# ferrox.ntp=이 없으면 아무것도 안 하고 잠만 자요(svd가 자꾸 다시 띄우지 않게).
+server=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ferrox\.ntp=//p' | tail -n 1)
+if [ -z "$server" ]; then
+    echo "timesync-start: no ferrox.ntp= on the kernel command line, nothing to do"
+    exec sleep infinity
+fi
+# 네트워크가 아직 안 올라왔으면 실패해요. 그러면 svd가 1초, 2초, 4초 뒤에 다시 불러요.
+/bin/sntp -s "$server" || exit 1
+# -n: 앞에서 돌기(svd가 지켜봐요), -p: 서버. 1초보다 큰 차이도 다시 생기면 ntpd가 고쳐요.
+exec /usr/sbin/ntpd -n -p "$server"

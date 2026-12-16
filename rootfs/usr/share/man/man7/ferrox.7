@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-16 "Ferrox 28" "Ferrox Manual"
+.TH FERROX 7 2026-12-16 "Ferrox 29" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -164,6 +164,27 @@ and a symbolic link for each name. BusyBox still provides the shell
 the network tools and everything coreutils does not have.
 .BR eventfd (2)
 works for programs with an event loop.
+.SH CLOCK
+At boot the clock comes from kvmclock under KVM (the host's time, to the
+nanosecond), otherwise from the RTC (whole seconds) or
+.BR ferrox.time= .
+With
+.B ferrox.ntp=SERVER[:PORT]
+on the kernel command line the
+.B time
+service runs
+.B sntp -s SERVER
+once and then
+.BR ntpd ;
+in QEMU the host is 10.0.2.2.
+.B sntp SERVER
+shows how far off the clock is,
+.B sntp -s
+also corrects it.
+.BR adjtimex (2)
+and
+.BR clock_adjtime (2)
+step the clock at once; the kernel does not slew it.
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -188,6 +209,9 @@ a fixed network address instead of DHCP.
 .TP
 .B ferrox.time=SECONDS
 the time (seconds since 1970) when the machine has no RTC.
+.TP
+.B ferrox.ntp=SERVER[:PORT]
+an NTP server for the time service (see CLOCK).
 .SH FERROX COMMANDS
 .TP
 .B lockstat

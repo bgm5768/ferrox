@@ -135,6 +135,67 @@ fn tsc_from_kvm() -> Option<(u64, usize)> {
     Some(((hz / 1_000_000) as u64, 1))
 }
 
+/// (29단계) KVM 위에서: kvmclock으로 호스트의 벽시계(유닉스 시간, 나노초)를 읽어요.
+/// RTC는 초 단위라 1초 가까이 틀릴 수 있지만, kvmclock은 호스트 시각을 나노초까지 알려 줘요.
+/// 벽시계 = (kvmclock이 0이던 때의 호스트 시각: MSR_KVM_WALL_CLOCK) + (그 뒤 지난 시간: pvclock의 system_time + TSC 차이).
+/// KVM이 아니면 None. (클라우드 작업 컴퓨터에 KVM이 없어서 아직 진짜 KVM에서는 못 시험했어요.)
+pub fn kvm_wall_clock_ns() -> Option<u64> {
+    let (_, _, ecx, _) = cpuid(1);
+    if ecx & (1 << 31) == 0 {
+        return None;
+    }
+    let (max, b, c, d) = cpuid(0x4000_0000);
+    let mut sig = [0u8; 12];
+    sig[..4].copy_from_slice(&b.to_le_bytes());
+    sig[4..8].copy_from_slice(&c.to_le_bytes());
+    sig[8..].copy_from_slice(&d.to_le_bytes());
+    if &sig[..9] != b"KVMKVMKVM" || max < 0x4000_0001 {
+        return None;
+    }
+    let (features, ..) = cpuid(0x4000_0001);
+    let (wall_msr, time_msr) = if features & (1 << 3) != 0 {
+        (0x4b56_4d00, 0x4b56_4d01) // MSR_KVM_WALL_CLOCK_NEW, MSR_KVM_SYSTEM_TIME_NEW
+    } else if features & 1 != 0 {
+        (0x11, 0x12) // 옛 MSR_KVM_WALL_CLOCK, MSR_KVM_SYSTEM_TIME
+    } else {
+        return None;
+    };
+    // 한 페이지에: 0번지 벽시계(version, sec, nsec), 64번지 pvclock(이 CPU의 시간 정보).
+    let frame = crate::memory::alloc_zeroed_frame()?;
+    let virt = crate::memory::phys_to_virt(frame);
+    let r32 = |off: u64| unsafe { ((virt + off) as *const u32).read_volatile() };
+    let r64 = |off: u64| unsafe { ((virt + off) as *const u64).read_volatile() };
+    wrmsr(time_msr, (frame + 64) | 1);
+    wrmsr(wall_msr, frame);
+    let mut result = None;
+    for _ in 0..1000 {
+        let wv = r32(0);
+        let tv = r32(64);
+        if wv & 1 != 0 || tv == 0 || tv & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let (sec, nsec) = (r32(4) as u64, r32(8) as u64);
+        let tsc_stamp = r64(64 + 8);
+        let system_time = r64(64 + 16);
+        let mul = r32(64 + 24) as u128;
+        let shift = unsafe { ((virt + 64 + 28) as *const i8).read_volatile() };
+        let mut delta = rdtsc().saturating_sub(tsc_stamp) as u128;
+        delta = if shift >= 0 { delta << shift } else { delta >> (-shift) as u32 };
+        let since = system_time + ((delta * mul) >> 32) as u64;
+        if r32(0) == wv && r32(64) == tv {
+            if mul != 0 && sec != 0 && nsec < 1_000_000_000 {
+                result = Some(sec * 1_000_000_000 + nsec + since);
+            }
+            break;
+        }
+    }
+    wrmsr(time_msr, 0);
+    // 벽시계 MSR은 적는 그 순간에 한 번만 페이지에 써 줘요(0을 적으면 물리 주소 0에 써 버려요). 그래서 페이지만 돌려줘요.
+    crate::memory::free_frame(frame);
+    result
+}
+
 fn cmos_read(reg: u8) -> u8 {
     unsafe {
         outb(0x70, 0x80 | reg); // 0x80: 읽는 동안 NMI를 막아요

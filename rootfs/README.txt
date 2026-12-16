@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 28!
+Welcome to Ferrox stage 29!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -212,6 +212,16 @@ for programs with an event loop. Try:
   ls --version               says GNU coreutils
   df -h                      disk space on / and /disk
   date -d 'next friday'      dates from words
+
+New in stage 29: the clock follows the host. Boot with
+ferrox.ntp=SERVER[:PORT] on the kernel command line and the time service
+sets the clock once with sntp (to well under a second), then ntpd keeps it
+there. Under KVM the kernel also reads the host time from kvmclock.
+adjtimex(2) and clock_adjtime(2) are new. Try:
+  sntp 10.0.2.2:123          how far off the clock is from an NTP server
+                             on the host (sntp -s also sets the clock)
+  adjtimex                   what the kernel clock reports
+  svc log time               what the time service did
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

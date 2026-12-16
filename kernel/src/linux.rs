@@ -235,6 +235,8 @@ mod nr {
     pub const SYSLOG: u64 = 103;
     pub const FADVISE64: u64 = 221;
     pub const CLOCK_SETTIME: u64 = 227;
+    pub const ADJTIMEX: u64 = 159;
+    pub const CLOCK_ADJTIME: u64 = 305;
     pub const UTIMES: u64 = 235;
     pub const MKNODAT: u64 = 259;
     pub const FCHOWNAT: u64 = 260;
@@ -467,6 +469,8 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::SETPRIORITY => sys_setpriority(a, b, c),
         nr::SETTIMEOFDAY => sys_settime(a, 1000),
         nr::CLOCK_SETTIME => if a == 0 { sys_settime(b, 1) } else { Err(SysError::Invalid) },
+        nr::ADJTIMEX => sys_adjtimex(a),
+        nr::CLOCK_ADJTIME => if a == 0 { sys_adjtimex(b) } else { Err(SysError::Invalid) },
         nr::POLL => sys_poll(a, b, c),
         nr::PPOLL => sys_ppoll(a, b, c, d),
         nr::SELECT => sys_select(a, b, c, d, e),
@@ -2159,6 +2163,97 @@ fn sys_setpriority(which: u64, who: u64, prio: u64) -> SysResult {
     } else {
         Ok(0)
     }
+}
+
+/// (29단계) adjtimex / clock_adjtime(CLOCK_REALTIME): NTP 프로그램(busybox ntpd, chrony)이 시계를 맞추는 문.
+/// struct timex(208바이트)를 읽고, 바꾸라는 칸만 바꾸고, 지금 값을 써서 돌려줘요.
+/// 리눅스는 ADJ_OFFSET을 PLL로 조금씩(slew) 맞추지만, Ferrox는 그 자리에서 한 번에 옮겨요(step).
+/// CLOCK_MONOTONIC은 어느 쪽이든 그대로라 sleep과 타이머는 흔들리지 않아요.
+fn sys_adjtimex(ptr: u64) -> SysResult {
+    use core::sync::atomic::{AtomicI64, Ordering};
+    const ADJ_OFFSET: u32 = 0x0001;
+    const ADJ_FREQUENCY: u32 = 0x0002;
+    const ADJ_MAXERROR: u32 = 0x0004;
+    const ADJ_ESTERROR: u32 = 0x0008;
+    const ADJ_STATUS: u32 = 0x0010;
+    const ADJ_TIMECONST: u32 = 0x0020;
+    const ADJ_SETOFFSET: u32 = 0x0100;
+    const ADJ_NANO: u32 = 0x2000;
+    const ADJ_TICK: u32 = 0x4000;
+    const ADJ_OFFSET_SS_READ: u32 = 0xa001;
+    const STA_UNSYNC: i64 = 0x0040;
+    const STA_NANO: i64 = 0x2000;
+    static FREQ: AtomicI64 = AtomicI64::new(0);
+    static MAXERROR: AtomicI64 = AtomicI64::new(16_000_000);
+    static ESTERROR: AtomicI64 = AtomicI64::new(16_000_000);
+    static STATUS: AtomicI64 = AtomicI64::new(STA_UNSYNC);
+    static CONSTANT: AtomicI64 = AtomicI64::new(2);
+    static NANO: AtomicI64 = AtomicI64::new(0);
+
+    let b = syscall::user_bytes(ptr, 208)?;
+    let get = |off: usize| i64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+    let mut modes = u32::from_le_bytes(b[0..4].try_into().unwrap());
+    if modes == ADJ_OFFSET_SS_READ {
+        modes = 0; // 남은 slew 읽기: 늘 0
+    }
+    let (offset, freq, maxerr, esterr, status, constant, tv_sec, tv_frac) =
+        (get(8), get(16), get(24), get(32), i32::from_le_bytes(b[40..44].try_into().unwrap()) as i64, get(48), get(72), get(80));
+    if modes != 0 && vfs::cred().euid != 0 {
+        return Err(SysError::Perm);
+    }
+    if modes & ADJ_TICK != 0 {
+        return Err(SysError::Invalid); // 틱 길이는 바꿀 수 없어요
+    }
+    if modes & ADJ_NANO != 0 {
+        NANO.store(1, Ordering::Relaxed);
+    } else if modes & 0x1000 != 0 {
+        NANO.store(0, Ordering::Relaxed); // ADJ_MICRO
+    }
+    let nano = NANO.load(Ordering::Relaxed) != 0;
+    if modes & ADJ_SETOFFSET != 0 {
+        if tv_frac < 0 || tv_frac >= if nano { 1_000_000_000 } else { 1_000_000 } {
+            return Err(SysError::Invalid);
+        }
+        let frac_ns = if nano { tv_frac } else { tv_frac * 1000 };
+        crate::clock::step(tv_sec.saturating_mul(1_000_000_000).saturating_add(frac_ns));
+    }
+    if modes & ADJ_OFFSET != 0 && modes & ADJ_SETOFFSET == 0 {
+        let ns = if nano { offset } else { offset.saturating_mul(1000) };
+        // 리눅스와 같은 한계(±0.5초). 그보다 크면 잘라요.
+        crate::clock::step(ns.clamp(-500_000_000, 500_000_000));
+    }
+    if modes & ADJ_FREQUENCY != 0 {
+        FREQ.store(freq.clamp(-(500 << 16), 500 << 16), Ordering::Relaxed);
+    }
+    if modes & ADJ_MAXERROR != 0 {
+        MAXERROR.store(maxerr, Ordering::Relaxed);
+    }
+    if modes & ADJ_ESTERROR != 0 {
+        ESTERROR.store(esterr, Ordering::Relaxed);
+    }
+    if modes & ADJ_STATUS != 0 {
+        STATUS.store(status & 0xffff, Ordering::Relaxed);
+    }
+    if modes & ADJ_TIMECONST != 0 {
+        CONSTANT.store(constant, Ordering::Relaxed);
+    }
+    let st = (STATUS.load(Ordering::Relaxed) & !STA_NANO) | if nano { STA_NANO } else { 0 };
+    let now = crate::clock::now_ns();
+    let mut out = [0u8; 208];
+    out[0..4].copy_from_slice(&modes.to_le_bytes());
+    let put = |o: &mut [u8; 208], off: usize, v: i64| o[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    put(&mut out, 16, FREQ.load(Ordering::Relaxed));
+    put(&mut out, 24, MAXERROR.load(Ordering::Relaxed));
+    put(&mut out, 32, ESTERROR.load(Ordering::Relaxed));
+    out[40..44].copy_from_slice(&(st as i32).to_le_bytes());
+    put(&mut out, 48, CONSTANT.load(Ordering::Relaxed));
+    put(&mut out, 56, 1); // precision(µs)
+    put(&mut out, 64, 500 << 16); // tolerance(ppm << 16)
+    put(&mut out, 72, (now / 1_000_000_000) as i64);
+    put(&mut out, 80, if nano { (now % 1_000_000_000) as i64 } else { (now % 1_000_000_000 / 1000) as i64 });
+    put(&mut out, 88, (1_000_000 / pic::TIMER_HZ as u64) as i64); // tick(µs)
+    write_user(ptr, &out)?;
+    Ok(if st & STA_UNSYNC != 0 { 5 } else { 0 }) // TIME_ERROR / TIME_OK
 }
 
 /// settimeofday / clock_settime(CLOCK_REALTIME). unit: 두 번째 칸이 몇 ns 단위인지(timeval 1000, timespec 1).

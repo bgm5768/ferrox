@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **28단계**까지 왔어요. 커널은 약 31,100줄, 리눅스 시스템 호출은 약 184개이고, 자동 테스트 292개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **29단계**까지 왔어요. 커널은 약 31,300줄, 리눅스 시스템 호출은 약 186개이고, 자동 테스트 299개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -87,6 +87,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 **27단계에서 6번의 앞부분을 했어요.** git 2.43과 Python 3.12(sqlite3, ctypes, asyncio, multiprocessing)가 고치지 않고 돌아요. Python의 `multiprocessing` 때문에 커널에 진짜 공유 메모리(`MAP_SHARED`)와 프로세스 사이 futex를 넣었어요. 둘 다 OpenSSL 없이 만들어서 https는 아직이고, 램디스크가 커져서 부팅이 microvm TCG에서 0.19초 늦어졌어요([27단계 기록](stages/stage-27.md)).
 
 **28단계에서 6번의 나머지를 했어요.** `ls`, `cp`, `sort`, `date`, `df`, `stat`, `timeout` 등 98개 명령이 GNU coreutils 9.7(프로그램 하나에 이름마다 링크)로 바뀌었고, 커널에 `eventfd`를 넣었어요. GNU `df`가 읽는 `/proc/self/mountinfo`도 생겼어요. `grep`, `sed`, `awk`, `find`, `tar`와 셸은 아직 BusyBox예요([28단계 기록](stages/stage-28.md)). gcc는 뒤로 미뤄요.
+
+**29단계에서 7번을 했어요.** 커널 명령줄에 `ferrox.ntp=서버[:포트]`를 주면 time 서비스가 부팅 때 `sntp -s`로 시계를 한 번에 맞추고 그 뒤로 `ntpd`가 지켜요. 커널에 `adjtimex`·`clock_adjtime`이 생겼고 시계를 나노초 단위로 맞출 수 있어요. KVM에서는 kvmclock으로 호스트 시각을 나노초까지 읽는데, 이건 KVM이 없어서 아직 시험하지 못했어요. 커널은 시계를 천천히 밀지(slew) 않고 바로 옮겨요([29단계 기록](stages/stage-29.md)).
 
 5. **동적 링크(ld.so)**: musl 동적 로더부터. 배포판 프로그램 대부분이 동적 링크예요.
 6. **프로그램 더 옮겨 오기**: Python, git, GNU coreutils, 나중에 gcc. 옮기다 모자란 시스템 호출(eventfd 등)을 채워요.
@@ -179,7 +181,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | TCP 강화 | 느린 회선과 많은 접속 | 앞으로 |
 | IPv6 | 요즘 클라우드 | 앞으로 |
 | OOM, 스왑 | 오래 돌아도 멈추지 않게 | 앞으로 |
-| 시계 + NTP | 로그 시각, TLS 인증서 확인 | **[11][23][일부]** RTC는 있고 NTP 없음. 21단계부터 curl이 인증서 날짜를 이 시계로 확인해요. 23단계부터 RTC가 없으면 명령줄 `ferrox.time=` |
+| 시계 + NTP | 로그 시각, TLS 인증서 확인 | **[11][23][29]** RTC, 23단계부터 RTC가 없으면 명령줄 `ferrox.time=`. 21단계부터 curl이 인증서 날짜를 이 시계로 확인해요. 29단계부터 `ferrox.ntp=`로 부팅 때 `sntp -s`와 `ntpd`, `adjtimex`·`clock_adjtime`, KVM이면 kvmclock 벽시계(시험 못 함). 천천히 밀기(slew)는 없어요 |
 
 ### 사용자 공간과 운영
 | 항목 | 왜 필요한가 | 상태 |
