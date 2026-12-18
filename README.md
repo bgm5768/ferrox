@@ -244,6 +244,7 @@ Every stage is one commit, so you can watch an OS grow from nothing. Click a com
 | 28 | [`163d197`](https://github.com/bgm5768/ferrox/tree/163d1978f10295b5a46ceb67fc293d33eee12e0d) | GNU coreutils 9.7 (`ls`, `cp`, `sort`, `date`, `df` and about ninety more) as one program with a link per name; `eventfd` in the kernel; `/proc/self/mountinfo` | [stage 28](docs/stages/stage-28.md) |
 | 29 | [`256b398`](https://github.com/bgm5768/ferrox/tree/256b398488e1af67c91516765bd1d1241c11dc35) | Clock synced to the host: `sntp` and `ntpd` at boot with `ferrox.ntp=`, `adjtimex` and `clock_adjtime`, a nanosecond clock, the kvmclock wall clock under KVM | [stage 29](docs/stages/stage-29.md) |
 | 30 | [`cf9f88e`](https://github.com/bgm5768/ferrox/tree/cf9f88e0d489f35e4cd6dc7eff44cbe982c7af56) | Kernel audit log: every program started, file changed and network connection as one JSON line, in `/proc/audit` and out of the VM on a second serial port, with no way to turn it off | [stage 30](docs/stages/stage-30.md) |
+| 31 | [`79795b3`](https://github.com/bgm5768/ferrox/tree/79795b3a83e1c22f5d3886651544615aee4c2dd0) | TLS for Python, git and pip: OpenSSL 3.5 inside Python (`ssl`, https in `urllib`), git clones over https, pip 24.0, and the `openssl` command | [stage 31](docs/stages/stage-31.md) |
 
 More reading (Korean): [locking design](docs/LOCKING.md) · [roadmap](docs/ROADMAP.md)
 

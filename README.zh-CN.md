@@ -244,6 +244,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 28 | [`163d197`](https://github.com/bgm5768/ferrox/tree/163d1978f10295b5a46ceb67fc293d33eee12e0d) | GNU coreutils 9.7（`ls`、`cp`、`sort`、`date`、`df` 等约 90 个命令）合为一个程序，每个名字一个链接；内核加入 `eventfd`；`/proc/self/mountinfo` | [阶段 28](docs/stages/stage-28.md) |
 | 29 | [`256b398`](https://github.com/bgm5768/ferrox/tree/256b398488e1af67c91516765bd1d1241c11dc35) | 与主机同步时钟：用 `ferrox.ntp=` 在开机时运行 `sntp` 和 `ntpd`，`adjtimex` 和 `clock_adjtime`，纳秒级时钟，KVM 上的 kvmclock 墙上时钟 | [阶段 29](docs/stages/stage-29.md) |
 | 30 | [`cf9f88e`](https://github.com/bgm5768/ferrox/tree/cf9f88e0d489f35e4cd6dc7eff44cbe982c7af56) | 内核审计记录：程序启动、文件修改和网络连接各记一行 JSON，写入 `/proc/audit` 并经第二个串口送出虚拟机，无法关闭 | [阶段 30](docs/stages/stage-30.md) |
+| 31 | [`79795b3`](https://github.com/bgm5768/ferrox/tree/79795b3a83e1c22f5d3886651544615aee4c2dd0) | 为 Python、git 和 pip 加上 TLS：Python 内置 OpenSSL 3.5（`ssl`、`urllib` 的 https），git 通过 https clone，pip 24.0，`openssl` 命令 | [阶段 31](docs/stages/stage-31.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 
