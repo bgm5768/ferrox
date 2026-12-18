@@ -72,6 +72,8 @@ const STATUS_LU: u32 = 1 << 1; // 링크가 연결됨
 
 const RCTL_EN: u32 = 1 << 1; // 받기 켜기
 const RCTL_BAM: u32 = 1 << 15; // 브로드캐스트(ff:ff:ff:ff:ff:ff) 패킷도 받기. ARP와 DHCP에 꼭 필요해요.
+/// (35단계) 멀티캐스트 다 받기: IPv6 이웃 찾기(33:33:..)에 필요해요.
+const RCTL_MPE: u32 = 1 << 4;
 const RCTL_SECRC: u32 = 1 << 26; // 패킷 끝의 CRC 4바이트는 떼고 주기
 // 버퍼 크기 비트(16~17)가 00이면 2048바이트예요. 그래서 따로 켜지 않아요.
 
@@ -489,7 +491,7 @@ pub fn init(devices: &[Device]) -> Result<(), InitError> {
     nic.write(RDLEN, (RX_COUNT * 16) as u32);
     nic.write(RDH, 0);
     nic.write(RDT, (RX_COUNT - 1) as u32);
-    nic.write(RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
+    nic.write(RCTL, RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC);
 
     // 7. 보내기 링: 처음에는 모두 비어 있어요(head = tail = 0).
     nic.write(TDBAL, tx_ring_phys as u32);

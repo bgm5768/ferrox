@@ -123,7 +123,7 @@ fn send(stack: &mut Stack, kind: u8) {
     m.push(OPT_END);
     m.resize(300, 0); // 옛 BOOTP 서버는 300바이트보다 짧은 메시지를 싫어해요.
     // 출발지 IP 0.0.0.0, 도착지 255.255.255.255 (send_ip는 지금 내 IP = 0을 출발지로 써요)
-    let _ = super::udp::send_from(stack, CLIENT_PORT, BROADCAST_IP, SERVER_PORT, &m);
+    let _ = super::udp::send_from(stack, CLIENT_PORT, wire::mapped(BROADCAST_IP), SERVER_PORT, &m);
 }
 
 /// 받은 DHCP 메시지 처리

@@ -35,7 +35,7 @@
 //! 그래서 net 태스크가 연결 A의 조각을 처리하는 동안 다른 CPU의 프로그램이 연결 B를 읽고 쓸 수 있어요.
 //! 한 연결의 조각은 그 연결 락을 쥔 채로 보내기 링에 넣어서, 같은 연결의 조각 순서가 뒤바뀌지 않아요.
 
-use super::wire::{self, be16, be32, Ipv4};
+use super::wire::{self, be16, be32, Addr};
 use super::{now_ticks, rdtsc, PROTO_TCP};
 use crate::lock::{rank, IrqLock, LockClass};
 use crate::syscall::SysError;
@@ -56,6 +56,13 @@ const RECV_CAP: usize = 32 * 1024;
 const SEND_CAP: usize = 16 * 1024;
 /// 우리가 받을 수 있는 가장 큰 조각(MSS): 1500 - IP 20 - TCP 20
 const OUR_MSS: u16 = 1460;
+/// (35단계) IPv6는 헤더가 40바이트라 1500 - 40 - 20
+const OUR_MSS6: u16 = 1440;
+
+/// (35단계) 이 상대와 쓸 내 MSS
+fn our_mss(remote: &Addr) -> u16 {
+    if wire::is_v4(remote) { OUR_MSS } else { OUR_MSS6 }
+}
 /// 첫 재전송 시간 1초, 실패할 때마다 두 배, 6번까지
 const FIRST_RTO: u64 = 100;
 const MAX_RETRIES: u8 = 6;
@@ -99,10 +106,10 @@ pub struct Conn {
     pub id: u32,
     pub owner: u64,
     pub local_port: u16,
-    pub remote: Ipv4,
+    pub remote: Addr,
     pub remote_port: u16,
     /// (12단계) 내 쪽 주소. 보통은 내 IP, 127.0.0.1로 맺은 연결이면 127.0.0.1이에요.
-    pub local_ip: Ipv4,
+    pub local_ip: Addr,
     /// (12단계) 서버 쪽 연결이면 어느 listen 소켓으로 들어왔는지(None이면 내가 건 연결).
     /// (17단계) 번호 대신 대기열을 가리켜요(약한 참조: listen 소켓이 닫히면 사라져요).
     listener: Option<Weak<ListenCell>>,
@@ -152,7 +159,7 @@ fn seq_le(a: u32, b: u32) -> bool {
 
 /// TCP 조각 하나를 바이트로 만들어요(체크섬까지).
 #[allow(clippy::too_many_arguments)]
-fn build(src_ip: Ipv4, dst_ip: Ipv4, src_port: u16, dst_port: u16, seq: u32, ack: u32, flags: u8, window: u16, payload: &[u8]) -> Vec<u8> {
+fn build(src_ip: Addr, dst_ip: Addr, src_port: u16, dst_port: u16, seq: u32, ack: u32, flags: u8, window: u16, payload: &[u8]) -> Vec<u8> {
     let with_mss = flags & SYN != 0;
     let header_len = if with_mss { 24 } else { 20 };
     let mut s = Vec::with_capacity(header_len + payload.len());
@@ -168,10 +175,10 @@ fn build(src_ip: Ipv4, dst_ip: Ipv4, src_port: u16, dst_port: u16, seq: u32, ack
     if with_mss {
         // 옵션: MSS(종류 2, 길이 4) "한 조각에 이만큼까지 받을 수 있어요"
         s.extend_from_slice(&[2, 4]);
-        wire::push16(&mut s, OUR_MSS);
+        wire::push16(&mut s, our_mss(&dst_ip));
     }
     s.extend_from_slice(payload);
-    let sum = wire::checksum(&s, wire::pseudo_header_sum(src_ip, dst_ip, PROTO_TCP, s.len()));
+    let sum = wire::checksum(&s, wire::pseudo_sum(&src_ip, &dst_ip, PROTO_TCP, s.len()));
     wire::put16(&mut s, 16, sum);
     s
 }
@@ -227,7 +234,7 @@ impl Conn {
     }
 
     fn fail(&mut self, error: SysError, now: u64) {
-        crate::serial_println_limited!("[tcp] {}:{} {} 상태에서 끝남: {:?}", wire::IpFmt(self.remote), self.remote_port, self.state.name(), error);
+        crate::serial_println_limited!("[tcp] {}:{} {} 상태에서 끝남: {:?}", wire::AddrFmt(self.remote), self.remote_port, self.state.name(), error);
         if self.error.is_none() {
             self.error = Some(error);
         }
@@ -240,9 +247,9 @@ impl Conn {
 
 /// 만든 조각들을 IP 층으로 보내요. (17단계) 연결 락을 쥔 채로 불러요: 같은 연결의 조각이
 /// 다른 CPU의 조각과 순서가 뒤바뀌지 않게요. 카드에 알리기(문 두드리기)는 락을 놓은 뒤에 해요.
-fn send_all(remote: Ipv4, segments: Vec<Vec<u8>>) {
+fn send_all(local: &Addr, remote: Addr, segments: Vec<Vec<u8>>) {
     for s in segments {
-        let _ = super::ip_out(remote, PROTO_TCP, &s);
+        let _ = super::ip_out_any(local, remote, PROTO_TCP, &s);
     }
 }
 
@@ -259,7 +266,7 @@ pub static ACCEPT_CLASS: LockClass = LockClass::new("accept-queue", rank::ACCEPT
 pub struct ConnCell {
     pub id: u32,
     pub local_port: u16,
-    pub remote: Ipv4,
+    pub remote: Addr,
     pub remote_port: u16,
     /// 내가 건 연결이면 참(포트 장부에서 포트를 빌렸어요). accept로 들어온 연결은 거짓.
     client: bool,
@@ -272,6 +279,8 @@ pub type ConnRef = Arc<ConnCell>;
 pub struct ListenCell {
     pub id: u32,
     pub port: u16,
+    /// (35단계) 어떤 주소에서 오는 연결을 받나요(IPv4만, IPv6과 IPv4 둘 다, IPv6만)
+    pub fam: Fam,
     q: IrqLock<AcceptQ>,
 }
 
@@ -309,14 +318,19 @@ pub static SYN_DROPS: AtomicU64 = AtomicU64::new(0);
 pub static RETRANSMITS: AtomicU64 = AtomicU64::new(0);
 pub static RESETS_SENT: AtomicU64 = AtomicU64::new(0);
 
-fn bucket(local_port: u16, remote: Ipv4, remote_port: u16) -> usize {
-    let x = (local_port as u32) ^ ((remote_port as u32) << 16) ^ u32::from_be_bytes(remote).rotate_left(7);
+fn bucket(local_port: u16, remote: Addr, remote_port: u16) -> usize {
+    // (35단계) 16바이트 주소를 4바이트씩 섞어요. IPv4 매핑이면 마지막 4바이트가 IPv4 주소예요.
+    let mut h = 0u32;
+    for k in 0..4 {
+        h ^= u32::from_be_bytes([remote[4 * k], remote[4 * k + 1], remote[4 * k + 2], remote[4 * k + 3]]).rotate_left(7 * k as u32 + 7);
+    }
+    let x = (local_port as u32) ^ ((remote_port as u32) << 16) ^ h;
     (x.wrapping_mul(0x9E37_79B1) >> 26) as usize % BUCKETS
 }
 
 /// 이 주소의 가장 최근 연결을 찾아요(닫힌 것일 수도 있어요: 부르는 쪽이 상태를 봐요).
 /// 새 연결은 늘 뒤에 붙고, 같은 주소의 새 연결은 옛 연결이 닫힌 뒤에만 생기니 "가장 뒤의 것"이면 돼요.
-fn lookup(local_port: u16, remote: Ipv4, remote_port: u16) -> Option<ConnRef> {
+fn lookup(local_port: u16, remote: Addr, remote_port: u16) -> Option<ConnRef> {
     let b = HASH[bucket(local_port, remote, remote_port)].lock();
     b.iter().rev().find(|c| c.local_port == local_port && c.remote == remote && c.remote_port == remote_port).cloned()
 }
@@ -357,6 +371,12 @@ pub fn port_in_use(port: u16) -> bool {
     t.ports.contains_key(&port) || t.listeners.iter().any(|l| l.port == port)
 }
 
+/// (35단계) bind가 묻는 것: 이 포트를 이 종류로 쓸 수 있나요? IPv4와 "IPv6만" 소켓은 같은 포트를 나눠 써요.
+pub fn port_in_use_by(port: u16, fam: Fam) -> bool {
+    let t = TABLE.lock();
+    t.ports.contains_key(&port) || t.listeners.iter().any(|l| l.port == port && l.fam.clashes(fam))
+}
+
 /// 모든 연결을 하나씩(연결 락을 잡고) 봐요. netstat이 써요.
 pub fn for_each(mut f: impl FnMut(&Conn)) {
     for b in HASH.iter() {
@@ -373,7 +393,7 @@ pub fn next_timer() -> u64 {
     NEXT_TIMER.load(Ordering::Relaxed)
 }
 
-fn new_conn(id: u32, owner: u64, local_ip: Ipv4, local_port: u16, remote: Ipv4, remote_port: u16, state: State, now: u64) -> Conn {
+fn new_conn(id: u32, owner: u64, local_ip: Addr, local_port: u16, remote: Addr, remote_port: u16, state: State, now: u64) -> Conn {
     let iss = rdtsc() as u32;
     Conn {
         id,
@@ -415,8 +435,8 @@ fn new_conn(id: u32, owner: u64, local_ip: Ipv4, local_port: u16, remote: Ipv4, 
 
 /// (12단계) 내 쪽 포트를 정해서(bind 뒤 connect) 연결해요. 0이면 빈 포트를 골라요.
 /// 연결을 돌려주고, 맺어질 때까지는 부른 쪽이 기다려요(connect_result).
-pub fn connect(owner: u64, local_port: u16, remote: Ipv4, remote_port: u16) -> Result<ConnRef, SysError> {
-    if !super::config().configured() {
+pub fn connect(owner: u64, local_port: u16, remote: Addr, remote_port: u16) -> Result<ConnRef, SysError> {
+    if wire::is_v4(&remote) && !super::config().configured() {
         return Err(SysError::NetUnreachable);
     }
     if remote_port == 0 {
@@ -425,14 +445,14 @@ pub fn connect(owner: u64, local_port: u16, remote: Ipv4, remote_port: u16) -> R
     let local_port = if local_port == 0 { super::with_stack(|s| s.alloc_port()).ok_or(SysError::NoDevice)? } else { local_port };
     let id = super::alloc_socket_id();
     let now = now_ticks();
-    let conn = new_conn(id, owner, super::source_ip(remote), local_port, remote, remote_port, State::SynSent, now);
+    let conn = new_conn(id, owner, super::source_addr(&remote), local_port, remote, remote_port, State::SynSent, now);
     let cell = Arc::new(ConnCell { id, local_port, remote, remote_port, client: true, conn: IrqLock::named(&CONN_CLASS, conn) });
     insert(&cell);
     NEXT_TIMER.store(0, Ordering::Relaxed);
     let result = {
         let mut c = cell.conn.lock();
         let syn = c.segment(c.iss, SYN, &[]);
-        let r = super::ip_out(remote, PROTO_TCP, &syn);
+        let r = super::ip_out_any(&c.local_ip, remote, PROTO_TCP, &syn);
         if r.is_err() {
             c.state = State::Closed;
             c.closed_by_app = true;
@@ -478,7 +498,7 @@ pub fn send(cell: &ConnCell, bytes: &[u8]) -> Option<Result<usize, SysError>> {
         if c.retransmit_at != 0 {
             NEXT_TIMER.store(0, Ordering::Relaxed);
         }
-        send_all(c.remote, out);
+        send_all(&c.local_ip, c.remote, out);
         Some(Ok(n))
     };
     super::tx_later();
@@ -499,7 +519,7 @@ pub fn recv(cell: &ConnCell, buf: &mut [u8]) -> Option<Result<usize, SysError>> 
             // 창이 거의 닫혀 있었다면, 이제 비었다고 알려 줘야 상대가 다시 보내요(창 갱신).
             if was_small && matches!(c.state, State::Established | State::FinWait1 | State::FinWait2) {
                 let update = c.segment(c.snd_nxt, ACK, &[]);
-                send_all(c.remote, alloc::vec![update]);
+                send_all(&c.local_ip, c.remote, alloc::vec![update]);
                 sent = true;
             }
             Some(Ok(n))
@@ -555,7 +575,7 @@ pub fn close(cell: &ConnCell) {
             }
             _ => {}
         }
-        send_all(c.remote, out);
+        send_all(&c.local_ip, c.remote, out);
     }
     NEXT_TIMER.store(0, Ordering::Relaxed);
     super::tx_later();
@@ -571,7 +591,7 @@ pub fn shutdown_write(cell: &ConnCell) {
             c.fin_wanted = true;
             c.output(now, &mut out);
         }
-        send_all(c.remote, out);
+        send_all(&c.local_ip, c.remote, out);
     }
     NEXT_TIMER.store(0, Ordering::Relaxed);
     super::tx_later();
@@ -593,7 +613,7 @@ pub fn pending_bytes(cell: &ConnCell) -> usize {
 }
 
 /// (12단계) 내 주소와 포트, 상대 주소와 포트.
-pub fn endpoints(cell: &ConnCell) -> (Ipv4, u16, Ipv4, u16) {
+pub fn endpoints(cell: &ConnCell) -> (Addr, u16, Addr, u16) {
     let local_ip = cell.conn.lock().local_ip;
     (local_ip, cell.local_port, cell.remote, cell.remote_port)
 }
@@ -604,14 +624,14 @@ pub fn error_of(cell: &ConnCell) -> Option<SysError> {
 }
 
 /// (12단계) 포트를 열어 두고 연결을 기다려요(listen). 0이면 빈 포트를 골라요.
-pub fn listen(port: u16, owner: u64, backlog: usize) -> Result<ListenRef, SysError> {
+pub fn listen(port: u16, fam: Fam, owner: u64, backlog: usize) -> Result<ListenRef, SysError> {
     let port = if port == 0 { super::with_stack(|s| s.alloc_port()).ok_or(SysError::NoDevice)? } else { port };
     let mut t = TABLE.lock();
-    if t.ports.contains_key(&port) || t.listeners.iter().any(|l| l.port == port) {
+    if t.ports.contains_key(&port) || t.listeners.iter().any(|l| l.port == port && l.fam.clashes(fam)) {
         return Err(SysError::AddrInUse);
     }
     let q = AcceptQ { owner, backlog: backlog.clamp(1, 128), ready: VecDeque::new(), accepted_total: 0, closed: false };
-    let l = Arc::new(ListenCell { id: super::alloc_socket_id(), port, q: IrqLock::named(&ACCEPT_CLASS, q) });
+    let l = Arc::new(ListenCell { id: super::alloc_socket_id(), port, fam, q: IrqLock::named(&ACCEPT_CLASS, q) });
     t.listeners.push(l.clone());
     Ok(l)
 }
@@ -672,7 +692,7 @@ fn reset_and_close(c: &mut Conn, now: u64) {
     if !matches!(c.state, State::Closed | State::SynSent) {
         let reset = c.segment(c.snd_nxt, RST | ACK, &[]);
         RESETS_SENT.fetch_add(1, Ordering::Relaxed);
-        send_all(c.remote, alloc::vec![reset]);
+        send_all(&c.local_ip, c.remote, alloc::vec![reset]);
     }
     c.state = State::Closed;
     c.retransmit_at = 0;
@@ -685,9 +705,9 @@ fn reset_and_close(c: &mut Conn, now: u64) {
 // ---------------------------------------------------------------------------
 
 /// 받은 TCP 조각 처리
-pub fn receive(src: Ipv4, dst: Ipv4, data: &[u8]) {
+pub fn receive(src: Addr, dst: Addr, data: &[u8]) {
     super::STATS.tcp_in.fetch_add(1, Ordering::Relaxed);
-    if data.len() < 20 || wire::checksum(data, wire::pseudo_header_sum(src, dst, PROTO_TCP, data.len())) != 0 {
+    if data.len() < 20 || wire::checksum(data, wire::pseudo_sum(&src, &dst, PROTO_TCP, data.len())) != 0 {
         super::dropped();
         return;
     }
@@ -716,10 +736,19 @@ pub fn receive(src: Ipv4, dst: Ipv4, data: &[u8]) {
         }
     }
 
-    let configured = super::config().configured();
+    // (35단계) IPv6는 IPv4 주소가 없어도 돼요(링크 로컬, ::1).
+    let configured = super::config().configured() || !wire::is_v4(&src);
     // (12단계) listen 중인 포트로 온 새 연결 요청(SYN)이면 받아요.
     if flags & (SYN | ACK | RST) == SYN && configured {
-        let listener = TABLE.lock().listeners.iter().find(|l| l.port == dst_port).cloned();
+        // (35단계) IPv4로 온 것은 IPv4 소켓이 먼저, 없으면 IPv6 소켓(IPV6_V6ONLY가 아니면)이 받아요.
+        let listener = {
+            let t = TABLE.lock();
+            t.listeners
+                .iter()
+                .filter(|l| l.port == dst_port && l.fam.accepts(&src))
+                .min_by_key(|l| l.fam != Fam::V4)
+                .cloned()
+        };
         if let Some(l) = listener {
             let owner = {
                 let q = l.q.lock();
@@ -733,14 +762,14 @@ pub fn receive(src: Ipv4, dst: Ipv4, data: &[u8]) {
             let mut conn = new_conn(id, owner, dst, dst_port, src, src_port, State::SynReceived, now);
             conn.listener = Some(Arc::downgrade(&l));
             conn.snd_wnd = window;
-            conn.mss = parse_mss(&data[20..header_len]).unwrap_or(536).min(OUR_MSS as usize);
+            conn.mss = parse_mss(&data[20..header_len]).unwrap_or(536).min(our_mss(&src) as usize);
             conn.rcv_nxt = seq.wrapping_add(1);
             let cell = Arc::new(ConnCell { id, local_port: dst_port, remote: src, remote_port: src_port, client: false, conn: IrqLock::named(&CONN_CLASS, conn) });
             insert(&cell);
             NEXT_TIMER.store(0, Ordering::Relaxed);
             let c = cell.conn.lock();
             let syn_ack = c.segment(c.iss, SYN | ACK, &[]);
-            let _ = super::ip_out(src, PROTO_TCP, &syn_ack);
+            let _ = super::ip_out_any(&dst, src, PROTO_TCP, &syn_ack);
             return;
         }
     }
@@ -753,7 +782,7 @@ pub fn receive(src: Ipv4, dst: Ipv4, data: &[u8]) {
             build(dst, src, dst_port, src_port, 0, seq.wrapping_add(len), RST | ACK, 0, &[])
         };
         RESETS_SENT.fetch_add(1, Ordering::Relaxed);
-        let _ = super::ip_out(src, PROTO_TCP, &reset);
+        let _ = super::ip_out_any(&dst, src, PROTO_TCP, &reset);
     }
 }
 
@@ -784,7 +813,7 @@ fn segment_arrived(cell: &ConnRef, c: &mut Conn, seq: u32, ack: u32, flags: u8, 
         if flags & SYN != 0 && flags & ACK == 0 {
             // 상대가 SYN을 다시 보냈어요(내 SYN+ACK가 사라졌나 봐요). 다시 답해요.
             out.push(c.segment(c.iss, SYN | ACK, &[]));
-            send_all(c.remote, out);
+            send_all(&c.local_ip, c.remote, out);
             return;
         }
         if flags & ACK == 0 || ack != c.snd_nxt {
@@ -796,7 +825,7 @@ fn segment_arrived(cell: &ConnRef, c: &mut Conn, seq: u32, ack: u32, flags: u8, 
         c.retransmit_at = 0;
         c.retries = 0;
         c.rto = FIRST_RTO;
-        crate::serial_println_limited!("[tcp] {}:{} 에서 연결이 들어왔어요 (포트 {})", wire::IpFmt(c.remote), c.remote_port, c.local_port);
+        crate::serial_println_limited!("[tcp] {}:{} 에서 연결이 들어왔어요 (포트 {})", wire::AddrFmt(c.remote), c.remote_port, c.local_port);
         // (17단계) accept 대기열에 넣어요(연결 락 34 → 대기열 락 35 순서).
         let listener = c.listener.take().and_then(|w| w.upgrade());
         let queued = match listener {
@@ -827,9 +856,9 @@ fn segment_arrived(cell: &ConnRef, c: &mut Conn, seq: u32, ack: u32, flags: u8, 
             c.rcv_nxt = seq.wrapping_add(1);
             c.snd_una = ack;
             c.snd_wnd = window;
-            c.mss = parse_mss(options).unwrap_or(536).min(OUR_MSS as usize);
+            c.mss = parse_mss(options).unwrap_or(536).min(our_mss(&c.remote) as usize);
             c.state = State::Established;
-            crate::serial_println_limited!("[tcp] {}:{} 연결됨 ({}, 상대 MSS {})", wire::IpFmt(c.remote), c.remote_port, c.state.name(), c.mss);
+            crate::serial_println_limited!("[tcp] {}:{} 연결됨 ({}, 상대 MSS {})", wire::AddrFmt(c.remote), c.remote_port, c.state.name(), c.mss);
             c.retransmit_at = 0;
             c.retries = 0;
             c.rto = FIRST_RTO;
@@ -837,7 +866,7 @@ fn segment_arrived(cell: &ConnRef, c: &mut Conn, seq: u32, ack: u32, flags: u8, 
             c.output(now, &mut out);
             super::wake_key(c.id);
         }
-        send_all(c.remote, out);
+        send_all(&c.local_ip, c.remote, out);
         return;
     }
 
@@ -847,7 +876,7 @@ fn segment_arrived(cell: &ConnRef, c: &mut Conn, seq: u32, ack: u32, flags: u8, 
         c.state = State::Closed;
         c.retransmit_at = 0;
         RESETS_SENT.fetch_add(1, Ordering::Relaxed);
-        send_all(c.remote, alloc::vec![reset]);
+        send_all(&c.local_ip, c.remote, alloc::vec![reset]);
         return;
     }
 
@@ -918,7 +947,7 @@ fn segment_arrived(cell: &ConnRef, c: &mut Conn, seq: u32, ack: u32, flags: u8, 
         out.push(c.segment(c.snd_nxt, ACK, &[]));
     }
     c.output(now, &mut out);
-    send_all(c.remote, out);
+    send_all(&c.local_ip, c.remote, out);
 }
 
 /// SYN+ACK의 옵션에서 MSS를 찾아요. [종류, 길이, 값] 모양이고, 0은 끝, 1은 채움이에요.
@@ -995,7 +1024,7 @@ fn retransmit(c: &mut Conn, now: u64) {
         return;
     }
     if c.retries >= MAX_RETRIES {
-        crate::serial_println!("[tcp] {}:{} 응답 없음, 연결을 포기해요", wire::IpFmt(c.remote), c.remote_port);
+        crate::serial_println!("[tcp] {}:{} 응답 없음, 연결을 포기해요", wire::AddrFmt(c.remote), c.remote_port);
         c.fail(SysError::TimedOut, now);
         super::wake_key(c.id);
         return;
@@ -1019,7 +1048,7 @@ fn retransmit(c: &mut Conn, now: u64) {
         }
         c.output(now, &mut out);
     }
-    send_all(c.remote, out);
+    send_all(&c.local_ip, c.remote, out);
 }
 
 /// 주인 프로세스가 닫지 않고 끝나 버린 연결: RST를 보내 상대에게 알리고 치워요.
@@ -1056,6 +1085,32 @@ pub fn close_orphans() {
 }
 
 /// (19단계) listen 중인 (소켓 번호, 포트) 목록. /proc/net/tcp가 써요.
-pub fn listeners() -> alloc::vec::Vec<(u32, u16)> {
-    TABLE.lock().listeners.iter().map(|l| (l.id, l.port)).collect()
+pub fn listeners() -> alloc::vec::Vec<(u32, u16, Fam)> {
+    TABLE.lock().listeners.iter().map(|l| (l.id, l.port, l.fam)).collect()
+}
+
+/// (35단계) 소켓이 받는 주소 종류
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fam {
+    /// AF_INET 소켓: IPv4만
+    V4,
+    /// AF_INET6 소켓: IPv6과 IPv4(::ffff:a.b.c.d로 보여요) 둘 다
+    V6,
+    /// AF_INET6 + IPV6_V6ONLY: IPv6만
+    V6Only,
+}
+
+impl Fam {
+    pub fn accepts(self, from: &Addr) -> bool {
+        match self {
+            Fam::V4 => wire::is_v4(from),
+            Fam::V6 => true,
+            Fam::V6Only => !wire::is_v4(from),
+        }
+    }
+
+    /// 같은 포트를 함께 쓸 수 없나요? IPv4와 "IPv6만"끼리만 함께 써요.
+    pub fn clashes(self, other: Fam) -> bool {
+        !matches!((self, other), (Fam::V4, Fam::V6Only) | (Fam::V6Only, Fam::V4))
+    }
 }

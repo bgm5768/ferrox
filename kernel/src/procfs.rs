@@ -67,6 +67,9 @@ const K_NET_TCP6: u16 = 36;
 const K_NET_UDP6: u16 = 37;
 const K_NET_RAW: u16 = 38;
 const K_NET_RAW6: u16 = 39;
+/// (35단계)
+const K_NET_IF_INET6: u16 = 54;
+const K_NET_IPV6_ROUTE: u16 = 55;
 // /proc/sys
 const K_SYS_KERNEL: u16 = 41;
 const K_HOSTNAME: u16 = 42;
@@ -137,6 +140,8 @@ const NET: &[(u16, &str, u32)] = &[
     (K_NET_UDP6, "udp6", S_IFREG | 0o444),
     (K_NET_RAW, "raw", S_IFREG | 0o444),
     (K_NET_RAW6, "raw6", S_IFREG | 0o444),
+    (K_NET_IF_INET6, "if_inet6", S_IFREG | 0o444),
+    (K_NET_IPV6_ROUTE, "ipv6_route", S_IFREG | 0o444),
 ];
 
 const SYSVIPC: &[(u16, &str, u32)] = &[
@@ -178,8 +183,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "34.0-ferrox";
-pub const VERSION_TEXT: &str = "#34 SMP Ferrox stage 34 (hobby OS in Rust)";
+pub const RELEASE: &str = "35.0-ferrox";
+pub const VERSION_TEXT: &str = "#35 SMP Ferrox stage 35 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -797,6 +802,8 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         K_SYSVIPC_SEM => s = crate::sysvipc::proc_text("sem"),
         K_SYSVIPC_MSG => s = crate::sysvipc::proc_text("msg"),
         K_NET_DEV | K_NET_ROUTE | K_NET_TCP | K_NET_UDP | K_NET_ARP | K_NET_UNIX | K_NET_TCP6 | K_NET_UDP6 | K_NET_RAW | K_NET_RAW6 => crate::net::proc_text(id.kind - K_NET_DEV, &mut s),
+        K_NET_IF_INET6 => crate::net::proc_text(10, &mut s),
+        K_NET_IPV6_ROUTE => crate::net::proc_text(11, &mut s),
         K_HOSTNAME => {
             s = hostname();
             s.push('\n');

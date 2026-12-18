@@ -26,6 +26,7 @@
 pub mod arp;
 pub mod dhcp;
 pub mod icmp;
+pub mod ipv6;
 pub mod tcp;
 pub mod udp;
 pub mod wire;
@@ -42,10 +43,14 @@ use wire::{be16, ip_at, Ipv4, Mac, BROADCAST_IP, BROADCAST_MAC, ZERO_IP};
 /// 이더넷 헤더의 "다음은 무엇" 번호(EtherType)
 pub const ETH_IPV4: u16 = 0x0800;
 pub const ETH_ARP: u16 = 0x0806;
+/// (35단계)
+pub const ETH_IPV6: u16 = 0x86DD;
 /// IPv4 헤더의 "다음은 무엇" 번호(프로토콜)
 pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
+/// (35단계) IPv6의 ICMP
+pub const PROTO_ICMPV6: u8 = 58;
 
 /// 한 번에 보낼 수 있는 IP 패킷 크기(이더넷의 MTU)
 pub const MTU: usize = 1500;
@@ -174,6 +179,30 @@ pub fn source_ip(dst: Ipv4) -> Ipv4 {
     if dst[0] == 127 { dst } else { config().ip }
 }
 
+/// (35단계) TCP·UDP 모양 주소로: IPv4면 ::ffff:(내 IPv4), IPv6면 ipv6::source_for
+pub fn source_addr(dst: &wire::Addr) -> wire::Addr {
+    match wire::v4_of(dst) {
+        Some(v4) => wire::mapped(source_ip(v4)),
+        None => ipv6::source_for(dst),
+    }
+}
+
+/// (35단계) bind할 수 있는 내 주소인가요? (127.x, 내 IPv4, ::1, 내 IPv6 주소)
+pub fn is_local_addr(a: &wire::Addr) -> bool {
+    match wire::v4_of(a) {
+        Some(v4) => v4[0] == 127 || (present() && v4 == config().ip && config().configured()),
+        None => ipv6::is_mine(a),
+    }
+}
+
+/// (35단계) TCP가 쓰는 보내기: 주소가 IPv4 매핑이면 IPv4로, 아니면 IPv6로 내보내요.
+pub fn ip_out_any(src: &wire::Addr, dst: wire::Addr, protocol: u8, payload: &[u8]) -> Result<(), SysError> {
+    match wire::v4_of(&dst) {
+        Some(v4) => ip_out(v4, protocol, payload),
+        None => ipv6::out(src, &dst, protocol, payload),
+    }
+}
+
 pub struct Stack {
     pub mac: Mac,
     pub config: Config,
@@ -298,7 +327,7 @@ pub fn send_frame(dst: Mac, ethertype: u16, payload: &[u8]) {
 
 /// 앞 14바이트를 비워 둔 프레임에 이더넷 헤더를 채워서 보내요.
 /// 보내기 링에 넣기만 하고, 카드에 알리기는 flush_tx(문 두드리기)가 락 밖에서 해요.
-fn send_ready_frame(dst: Mac, ethertype: u16, frame: &mut [u8]) {
+pub(crate) fn send_ready_frame(dst: Mac, ethertype: u16, frame: &mut [u8]) {
     frame[0..6].copy_from_slice(&dst);
     frame[6..12].copy_from_slice(&mac());
     frame[12..14].copy_from_slice(&ethertype.to_be_bytes());
@@ -315,7 +344,9 @@ fn handle_frame(frame: &[u8]) {
     match be16(frame, 12) {
         ETH_ARP => arp::receive(payload),
         ETH_IPV4 => receive_ip(true, payload),
-        _ => dropped(), // IPv6 같은 건 모르니 버려요.
+        // (35단계)
+        ETH_IPV6 => ipv6::receive(true, payload),
+        _ => dropped(),
     }
 }
 
@@ -436,12 +467,12 @@ fn receive_ip(from_wire: bool, data: &[u8]) {
     let packet = &data[..total_len];
     let payload = &data[header_len..total_len];
     match protocol {
-        PROTO_TCP => tcp::receive(src, dst, payload),
+        PROTO_TCP => tcp::receive(wire::mapped(src), wire::mapped(dst), payload),
         PROTO_ICMP => {
             locked(|s| icmp::receive(s, src, dst, ttl, packet, payload));
         }
         PROTO_UDP => {
-            locked(|s| udp::receive(s, src, dst, packet, payload));
+            locked(|s| udp::receive(s, wire::mapped(src), wire::mapped(dst), packet, payload));
         }
         _ => dropped(),
     }
@@ -555,6 +586,8 @@ pub fn init() -> Result<(), &'static str> {
         serial_println!("[net] 명령줄 ip=: 고정 주소 {}/{} 게이트웨이 {} DNS {}",
             wire::IpFmt(c.ip), wire::IpFmt(c.mask), wire::IpFmt(c.gateway), wire::IpFmt(c.dns));
     }
+    // (35단계) IPv6 링크 로컬 주소(MAC에서 만들어요). 카드가 있으면 라우터에게 물어(RS) 전역 주소도 얻어요.
+    ipv6::init(card);
     let id = scheduler::spawn_kernel("net", net_task, 0).ok_or("cannot start the net task")?;
     scheduler::set_net_task(id);
     STACK_UP.store(true, Ordering::Relaxed);
@@ -635,7 +668,12 @@ fn net_task(_: usize) {
         // 2. 루프백 패킷(나에게 보낸 것)
         let looped = core::mem::take(&mut *LOOPBACK.lock());
         for frame in looped {
-            receive_ip(false, &frame[14..]);
+            // (35단계) IPv6 루프백 프레임은 EtherType 칸에 0x86DD를 적어 둬요(IPv4는 0).
+            if be16(&frame, 12) == ETH_IPV6 {
+                ipv6::receive(false, &frame[14..]);
+            } else {
+                receive_ip(false, &frame[14..]);
+            }
         }
         flush_tx();
         // 3. 타이머 일(틱이 바뀌었을 때만: 재전송 시각은 틱 단위예요)
@@ -643,6 +681,7 @@ fn net_task(_: usize) {
         if now != last_poll {
             last_poll = now;
             arp::poll(now);
+            ipv6::poll(now);
             tcp::poll(now);
             locked(|stack| stack.poll(now));
             if now >= last_cleanup + 100 {
@@ -835,7 +874,40 @@ fn hex_ip(ip: Ipv4) -> alloc::string::String {
     alloc::format!("{:02X}{:02X}{:02X}{:02X}", ip[3], ip[2], ip[1], ip[0])
 }
 
-/// kind: 0=dev 1=route 2=tcp 3=udp 4=arp 5=unix
+/// (35단계) /proc/net/tcp6 모양: 4바이트 묶음마다 작은 끝 u32로 찍어요(리눅스와 같아요).
+fn hex_ip6(ip: &wire::Addr) -> alloc::string::String {
+    let mut s = alloc::string::String::new();
+    for w in ip.chunks(4) {
+        s.push_str(&hex_ip([w[0], w[1], w[2], w[3]]));
+    }
+    s
+}
+
+fn tcp_state_num(st: tcp::State) -> u8 {
+    match st {
+        tcp::State::Established => 1,
+        tcp::State::SynSent => 2,
+        tcp::State::SynReceived => 3,
+        tcp::State::FinWait1 => 4,
+        tcp::State::FinWait2 => 5,
+        tcp::State::Closed => 7,
+        tcp::State::CloseWait => 8,
+        tcp::State::LastAck => 9,
+    }
+}
+
+/// (35단계) TCP 연결 줄(v6: tcp6 파일이면 IPv6 연결만, 아니면 IPv4만)
+fn tcp_conn_lines(v6: bool) -> alloc::vec::Vec<(wire::Addr, u16, wire::Addr, u16, u8, usize, u32)> {
+    let mut lines = alloc::vec::Vec::new();
+    tcp::for_each(|c| {
+        if wire::is_v4(&c.remote) != v6 {
+            lines.push((c.local_ip, c.local_port, c.remote, c.remote_port, tcp_state_num(c.state), c.recv_buf.len(), c.id));
+        }
+    });
+    lines
+}
+
+/// kind: 0=dev 1=route 2=tcp 3=udp 4=arp 5=unix 6=tcp6 7=udp6 8=raw 9=raw6 10=if_inet6 11=ipv6_route
 pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
     use core::fmt::Write;
     match kind {
@@ -866,25 +938,12 @@ pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
         2 => {
             s.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
             let mut n = 0;
-            for (id, port) in tcp::listeners() {
+            for (id, port, _) in tcp::listeners().into_iter().filter(|l| l.2 == tcp::Fam::V4) {
                 let _ = writeln!(s, "{:4}: 00000000:{:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {}", n, port, id);
                 n += 1;
             }
-            let mut lines = alloc::vec::Vec::new();
-            tcp::for_each(|c| {
-                let st = match c.state {
-                    tcp::State::Established => 1,
-                    tcp::State::SynSent => 2,
-                    tcp::State::SynReceived => 3,
-                    tcp::State::FinWait1 => 4,
-                    tcp::State::FinWait2 => 5,
-                    tcp::State::Closed => 7,
-                    tcp::State::CloseWait => 8,
-                    tcp::State::LastAck => 9,
-                };
-                lines.push((c.local_ip, c.local_port, c.remote, c.remote_port, st, c.recv_buf.len(), c.id));
-            });
-            for (lip, lp, rip, rp, st, rx, id) in lines {
+            for (lip, lp, rip, rp, st, rx, id) in tcp_conn_lines(false) {
+                let (lip, rip) = (wire::v4_of(&lip).unwrap_or(ZERO_IP), wire::v4_of(&rip).unwrap_or(ZERO_IP));
                 let _ = writeln!(
                     s,
                     "{:4}: {}:{:04X} {}:{:04X} {:02X} 00000000:{:08X} 00:00000000 00000000     0        0 {}",
@@ -895,7 +954,8 @@ pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
         }
         3 => {
             s.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
-            let list: alloc::vec::Vec<(u32, u16, u64)> = with_stack(|st| st.udp.sockets.iter().map(|x| (x.id, x.port, x.dropped)).collect()).unwrap_or_default();
+            let list: alloc::vec::Vec<(u32, u16, u64)> =
+                with_stack(|st| st.udp.sockets.iter().filter(|x| x.fam == tcp::Fam::V4).map(|x| (x.id, x.port, x.dropped)).collect()).unwrap_or_default();
             for (n, (id, port, dropped)) in list.into_iter().enumerate() {
                 let _ = writeln!(s, "{:4}: 00000000:{:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 {} 2 0000000000000000 {}", n, port, id, dropped);
             }
@@ -912,10 +972,42 @@ pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
                 );
             }
         }
-        // (19단계) IPv6는 없어요: 머리줄만(netstat이 파일을 찾아요). raw는 ping 같은 raw ICMP 소켓.
-        6 | 7 | 9 => {
+        // (35단계) tcp6·udp6·raw6. 듣는 소켓·데이터그램 소켓은 :: 에, 연결은 진짜 주소로 찍어요.
+        6 => {
             s.push_str("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+            let z = hex_ip6(&wire::V6_ANY);
+            let mut n = 0;
+            for (id, port, _) in tcp::listeners().into_iter().filter(|l| l.2 != tcp::Fam::V4) {
+                let _ = writeln!(s, "{:4}: {}:{:04X} {}:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {}", n, z, port, z, id);
+                n += 1;
+            }
+            for (lip, lp, rip, rp, st, rx, id) in tcp_conn_lines(true) {
+                let _ = writeln!(
+                    s,
+                    "{:4}: {}:{:04X} {}:{:04X} {:02X} 00000000:{:08X} 00:00000000 00000000     0        0 {}",
+                    n, hex_ip6(&lip), lp, hex_ip6(&rip), rp, st, rx, id
+                );
+                n += 1;
+            }
         }
+        7 | 9 => {
+            s.push_str("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
+            let z = hex_ip6(&wire::V6_ANY);
+            let list: alloc::vec::Vec<(u32, u16)> = with_stack(|st| {
+                if kind == 7 {
+                    st.udp.sockets.iter().filter(|x| x.fam != tcp::Fam::V4).map(|x| (x.id, x.port)).collect()
+                } else {
+                    st.icmp.raw6.iter().map(|r| (r.id, 58)).collect()
+                }
+            })
+            .unwrap_or_default();
+            for (n, (id, port)) in list.into_iter().enumerate() {
+                let _ = writeln!(s, "{:4}: {}:{:04X} {}:0000 07 00000000:00000000 00:00000000 00000000     0        0 {} 2 0000000000000000 0", n, z, port, z, id);
+            }
+        }
+        // (35단계) /proc/net/if_inet6, /proc/net/ipv6_route
+        10 => ipv6::proc_if_inet6(s),
+        11 => ipv6::proc_route(s),
         8 => {
             s.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
             let list: alloc::vec::Vec<u32> = with_stack(|st| st.icmp.raw.iter().map(|r| r.id).collect()).unwrap_or_default();

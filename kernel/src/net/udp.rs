@@ -6,7 +6,8 @@
 //! 사용자 프로그램은 "소켓"으로 UDP를 써요. 포트 하나를 빌리면(bind) 그 포트로 온 데이터그램이
 //! 소켓의 줄(큐)에 쌓이고, 프로그램이 recv로 하나씩 꺼내 가요. 줄이 꽉 차면 새로 온 건 버려요.
 
-use super::wire::{self, be16, Ipv4, BROADCAST_IP};
+use super::tcp::Fam;
+use super::wire::{self, be16, Addr, BROADCAST_IP};
 use super::{dhcp, icmp, Stack, PROTO_UDP};
 use crate::syscall::SysError;
 use alloc::collections::VecDeque;
@@ -16,7 +17,8 @@ use alloc::vec::Vec;
 const QUEUE_LIMIT: usize = 16;
 
 pub struct Datagram {
-    pub from: Ipv4,
+    /// (35단계) IPv4도 ::ffff:a.b.c.d 모양으로 담아요.
+    pub from: Addr,
     pub from_port: u16,
     pub data: Vec<u8>,
 }
@@ -24,6 +26,8 @@ pub struct Datagram {
 pub struct Socket {
     pub id: u32,
     pub port: u16,
+    /// (35단계) 어떤 주소에서 온 데이터그램을 받나요
+    pub fam: Fam,
     /// 이 소켓을 연 프로세스. 그 프로세스가 끝나면 소켓도 치워요.
     pub owner: u64,
     pub queue: VecDeque<Datagram>,
@@ -44,6 +48,11 @@ impl Udp {
         self.sockets.iter().any(|s| s.port == port)
     }
 
+    /// (35단계) IPv4 소켓과 "IPv6만" 소켓은 같은 포트를 나눠 써요.
+    pub fn port_in_use_by(&self, port: u16, fam: Fam) -> bool {
+        self.sockets.iter().any(|s| s.port == port && s.fam.clashes(fam))
+    }
+
     pub fn find(&mut self, id: u32) -> Option<&mut Socket> {
         self.sockets.iter_mut().find(|s| s.id == id)
     }
@@ -51,17 +60,22 @@ impl Udp {
 
 /// 포트를 빌려요. 0이면 빈 임시 포트를 골라 줘요. 커널이 쓰는 68번(DHCP)은 못 빌려요.
 pub fn bind(stack: &mut Stack, port: u16, owner: u64) -> Result<u32, SysError> {
+    bind_fam(stack, port, Fam::V4, owner)
+}
+
+/// (35단계) 주소 종류까지 정해서 포트를 빌려요(AF_INET6 소켓).
+pub fn bind_fam(stack: &mut Stack, port: u16, fam: Fam, owner: u64) -> Result<u32, SysError> {
     let port = if port == 0 { stack.alloc_port() } else { port };
     if port == dhcp::CLIENT_PORT {
         return Err(SysError::AddrInUse);
     }
     // 끝난 프로세스가 남긴 소켓이면 치우고 다시 줘요.
     stack.udp.sockets.retain(|s| !(s.port == port && !crate::scheduler::task_alive(s.owner)));
-    if stack.udp.port_in_use(port) {
+    if stack.udp.port_in_use_by(port, fam) {
         return Err(SysError::AddrInUse);
     }
     let id = stack.alloc_socket_id();
-    stack.udp.sockets.push(Socket { id, port, owner, queue: VecDeque::new(), dropped: 0 });
+    stack.udp.sockets.push(Socket { id, port, fam, owner, queue: VecDeque::new(), dropped: 0 });
     Ok(id)
 }
 
@@ -74,9 +88,10 @@ pub fn local_port(stack: &mut Stack, id: u32) -> Option<u16> {
 }
 
 /// UDP 데이터그램 하나를 만들어 IP 층에 넘겨요.
-pub fn send_from(stack: &mut Stack, src_port: u16, dst: Ipv4, dst_port: u16, data: &[u8]) -> Result<(), SysError> {
+pub fn send_from(stack: &mut Stack, src_port: u16, dst: Addr, dst_port: u16, data: &[u8]) -> Result<(), SysError> {
     let length = 8 + data.len();
-    if 20 + length > super::MTU {
+    let ip_header = if wire::is_v4(&dst) { 20 } else { 40 };
+    if ip_header + length > super::MTU {
         return Err(SysError::Invalid); // 조각내기는 안 해요. 1472바이트까지만.
     }
     let mut d = Vec::with_capacity(length);
@@ -85,15 +100,22 @@ pub fn send_from(stack: &mut Stack, src_port: u16, dst: Ipv4, dst_port: u16, dat
     wire::push16(&mut d, length as u16);
     wire::push16(&mut d, 0);
     d.extend_from_slice(data);
-    let mut sum = wire::checksum(&d, wire::pseudo_header_sum(stack.source_ip(dst), dst, PROTO_UDP, length));
+    let src = match wire::v4_of(&dst) {
+        Some(v4) => wire::mapped(stack.source_ip(v4)),
+        None => super::source_addr(&dst),
+    };
+    let mut sum = wire::checksum(&d, wire::pseudo_sum(&src, &dst, PROTO_UDP, length));
     if sum == 0 {
         sum = 0xffff; // UDP에서 0은 "체크섬 안 씀"이라는 뜻이라, 계산 결과가 0이면 0xFFFF로 보내요.
     }
     wire::put16(&mut d, 6, sum);
-    stack.send_ip(dst, PROTO_UDP, &d)
+    match wire::v4_of(&dst) {
+        Some(v4) => stack.send_ip(v4, PROTO_UDP, &d),
+        None => super::ipv6::out(&src, &dst, PROTO_UDP, &d),
+    }
 }
 
-pub fn send(stack: &mut Stack, id: u32, dst: Ipv4, dst_port: u16, data: &[u8]) -> Result<(), SysError> {
+pub fn send(stack: &mut Stack, id: u32, dst: Addr, dst_port: u16, data: &[u8]) -> Result<(), SysError> {
     let port = local_port(stack, id).ok_or(SysError::BadFd)?;
     if dst_port == 0 {
         return Err(SysError::Invalid);
@@ -123,7 +145,8 @@ pub fn take(stack: &mut Stack, id: u32) -> Option<Result<Datagram, SysError>> {
 }
 
 /// 받은 UDP 처리
-pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, ip_packet: &[u8], data: &[u8]) {
+/// (35단계) src·dst는 IPv4면 ::ffff:a.b.c.d예요. ip_packet은 ICMP "포트에 아무도 없어요"에 담을 원래 패킷.
+pub fn receive(stack: &mut Stack, src: Addr, dst: Addr, ip_packet: &[u8], data: &[u8]) {
     super::STATS.udp_in.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if data.len() < 8 {
         super::dropped();
@@ -138,19 +161,27 @@ pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, ip_packet: &[u8], data: 
     }
     let data = &data[..length];
     // 체크섬이 0이면 보낸 쪽이 계산하지 않은 거예요(UDP에서는 허락돼요).
-    if be16(data, 6) != 0 && wire::checksum(data, wire::pseudo_header_sum(src, dst, PROTO_UDP, length)) != 0 {
+    if be16(data, 6) != 0 && wire::checksum(data, wire::pseudo_sum(&src, &dst, PROTO_UDP, length)) != 0 {
         super::dropped();
         return;
     }
     let payload = &data[8..];
-    if dst_port == dhcp::CLIENT_PORT {
+    if dst_port == dhcp::CLIENT_PORT && wire::is_v4(&src) {
         dhcp::receive(stack, payload);
         return;
     }
-    if !stack.config.configured() {
+    let v4 = wire::is_v4(&src);
+    if v4 && !stack.config.configured() {
         return;
     }
-    match stack.udp.sockets.iter_mut().find(|s| s.port == dst_port) {
+    // (35단계) 같은 포트에 IPv4 소켓과 "IPv6만" 소켓이 함께 있을 수 있어요. 받을 수 있는 쪽으로(IPv4 소켓 먼저).
+    let found = stack
+        .udp
+        .sockets
+        .iter_mut()
+        .filter(|s| s.port == dst_port && s.fam.accepts(&src))
+        .min_by_key(|s| s.fam != Fam::V4);
+    match found {
         Some(socket) => {
             if socket.queue.len() >= QUEUE_LIMIT {
                 socket.dropped += 1;
@@ -161,7 +192,12 @@ pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, ip_packet: &[u8], data: 
         }
         None => {
             // 아무도 안 듣는 포트. 나에게 직접 온 것이면 "포트에 아무도 없어요"라고 알려 줘요.
-            if dst != BROADCAST_IP && dst != stack.config.subnet_broadcast() {
+            if !v4 {
+                if !wire::is_multicast6(&dst) {
+                    stack.udp.port_unreachable_sent += 1;
+                    super::ipv6::send_port_unreachable(&src, &dst, ip_packet);
+                }
+            } else if wire::v4_of(&dst) != Some(BROADCAST_IP) && wire::v4_of(&dst) != Some(stack.config.subnet_broadcast()) {
                 stack.udp.port_unreachable_sent += 1;
                 icmp::send_port_unreachable(stack, ip_packet);
             }

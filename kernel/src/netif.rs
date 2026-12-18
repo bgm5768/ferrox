@@ -376,8 +376,9 @@ fn error_msg(code: i32, request: &[u8], seq: u32, pid: u32, out: &mut Vec<u8>) {
 /// Ok(true)면 덤프(끝 표시를 붙여요), Ok(false)면 할 일을 했어요.
 fn handle(kind: u16, flags: u16, seq: u32, pid: u32, body: &[u8], out: &mut Vec<u8>) -> Result<bool, SysError> {
     let family = body.first().copied().unwrap_or(0);
-    // IPv6(10)는 없어요: 빈 덤프로 답해요.
     let v4 = family == 0 || family == 2 || family == 17;
+    // (35단계) IPv6(10) 주소와 경로도 알려 줘요.
+    let v6 = family == 0 || family == 10 || family == 17;
     match kind {
         RTM_GETLINK if flags & NLM_F_DUMP != 0 || body.len() >= 8 => {
             let only = if flags & NLM_F_DUMP == 0 { i32::from_le_bytes(body[4..8].try_into().unwrap()) as u32 } else { 0 };
@@ -406,6 +407,15 @@ fn handle(kind: u16, flags: u16, seq: u32, pid: u32, body: &[u8], out: &mut Vec<
                     let mut label = Vec::from(i.name.as_bytes());
                     label.push(0);
                     m.attr(3, &label); // IFA_LABEL
+                    m.finish(out);
+                }
+            }
+            if v6 {
+                for (index, ip, plen, scope, permanent) in net::ipv6::addrs() {
+                    let mut m = Msg::new(RTM_NEWADDR, NLM_F_MULTI, seq, pid);
+                    m.raw(&[10, plen, if permanent { 0x80 } else { 0 }, scope]);
+                    m.raw(&index.to_le_bytes());
+                    m.attr(1, &ip); // IFA_ADDRESS
                     m.finish(out);
                 }
             }
@@ -438,6 +448,23 @@ fn handle(kind: u16, flags: u16, seq: u32, pid: u32, body: &[u8], out: &mut Vec<
                     m.attr(1, &subnet); // RTA_DST
                     m.attr(7, &c.ip); // RTA_PREFSRC
                     m.attr(4, &2u32.to_le_bytes());
+                    m.finish(out);
+                }
+            }
+            if v6 {
+                for (dst, plen, gw, oif) in net::ipv6::routes() {
+                    let mut m = Msg::new(RTM_NEWROUTE, NLM_F_MULTI, seq, pid);
+                    let (proto, scope) = if gw.is_some() { (9, 0) } else { (2, 0) }; // ra / kernel
+                    m.raw(&[10, plen, 0, 0, 254, proto, scope, 1]);
+                    m.raw(&0u32.to_le_bytes());
+                    m.attr(15, &254u32.to_le_bytes());
+                    if plen != 0 {
+                        m.attr(1, &dst); // RTA_DST
+                    }
+                    if let Some(g) = gw {
+                        m.attr(5, &g); // RTA_GATEWAY
+                    }
+                    m.attr(4, &oif.to_le_bytes());
                     m.finish(out);
                 }
             }

@@ -1561,7 +1561,7 @@ fn sys_udp_send(fd: u64, ptr: u64, len: u64, addr: u64) -> SysResult {
     }
     let dst = wire::u32_to_ip((addr >> 16) as u32);
     let port = (addr & 0xffff) as u16;
-    net::with_stack(|s| udp::send(s, id, dst, port, data)).ok_or(SysError::NoDevice)??;
+    net::with_stack(|s| udp::send(s, id, wire::mapped(dst), port, data)).ok_or(SysError::NoDevice)??;
     net::kick();
     Ok(len)
 }
@@ -1577,7 +1577,7 @@ fn sys_udp_recv(fd: u64, ptr: u64, len: u64, timeout_ms: u64, from_out: u64) -> 
     let n = d.data.len().min(buf.len());
     buf[..n].copy_from_slice(&d.data[..n]);
     if from_out != 0 {
-        let addr = ((wire::ip_to_u32(d.from) as u64) << 16) | d.from_port as u64;
+        let addr = ((wire::ip_to_u32(wire::v4_of(&d.from).unwrap_or(wire::ZERO_IP)) as u64) << 16) | d.from_port as u64;
         unsafe { (from_out as *mut u64).write_unaligned(addr) };
     }
     Ok(n as u64)
@@ -1593,7 +1593,7 @@ fn sys_tcp_connect(ip: u64, port: u64, timeout_ms: u64) -> SysResult {
     if !net::stack_up() {
         return Err(SysError::NoDevice);
     }
-    let conn = tcp::connect(owner, 0, remote, port as u16)?;
+    let conn = tcp::connect(owner, 0, wire::mapped(remote), port as u16)?;
     net::kick();
     let result = net::wait_cond_mask(net::deadline_from_ms(timeout_ms.clamp(1, 120_000)), net::key_bit(conn.id), || tcp::connect_result(&conn));
     if let Err(e) = result {
@@ -1675,7 +1675,7 @@ fn sys_netstat(out: u64, max: u64) -> SysResult {
             _pad: 0,
             local_port: c.local_port,
             remote_port: c.remote_port,
-            remote_ip: wire::ip_to_u32(c.remote),
+            remote_ip: wire::ip_to_u32(wire::v4_of(&c.remote).unwrap_or(wire::ZERO_IP)),
             queued: c.recv_buf.len() as u32,
             owner: c.owner,
         });

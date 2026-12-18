@@ -38,6 +38,17 @@ pub struct Icmp {
     /// (19단계) 리눅스 프로그램의 raw ICMP 소켓(socket(AF_INET, SOCK_RAW, IPPROTO_ICMP), busybox ping).
     /// 받은 ICMP 패킷을 IP 헤더째로 소켓마다 한 부씩 넣어 둬요.
     pub raw: Vec<RawSock>,
+    /// (35단계) raw ICMPv6 소켓(socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6), busybox ping6).
+    /// IPv4와 달리 IP 헤더 없이 ICMPv6 메시지만 받아요(리눅스와 같아요).
+    pub raw6: Vec<RawSock6>,
+}
+
+pub struct RawSock6 {
+    pub id: u32,
+    /// (보낸 곳, 홉 제한, ICMPv6 메시지)
+    pub queue: VecDeque<(super::wire::Ip6, u8, Vec<u8>)>,
+    /// ICMP6_FILTER: 비트가 켜진 종류는 막아요(struct icmp6_filter와 같은 모양)
+    pub filter: [u32; 8],
 }
 
 pub struct RawSock {
@@ -50,7 +61,7 @@ const RAW_QUEUE: usize = 64;
 
 impl Icmp {
     pub fn new() -> Icmp {
-        Icmp { waits: Vec::new(), echo_replied: 0, raw: Vec::new() }
+        Icmp { waits: Vec::new(), echo_replied: 0, raw: Vec::new(), raw6: Vec::new() }
     }
 }
 
@@ -181,5 +192,53 @@ pub fn receive(stack: &mut Stack, src: Ipv4, dst: Ipv4, ttl: u8, ip_packet: &[u8
             }
         }
         _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// (35단계) raw ICMPv6 소켓
+// ---------------------------------------------------------------------------
+
+pub fn raw6_open(stack: &mut Stack) -> u32 {
+    let id = stack.alloc_socket_id();
+    stack.icmp.raw6.push(RawSock6 { id, queue: VecDeque::new(), filter: [0; 8] });
+    id
+}
+
+pub fn raw6_close(stack: &mut Stack, id: u32) {
+    stack.icmp.raw6.retain(|r| r.id != id);
+}
+
+pub fn raw6_set_filter(stack: &mut Stack, id: u32, filter: [u32; 8]) {
+    if let Some(r) = stack.icmp.raw6.iter_mut().find(|r| r.id == id) {
+        r.filter = filter;
+    }
+}
+
+pub fn raw6_take(stack: &mut Stack, id: u32, peek: bool) -> Option<(super::wire::Ip6, u8, Vec<u8>)> {
+    let r = stack.icmp.raw6.iter_mut().find(|r| r.id == id)?;
+    if peek { r.queue.front().cloned() } else { r.queue.pop_front() }
+}
+
+pub fn raw6_peek_len(stack: &mut Stack, id: u32) -> Option<usize> {
+    stack.icmp.raw6.iter().find(|r| r.id == id).and_then(|r| r.queue.front().map(|p| p.2.len()))
+}
+
+/// 받은 ICMPv6 메시지를 거르개를 지나는 소켓마다 한 부씩
+pub fn raw6_deliver(stack: &mut Stack, src: &super::wire::Ip6, hop: u8, msg: &[u8]) {
+    let kind = msg[0] as usize;
+    let mut any = false;
+    for r in stack.icmp.raw6.iter_mut() {
+        if r.filter[kind >> 5] & (1 << (kind & 31)) != 0 {
+            continue;
+        }
+        if r.queue.len() >= RAW_QUEUE {
+            r.queue.pop_front();
+        }
+        r.queue.push_back((*src, hop, msg.to_vec()));
+        any = true;
+    }
+    if any {
+        super::wake_users();
     }
 }

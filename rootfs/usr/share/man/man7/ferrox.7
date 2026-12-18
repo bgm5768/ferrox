@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-18 "Ferrox 34" "Ferrox Manual"
+.TH FERROX 7 2026-12-18 "Ferrox 35" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -314,6 +314,26 @@ clinux               check them all (67 checks)
 clinux timerfd sem   check some groups
 ipcs; ipcs -l
 .EE
+.SH IPV6
+eth0 gets a link-local address (fe80::, made from its MAC) and, when a
+router sends a router advertisement, a global address from its prefix
+(SLAAC; QEMU's router gives fec0::/64). Neighbor discovery finds MAC
+addresses. TCP and UDP work over IPv6 with
+.B AF_INET6
+sockets; a socket bound to :: also takes IPv4 clients as ::ffff:a.b.c.d
+unless
+.B IPV6_V6ONLY
+is set. ::1 always works, also without a network card.
+.PP
+.EX
+ip -6 addr; ip -6 route; ifconfig eth0
+ping6 -c 3 fec0::2
+python3 -m http.server --bind :: 8000
+.EE
+.PP
+No duplicate address detection, multicast listener reports, fragments,
+extension headers other than skipping hop-by-hop/routing/destination
+options, privacy addresses or DHCPv6.
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -335,6 +355,9 @@ a virtio-mmio device (written by Firecracker and QEMU microvm).
 .TP
 .B ip=ADDR::GATEWAY:MASK::eth0:off[:DNS]
 a fixed network address instead of DHCP.
+.TP
+.B ipv6=ADDR/LEN[,GATEWAY]
+a fixed IPv6 address instead of SLAAC (see IPV6).
 .TP
 .B ferrox.time=SECONDS
 the time (seconds since 1970) when the machine has no RTC.
@@ -394,7 +417,7 @@ notes for every stage.
 .B /proc/audit, /proc/audit_status
 the kernel's audit log and its counters.
 .SH LIMITS
-No IPv6, no C compiler, no ext4 or other Linux file systems (only MyFS),
+No C compiler, no ext4 or other Linux file systems (only MyFS),
 and the console font has no Korean characters.
 .SH SEE ALSO
 .BR bash (1),

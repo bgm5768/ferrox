@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **34단계**까지 왔어요. 커널은 약 35,600줄, 리눅스 시스템 호출은 약 229개이고, 자동 테스트 348개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **35단계**까지 왔어요. 커널은 약 37,000줄, 리눅스 시스템 호출은 약 229개이고, 자동 테스트 356개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -134,7 +134,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 - **CPU 여러 개에서 더 빠르게**: 페이지 폴트·fork/exec·파일 시스템을 BKL 밖으로, EPOLLEXCLUSIVE, RFS/aRFS, fork 뒤 `MAP_SHARED` 익명 메모리 나눠 쓰기. 작은 VM에서 먼저 잘 돌게 한 뒤에 해요.
 - **IOAPIC**: 나머지 장치 인터럽트를 여러 CPU로
 - **진짜 PC에서 켜기**: NVMe, ACPI 전체(AML 해석기)
-- **네트워크**: IPv6, TCP 강화(혼잡 제어, 순서가 바뀐 조각 다시 맞추기, TIME_WAIT), 이름 풀이 다듬기(`nslookup localhost`가 아직 안 돼요)
+- **네트워크**: TCP 강화(혼잡 제어, 순서가 바뀐 조각 다시 맞추기, TIME_WAIT), 이름 풀이 다듬기(`nslookup localhost`가 아직 안 돼요)
 - **파일 시스템**: 저널, ext2 읽기
 - **메모리**: 스왑, 메모리 cgroup
 - **보안**: SMAP(먼저 copy_from_user 같은 통로 만들기)
@@ -187,7 +187,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | timerfd, signalfd, inotify | Node.js(libuv), 파일 감시, 데몬 | **[34][일부]** `timerfd`(5가지 시계, 절대 시각, 반복), `signalfd`, `inotify`(만들기·바꾸기·닫기·옮기기·지우기, 같은 쿠키, `IN_IGNORED`). `IN_ACCESS`·`IN_OPEN`·`fanotify`는 앞으로 |
 | 그 밖의 시스템 호출 | 프로그램을 고치지 않고 옮기기 | **[34]** `waitid`, `preadv`·`pwritev`(2), `copy_file_range`, `close_range`, `sched_*`(실시간 정책은 `EPERM`), `mlock` 무리 |
 | TCP 강화 | 느린 회선과 많은 접속 | 앞으로 |
-| IPv6 | 요즘 클라우드 | 앞으로 |
+| IPv6 | 요즘 클라우드 | **[35][일부]** 링크 로컬·SLAAC 주소(명령줄 `ipv6=`로 고정도), 이웃 찾기, ICMPv6(`ping6`), TCP·UDP `AF_INET6`, `::`에 묶으면 IPv4도(매핑 주소), `IPV6_V6ONLY`, `/proc/net/if_inet6`·`tcp6`, `ip -6`. DAD·MLD·조각·DHCPv6는 앞으로 |
 | OOM, 스왑 | 오래 돌아도 멈추지 않게 | **[33][일부]** 메모리가 모자라면 가장 많이 쓰는 프로세스를 끝내요(`oom_score_adj`, `dmesg`·감사 기록). `setrlimit`·`prlimit64`로 주소 공간·파일 수·파일 크기·CPU 시간·프로세스 수 한도, `/proc/<pid>/limits`. 스왑과 메모리 cgroup은 앞으로 |
 | 시계 + NTP | 로그 시각, TLS 인증서 확인 | **[11][23][29]** RTC, 23단계부터 RTC가 없으면 명령줄 `ferrox.time=`. 21단계부터 curl이 인증서 날짜를 이 시계로 확인해요. 29단계부터 `ferrox.ntp=`로 부팅 때 `sntp -s`와 `ntpd`, `adjtimex`·`clock_adjtime`, KVM이면 kvmclock 벽시계(시험 못 함). 천천히 밀기(slew)는 없어요 |
 

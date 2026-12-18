@@ -107,6 +107,8 @@ pub mod rank {
     pub const ACCEPT: u8 = 35;
     /// (17단계) ARP 표
     pub const ARP: u8 = 36;
+    /// (35단계) IPv6 이웃 표(NDP)와 내 IPv6 주소
+    pub const NDP: u8 = 37;
     /// (17단계) 루프백(나에게 보낸 패킷) 줄
     pub const LOOPBACK: u8 = 38;
     pub const SCHED: u8 = 50;

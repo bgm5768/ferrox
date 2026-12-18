@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 34!
+Welcome to Ferrox stage 35!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -280,6 +280,17 @@ sched_* calls, and System V shared memory, semaphores and message queues
   clinux inotify shm                   just some groups
   python3 -c 'import os; print(os.memfd_create("x"))'
   ipcs                                 System V IPC objects
+
+New in stage 35: IPv6. eth0 gets a link-local fe80:: address and a global
+address from the router's advertisement (QEMU: fec0::/64), neighbor
+discovery finds MAC addresses, and TCP and UDP work over AF_INET6 sockets.
+A socket on :: also accepts IPv4 clients (as ::ffff:a.b.c.d) unless
+IPV6_V6ONLY is set. ipv6=ADDR/LEN[,GATEWAY] on the kernel command line fixes
+the address. Try:
+  ip -6 addr; ip -6 route              addresses and routes
+  ping6 -c 3 fec0::2                   ping the QEMU router (= the host)
+  ping6 -c 3 ::1                       loopback
+  cat /proc/net/if_inet6 /proc/net/tcp6
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

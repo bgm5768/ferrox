@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (34.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 34.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (35.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 35.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 34.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 35.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n34.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n35.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1687,7 +1687,7 @@ def stage23_tests(check):
         m.quit()
 
     # 2. DHCP 없이 명령줄 ip=로 고정 주소(Firecracker 방식)
-    m = SerialMachine(["-append", "ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off:10.0.2.3"], {})
+    m = SerialMachine(["-append", "ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off:10.0.2.3 ipv6=fec0::35/64,fec0::2"], {})
     try:
         up = m.boot(120)
         boot = m.output()
@@ -1697,6 +1697,10 @@ def stage23_tests(check):
               "\n".join(l for l in boot.split("\n") if "net]" in l or "dhcp" in l.lower() or "static" in l))
         out = m.run("ping -c 1 10.0.2.2") if up else ""
         check("microvm: the static address reaches the gateway (ping 10.0.2.2)", "1 packets received" in (out or ""), out or "")
+        out = (m.run("ip -6 addr show dev eth0; ping6 -c 1 fec0::2") or "") if up else ""
+        check("microvm (35): ipv6= on the command line sets a fixed IPv6 address and gateway, ping6 fec0::2 works over virtio-net",
+              "[net6] 명령줄 ipv6=: 고정 주소 fec0::35/64" in boot and "inet6 fec0::35/64 scope global" in out
+              and "1 packets received" in out, out)
     finally:
         m.quit()
 
@@ -2028,6 +2032,49 @@ def stage32_main(m, check):
     out = m.run("cat /proc/partitions; ls -l /dev | grep '^b'; cat /proc/filesystems | grep -c tmpfs") or ""
     check("disks: /proc/partitions and /dev list the block devices as brw-rw---- root disk",
           "#blocks" in out and bool(re.search(r"^brw-rw----\s+1 root\s+disk\s+\d+,\s+\d+ .* (hd|vd)[a-z]\s*$", out, re.M)), out)
+
+
+def stage35_main(m, check):
+    """(35단계) IPv6: 링크 로컬·SLAAC 주소, 이웃 찾기, ping6, AF_INET6 TCP·UDP, IPv4 매핑 주소, IPV6_V6ONLY, /proc/net, ip -6."""
+    out = m.run("sleep 2; cat /proc/net/if_inet6; ip -6 addr; ip -6 route; ifconfig eth0 | grep inet6", 60) or ""
+    check("IPv6: eth0 gets a link-local fe80:: address from its MAC and a global fec0:: address from the router's RA (SLAAC), ::1 on lo",
+          bool(re.search(r"^0{31}1 01 80 10 80\s+lo$", out, re.M)) and bool(re.search(r"^fe80[0-9a-f]{28} 02 40 20 80\s+eth0$", out, re.M))
+          and bool(re.search(r"^fec0[0-9a-f]{28} 02 40 00 00\s+eth0$", out, re.M))
+          and bool(re.search(r"inet6 fec0::[0-9a-f:]+/64 scope global dynamic", out)) and "inet6 ::1/128 scope host" in out, out)
+    check("IPv6: ip -6 route shows the prefix routes and the default route through the router (fe80::2)",
+          "fec0::/64 dev eth0" in out and "fe80::/64 dev eth0" in out and "default via fe80::2 dev eth0" in out
+          and bool(re.search(r"inet6 addr: fe80::[0-9a-f:]+/64 Scope:Link", out)), out)
+    out = m.run("ping6 -c 2 ::1; ping6 -c 2 fec0::2", 60) or ""
+    check("ping6: ::1 answers with hop limit 64 and the QEMU router fec0::2 answers (neighbor discovery finds its MAC)",
+          out.count("2 packets received") == 2 and "from ::1: seq=1 ttl=64" in out and "from fec0::2: seq=1 ttl=255" in out, out)
+    script = b"""import socket
+print('has35', socket.has_ipv6)
+s = socket.socket(socket.AF_INET6); s.bind(('::1', 0)); s.listen(); p = s.getsockname()[1]
+c = socket.create_connection(('::1', p)); a, peer = s.accept(); c.sendall(b'six' * 1000); d = b''
+while len(d) < 3000: d += a.recv(4096)
+print('tcp35', d == b'six' * 1000, peer[0], c.getpeername()[1] == p, a.family == socket.AF_INET6)
+u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); u.bind(('::', 0)); q = u.getsockname()[1]
+socket.socket(socket.AF_INET6, socket.SOCK_DGRAM).sendto(b'u6', ('::1', q)); print('udp35', u.recvfrom(9))
+socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'u4', ('127.0.0.1', q)); print('udp35', u.recvfrom(9))
+d = socket.socket(socket.AF_INET6); d.bind(('', 0)); d.listen(); r = d.getsockname()[1]
+socket.create_connection(('127.0.0.1', r)); print('mapped35', d.accept()[1][0])
+o = socket.socket(socket.AF_INET6); o.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1); o.bind(('', 0)); o.listen(); t = o.getsockname()[1]
+try: socket.create_connection(('127.0.0.1', t), timeout=3); print('v6only35 reached')
+except OSError as e: print('v6only35', e.errno)
+f = socket.socket(); f.bind(('0.0.0.0', t)); f.listen(); print('v4same35 ok', o.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY))
+print('lookup35', socket.getaddrinfo('ip6-localhost', 80, socket.AF_INET6)[0][4][0])
+"""
+    out = (m.run("python3 /tmp/t35.py; rm -f /tmp/t35.py", 120) or "") if put_file(m, "/tmp/t35.py", script) else "put_file failed"
+    check("Python: socket.has_ipv6, TCP over ::1 (3000 bytes), getpeername gives ::1, AF_INET6 sockets",
+          "has35 True" in out and "tcp35 True ::1 True True" in out, out)
+    check("UDP over IPv6: a socket bound to :: gets datagrams from ::1 and, as ::ffff:127.0.0.1, from IPv4",
+          "udp35 (b'u6', ('::1'," in out and "udp35 (b'u4', ('::ffff:127.0.0.1'," in out, out)
+    check("dual stack: an IPv6 listener on :: accepts IPv4 clients (::ffff:127.0.0.1); IPV6_V6ONLY refuses them (ECONNREFUSED) and lets IPv4 bind the same port",
+          "mapped35 ::ffff:127.0.0.1" in out and "v6only35 111" in out and "v4same35 ok 1" in out and "lookup35 ::1" in out, out)
+    out = m.run("timeout 8 nc -l -p 7035 -e echo hello35 & sleep 1; netstat -ltn | grep 7035; grep -c ':1B7B ' /proc/net/tcp6; "
+                "timeout 5 nc ::1 7035 </dev/null; echo rc=$?; wait", 60) or ""
+    check("busybox nc listens on :: (netstat shows :::7035, /proc/net/tcp6 has it) and nc ::1 connects",
+          ":::7035" in out and "hello35" in out and "rc=0" in out, out)
 
 
 def stage34_main(m, check):
@@ -2732,6 +2779,7 @@ def main():
         stage32_main(m, check)
         stage33_main(m, check)
         stage34_main(m, check)
+        stage35_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

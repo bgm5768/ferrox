@@ -117,3 +117,194 @@ impl fmt::Display for MacFmt {
         write!(f, "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
     }
 }
+
+// ---------------------------------------------------------------------------
+// (35단계) IPv6 주소(16바이트)
+// ---------------------------------------------------------------------------
+
+/// IPv6 주소 16바이트. 화면에는 2바이트씩 16진수 8칸(fe80::5054:ff:fe12:3456)으로 써요.
+pub type Ip6 = [u8; 16];
+
+/// (35단계) TCP·UDP 안에서 쓰는 주소. IPv4도 IPv6 모양으로 담아요: ::ffff:a.b.c.d("IPv4 매핑 주소").
+/// 그래서 TCP·UDP는 주소가 하나의 모양이고, 보낼 때만 v4인지 v6인지 보고 다른 길로 내보내요.
+pub type Addr = Ip6;
+
+pub const V6_ANY: Ip6 = [0; 16];
+pub const V6_LOOPBACK: Ip6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+/// 같은 링크의 모든 노드 ff02::1, 모든 라우터 ff02::2
+pub const V6_ALL_NODES: Ip6 = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub const V6_ALL_ROUTERS: Ip6 = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+/// IPv4를 ::ffff:a.b.c.d로
+pub const fn mapped(v4: Ipv4) -> Addr {
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, v4[0], v4[1], v4[2], v4[3]]
+}
+
+/// ::ffff:a.b.c.d면 a.b.c.d
+pub fn v4_of(a: &Addr) -> Option<Ipv4> {
+    if a[..10] == [0; 10] && a[10] == 0xff && a[11] == 0xff {
+        Some([a[12], a[13], a[14], a[15]])
+    } else {
+        None
+    }
+}
+
+pub fn is_v4(a: &Addr) -> bool {
+    v4_of(a).is_some()
+}
+
+pub fn ip6_at(data: &[u8], at: usize) -> Ip6 {
+    let mut ip = [0; 16];
+    ip.copy_from_slice(&data[at..at + 16]);
+    ip
+}
+
+/// 루프백 주소인가요? (127.x 또는 ::1)
+pub fn is_loopback(a: &Addr) -> bool {
+    match v4_of(a) {
+        Some(v4) => v4[0] == 127,
+        None => *a == V6_LOOPBACK,
+    }
+}
+
+pub fn is_unspecified(a: &Addr) -> bool {
+    *a == V6_ANY || *a == mapped(ZERO_IP)
+}
+
+pub fn is_multicast6(a: &Ip6) -> bool {
+    a[0] == 0xff
+}
+
+pub fn is_link_local6(a: &Ip6) -> bool {
+    a[0] == 0xfe && a[1] & 0xc0 == 0x80
+}
+
+/// (35단계) 가짜 헤더 합: 두 주소가 다 IPv4 매핑이면 IPv4 가짜 헤더, 아니면 IPv6 가짜 헤더
+/// (출발지 16 | 도착지 16 | 길이 4바이트 | 0 0 0 다음 헤더).
+pub fn pseudo_sum(src: &Addr, dst: &Addr, protocol: u8, length: usize) -> u32 {
+    if let (Some(s), Some(d)) = (v4_of(src), v4_of(dst)) {
+        return pseudo_header_sum(s, d, protocol, length);
+    }
+    let mut sum = 0u32;
+    for pair in src.chunks_exact(2).chain(dst.chunks_exact(2)) {
+        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    }
+    sum += (length as u32) >> 16;
+    sum += (length as u32) & 0xffff;
+    sum += protocol as u32;
+    sum
+}
+
+/// 화면에 찍기(RFC 5952): 가장 긴 0 칸들을 ::로 줄이고, IPv4 매핑은 ::ffff:1.2.3.4
+pub struct Ip6Fmt(pub Ip6);
+
+impl fmt::Display for Ip6Fmt {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let a = &self.0;
+        if let Some(v4) = v4_of(a) {
+            return write!(f, "::ffff:{}", IpFmt(v4));
+        }
+        let w: [u16; 8] = core::array::from_fn(|i| u16::from_be_bytes([a[2 * i], a[2 * i + 1]]));
+        // 가장 긴 0 칸 묶음(2칸 이상)
+        let (mut best, mut best_len, mut i) = (8usize, 0usize, 0usize);
+        while i < 8 {
+            if w[i] == 0 {
+                let start = i;
+                while i < 8 && w[i] == 0 {
+                    i += 1;
+                }
+                if i - start > best_len && i - start >= 2 {
+                    best = start;
+                    best_len = i - start;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while i < 8 {
+            if i == best {
+                f.write_str("::")?;
+                i += best_len;
+                continue;
+            }
+            if i > 0 && i != best + best_len {
+                f.write_str(":")?;
+            }
+            write!(f, "{:x}", w[i])?;
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+/// TCP·UDP 주소 찍기: IPv4 매핑이면 1.2.3.4, 아니면 [IPv6]
+pub struct AddrFmt(pub Addr);
+
+impl fmt::Display for AddrFmt {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match v4_of(&self.0) {
+            Some(v4) => write!(f, "{}", IpFmt(v4)),
+            None => write!(f, "[{}]", Ip6Fmt(self.0)),
+        }
+    }
+}
+
+/// 글자 → IPv6 주소. "::1", "fe80::1", "::ffff:1.2.3.4"
+pub fn parse_ip6(s: &str) -> Option<Ip6> {
+    let (head, tail) = match s.find("::") {
+        Some(i) => (&s[..i], Some(&s[i + 2..])),
+        None => (s, None),
+    };
+    fn groups(part: &str, out: &mut Vec<u16>, allow_v4: bool) -> Option<()> {
+        if part.is_empty() {
+            return Some(());
+        }
+        let pieces: Vec<&str> = part.split(':').collect();
+        for (k, p) in pieces.iter().enumerate() {
+            if allow_v4 && k == pieces.len() - 1 && p.contains('.') {
+                let mut v = [0u8; 4];
+                let mut n = 0;
+                for q in p.split('.') {
+                    if n == 4 {
+                        return None;
+                    }
+                    v[n] = q.parse().ok()?;
+                    n += 1;
+                }
+                if n != 4 {
+                    return None;
+                }
+                out.push(u16::from_be_bytes([v[0], v[1]]));
+                out.push(u16::from_be_bytes([v[2], v[3]]));
+            } else {
+                if p.is_empty() || p.len() > 4 {
+                    return None;
+                }
+                out.push(u16::from_str_radix(p, 16).ok()?);
+            }
+        }
+        Some(())
+    }
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    groups(head, &mut a, tail.is_none())?;
+    if let Some(t) = tail {
+        groups(t, &mut b, true)?;
+        if a.len() + b.len() > 7 {
+            return None;
+        }
+        while a.len() + b.len() < 8 {
+            a.push(0);
+        }
+    }
+    a.extend(b);
+    if a.len() != 8 {
+        return None;
+    }
+    let mut ip = [0u8; 16];
+    for (i, w) in a.iter().enumerate() {
+        ip[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
+    }
+    Some(ip)
+}
