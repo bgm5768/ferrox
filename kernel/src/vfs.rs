@@ -832,11 +832,15 @@ pub fn create(path: &str, perm: u32) -> Result<FileId, SysError> {
     may_create(dir, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
-    match dir {
+    let r = match dir {
         FileId::Ram(d) => Ok(FileId::Ram(ram(|r| r.create(d, &name, perm, c.euid, gid))?)),
         FileId::Disk(s, d) => Ok(FileId::Disk(s, disk(s, |x| x.create(d, &name, perm, c.euid, gid))?)),
         _ => Err(SysError::Access),
+    };
+    if r.is_ok() {
+        crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, false);
     }
+    r
 }
 
 pub fn mkdir(path: &str, perm: u32) -> Result<(), SysError> {
@@ -848,11 +852,15 @@ pub fn mkdir(path: &str, perm: u32) -> Result<(), SysError> {
     if meta(dir)?.mode & S_ISGID != 0 {
         perm |= S_ISGID; // setgid 디렉터리 안의 새 디렉터리도 setgid를 물려받아요.
     }
-    match dir {
+    let r = match dir {
         FileId::Ram(d) => ram(|r| r.mkdir(d, &name, perm, c.euid, gid)).map(|_| ()),
         FileId::Disk(s, d) => disk(s, |x| x.mkdir(d, &name, perm, c.euid, gid)).map(|_| ()),
         _ => Err(SysError::Access),
+    };
+    if r.is_ok() {
+        crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, true);
     }
+    r
 }
 
 /// mknod/mkfifo: 이름 붙은 파이프만 만들 수 있어요(장치 파일은 /dev에 이미 있어요).
@@ -862,11 +870,15 @@ pub fn mkfifo(path: &str, perm: u32) -> Result<(), SysError> {
     may_create(dir, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
-    match dir {
+    let r = match dir {
         FileId::Ram(d) => ram(|r| r.mkfifo(d, &name, perm, c.euid, gid)).map(|_| ()),
         FileId::Disk(s, d) => disk(s, |x| x.mknod(d, &name, S_IFIFO | perm, c.euid, gid)).map(|_| ()),
         _ => Err(SysError::Access),
+    };
+    if r.is_ok() {
+        crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, false);
     }
+    r
 }
 
 /// (20단계) AF_UNIX bind: 소켓 이름을 만들어요. 이미 있으면 EADDRINUSE(리눅스와 같아요).
@@ -898,11 +910,15 @@ pub fn symlink(target: &str, path: &str) -> Result<(), SysError> {
     let (dir, name) = walk_parent(path)?;
     may_create(dir, &c)?;
     let gid = new_gid(dir, &c);
-    match dir {
+    let r = match dir {
         FileId::Ram(d) => ram(|r| r.symlink(d, &name, target, c.euid, gid)).map(|_| ()),
         FileId::Disk(s, d) => disk(s, |x| x.symlink(d, &name, target, c.euid, gid)).map(|_| ()),
         _ => Err(SysError::Access),
+    };
+    if r.is_ok() {
+        crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, false);
     }
+    r
 }
 
 /// 하드 링크: old가 가리키는 아이노드에 새 이름 new를 하나 더 붙여요(같은 파일 시스템 안에서만).
@@ -914,12 +930,17 @@ pub fn link(old: &str, new: &str, follow: bool) -> Result<(), SysError> {
     }
     let (dir, name) = walk_parent(new)?;
     may_create(dir, &c)?;
-    match (dir, src) {
+    let r = match (dir, src) {
         (FileId::Ram(d), FileId::Ram(s)) => ram(|r| r.link(d, &name, s)),
         (FileId::Disk(a, d), FileId::Disk(b, s)) if a == b => disk(a, |x| x.link(d, &name, s)),
         (FileId::Proc(_) | FileId::Dev(_), _) | (_, FileId::Proc(_) | FileId::Dev(_)) => Err(SysError::Perm),
         _ => Err(SysError::CrossDevice),
+    };
+    if r.is_ok() {
+        crate::inotify::target(src, crate::inotify::IN_ATTRIB);
+        crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, false);
     }
+    r
 }
 
 /// 스티키 비트(/tmp)가 있는 디렉터리에서는 주인(파일이나 디렉터리)과 root만 지우고 옮길 수 있어요.
@@ -958,14 +979,24 @@ pub fn unlink(path: &str) -> Result<(), SysError> {
     }
     let victim = lookup_in(dir, &name)?;
     sticky_ok(dir, victim, &c)?;
-    if meta(victim)?.is_dir() {
+    let vm = meta(victim)?;
+    if vm.is_dir() {
         return Err(SysError::IsDir);
     }
-    match dir {
+    let r = match dir {
         FileId::Ram(d) => ram(|r| r.unlink(d, &name)),
         FileId::Disk(s, d) => disk(s, |x| x.unlink(d, &name)),
         _ => Err(SysError::Access),
+    };
+    if r.is_ok() && crate::inotify::active() {
+        // (34단계) 링크 수가 바뀌었어요(ATTRIB). 마지막 이름이었으면 대상이 지워진 것(DELETE_SELF)도.
+        crate::inotify::target(victim, crate::inotify::IN_ATTRIB);
+        if vm.nlink <= 1 {
+            crate::inotify::target(victim, crate::inotify::IN_DELETE_SELF);
+        }
+        crate::inotify::child(dir, &name, crate::inotify::IN_DELETE, false);
     }
+    r
 }
 
 pub fn rmdir(path: &str) -> Result<(), SysError> {
@@ -983,11 +1014,16 @@ pub fn rmdir(path: &str) -> Result<(), SysError> {
     may_create(dir, &c)?;
     let victim = lookup_in(dir, &name)?;
     sticky_ok(dir, victim, &c)?;
-    match dir {
+    let r = match dir {
         FileId::Ram(d) => ram(|r| r.rmdir(d, &name)),
         FileId::Disk(s, d) => disk(s, |x| x.rmdir(d, &name)),
         _ => Err(SysError::Access),
+    };
+    if r.is_ok() && crate::inotify::active() {
+        crate::inotify::target(victim, crate::inotify::IN_DELETE_SELF);
+        crate::inotify::child(dir, &name, crate::inotify::IN_DELETE, true);
     }
+    r
 }
 
 /// 옛 셸의 rm: 파일이면 unlink, 빈 디렉터리면 rmdir
@@ -1024,11 +1060,19 @@ pub fn rename(old: &str, new: &str) -> Result<(), SysError> {
             return Err(SysError::Invalid);
         }
     }
-    match (odir, ndir) {
+    let replaced = if crate::inotify::active() { lookup_in(ndir, &nname).ok() } else { None };
+    let r = match (odir, ndir) {
         (FileId::Ram(a), FileId::Ram(b)) => ram(|r| r.rename(a, &oname, b, &nname)),
         (FileId::Disk(s, a), FileId::Disk(t, b)) if s == t => disk(s, |x| x.rename(a, &oname, b, &nname)),
         _ => Err(SysError::CrossDevice),
+    };
+    if r.is_ok() && crate::inotify::active() {
+        if let Some(old) = replaced {
+            crate::inotify::target(old, crate::inotify::IN_DELETE_SELF);
+        }
+        crate::inotify::moved(odir, &oname, ndir, &nname, src);
     }
+    r
 }
 
 fn parent_text(path: &str) -> String {
@@ -1174,6 +1218,14 @@ pub fn setattr(id: FileId, attr: &SetAttr) -> Result<(), SysError> {
 
 /// chmod: 주인과 root만. root가 아니고 그 그룹도 아니면 setgid 비트는 꺼져요.
 pub fn chmod(id: FileId, mode: u32) -> Result<(), SysError> {
+    let r = chmod_inner(id, mode);
+    if r.is_ok() {
+        crate::inotify::target(id, crate::inotify::IN_ATTRIB);
+    }
+    r
+}
+
+fn chmod_inner(id: FileId, mode: u32) -> Result<(), SysError> {
     let c = cred();
     let m = meta(id)?;
     if c.euid != 0 && c.euid != m.uid {
@@ -1188,6 +1240,14 @@ pub fn chmod(id: FileId, mode: u32) -> Result<(), SysError> {
 
 /// chown: 주인 바꾸기는 root만. 주인은 자기가 속한 그룹으로만 바꿀 수 있어요. 바꾸면 setuid/setgid가 꺼져요.
 pub fn chown(id: FileId, uid: Option<u32>, gid: Option<u32>) -> Result<(), SysError> {
+    let r = chown_inner(id, uid, gid);
+    if r.is_ok() {
+        crate::inotify::target(id, crate::inotify::IN_ATTRIB);
+    }
+    r
+}
+
+fn chown_inner(id: FileId, uid: Option<u32>, gid: Option<u32>) -> Result<(), SysError> {
     let c = cred();
     let m = meta(id)?;
     if c.euid != 0 {
@@ -1207,6 +1267,14 @@ pub fn chown(id: FileId, uid: Option<u32>, gid: Option<u32>) -> Result<(), SysEr
 
 /// utimensat: 지금 시각으로는 쓸 수 있는 사람 누구나, 다른 시각으로는 주인과 root만.
 pub fn set_times(id: FileId, atime: Option<Time>, mtime: Option<Time>, to_now: bool) -> Result<(), SysError> {
+    let r = set_times_inner(id, atime, mtime, to_now);
+    if r.is_ok() {
+        crate::inotify::target(id, crate::inotify::IN_ATTRIB);
+    }
+    r
+}
+
+fn set_times_inner(id: FileId, atime: Option<Time>, mtime: Option<Time>, to_now: bool) -> Result<(), SysError> {
     let c = cred();
     let m = meta(id)?;
     if c.euid != 0 && c.euid != m.uid && (!to_now || !permitted(&m, &c, W_OK)) {
@@ -1258,6 +1326,14 @@ pub fn read_ram_raw(ino: usize, offset: usize, buf: &mut [u8]) -> Result<usize, 
 }
 
 pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
+    let r = write_inner(id, offset, bytes);
+    if matches!(r, Ok(n) if n > 0) && matches!(id, FileId::Ram(_) | FileId::Disk(..)) {
+        crate::inotify::target(id, crate::inotify::IN_MODIFY);
+    }
+    r
+}
+
+fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
     match id {
         FileId::Ram(i) => {
             let n = ram(|r| r.write(i, offset, bytes))?;
@@ -1296,6 +1372,14 @@ fn let_interrupts_in() {
 }
 
 pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
+    let r = set_size_inner(id, len);
+    if r.is_ok() {
+        crate::inotify::target(id, crate::inotify::IN_MODIFY);
+    }
+    r
+}
+
+fn set_size_inner(id: FileId, len: u64) -> Result<(), SysError> {
     match id {
         FileId::Ram(i) => {
             ram(|r| r.set_size(i, len as usize))?;
@@ -1316,6 +1400,20 @@ pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
 /// 옛 이름(O_TRUNC)
 pub fn truncate(id: FileId) -> Result<(), SysError> {
     set_size(id, 0)
+}
+
+/// (34단계) 이름 없는 램디스크 파일(memfd_create, SysV 공유 메모리). 열린 채로(opened 한 번) 돌려줘요.
+/// 램디스크 뿌리에 잠깐 만들고 바로 이름을 지워요. 마지막 closed에서 사라져요.
+pub fn anon_ram_file(perm: u32) -> Result<FileId, SysError> {
+    static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let c = cred();
+    let name = alloc::format!(".anon-{}", N.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
+    let mut g = FS.lock();
+    let r = g.as_mut().ok_or(SysError::NoDevice)?;
+    let ino = r.create(fs::ROOT, &name, perm & 0o7777, c.euid, c.egid)?;
+    r.opened(ino);
+    let _ = r.unlink(fs::ROOT, &name);
+    Ok(FileId::Ram(ino))
 }
 
 /// 열린 파일이 하나 생겼어요/없어졌어요(지운 파일을 닫을 때까지 남겨 두려고 세요).

@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-18 "Ferrox 33" "Ferrox Manual"
+.TH FERROX 7 2026-12-18 "Ferrox 34" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -288,6 +288,31 @@ ulimit -f 1          file size in 512-byte blocks (SIGXFSZ)
 ulimit -S -t 1       CPU seconds (SIGXCPU, then SIGKILL at the hard limit)
 ulimit -u 5          processes of a user other than root (EAGAIN)
 cat /proc/self/limits
+.EE
+.SH SYSTEM CALLS
+Besides the usual calls, Ferrox has the ones event loops and multi-process
+programs expect:
+.BR timerfd_create ,
+.BR signalfd ,
+.B inotify_init1
+(create, modify, close-after-write, move, delete),
+.BR memfd_create ,
+.BR waitid ,
+.BR preadv / pwritev ,
+.BR copy_file_range ,
+.BR close_range ,
+the
+.B sched_*
+calls (no real-time policies) and System V IPC: shared memory, semaphores
+and message queues, listed by
+.B ipcs
+and in
+.BR /proc/sysvipc .
+.PP
+.EX
+clinux               check them all (67 checks)
+clinux timerfd sem   check some groups
+ipcs; ipcs -l
 .EE
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:

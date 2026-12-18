@@ -684,6 +684,12 @@ pub fn tgid_present(tgid: u64) -> bool {
     guard.as_ref().unwrap().tasks.iter().any(|t| t.tgid == tgid && t.is_user())
 }
 
+/// (34단계) 이 번호의 프로세스가 아직 살아 있나요(끝난 것은 빼요)? SysV 공유 메모리가 붙인 수를 셀 때 봐요.
+pub fn tgid_alive(tgid: u64) -> bool {
+    let guard = SCHED.lock();
+    guard.as_ref().unwrap().tasks.iter().any(|t| t.tgid == tgid && t.is_user() && t.state != crate::task::State::Finished)
+}
+
 /// (33단계) 끝났지만 아직 정리(reap)되지 않아 메모리를 쥐고 있는 사용자 태스크가 있나요? OOM이 그 메모리가
 /// 돌아오기를 기다릴지 정할 때 봐요.
 pub fn unreaped_user() -> bool {
@@ -1036,6 +1042,14 @@ fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) 
         t.pending |= bit;
         crate::scheduler::attention();
         t.siginfo[sig as usize] = info;
+        // (34단계) signalfd로 기다리는(read, poll, epoll) 같은 프로세스의 스레드를 깨워요.
+        let sfd = crate::anonfd::signalfd_wait_id();
+        POLL_SEQ.fetch_add(1, Ordering::SeqCst);
+        for o in s.tasks.iter_mut().filter(|o| o.tgid == tgid) {
+            if o.state == (State::WaitingForPipe { id: sfd }) || matches!(o.state, State::WaitingForPoll { .. }) {
+                wake(o);
+            }
+        }
         return Some(false);
     }
     match disp {
@@ -1288,6 +1302,34 @@ pub fn signal_pending() -> bool {
     let guard = SCHED.lock();
     let Some(s) = guard.as_ref() else { return false };
     s.tasks.iter().find(|t| t.id == s.cur()).is_some_and(|t| has_signal(t))
+}
+
+/// (34단계) signalfd 읽기: mask 안의 기다리는 시그널 하나를 꺼내요. 지금 스레드 것 먼저, 그다음 같은 프로세스의 다른 스레드 것.
+pub fn take_signal(mask: u64) -> Option<(u64, crate::task::SigInfo)> {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut()?;
+    let me = s.cur();
+    let tgid = s.tasks.iter().find(|t| t.id == me)?.tgid;
+    let pick = s
+        .tasks
+        .iter()
+        .filter(|t| t.tgid == tgid && t.state != State::Finished && t.pending & mask != 0)
+        .min_by_key(|t| (t.id != me, t.id))?
+        .id;
+    let t = s.tasks.iter_mut().find(|t| t.id == pick)?;
+    let ready = t.pending & mask;
+    let sig = ready.trailing_zeros() as u64 + 1;
+    t.pending &= !sig_bit(sig);
+    Some((sig, t.siginfo[sig as usize]))
+}
+
+/// (34단계) signalfd poll: mask 안의 시그널이 이 프로세스에 와 있나요?
+pub fn signal_queued(mask: u64) -> bool {
+    let guard = SCHED.lock();
+    let Some(s) = guard.as_ref() else { return false };
+    let me = s.cur();
+    let Some(tgid) = s.tasks.iter().find(|t| t.id == me).map(|t| t.tgid) else { return false };
+    s.tasks.iter().any(|t| t.tgid == tgid && t.state != State::Finished && t.pending & mask != 0)
 }
 
 /// 이 태스크에 처리할 시그널이 와 있나요? (13단계) 프로세스가 끝나는 중이면 언제나 "예"예요.
@@ -1549,6 +1591,11 @@ pub enum WaitStatus {
 /// (19단계) 옵션: 1 = WNOHANG, 2 = WUNTRACED(멈춘 자식도), 8 = WCONTINUED(다시 움직인 자식도).
 /// pid: > 0 그 자식, -1 아무나, 0 내 그룹의 자식, < -1 그룹 -pid의 자식
 pub fn waitpid_opts(pid: i64, options: u64) -> Result<Option<(u64, WaitStatus)>, SysError> {
+    waitpid_ex(pid, options, true, false)
+}
+
+/// (34단계) waitid용: exited가 false면 끝난 자식은 보지 않아요(WEXITED 없음). nowait면 보고만 하고 그대로 둬요(WNOWAIT).
+pub fn waitpid_ex(pid: i64, options: u64, exited: bool, nowait: bool) -> Result<Option<(u64, WaitStatus)>, SysError> {
     let nohang = options & 1 != 0;
     without_interrupts(|| loop {
         {
@@ -1565,12 +1612,16 @@ pub fn waitpid_opts(pid: i64, options: u64) -> Result<Option<(u64, WaitStatus)>,
                         continue;
                     }
                     if t.stop_report == 0xffff && options & 8 != 0 {
-                        t.stop_report = 0;
+                        if !nowait {
+                            t.stop_report = 0;
+                        }
                         return Ok(Some((t.tgid, WaitStatus::Continued)));
                     }
                     if t.stop_report != 0xffff && options & 2 != 0 {
                         let sig = t.stop_report as u64;
-                        t.stop_report = 0;
+                        if !nowait {
+                            t.stop_report = 0;
+                        }
                         return Ok(Some((t.tgid, WaitStatus::Stopped(sig))));
                     }
                 }
@@ -1584,7 +1635,10 @@ pub fn waitpid_opts(pid: i64, options: u64) -> Result<Option<(u64, WaitStatus)>,
                 return Err(SysError::NoChild);
             }
             let mine = |p: u64| pid == -1 || p == pid as u64;
-            if let Some(i) = s.exited.iter().position(|z| z.parent == me && mine(z.pid)) {
+            if let Some(i) = s.exited.iter().position(|z| z.parent == me && mine(z.pid)).filter(|_| exited) {
+                if nowait {
+                    return Ok(Some((s.exited[i].pid, WaitStatus::Exited(s.exited[i].code))));
+                }
                 let z = s.exited.remove(i);
                 return Ok(Some((z.pid, WaitStatus::Exited(z.code))));
             }
@@ -1853,6 +1907,7 @@ fn state_deadline(state: State) -> Option<u64> {
 /// 타이머 인터럽트 처리 함수가 CPU 0에서 매번 불러요(인터럽트는 꺼져 있어요).
 pub fn on_timer_tick(now: u64) {
     crate::nic::doorbell();
+    crate::anonfd::on_tick(now); // (34단계) timerfd 깨우기
     if now >= NEXT_DUE.load(Ordering::SeqCst) || CPU_CHECK.swap(false, Ordering::Relaxed) {
         timed_events(now);
     }

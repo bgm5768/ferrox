@@ -491,7 +491,7 @@ fn fd_has_own_lock(fd: u64) -> bool {
     syscall::file(fd).is_ok_and(|f| {
         matches!(
             f.handle,
-            Handle::Socket(_) | Handle::PipeRead(_) | Handle::PipeWrite(_) | Handle::Epoll(_) | Handle::Null | Handle::EventFd(_)
+            Handle::Socket(_) | Handle::PipeRead(_) | Handle::PipeWrite(_) | Handle::Epoll(_) | Handle::Null | Handle::EventFd(_) | Handle::Anon(_)
                 | Handle::Tcp { .. } | Handle::Udp { .. }
         )
     })
@@ -767,6 +767,8 @@ fn call(regs: &mut Registers) -> SysResult {
         }
         nr::NANOSLEEP => sys_nanosleep(a, 0, 0, b),
         nr::CLOCK_NANOSLEEP => sys_nanosleep(c, b, a, d),
+        // (34단계) timerfd, signalfd, inotify, memfd, waitid, preadv, SysV IPC 등
+        n if crate::linuxext::handles(n) => crate::linuxext::call(n, a, b, c, d, e, f),
         _ => {
             report_unknown(number);
             Err(SysError::NoSys)
@@ -799,7 +801,7 @@ fn report_unknown(number: u64) {
 // ---------------------------------------------------------------------------
 
 /// [ptr, ptr+len)이 쓸 수 있는 사용자 메모리인지
-fn c_out(ptr: u64, len: u64) -> Result<(), SysError> {
+pub(crate) fn c_out(ptr: u64, len: u64) -> Result<(), SysError> {
     syscall::check_user(ptr, len, true)
 }
 
@@ -930,7 +932,7 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
     }
 }
 
-fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
+pub(crate) fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     match syscall::handle(fd)? {
         Handle::File { file, .. } => chunked(ptr, len, |p, n| {
             let buf = syscall::user_bytes_mut(p, n)?;
@@ -941,7 +943,7 @@ fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     }
 }
 
-fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
+pub(crate) fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     match syscall::handle(fd)? {
         Handle::File { file, writable: true } => chunked(ptr, len, |p, n| {
             let bytes = syscall::user_bytes(p, n)?;
@@ -955,7 +957,7 @@ fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
 }
 
 /// readv/writev: 여러 조각(iovec: 주소, 길이)을 차례로. printf가 쌓아 둔 글자와 새 글자를 한 번에 쓸 때 musl이 써요.
-fn sys_readv(fd: u64, iov: u64, count: u64) -> SysResult {
+pub(crate) fn sys_readv(fd: u64, iov: u64, count: u64) -> SysResult {
     let mut total = 0;
     for i in 0..count.min(1024) {
         let base = read_u64(iov + i * 16)?;
@@ -976,7 +978,7 @@ fn sys_readv(fd: u64, iov: u64, count: u64) -> SysResult {
     Ok(total)
 }
 
-fn sys_writev(fd: u64, iov: u64, count: u64) -> SysResult {
+pub(crate) fn sys_writev(fd: u64, iov: u64, count: u64) -> SysResult {
     // (15단계) 화면에 쓰는 writev는 조각들을 모아 한 번에 찍어요. 조각마다 따로 찍으면 다른 CPU의
     // 커널 메시지가 한 줄 한가운데(예: 글자와 줄바꿈 사이) 끼어들 수 있어요.
     if matches!(syscall::handle(fd)?, Handle::Console | Handle::Keyboard) {
@@ -1109,6 +1111,9 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
             }
             Ok(new)
         }
+        // (34단계) memfd 봉인(seal)은 아직 없어요: "이미 봉인됨(F_SEAL_SEAL)"이라고 알려서 더 붙이지 못하게 해요.
+        1034 => Ok(1), // F_GET_SEALS
+        1033 => Err(SysError::Perm), // F_ADD_SEALS
         F_GETFD => Ok((fd < 64 && scheduler::current_files().lock().cloexec & (1 << fd) != 0) as u64),
         F_SETFD => {
             set_cloexec(fd, arg & 1 != 0);
@@ -1355,6 +1360,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
                 Handle::Keyboard | Handle::Console => crate::tty::pending(),
                 Handle::PtySlave(t) => t.pending(),
                 Handle::PtyMaster(t) => t.master_pending(),
+                Handle::Anon(a) => a.readable_bytes(), // (34단계) inotify 등
                 _ => 0,
             };
             write_user(arg, &(n as u32).to_le_bytes())?;
@@ -1431,6 +1437,11 @@ pub(crate) fn fd_revents(fd: u64, events: u16) -> u16 {
         // (28단계) 카운터가 0이 아니면 읽기, 더할 자리가 있으면 쓰기
         Handle::EventFd(ev) => {
             let (r, w) = ev.poll_state();
+            (if r { POLLIN } else { 0 }) | if w { POLLOUT } else { 0 }
+        }
+        // (34단계) timerfd, signalfd, inotify
+        Handle::Anon(a) => {
+            let (r, w) = a.poll_state();
             (if r { POLLIN } else { 0 }) | if w { POLLOUT } else { 0 }
         }
         Handle::Udp { id } => {
@@ -1682,7 +1693,6 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
     if len == 0 || offset % PAGE_SIZE != 0 {
         return Err(SysError::Invalid);
     }
-    let len = vm::page_up(len);
     let anonymous = flags & MAP_ANONYMOUS != 0;
     let shared = flags & MAP_SHARED != 0;
     let file = if anonymous {
@@ -1704,6 +1714,14 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
             _ => return Err(SysError::NoDevice),
         }
     };
+    mmap_file(addr, len, prot, flags, file, offset)
+}
+
+/// (34단계) mmap의 몸통. file이 None이면 익명. SysV shmat도 이걸 불러요(숨은 램디스크 파일을 MAP_SHARED로).
+pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64) -> SysResult {
+    let len = vm::page_up(len);
+    let shared = flags & MAP_SHARED != 0;
+    let anonymous = file.is_none();
     // 같이 쓰는 매핑: 익명이거나 램디스크 파일
     let shm_ino = match file {
         Some(vfs::FileId::Ram(i)) if shared => Some(i),
@@ -1798,7 +1816,7 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
     Ok(start)
 }
 
-fn sys_munmap(addr: u64, len: u64) -> SysResult {
+pub(crate) fn sys_munmap(addr: u64, len: u64) -> SysResult {
     if addr % PAGE_SIZE != 0 || len == 0 {
         return Err(SysError::Invalid);
     }
@@ -2172,6 +2190,7 @@ fn exec_path(regs: &mut Registers, path: String, argv: u64, envp: u64) -> SysRes
     let cwd = scheduler::with_current(|t| t.cwd.clone());
     let image = process::exec(&cwd, &path, process::Args::from_argv(argv, envp))?;
     syscall::set_new_image(regs, &image);
+    crate::sysvipc::exec_dropped(scheduler::current_tgid()); // (34단계) 붙여 둔 SysV 공유 메모리가 떨어져요.
     Ok(0)
 }
 
@@ -2711,7 +2730,7 @@ fn sys_getrusage(out: u64) -> SysResult {
     Ok(0)
 }
 
-fn timespec(ns: u64) -> [u8; 16] {
+pub(crate) fn timespec(ns: u64) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
     b[8..16].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());

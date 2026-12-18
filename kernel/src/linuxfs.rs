@@ -158,6 +158,7 @@ pub fn handle_meta(h: &Handle) -> Result<Meta, SysError> {
         Handle::Socket(s) => Ok(simple_meta(S_IFSOCK | 0o777, Arc::as_ptr(s) as u64 & 0xffff_ffff, 8, 0, 0, 0)),
         Handle::Epoll(_) => Ok(simple_meta(0o600, 1, 10, 0, 0, 0)),
         Handle::EventFd(e) => Ok(simple_meta(0o600, e.id, 10, 0, 0, 0)),
+        Handle::Anon(a) => Ok(simple_meta(0o600, a.wait_id(), 10, 0, 0, 0)),
     }
 }
 

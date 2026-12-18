@@ -262,6 +262,8 @@ pub enum Handle {
     PtySlave(Arc<crate::tty::Terminal>),
     /// (28단계) eventfd: 숫자 하나로 깨우는 알림 통로
     EventFd(Arc<crate::eventfd::EventFd>),
+    /// (34단계) 이름 없는 파일 번호: timerfd, signalfd, inotify
+    Anon(Arc<dyn crate::anonfd::AnonFile>),
 }
 
 /// (8단계) "열린 파일" 하나. 파일 디스크립터 표의 칸은 이걸 가리키는 Arc예요.
@@ -348,7 +350,15 @@ impl Drop for OpenFile {
             }
             Handle::PipeRead(pipe) => pipe.close_reader(),
             Handle::PipeWrite(pipe) => pipe.close_writer(),
-            Handle::File { file, .. } | Handle::Dir { file, .. } => crate::vfs::closed(*file),
+            Handle::File { file, writable } => {
+                // (34단계) 쓰려고 연 파일을 닫으면 inotify에 IN_CLOSE_WRITE
+                if *writable && crate::inotify::active() {
+                    crate::inotify::target(*file, crate::inotify::IN_CLOSE_WRITE);
+                    crate::inotify::in_parent(&self.path, crate::inotify::IN_CLOSE_WRITE);
+                }
+                crate::vfs::closed(*file)
+            }
+            Handle::Dir { file, .. } => crate::vfs::closed(*file),
             Handle::PtyMaster(t) => crate::pty::master_closed(t),
             Handle::PtySlave(t) => crate::pty::slave_closed(t),
             _ => {}

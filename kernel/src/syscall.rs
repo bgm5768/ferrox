@@ -154,6 +154,9 @@ pub enum SysError {
     ProtoType = 91,
     // 32단계: mount
     NotBlock = 15,
+    // 34단계: System V IPC
+    IdRemoved = 43,
+    NoMsg = 42,
 }
 
 pub(crate) type SysResult = Result<u64, SysError>;
@@ -457,10 +460,14 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
             // (19단계) O_APPEND로 열었으면 언제나 파일 끝에 붙여 써요(>> 와 로그 파일).
             let append = open.flags.load(Ordering::Relaxed) & 0x400 != 0;
             let offset = if append { vfs::size(file)? } else { open.offset.load(Ordering::Relaxed) };
+            let ipath = if crate::inotify::active() { Some(open.path.clone()) } else { None };
             drop(open); // 디스크 쓰기 중에 인터럽트가 잠깐 켜져요. Arc를 쥐고 있지 않아요.
             // (33단계) RLIMIT_FSIZE: 한도까지만 써요. 한 바이트도 못 쓰면 SIGXFSZ와 EFBIG.
             let room = crate::rlimit::file_room(offset as u64, bytes.len() as u64)? as usize;
             let n = vfs::write(file, offset, &bytes[..room])?;
+            if let Some(p) = ipath {
+                crate::inotify::in_parent(&p, crate::inotify::IN_MODIFY); // (34단계)
+            }
             if let Ok(open) = self::file(fd) {
                 open.offset.store(offset + n, Ordering::Relaxed);
             }
@@ -474,6 +481,10 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
         Handle::EventFd(_) => {
             drop(open);
             eventfd_write(fd, bytes)
+        }
+        Handle::Anon(_) => {
+            drop(open);
+            anon_io(fd, |a| a.try_write(bytes))
         }
         // (12단계) 리눅스식 소켓
         Handle::Socket(sock) => {
@@ -532,6 +543,11 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
         Handle::EventFd(_) => {
             drop(open);
             eventfd_read(fd, buf)
+        }
+        // (34단계) timerfd, signalfd, inotify
+        Handle::Anon(_) => {
+            drop(open);
+            anon_io(fd, |a| a.try_read(buf))
         }
         Handle::Dir { .. } => Err(SysError::IsDir),
         Handle::Null => Ok(0),
@@ -791,6 +807,7 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
     });
     match pid {
         Some(pid) => {
+            crate::sysvipc::forked(scheduler::current_tgid(), pid); // (34단계) SysV 공유 메모리도 붙은 채로
             crate::serial_println_limited!("[proc] fork: #{} -> #{}, 나눠 쓰는 사용자 페이지 {}개", scheduler::current_id(), pid, pages);
             Ok(pid)
         }
@@ -1064,6 +1081,23 @@ pub(crate) fn eventfd_write(fd: u64, bytes: &[u8]) -> SysResult {
     }
 }
 
+/// (34단계) 이름 없는 파일 번호(timerfd, signalfd, inotify)를 읽거나 써요. 지금 할 게 없으면 잠들었다가 다시 봐요.
+pub(crate) fn anon_io(fd: u64, mut op: impl FnMut(&dyn crate::anonfd::AnonFile) -> Result<Option<usize>, SysError>) -> SysResult {
+    loop {
+        let seq = scheduler::poll_seq();
+        let a = match handle(fd)? {
+            Handle::Anon(a) => a,
+            _ => return Err(SysError::BadFd),
+        };
+        match op(a.as_ref())? {
+            Some(n) => return Ok(n as u64),
+            None if scheduler::signal_pending() => return Err(SysError::Interrupted),
+            None if nonblocking(fd) => return Err(SysError::Again),
+            None => scheduler::wait_for_pipe(a.wait_id(), seq),
+        }
+    }
+}
+
 /// 파이프에 써요. 다 넣을 때까지 자리가 나기를 기다려요.
 /// 읽는 쪽이 없으면 이 프로세스를 끝내요(유닉스의 SIGPIPE와 같은 기본 동작).
 pub(crate) fn pipe_write(fd: u64, bytes: &[u8]) -> SysResult {
@@ -1120,7 +1154,7 @@ fn sys_fd_kind(fd: u64) -> SysResult {
         Ok(Handle::PipeRead(_) | Handle::PipeWrite(_)) => 4,
         Ok(Handle::Udp { .. } | Handle::Tcp { .. } | Handle::Socket(_)) => 5,
         Ok(Handle::Epoll(_)) => 6,
-        Ok(Handle::EventFd(_)) => 7,
+        Ok(Handle::EventFd(_) | Handle::Anon(_)) => 7,
         Ok(Handle::PtySlave(_)) => 2,
         Ok(Handle::PtyMaster(_)) => 4,
     })

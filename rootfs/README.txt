@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 33!
+Welcome to Ferrox stage 34!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -270,6 +270,16 @@ files), -f (file size, SIGXFSZ), -t (CPU seconds, SIGXCPU then SIGKILL),
   (ulimit -v 60000; python3 -c 'b=bytearray(10**8)')   MemoryError
   cat /proc/self/limits
   cat /proc/self/oom_score
+
+New in stage 34: more Linux system calls for event loops, file watchers
+and programs with several processes: timerfd, signalfd, inotify,
+memfd_create, waitid, preadv/pwritev, copy_file_range, close_range, the
+sched_* calls, and System V shared memory, semaphores and message queues
+(/proc/sysvipc). Try:
+  clinux                               67 checks of the new calls
+  clinux inotify shm                   just some groups
+  python3 -c 'import os; print(os.memfd_create("x"))'
+  ipcs                                 System V IPC objects
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

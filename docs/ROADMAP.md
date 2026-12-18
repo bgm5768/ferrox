@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **33단계**까지 왔어요. 커널은 약 33,200줄, 리눅스 시스템 호출은 약 187개이고, 자동 테스트 336개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **34단계**까지 왔어요. 커널은 약 35,600줄, 리눅스 시스템 호출은 약 229개이고, 자동 테스트 348개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -182,8 +182,10 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | epoll | nginx 같은 서버 프로그램 | **[14]** |
 | AF_UNIX 소켓 | 프로그램끼리 통신 | **[20]** stream/dgram/seqpacket, `socketpair`, 경로·추상 이름, `SCM_RIGHTS`, `SO_PEERCRED`, `/dev/log` |
 | 동적 링크(ld.so) | 배포판 프로그램 대부분 | **[26][일부]** musl 로더(`/lib/ld-musl-x86_64.so.1`), 공유 라이브러리, `dlopen`, `ldd`. glibc 로더와 라이브러리 페이지 나눠 쓰기는 앞으로 |
-| 공유 메모리 | Python `multiprocessing`, 세마포어, `shm_open` | **[27][일부]** 익명·램디스크 파일 `MAP_SHARED`, fork 뒤에도 같은 페이지, 물리 주소로 찾는 futex, `/dev/shm`. `/disk` 파일은 페이지 캐시와 함께 앞으로 |
+| 공유 메모리 | Python `multiprocessing`, 세마포어, `shm_open` | **[27][34][일부]** 익명·램디스크 파일 `MAP_SHARED`, fork 뒤에도 같은 페이지, 물리 주소로 찾는 futex, `/dev/shm`. **[34]** `memfd_create`, System V IPC(`shmget`·`semop`·`msgsnd` 무리, `ipcs`·`ipcrm`, `/proc/sysvipc`). `/disk` 파일은 페이지 캐시와 함께 앞으로 |
 | eventfd | 이벤트 루프를 쓰는 프로그램 | **[28]** 숫자 세기·세마포어 모드, `EFD_NONBLOCK`, `poll`·`epoll`, `/proc/self/fd`에 `anon_inode:[eventfd]`. 21단계에 만든 curl은 아직 파이프를 써요 |
+| timerfd, signalfd, inotify | Node.js(libuv), 파일 감시, 데몬 | **[34][일부]** `timerfd`(5가지 시계, 절대 시각, 반복), `signalfd`, `inotify`(만들기·바꾸기·닫기·옮기기·지우기, 같은 쿠키, `IN_IGNORED`). `IN_ACCESS`·`IN_OPEN`·`fanotify`는 앞으로 |
+| 그 밖의 시스템 호출 | 프로그램을 고치지 않고 옮기기 | **[34]** `waitid`, `preadv`·`pwritev`(2), `copy_file_range`, `close_range`, `sched_*`(실시간 정책은 `EPERM`), `mlock` 무리 |
 | TCP 강화 | 느린 회선과 많은 접속 | 앞으로 |
 | IPv6 | 요즘 클라우드 | 앞으로 |
 | OOM, 스왑 | 오래 돌아도 멈추지 않게 | **[33][일부]** 메모리가 모자라면 가장 많이 쓰는 프로세스를 끝내요(`oom_score_adj`, `dmesg`·감사 기록). `setrlimit`·`prlimit64`로 주소 공간·파일 수·파일 크기·CPU 시간·프로세스 수 한도, `/proc/<pid>/limits`. 스왑과 메모리 cgroup은 앞으로 |

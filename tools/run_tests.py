@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (33.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 33.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (34.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 34.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 33.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 34.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n33.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n34.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -2030,6 +2030,45 @@ def stage32_main(m, check):
           "#blocks" in out and bool(re.search(r"^brw-rw----\s+1 root\s+disk\s+\d+,\s+\d+ .* (hd|vd)[a-z]\s*$", out, re.M)), out)
 
 
+def stage34_main(m, check):
+    """(34단계) 리눅스 시스템 호출 묶음: timerfd·signalfd·inotify·memfd·waitid·preadv·copy_file_range·close_range·sched_*·SysV IPC."""
+    out = m.run("clinux; echo rc=$?", 240) or ""
+    def group(prefixes):
+        lines = [l for l in out.splitlines() if l.startswith(("ok ", "FAIL "))]
+        mine = [l for l in lines if l.split()[1].split(":")[0].startswith(prefixes)]
+        return bool(mine) and all(l.startswith("ok ") for l in mine), len(mine)
+    for title, prefixes, want in [
+        ("timerfd: blocking read counts expirations, poll, gettime, EAGAIN when disarmed, TFD_TIMER_ABSTIME", ("timerfd_",), 7),
+        ("signalfd: a blocked signal is read as signalfd_siginfo (signo, sender pid), also through poll", ("signalfd_",), 3),
+        ("inotify: create/modify/close_write/moved_from+to (same cookie)/delete in order, rm_watch gives IN_IGNORED, DELETE_SELF", ("inotify_",), 8),
+        ("memfd_create: /proc/self/fd shows /memfd:name (deleted), ftruncate, MAP_SHARED between parent and child, F_GET_SEALS", ("memfd_",), 7),
+        ("waitid: WNOWAIT leaves the child, CLD_EXITED/CLD_KILLED with status, WNOHANG gives si_pid 0, ECHILD", ("waitid_",), 5),
+        ("pwritev/preadv/preadv2(-1) and copy_file_range move the right bytes and keep or move the file position like Linux", ("pwritev", "preadv", "copy_file_range"), 5),
+        ("close_range (close and CLOSE_RANGE_CLOEXEC), sched_setscheduler/priority/affinity, mlock family", ("close_range", "sched_", "mlock"), 7),
+        ("SysV shared memory: shmget/shmat across fork, IPC_STAT nattch/cpid/lpid, IPC_EXCL, IPC_RMID then shmdt removes it", ("shm",), 9),
+        ("SysV semaphores: semop waits for another process, semtimedop times out, all-or-nothing, GETALL, EIDRM on removal", ("sem",), 7),
+        ("SysV message queues: msgsnd/msgrcv by type (0, n, -n), E2BIG/MSG_NOERROR, ENOMSG, blocking receive, IPC_RMID", ("msg",), 9),
+    ]:
+        ok, n = group(prefixes)
+        check(title, ok and n == want and "rc=0" in out, out)
+    out = m.run("""python3 -c "
+import os, ctypes
+fd = os.memfd_create('py34'); os.write(fd, b'abc'); print('memfd34', os.readlink('/proc/self/fd/%d' % fd), os.pread(fd, 3, 0))
+p = os.fork()
+if p == 0: os._exit(3)
+r = os.waitid(os.P_PID, p, os.WEXITED); print('waitid34', r.si_pid == p, r.si_status, r.si_code == os.CLD_EXITED)
+f = os.open('/tmp/pv34', os.O_RDWR | os.O_CREAT); os.pwritev(f, [b'ab', b'cd'], 5); b = bytearray(4); print('preadv34', os.preadv(f, [b], 5), bytes(b))
+g = os.open('/tmp/pv34b', os.O_RDWR | os.O_CREAT); print('cfr34', os.copy_file_range(f, g, 4, 5, 0), os.pread(g, 4, 0))
+os.unlink('/tmp/pv34'); os.unlink('/tmp/pv34b'); os.sched_setaffinity(0, {0})
+libc = ctypes.CDLL(None); print('shmid34', libc.shmget(0x3434, 4096, 0o1640) >= 0)
+" ; ipcs -m | grep 0x00003434; ipcrm -M 0x3434; ipcs -m | grep -c 0x00003434""", 120) or ""
+    check("Python: os.memfd_create, os.waitid, os.preadv/pwritev, os.copy_file_range, os.sched_setaffinity work",
+          "memfd34 /memfd:py34 (deleted) b'abc'" in out and "waitid34 True 3 True" in out and "preadv34 4 b'abcd'" in out
+          and "cfr34 4 b'abcd'" in out, out)
+    check("busybox ipcs lists a SysV segment made through libc (key 0x00003434, perms 640) and ipcrm -M removes it",
+          "shmid34 True" in out and bool(re.search(r"0x00003434\s+\d+\s+root\s+640\s+4096\s+0", out)) and out.rstrip().endswith("0"), out)
+
+
 def stage33_main(m, check):
     """(33단계) 메모리가 모자랄 때(OOM killer)와 자원 한도(setrlimit·prlimit64·ulimit, /proc/<pid>/limits, oom_score_adj)."""
     free_kb = "$(awk '/^MemFree/{print $2}' /proc/meminfo)"
@@ -2692,6 +2731,7 @@ def main():
         # ---- (32단계) mount, umount -----------------------------------------------------------
         stage32_main(m, check)
         stage33_main(m, check)
+        stage34_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

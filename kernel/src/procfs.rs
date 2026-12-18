@@ -75,6 +75,11 @@ const K_OSTYPE: u16 = 44;
 const K_SYSVERSION: u16 = 45;
 const K_PIDMAX: u16 = 46;
 const K_DOMAINNAME: u16 = 47;
+// (34단계) /proc/sysvipc
+const K_SYSVIPC: u16 = 50;
+const K_SYSVIPC_SHM: u16 = 51;
+const K_SYSVIPC_SEM: u16 = 52;
+const K_SYSVIPC_MSG: u16 = 53;
 // /proc/<pid>
 const K_PID: u16 = 100;
 const K_PSTAT: u16 = 101;
@@ -111,6 +116,7 @@ const TOP: &[(u16, &str, u32)] = &[
     (K_THREAD_SELF, "thread-self", S_IFLNK | 0o777),
     (K_NET, "net", S_IFDIR | 0o555),
     (K_SYS, "sys", S_IFDIR | 0o555),
+    (K_SYSVIPC, "sysvipc", S_IFDIR | 0o555),
     (K_DEVICES, "devices", S_IFREG | 0o444),
     (K_PARTITIONS, "partitions", S_IFREG | 0o444),
     (K_SWAPS, "swaps", S_IFREG | 0o444),
@@ -131,6 +137,12 @@ const NET: &[(u16, &str, u32)] = &[
     (K_NET_UDP6, "udp6", S_IFREG | 0o444),
     (K_NET_RAW, "raw", S_IFREG | 0o444),
     (K_NET_RAW6, "raw6", S_IFREG | 0o444),
+];
+
+const SYSVIPC: &[(u16, &str, u32)] = &[
+    (K_SYSVIPC_SHM, "shm", S_IFREG | 0o444),
+    (K_SYSVIPC_SEM, "sem", S_IFREG | 0o444),
+    (K_SYSVIPC_MSG, "msg", S_IFREG | 0o444),
 ];
 
 const SYS_KERNEL: &[(u16, &str, u32)] = &[
@@ -166,8 +178,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "33.0-ferrox";
-pub const VERSION_TEXT: &str = "#33 SMP Ferrox stage 33 (hobby OS in Rust)";
+pub const RELEASE: &str = "34.0-ferrox";
+pub const VERSION_TEXT: &str = "#34 SMP Ferrox stage 34 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -325,6 +337,7 @@ pub fn describe_fd(f: &crate::task::OpenFile) -> String {
         Handle::Socket(s) => format!("socket:[{}]", s.as_ref() as *const _ as usize as u64 % 100_000_000),
         Handle::Epoll(_) => String::from("anon_inode:[eventpoll]"),
         Handle::EventFd(_) => String::from("anon_inode:[eventfd]"),
+        Handle::Anon(a) => format!("anon_inode:[{}]", a.kind()),
     }
 }
 
@@ -514,6 +527,7 @@ fn table_for(id: ProcId) -> Option<&'static [(u16, &'static str, u32)]> {
     match id.kind {
         K_ROOT => Some(TOP),
         K_NET => Some(NET),
+        K_SYSVIPC => Some(SYSVIPC),
         K_SYS_KERNEL => Some(SYS_KERNEL),
         K_PID => Some(PID),
         _ => None,
@@ -521,7 +535,7 @@ fn table_for(id: ProcId) -> Option<&'static [(u16, &'static str, u32)]> {
 }
 
 fn mode_of(id: ProcId) -> Result<u32, SysError> {
-    let all = [TOP, NET, SYS_KERNEL, PID];
+    let all = [TOP, NET, SYSVIPC, SYS_KERNEL, PID];
     match id.kind {
         K_ROOT | K_PID | K_SYS => Ok(S_IFDIR | 0o555),
         K_SYS_KERNEL => Ok(S_IFDIR | 0o555),
@@ -542,6 +556,7 @@ pub fn lookup(dir: ProcId, name: &str) -> Result<ProcId, SysError> {
             TOP.iter().find(|e| e.1 == name).map(|e| ProcId::top(e.0)).ok_or(SysError::NotFound)
         }
         K_NET => NET.iter().find(|e| e.1 == name).map(|e| ProcId::top(e.0)).ok_or(SysError::NotFound),
+        K_SYSVIPC => SYSVIPC.iter().find(|e| e.1 == name).map(|e| ProcId::top(e.0)).ok_or(SysError::NotFound),
         K_SYS => {
             if name == "kernel" {
                 Ok(ProcId::top(K_SYS_KERNEL))
@@ -778,6 +793,9 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         K_KMSG => return Ok(crate::klog::read_all()),
         K_AUDIT => return Ok(crate::audit::read_all()),
         K_AUDIT_STATUS => s.push_str(&crate::audit::status_text()),
+        K_SYSVIPC_SHM => s = crate::sysvipc::proc_text("shm"),
+        K_SYSVIPC_SEM => s = crate::sysvipc::proc_text("sem"),
+        K_SYSVIPC_MSG => s = crate::sysvipc::proc_text("msg"),
         K_NET_DEV | K_NET_ROUTE | K_NET_TCP | K_NET_UDP | K_NET_ARP | K_NET_UNIX | K_NET_TCP6 | K_NET_UDP6 | K_NET_RAW | K_NET_RAW6 => crate::net::proc_text(id.kind - K_NET_DEV, &mut s),
         K_HOSTNAME => {
             s = hostname();
