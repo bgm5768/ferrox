@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (31.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 31.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (32.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 32.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 31.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 32.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n31.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n32.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1993,6 +1993,82 @@ def stage31_tests(m, check):
         m.run("rm -f /tmp/testca.crt")
 
 
+def stage32_main(m, check):
+    """(32단계) mount(2)·umount2(2): tmpfs, bind, remount ro, 겹친 마운트, 권한, /proc/mounts·mountinfo, 블록 장치 노드."""
+    out = m.run("mkdir -p /mnt/t32 && mount -t tmpfs -o mode=700,uid=1000 tmp32 /mnt/t32 && echo hi32 > /mnt/t32/a && cat /mnt/t32/a; "
+                "grep ' /mnt/t32 ' /proc/mounts; stat -c '%a %u' /mnt/t32; umount /mnt/t32 && ls -A /mnt/t32 | wc -l") or ""
+    check("mount: tmpfs mounts with mode and uid options, shows in /proc/mounts and is empty again after umount",
+          "hi32" in out and "tmp32 /mnt/t32 tmpfs rw" in out and "700 1000" in out
+          and out.replace("\r", "").rstrip().endswith("0"), out)
+    out = m.run("mkdir -p /mnt/b32 && mount --bind /etc /mnt/b32 && cat /mnt/b32/hostname; grep ' /mnt/b32 ' /proc/self/mountinfo; "
+                "umount /mnt/b32; ls /mnt/b32 | wc -l") or ""
+    check("mount: bind mount shows /etc at another path, mountinfo names the source dir, umount takes it away",
+          "ferrox" in out and "/etc /mnt/b32 rw" in out and out.replace("\r", "").rstrip().endswith("0"), out)
+    out = m.run("mount -o remount,ro /disk; grep ' /disk ' /proc/mounts; touch /disk/x32; echo rc=$?; "
+                "mount -o remount,rw /disk; touch /disk/x32 && echo rw-ok; rm -f /disk/x32; grep ' /disk ' /proc/mounts") or ""
+    check("mount: remount,ro makes /disk read-only (EROFS) and remount,rw makes it writable again",
+          " /disk myfs ro," in out and "Read-only file system" in out and "rc=1" in out and "rw-ok" in out
+          and " /disk myfs rw," in out, out)
+    out = m.run("echo seen32 > /disk/s32; src=$(awk '$2==\"/disk\"{print $1}' /proc/mounts); mkdir -p /mnt/d32 && "
+                "mount $src /mnt/d32 && cat /mnt/d32/s32 && grep -c \" /mnt/d32 myfs\" /proc/mounts; umount /mnt/d32; "
+                "cat /disk/s32; rm /disk/s32") or ""
+    check("mount: the data disk's block device mounts a second time on another path and /disk keeps working after umount",
+          [l.strip() for l in out.replace("\r", "").split("\n")].count("seen32") == 2
+          and "1" in [l.strip() for l in out.replace("\r", "").split("\n")], out)
+    out = m.run("umount /; umount /mnt; mkdir -p /mnt/t32 && mount -t tmpfs a32 /mnt/t32 && mkdir /mnt/t32/s && "
+                "mount -t tmpfs b32 /mnt/t32/s && umount /mnt/t32; grep -c 32 /proc/mounts; umount /mnt/t32/s; umount /mnt/t32; "
+                "grep -c 32 /proc/mounts; mount -t nosuchfs x /mnt/t32") or ""
+    lines = out.replace("\r", "").split("\n")
+    check("umount: / and a parent with a child mount are busy, a plain directory is invalid, unknown fs types are refused",
+          "can't unmount /: Resource busy" in out and "can't unmount /mnt: Invalid argument" in out
+          and "can't unmount /mnt/t32: Resource busy" in out and "2" in lines and "0" in lines and "No such device" in out, out)
+    out = m.run("su user -c 'mount -t tmpfs u32 /tmp; umount /disk'; grep -c u32 /proc/mounts") or ""
+    check("mount: only root can mount and unmount (EPERM for a user)",
+          "you must be root" in out and "Operation not permitted" in out and out.replace("\r", "").rstrip().endswith("0"), out)
+    out = m.run("cat /proc/partitions; ls -l /dev | grep '^b'; cat /proc/filesystems | grep -c tmpfs") or ""
+    check("disks: /proc/partitions and /dev list the block devices as brw-rw---- root disk",
+          "#blocks" in out and bool(re.search(r"^brw-rw----\s+1 root\s+disk\s+\d+,\s+\d+ .* (hd|vd)[a-z]\s*$", out, re.M)), out)
+
+
+def stage32_tests(check):
+    """(32단계) 디스크 이미지를 루트로(microvm, root=/dev/vda): 쓰고, 끄고, 다시 켜면 남아요. ro로 켜면 / 는 못 쓰고 /tmp는 써요."""
+    env = {"MYOS_ROOT": "disk", "MYOS_ROOT_FRESH": "1"}
+    m = SerialMachine([], env)
+    try:
+        up = m.boot(150)
+        boot = m.output()
+        check("root disk: microvm boots with no initrd from target/rootfs.img as /dev/vda",
+              up and "root=/dev/vda" in boot and "램디스크 0 KiB" in boot and "root filesystem: MyFS on /dev/vda (rw)" in boot,
+              "\n".join(l for l in boot.split("\n") if "root" in l or "disk" in l.lower())[-1500:])
+        out = m.run("grep -E ' / | /disk | /tmp ' /proc/mounts; df / | tail -1; "
+                    "echo persist-32 > /root/p32.txt; python3 -c 'import sqlite3, ssl; print(\"py-ok\")'", 120) if up else ""
+        check("root disk: / is /dev/vda (myfs), the data disk is /dev/vdb on /disk, /tmp is tmpfs, Python runs from disk",
+              "/dev/vda / myfs rw" in (out or "") and "/dev/vdb /disk myfs rw" in (out or "") and "tmpfs /tmp tmpfs" in (out or "")
+              and "py-ok" in (out or ""), out or "")
+        exited = False
+        if up:
+            m.type("poweroff\n")
+            try:
+                m.proc.wait(60)
+                exited = True
+            except subprocess.TimeoutExpired:
+                pass
+        check("root disk: poweroff syncs the root disk", exited, m.output()[-600:])
+    finally:
+        m.quit()
+    m = SerialMachine([], {"MYOS_ROOT": "disk", "MYOS_ROOT_RO": "1"})
+    try:
+        up = m.boot(150)
+        boot = m.output()
+        out = m.run("cat /root/p32.txt; touch /root/x32; echo rc=$?; touch /tmp/x32 && echo tmp-ok; grep ' / ' /proc/mounts") if up else ""
+        check("root disk: a file written before poweroff is there after a read-only reboot; / refuses writes, /tmp takes them",
+              "root filesystem: MyFS on /dev/vda (ro)" in boot and "not shut down cleanly" not in boot
+              and "persist-32" in (out or "") and "Read-only file system" in (out or "") and "tmp-ok" in (out or "")
+              and "/dev/vda / myfs ro" in (out or ""), (out or "") + boot[-400:])
+    finally:
+        m.quit()
+
+
 def stage28_tests(m, check):
     """(28단계) eventfd와 GNU coreutils(프로그램 하나, 이름마다 심볼릭 링크)."""
     out = m.run("ceventfd; echo rc=$?", timeout=60) or ""
@@ -2013,7 +2089,7 @@ def stage28_tests(m, check):
     check("GNU coreutils: timeout kills with 124; cp -a, mv, du, rm -r on /disk", "rc=124" in out and "copied" in out, out)
     out = m.run("df -h; cat /proc/self/mountinfo | head -1") or ""
     check("GNU coreutils: df reads /proc/self/mountinfo and statfs", "rootfs" in out and "Mounted on" in out
-          and "Use%" in out and "20 1 0:20 / / rw" in out, out)
+          and "Use%" in out and "20 1 0:1 / / rw" in out, out)
 
 
 def stage27_tests(m, check):
@@ -2566,6 +2642,9 @@ def main():
         # ---- (31단계) TLS: Python ssl, openssl, git https, pip ---------------------------------
         stage31_tests(m, check)
 
+        # ---- (32단계) mount, umount -----------------------------------------------------------
+        stage32_main(m, check)
+
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
 
@@ -2633,6 +2712,7 @@ def main():
     stage25_tests(check)
     stage29_tests(check)
     stage30_tests(check)
+    stage32_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

@@ -152,6 +152,8 @@ pub enum SysError {
     // 20단계: AF_UNIX
     NxIo = 6,
     ProtoType = 91,
+    // 32단계: mount
+    NotBlock = 15,
 }
 
 pub(crate) type SysResult = Result<u64, SysError>;

@@ -329,7 +329,7 @@ impl OpenFile {
 
     /// 디스크(/disk) 위의 파일을 가리키나요? (format이 확인해요)
     pub fn is_disk_file(&self) -> bool {
-        matches!(self.handle, Handle::File { file: crate::vfs::FileId::Disk(_), .. })
+        matches!(self.handle, Handle::File { file: crate::vfs::FileId::Disk(..), .. })
     }
 }
 

@@ -85,6 +85,13 @@ pub struct ListEntry {
 /// 이미지 형식 (19단계, "MYOSINI2"): 파일 수 u32 | 파일마다: 경로 길이 u16 | 경로 | 모드 u32 | uid u32 | gid u32 | 내용 길이 u32 | 내용
 ///   모드는 리눅스의 st_mode(종류 + 권한). 심볼릭 링크면 내용이 가리키는 경로예요.
 /// 옛 형식("MYOSINIT", 모드 칸 없음)도 읽어요(모두 보통 파일, 0755).
+/// (32단계) 램디스크 없이(루트가 디스크) 켤 때: 빈 루트 하나만. tmpfs 마운트가 이 안에 생겨요.
+pub fn init_empty() {
+    let mut fs = FileSystem { nodes: Vec::new(), free: Vec::new(), gens: Vec::new(), total: 0 };
+    fs.nodes.push(Some(Inode::new(Kind::Dir(Vec::new()), 0o755, 0, 0, Time::now())));
+    *FS.lock() = Some(fs);
+}
+
 pub fn init(image: &[u8]) -> Result<(usize, usize), &'static str> {
     let now = Time::now();
     let mut fs = FileSystem { nodes: Vec::new(), free: Vec::new(), gens: Vec::new(), total: 0 };
@@ -276,6 +283,34 @@ impl FileSystem {
             return Err(SysError::NameTooLong);
         }
         Ok(())
+    }
+
+    /// (32단계) 어디에도 걸리지 않은 새 디렉터리(tmpfs 마운트의 루트)
+    pub fn new_detached_dir(&mut self, perm: u32, uid: u32, gid: u32) -> usize {
+        self.add_node(Inode::new(Kind::Dir(Vec::new()), perm, uid, gid, Time::now()))
+    }
+
+    /// (32단계) tmpfs를 내릴 때: 디렉터리 아래를 모두 지우고 디렉터리 자신도 비워요(열린 파일은 닫힐 때 지워져요).
+    pub fn remove_tree(&mut self, dir: usize) {
+        if dir == ROOT {
+            return;
+        }
+        let list = match self.entries(dir) {
+            Ok(e) => e.clone(),
+            Err(_) => return,
+        };
+        for (name, child) in list {
+            if matches!(self.inode(child).map(|n| matches!(n.kind, Kind::Dir(_))), Ok(true)) {
+                self.remove_tree(child);
+                let _ = self.entries_mut(dir).map(|e| e.retain(|(n, _)| *n != name));
+            } else {
+                let _ = self.detach(dir, &name, child);
+            }
+        }
+        if let Ok(n) = self.inode_mut(dir) {
+            n.nlink = 0;
+        }
+        self.maybe_free(dir);
     }
 
     /// 디렉터리 dir 안에서 이름 name을 찾아요.

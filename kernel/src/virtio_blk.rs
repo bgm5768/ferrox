@@ -79,6 +79,37 @@ impl From<virtio::Error> for InitError {
     }
 }
 
+/// (32단계) 블록 장치를 모두 켜요: 명령줄에 적힌 순서의 virtio-mmio, 그다음 PCI 순서.
+/// 리눅스와 같은 순서라 같은 VM 설정이면 같은 이름(vda, vdb ...)이 나와요. QEMU microvm은 붙인 순서대로
+/// 적어요(그래서 실행기는 루트 디스크를 먼저 붙여요).
+pub fn probe_all(mmio: &[virtio::MmioDevice], pci: &[Device]) -> Vec<VirtioBlk> {
+    let mut out = Vec::new();
+    let mut blocks: Vec<&virtio::MmioDevice> = Vec::new();
+    for d in mmio {
+        if let Ok(t) = Transport::new_mmio(d.phys, d.size) {
+            if t.mmio_device_id() == MMIO_ID_BLOCK {
+                blocks.push(d);
+            }
+        }
+    }
+    for d in blocks {
+        let Ok(t) = Transport::new_mmio(d.phys, d.size) else { continue };
+        match start(t, alloc::format!("virtio-mmio {:#x} irq {}", d.phys, d.irq)) {
+            Ok(b) => out.push(b),
+            Err(e) => serial_println!("[virtio-blk] {:#x}: {:?}", d.phys, e),
+        }
+    }
+    for dev in pci.iter().filter(|d| d.vendor == virtio::VENDOR && (d.device == DEVICE_TRANSITIONAL || d.device == DEVICE_MODERN)) {
+        match Transport::new(*dev).map_err(InitError::from).and_then(|t| {
+            start(t, alloc::format!("virtio-pci {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.function))
+        }) {
+            Ok(b) => out.push(b),
+            Err(e) => serial_println!("[virtio-blk] pci {:02x}:{:02x}: {:?}", dev.bus, dev.slot, e),
+        }
+    }
+    out
+}
+
 /// virtio-mmio 장치들(커널 명령줄) 가운데 첫 블록 장치, 없으면 PCI의 첫 virtio-blk를 켜요.
 pub fn probe(mmio: &[virtio::MmioDevice], pci: &[Device]) -> Result<VirtioBlk, InitError> {
     for d in mmio {

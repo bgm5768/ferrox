@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 31!
+Welcome to Ferrox stage 32!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -244,6 +244,19 @@ Try:
   openssl s_client -connect localhost:443 -CAfile /etc/ssl/ferrox.crt
   git clone https://github.com/bgm5768/ferrox   (needs the internet)
   pip install requests                           (needs the internet)
+
+New in stage 32: the root file system can be a disk. Start with
+MYOS_ROOT=disk (cargo run -- microvm): the runner writes target/rootfs.img
+from the RAM disk contents, the kernel gets root=/dev/vda and no initrd,
+and what you change in / is still there after a reboot (MYOS_ROOT_RO=1
+makes / read-only; /tmp and /run are then RAM). mount and umount work for
+root: tmpfs, bind mounts, remount,ro, and MyFS disks. Disks are named
+vda, vdb, ... like Linux and show in /dev and /proc/partitions. Try:
+  cat /proc/mounts                     what is mounted where
+  mount -t tmpfs scratch /mnt          a RAM file system on /mnt
+  mount --bind /etc /mnt               /etc seen again under /mnt
+  mount -o remount,ro /disk            make /disk read-only
+  umount /mnt
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

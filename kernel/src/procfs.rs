@@ -160,8 +160,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "31.0-ferrox";
-pub const VERSION_TEXT: &str = "#31 SMP Ferrox stage 31 (hobby OS in Rust)";
+pub const RELEASE: &str = "32.0-ferrox";
+pub const VERSION_TEXT: &str = "#32 SMP Ferrox stage 32 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -707,21 +707,18 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         K_MOUNTS | K_PMOUNTS => s = crate::vfs::mounts_text(),
         // (28단계) GNU df·findmnt가 읽는 꼴: 번호 부모 장치 뿌리 자리 옵션 - 종류 원본 옵션
         K_PMOUNTINFO => {
-            for (i, line) in crate::vfs::mounts_text().lines().enumerate() {
-                let f: Vec<&str> = line.split(' ').collect();
-                if f.len() < 4 {
-                    continue;
-                }
-                let id = 20 + i;
-                let parent = if i == 0 { 1 } else { 20 };
-                let _ = writeln!(s, "{} {} 0:{} / {} {} - {} {} {}", id, parent, 20 + i, f[1], f[3], f[2], f[0], f[3]);
+            // (32단계) 마운트 표 그대로: 진짜 부모 번호와 장치 번호(st_dev와 같아요)
+            for m in crate::vfs::mount_table() {
+                let dev = crate::vfs::meta(m.root).map(|x| x.dev).unwrap_or(0);
+                let opt = if m.ro { "ro,relatime" } else { "rw,relatime" };
+                let _ = writeln!(s, "{} {} {}:{} {} {} {} - {} {} {}", m.id, m.parent, dev >> 8, dev & 0xff, m.bind_root, m.path, opt, m.fstype, m.source, opt);
             }
         }
         K_STAT => stat(&mut s),
         K_VERSION => {
             let _ = writeln!(s, "Linux version {} (ferrox@build) (rustc nightly, musl userland) {}", RELEASE, VERSION_TEXT);
         }
-        K_FILESYSTEMS => s.push_str("nodev\tramfs\nnodev\tproc\nnodev\tdevtmpfs\n\tmyfs\n"),
+        K_FILESYSTEMS => s.push_str("nodev\tramfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\n\tmyfs\n"),
         K_CMDLINE => {
             // (23단계) PVH로 켜졌으면 VMM(QEMU, Firecracker)이 준 진짜 명령줄을 보여 줘요.
             let given = crate::pvh::cmdline().trim();
@@ -732,11 +729,11 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
                 s.push('\n');
             }
         }
-        K_DEVICES => s.push_str("Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n\nBlock devices:\n  3 ide0\n"),
+        K_DEVICES => s.push_str("Character devices:\n  1 mem\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n\nBlock devices:\n  3 ide0\n 22 ide1\n254 virtblk\n"),
         K_PARTITIONS => {
             s.push_str("major minor  #blocks  name\n\n");
-            if let Some(d) = crate::vfs::DISK.lock().as_ref() {
-                let _ = writeln!(s, "   3       64 {:9} hdb", d.disk().size_bytes() / 1024);
+            for d in crate::vfs::DISK.lock().iter() {
+                let _ = writeln!(s, "{:4} {:7} {:9} {}", d.devno >> 8, d.devno & 0xff, d.size_bytes / 1024, d.name);
             }
         }
         K_SWAPS => s.push_str("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"),
@@ -796,7 +793,7 @@ fn meminfo(s: &mut String) {
     let free = total.saturating_sub(used);
     let heap = crate::allocator::stats();
     let (ram_used, _, _) = crate::fs::FS.lock().as_ref().map(|r| r.usage()).unwrap_or((0, 0, 0));
-    let cache = crate::vfs::DISK.lock().as_ref().map(|d| d.cache_kib() as u64 * 1024).unwrap_or(0);
+    let cache: u64 = crate::vfs::DISK.lock().iter().filter_map(|d| d.fs.as_ref()).map(|f| f.cache_kib() as u64 * 1024).sum();
     // 커널 힙 중 아직 안 쓴 부분도 "사용 가능"으로 쳐 줘요(램디스크 파일과 디스크 캐시가 거기서 받아요).
     let avail = free + heap.size.saturating_sub(heap.used);
     let _ = writeln!(s, "MemTotal:       {:8} kB", kb(total));

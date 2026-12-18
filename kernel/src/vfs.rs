@@ -111,7 +111,8 @@ pub struct DirEnt {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileId {
     Ram(usize),
-    Disk(u32),
+    /// (32단계) (디스크 칸, 아이노드)
+    Disk(u8, u32),
     Proc(crate::procfs::ProcId),
     Dev(u16),
 }
@@ -178,96 +179,457 @@ fn check(id: FileId, c: &Cred, want: u32) -> Result<Meta, SysError> {
 pub const MOUNT_POINT: &str = "/disk";
 
 pub static DISK_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("disk", crate::lock::rank::DISK);
-pub static DISK: IrqLock<Option<DiskFs>> = IrqLock::named(&DISK_CLASS, None);
 
-/// 마운트 자리(램디스크의 디렉터리 번호)들. 부팅 때 정해져요.
-#[derive(Clone, Copy)]
-struct Mounts {
-    disk: Option<usize>,
-    proc_: Option<usize>,
-    dev: Option<usize>,
+/// (32단계) 블록 장치 하나. 부팅 때 찾은 순서대로 칸 번호(FileId::Disk의 첫 수)가 정해져요.
+pub struct DiskSlot {
+    /// /dev 아래 이름: virtio는 vda, vdb ..., ATA는 hdb, hdc
+    pub name: String,
+    pub model: String,
+    pub size_bytes: u64,
+    /// 리눅스 장치 번호(major << 8 | minor). stat의 st_dev, mountinfo에 나와요.
+    pub devno: u64,
+    /// 아직 마운트하지 않은 장치
+    raw: Option<Disk>,
+    /// 마운트한 MyFS
+    pub fs: Option<DiskFs>,
+    /// 읽기 전용으로 마운트했나요(mount -o ro, remount,ro)
+    pub ro: bool,
+    /// 이 칸을 가리키는 마운트 수
+    mounts: u32,
+    /// 장치 자체가 읽기 전용(virtio-blk RO)
+    pub raw_ro: bool,
 }
 
-static MOUNTS: IrqLock<Mounts> = IrqLock::new(Mounts { disk: None, proc_: None, dev: None });
+pub const MAX_DISKS: usize = 8;
+pub static DISK: IrqLock<Vec<DiskSlot>> = IrqLock::named(&DISK_CLASS, Vec::new());
 
-fn mounts() -> Mounts {
-    *MOUNTS.lock()
+/// (32단계) 마운트 표 한 줄
+#[derive(Clone)]
+pub struct Mount {
+    pub id: u32,
+    pub parent: u32,
+    /// 붙은 자리. None이면 루트(/)
+    pub at: Option<FileId>,
+    /// 붙은 자리에 닿으면 건너갈 곳
+    pub root: FileId,
+    pub path: String,
+    pub fstype: &'static str,
+    pub source: String,
+    pub ro: bool,
+    /// tmpfs면 내릴 때 안의 파일을 모두 지워요.
+    pub tmpfs: bool,
+    /// mountinfo의 넷째 칸: bind면 원래 파일 시스템 안의 경로
+    pub bind_root: String,
 }
+
+static MOUNTS: IrqLock<Vec<Mount>> = IrqLock::new(Vec::new());
+static NEXT_MOUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(21);
 
 fn ram<R>(f: impl FnOnce(&mut fs::FileSystem) -> Result<R, SysError>) -> Result<R, SysError> {
     f(FS.lock().as_mut().unwrap())
 }
 
-fn disk<R>(f: impl FnOnce(&mut DiskFs) -> Result<R, SysError>) -> Result<R, SysError> {
-    f(DISK.lock().as_mut().ok_or(SysError::NotFound)?)
+fn disk<R>(slot: u8, f: impl FnOnce(&mut DiskFs) -> Result<R, SysError>) -> Result<R, SysError> {
+    let mut g = DISK.lock();
+    let s = g.get_mut(slot as usize).ok_or(SysError::NotFound)?;
+    f(s.fs.as_mut().ok_or(SysError::NotFound)?)
 }
 
-/// 램디스크를 푼 뒤 한 번: /proc과 /dev를 붙여요.
-pub fn mount_virtual() {
-    let p = ram(|r| r.lookup(fs::ROOT, "proc")).ok();
-    let d = ram(|r| r.lookup(fs::ROOT, "dev")).ok();
-    let mut m = MOUNTS.lock();
-    m.proc_ = p;
-    m.dev = d;
-}
-
-/// 부팅할 때 한 번: 데이터 디스크를 찾아 /disk에 붙여요.
-/// (24단계) virtio-blk(커널 명령줄의 virtio-mmio, 그다음 PCI)를 먼저 보고, 없으면 ATA를 봐요.
-/// ATA는 주 IDE 버스의 슬레이브(QEMU의 -drive index=1)를 먼저 보고, 없으면 보조 버스의 마스터(index=2)를 봐요.
-pub fn mount_data_disk(pci: &[crate::pci::Device]) -> Result<(String, u64, MountInfo), SysError> {
-    let mmio = crate::virtio::mmio_devices(crate::pvh::cmdline());
-    let mut found = match crate::virtio_blk::probe(&mmio, pci) {
-        Ok(d) => Some(Disk::virtio(d)),
-        Err(crate::virtio_blk::InitError::NotFound) => None,
-        Err(e) => {
-            crate::serial_println!("[disk] virtio-blk: {:?}", e);
-            None
+/// 쓰는 일 앞에서: 읽기 전용으로 마운트한 디스크면 EROFS
+fn writable(id: FileId) -> Result<(), SysError> {
+    if let FileId::Disk(s, _) = id {
+        if DISK.lock().get(s as usize).is_some_and(|d| d.ro) {
+            return Err(SysError::ReadOnly);
         }
-    };
-    if found.is_none() {
-        for (bus, slave, place) in [(Bus::Primary, true, "primary slave"), (Bus::Secondary, false, "secondary master")] {
-            match AtaDisk::probe(bus, slave) {
-                Ok(disk) => {
-                    found = Some(Disk::ata(disk, place));
-                    break;
-                }
-                Err(e) => crate::serial_println!("[disk] {} 자리: {:?}", place, e),
+    }
+    Ok(())
+}
+
+/// 디스크 칸의 장치 번호
+pub fn disk_devno(slot: u8) -> u64 {
+    DISK.lock().get(slot as usize).map(|d| d.devno).unwrap_or(DEV_DISK)
+}
+
+fn add_mount(at: Option<FileId>, root: FileId, path: &str, fstype: &'static str, source: &str, ro: bool, tmpfs: bool) {
+    let mut t = MOUNTS.lock();
+    // 부모: 이 경로를 품은 마운트 중 가장 나중 것
+    let parent = t
+        .iter()
+        .rev()
+        .find(|m| m.path == "/" || path.starts_with(&alloc::format!("{}/", m.path)))
+        .map(|m| m.id)
+        .unwrap_or(1);
+    let id = if at.is_none() && t.is_empty() { 20 } else { NEXT_MOUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) };
+    t.push(Mount { id, parent: if at.is_none() { 1 } else { parent }, at, root, path: String::from(path), fstype, source: String::from(source), ro, tmpfs, bind_root: String::from("/") });
+}
+
+/// 램디스크를 푼 뒤 한 번: 루트(램디스크)와 /proc, /dev를 붙여요.
+pub fn mount_virtual() {
+    add_mount(None, FileId::Ram(fs::ROOT), "/", "rootfs", "rootfs", false, false);
+    if let Ok(p) = ram(|r| r.lookup(fs::ROOT, "proc")) {
+        add_mount(Some(FileId::Ram(p)), FileId::Proc(crate::procfs::ProcId::ROOT), "/proc", "proc", "proc", false, false);
+    }
+    if let Ok(d) = ram(|r| r.lookup(fs::ROOT, "dev")) {
+        add_mount(Some(FileId::Ram(d)), FileId::Dev(DEV_ROOT), "/dev", "devtmpfs", "devtmpfs", false, false);
+    }
+}
+
+/// (32단계) 블록 장치를 모두 찾아 칸에 넣어요. virtio-blk(명령줄의 virtio-mmio, 그다음 PCI), 그다음 ATA.
+/// ATA는 주 IDE 버스의 슬레이브(QEMU의 -drive index=1)와 보조 버스의 마스터(index=2)를 봐요(index=0은 부팅 디스크).
+pub fn probe_disks(pci: &[crate::pci::Device]) -> usize {
+    let mmio = crate::virtio::mmio_devices(crate::pvh::cmdline());
+    let mut found: Vec<(String, u64, Disk)> = Vec::new();
+    let mut vd = 0u64;
+    for d in crate::virtio_blk::probe_all(&mmio, pci) {
+        let name = alloc::format!("vd{}", (b'a' + vd as u8) as char);
+        found.push((name, (254 << 8) | (vd * 16), Disk::virtio(d)));
+        vd += 1;
+    }
+    for (bus, slave, place, name, devno) in
+        [(Bus::Primary, true, "primary slave", "hdb", 0x340u64), (Bus::Secondary, false, "secondary master", "hdc", 0x1600)]
+    {
+        match AtaDisk::probe(bus, slave) {
+            Ok(disk) => found.push((String::from(name), devno, Disk::ata(disk, place))),
+            Err(e) => crate::serial_println!("[disk] {} 자리: {:?}", place, e),
+        }
+    }
+    let mut g = DISK.lock();
+    for (name, devno, d) in found.into_iter().take(MAX_DISKS) {
+        let raw_ro = d.read_only();
+        g.push(DiskSlot { name, model: d.model.clone(), size_bytes: d.size_bytes(), devno, raw: Some(d), fs: None, ro: false, mounts: 0, raw_ro });
+    }
+    g.len()
+}
+
+/// 이름(vda, /dev/vda)으로 칸 찾기
+fn slot_by_name(name: &str) -> Option<u8> {
+    let n = name.strip_prefix("/dev/").unwrap_or(name);
+    DISK.lock().iter().position(|d| d.name == n).map(|i| i as u8)
+}
+
+/// 칸의 MyFS를 마운트해요(이미 마운트했으면 그대로 써요). 칸의 루트 아이노드를 돌려줘요.
+fn mount_slot(slot: u8, ro: bool) -> Result<(u32, Option<MountInfo>), SysError> {
+    let mut g = DISK.lock();
+    let s = g.get_mut(slot as usize).ok_or(SysError::NoDevice)?;
+    if let Some(f) = s.fs.as_ref() {
+        s.mounts += 1;
+        return Ok((f.root(), None));
+    }
+    let raw = s.raw.take().ok_or(SysError::NoDevice)?;
+    let read_only_dev = raw.read_only();
+    match DiskFs::mount(raw, ro || read_only_dev) {
+        Ok((f, info)) => {
+            let root = f.root();
+            s.fs = Some(f);
+            s.ro = ro || read_only_dev;
+            s.mounts = 1;
+            Ok((root, Some(info)))
+        }
+        Err((e, raw)) => {
+            s.raw = raw;
+            Err(e)
+        }
+    }
+}
+
+/// 칸의 마운트 하나를 내려요. 마지막이면 깔끔하게 내리고(CLEAN) 장치로 돌려놔요.
+fn unmount_slot(slot: u8, force: bool) -> Result<(), SysError> {
+    let mut g = DISK.lock();
+    let s = g.get_mut(slot as usize).ok_or(SysError::NoDevice)?;
+    if s.mounts > 1 {
+        s.mounts -= 1;
+        return Ok(());
+    }
+    let busy = s.fs.as_ref().is_some_and(|f| f.has_open_files());
+    if busy && !force {
+        return Err(SysError::Busy);
+    }
+    let mut f = s.fs.take().ok_or(SysError::Invalid)?;
+    if !s.ro {
+        f.unmount()?;
+    }
+    s.raw = Some(f.into_disk());
+    s.mounts = 0;
+    s.ro = false;
+    Ok(())
+}
+
+/// 부팅할 때 한 번: (32단계) 명령줄 root=/dev/vda면 그 디스크를 루트(/)로 붙여요.
+/// 램디스크에 붙어 있던 /proc과 /dev는 디스크의 /proc, /dev로 옮기고, /run에는 tmpfs를 붙여요
+/// (MAP_SHARED 공유 메모리와 /run/log 소켓은 램디스크에 있어야 해요).
+pub fn mount_root(dev: &str, ro: bool) -> Result<(String, Option<MountInfo>), SysError> {
+    let slot = slot_by_name(dev).ok_or(SysError::NoDevice)?;
+    let (root, info) = mount_slot(slot, ro)?;
+    let source = alloc::format!("/dev/{}", DISK.lock()[slot as usize].name);
+    {
+        let mut t = MOUNTS.lock();
+        t.retain(|m| m.at.is_none());
+        let m = &mut t[0];
+        m.root = FileId::Disk(slot, root);
+        m.fstype = "myfs";
+        m.source = source.clone();
+        m.ro = ro;
+    }
+    for (name, target, fstype) in [("proc", FileId::Proc(crate::procfs::ProcId::ROOT), "proc"), ("dev", FileId::Dev(DEV_ROOT), "devtmpfs")] {
+        if let Ok(i) = disk(slot, |d| d.lookup(root, name)) {
+            add_mount(Some(FileId::Disk(slot, i)), target, &alloc::format!("/{}", name), fstype, fstype, false, false);
+        } else {
+            crate::serial_println!("[disk] root has no /{}", name);
+        }
+    }
+    // /tmp도 tmpfs예요: 디스크를 덜 닳게 하고, MAP_SHARED(램디스크 파일만 돼요)를 쓰는 프로그램이 /tmp에 파일을 둬요.
+    for (path, mode) in [("/run", 0o755), ("/tmp", 0o1777)] {
+        if let Ok(at) = boot_lookup(path) {
+            let t = ram(|r| Ok(r.new_detached_dir(mode, 0, 0)))?;
+            add_mount(Some(at), FileId::Ram(t), path, "tmpfs", "tmpfs", false, true);
+            if path == "/run" {
+                let _ = ram(|r| r.mkdir(t, "shm", 0o1777, 0, 0));
             }
         }
     }
-    let found = found.ok_or(SysError::NotFound)?;
-    let (fs, info) = DiskFs::mount(found)?;
-    let dir = ram(|r| match r.lookup(fs::ROOT, "disk") {
-        Ok(i) => Ok(i),
-        Err(_) => r.mkdir(fs::ROOT, "disk", 0o755, 0, 0),
-    })?;
-    let model = fs.disk().model.clone();
-    let bytes = fs.disk().size_bytes();
-    *DISK.lock() = Some(fs);
-    MOUNTS.lock().disk = Some(dir);
+    Ok((source, info))
+}
+
+/// 부팅 때(스케줄러 전): root로 경로 풀기
+fn boot_lookup(path: &str) -> Result<FileId, SysError> {
+    walk_as(path, true, &Cred::root()).map(|w| w.id)
+}
+
+/// 부팅할 때 한 번: 루트로 쓰지 않은 첫 디스크를 /disk에 붙여요(없으면 Err).
+pub fn mount_data_disk() -> Result<(String, u64, MountInfo), SysError> {
+    let slot = {
+        let g = DISK.lock();
+        g.iter().position(|d| d.fs.is_none() && d.raw.is_some()).ok_or(SysError::NotFound)? as u8
+    };
+    let (root, info) = mount_slot(slot, false)?;
+    let info = info.ok_or(SysError::Busy)?;
+    let at = match boot_lookup(MOUNT_POINT) {
+        Ok(i) => i,
+        Err(_) => {
+            // 램디스크 루트면 /disk를 만들어요.
+            match root_id() {
+                FileId::Ram(r) => FileId::Ram(ram(|x| x.mkdir(r, "disk", 0o755, 0, 0))?),
+                FileId::Disk(s, r) => FileId::Disk(s, disk(s, |x| x.mkdir(r, "disk", 0o755, 0, 0))?),
+                _ => return Err(SysError::NotFound),
+            }
+        }
+    };
+    let (name, model, bytes) = {
+        let g = DISK.lock();
+        let d = &g[slot as usize];
+        (d.name.clone(), d.model.clone(), d.size_bytes)
+    };
+    add_mount(Some(at), FileId::Disk(slot, root), MOUNT_POINT, "myfs", &alloc::format!("/dev/{}", name), false, false);
     Ok((model, bytes, info))
 }
 
-/// 마운트 자리에 닿으면 그 파일 시스템의 루트로 바꿔요.
+/// 마운트 자리에 닿으면 그 파일 시스템의 루트로 바꿔요(겹쳐 붙였으면 맨 위까지).
 fn cross(id: FileId) -> FileId {
-    if let FileId::Ram(i) = id {
-        let m = mounts();
-        if m.disk == Some(i) {
-            if let Some(root) = DISK.lock().as_ref().map(|d| d.root()) {
-                return FileId::Disk(root);
-            }
-        }
-        if m.proc_ == Some(i) {
-            return FileId::Proc(crate::procfs::ProcId::ROOT);
-        }
-        if m.dev == Some(i) {
-            return FileId::Dev(DEV_ROOT);
+    let t = MOUNTS.lock();
+    let mut id = id;
+    for _ in 0..16 {
+        match t.iter().rev().find(|m| m.at == Some(id)) {
+            Some(m) => id = m.root,
+            None => break,
         }
     }
     id
 }
 
-pub const ROOT_ID: FileId = FileId::Ram(fs::ROOT);
+/// 지금 루트(/)
+pub fn root_id() -> FileId {
+    MOUNTS.lock().first().map(|m| m.root).unwrap_or(FileId::Ram(fs::ROOT))
+}
+
+// ---------------------------------------------------------------------------
+// (32단계) mount(2), umount2(2)
+// ---------------------------------------------------------------------------
+
+pub const MS_RDONLY: u64 = 1;
+pub const MS_REMOUNT: u64 = 32;
+pub const MS_BIND: u64 = 4096;
+pub const MS_MOVE: u64 = 8192;
+/// 나눠 보기(propagation) 깃발들: 이 커널에는 이름 공간이 하나라 받기만 해요.
+const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+pub const MNT_FORCE: u64 = 1;
+pub const MNT_DETACH: u64 = 2;
+
+/// 옵션 문자열(mode=1777,size=...)에서 값 하나
+fn opt<'a>(data: &'a str, key: &str) -> Option<&'a str> {
+    data.split(',').find_map(|o| o.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+}
+
+/// 경로를 품은 마운트 가운데 가장 안쪽(나중) 것
+fn mount_of_path(path: &str) -> Option<Mount> {
+    let t = MOUNTS.lock();
+    t.iter()
+        .rev()
+        .filter(|m| m.path == "/" || path == m.path || path.starts_with(&alloc::format!("{}/", m.path)))
+        .max_by_key(|m| m.path.len())
+        .cloned()
+}
+
+/// mount(2). root만 불러요(linux.rs가 확인). target은 절대 경로.
+pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags: u64, data: &str) -> Result<(), SysError> {
+    let at = lookup(target)?;
+    let canon = canonical(target)?;
+    let ro = flags & MS_RDONLY != 0 || data.split(',').any(|o| o == "ro");
+    if flags & MS_REMOUNT != 0 {
+        let mut t = MOUNTS.lock();
+        let m = t.iter_mut().rev().find(|m| m.path == canon).ok_or(SysError::Invalid)?;
+        let FileId::Disk(slot, _) = m.root else {
+            // 램 파일 시스템(tmpfs, 램디스크 루트)은 읽기 전용으로 못 바꿔요. 바꿀 것이 없으면 그냥 받아요.
+            return if ro { Err(SysError::Invalid) } else { Ok(()) };
+        };
+        drop(t);
+        {
+            let mut g = DISK.lock();
+            let d = g.get_mut(slot as usize).ok_or(SysError::NoDevice)?;
+            if !ro && d.raw_ro {
+                return Err(SysError::ReadOnly);
+            }
+            d.fs.as_mut().ok_or(SysError::Invalid)?.remount(ro)?;
+            d.ro = ro;
+        }
+        for m in MOUNTS.lock().iter_mut() {
+            if matches!(m.root, FileId::Disk(s, _) if s == slot) {
+                m.ro = ro;
+            }
+        }
+        return Ok(());
+    }
+    if flags & MS_MOVE != 0 {
+        return Err(SysError::Invalid);
+    }
+    if flags & MS_BIND != 0 {
+        let src_path = source.ok_or(SysError::Invalid)?;
+        let src = lookup(src_path)?;
+        if !meta(src)?.is_dir() || !meta(at)?.is_dir() {
+            return Err(SysError::NotDir);
+        }
+        let src_canon = canonical(src_path)?;
+        let owner = mount_of_path(&src_canon).ok_or(SysError::Invalid)?;
+        let inner = if owner.path == "/" { src_canon.clone() } else { String::from(&src_canon[owner.path.len()..]) };
+        if let FileId::Disk(slot, _) = src {
+            if let Some(d) = DISK.lock().get_mut(slot as usize) {
+                d.mounts += 1;
+            }
+        }
+        add_mount(Some(at), src, &canon, owner.fstype, &owner.source, owner.ro, false);
+        if let Some(m) = MOUNTS.lock().last_mut() {
+            m.bind_root = if inner.is_empty() { String::from("/") } else { inner };
+        }
+        return Ok(());
+    }
+    if flags & MS_PROPAGATION != 0 && fstype.is_none_or(|f| f.is_empty()) {
+        return Ok(());
+    }
+    if !meta(at)?.is_dir() {
+        return Err(SysError::NotDir);
+    }
+    match fstype.unwrap_or("") {
+        "tmpfs" | "ramfs" => {
+            let mode = opt(data, "mode").and_then(|m| u32::from_str_radix(m, 8).ok()).unwrap_or(0o1777) & 0o7777;
+            let uid = opt(data, "uid").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let gid = opt(data, "gid").and_then(|v| v.parse().ok()).unwrap_or(0);
+            if ro {
+                return Err(SysError::Invalid);
+            }
+            let dir = ram(|r| Ok(r.new_detached_dir(mode, uid, gid)))?;
+            let kind = if fstype == Some("ramfs") { "ramfs" } else { "tmpfs" };
+            add_mount(Some(at), FileId::Ram(dir), &canon, kind, source.unwrap_or(kind), false, true);
+            Ok(())
+        }
+        "proc" => {
+            add_mount(Some(at), FileId::Proc(crate::procfs::ProcId::ROOT), &canon, "proc", source.unwrap_or("proc"), false, false);
+            Ok(())
+        }
+        "devtmpfs" | "devfs" => {
+            add_mount(Some(at), FileId::Dev(DEV_ROOT), &canon, "devtmpfs", source.unwrap_or("devtmpfs"), false, false);
+            Ok(())
+        }
+        "myfs" | "auto" | "" => {
+            let src = source.ok_or(SysError::Invalid)?;
+            let slot = match lookup(src) {
+                Ok(id) => block_slot(id).ok_or(SysError::NotBlock)?,
+                Err(e) => return Err(e),
+            };
+            {
+                let g = DISK.lock();
+                let d = &g[slot as usize];
+                if d.fs.is_some() && d.ro != ro {
+                    // 같은 디스크를 한쪽은 rw, 한쪽은 ro로는 못 붙여요(이 커널은 디스크마다 하나만 들고 있어요).
+                    return Err(SysError::Busy);
+                }
+            }
+            let (root, _) = mount_slot(slot, ro)?;
+            let ro = DISK.lock()[slot as usize].ro;
+            let name = alloc::format!("/dev/{}", DISK.lock()[slot as usize].name);
+            add_mount(Some(at), FileId::Disk(slot, root), &canon, "myfs", &name, ro, false);
+            Ok(())
+        }
+        _ => Err(SysError::NoDevice),
+    }
+}
+
+/// umount2(2)
+pub fn do_umount(target: &str, flags: u64) -> Result<(), SysError> {
+    let canon = canonical(target)?;
+    let m = MOUNTS.lock().iter().rev().find(|m| m.path == canon).cloned().ok_or(SysError::Invalid)?;
+    if m.at.is_none() {
+        return Err(SysError::Busy);
+    }
+    let detach = flags & (MNT_DETACH | MNT_FORCE) != 0;
+    // 아래에 다른 마운트가 붙어 있으면(MNT_DETACH가 아니면) EBUSY
+    let children: Vec<Mount> = MOUNTS.lock().iter().filter(|c| c.parent == m.id).cloned().collect();
+    if !children.is_empty() && !detach {
+        return Err(SysError::Busy);
+    }
+    for c in children {
+        let _ = do_umount(&c.path, MNT_DETACH);
+    }
+    if let FileId::Disk(slot, _) = m.root {
+        // 같은 디스크의 다른 마운트(bind)가 남아 있으면 칸은 그대로 두고 수만 줄여요(unmount_slot).
+        unmount_slot(slot, detach)?;
+    }
+    MOUNTS.lock().retain(|x| x.id != m.id);
+    if m.tmpfs {
+        if let FileId::Ram(dir) = m.root {
+            let _ = ram(|r| {
+                r.remove_tree(dir);
+                Ok(())
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 칸이 들고 있는 MyFS의 슈퍼블록
+fn slot_superblock(slot: u8) -> Option<diskfs::SuperBlock> {
+    DISK.lock().get(slot as usize).and_then(|d| d.fs.as_ref()).map(|f| *f.superblock())
+}
+
+/// 루트 디스크의 슈퍼블록(루트가 램디스크면 None)
+pub fn root_superblock() -> Option<diskfs::SuperBlock> {
+    match root_id() {
+        FileId::Disk(s, _) => slot_superblock(s),
+        _ => None,
+    }
+}
+
+/// /disk에 붙은 디스크의 슈퍼블록
+pub fn data_superblock() -> Option<diskfs::SuperBlock> {
+    let slot = MOUNTS.lock().iter().rev().find(|m| m.path == MOUNT_POINT).and_then(|m| match m.root {
+        FileId::Disk(s, _) => Some(s),
+        _ => None,
+    })?;
+    slot_superblock(slot)
+}
+
+/// 마운트 표 사본(/proc/mounts, mountinfo, df)
+pub fn mount_table() -> Vec<Mount> {
+    MOUNTS.lock().clone()
+}
 
 // ---------------------------------------------------------------------------
 // 디렉터리 한 칸 찾기 (파일 시스템마다)
@@ -279,7 +641,7 @@ pub fn lookup_in(dir: FileId, name: &str) -> Result<FileId, SysError> {
     }
     let found = match dir {
         FileId::Ram(d) => FileId::Ram(ram(|r| r.lookup(d, name))?),
-        FileId::Disk(d) => FileId::Disk(disk(|x| x.lookup(d, name))?),
+        FileId::Disk(s, d) => FileId::Disk(s, disk(s, |x| x.lookup(d, name))?),
         FileId::Proc(p) => FileId::Proc(crate::procfs::lookup(p, name)?),
         FileId::Dev(d) => FileId::Dev(dev_lookup(d, name)?),
     };
@@ -316,7 +678,7 @@ pub fn walk_as(path: &str, follow_last: bool, c: &Cred) -> Result<Walked, SysErr
     }
     let must_be_dir = path.ends_with('/') && path.len() > 1;
     let mut comps = split(path);
-    let mut stack: Vec<FileId> = vec![ROOT_ID];
+    let mut stack: Vec<FileId> = vec![root_id()];
     let mut links = 0;
     while let Some(name) = comps.pop_front() {
         let cur = *stack.last().unwrap();
@@ -451,6 +813,7 @@ fn may_create(dir: FileId, c: &Cred) -> Result<(), SysError> {
         FileId::Proc(_) | FileId::Dev(_) => return Err(SysError::Access),
         _ => {}
     }
+    writable(dir)?;
     check(dir, c, W_OK | X_OK).map(|_| ())
 }
 
@@ -471,7 +834,7 @@ pub fn create(path: &str, perm: u32) -> Result<FileId, SysError> {
     let gid = new_gid(dir, &c);
     match dir {
         FileId::Ram(d) => Ok(FileId::Ram(ram(|r| r.create(d, &name, perm, c.euid, gid))?)),
-        FileId::Disk(d) => Ok(FileId::Disk(disk(|x| x.create(d, &name, perm, c.euid, gid))?)),
+        FileId::Disk(s, d) => Ok(FileId::Disk(s, disk(s, |x| x.create(d, &name, perm, c.euid, gid))?)),
         _ => Err(SysError::Access),
     }
 }
@@ -487,7 +850,7 @@ pub fn mkdir(path: &str, perm: u32) -> Result<(), SysError> {
     }
     match dir {
         FileId::Ram(d) => ram(|r| r.mkdir(d, &name, perm, c.euid, gid)).map(|_| ()),
-        FileId::Disk(d) => disk(|x| x.mkdir(d, &name, perm, c.euid, gid)).map(|_| ()),
+        FileId::Disk(s, d) => disk(s, |x| x.mkdir(d, &name, perm, c.euid, gid)).map(|_| ()),
         _ => Err(SysError::Access),
     }
 }
@@ -501,7 +864,7 @@ pub fn mkfifo(path: &str, perm: u32) -> Result<(), SysError> {
     let gid = new_gid(dir, &c);
     match dir {
         FileId::Ram(d) => ram(|r| r.mkfifo(d, &name, perm, c.euid, gid)).map(|_| ()),
-        FileId::Disk(d) => disk(|x| x.mknod(d, &name, S_IFIFO | perm, c.euid, gid)).map(|_| ()),
+        FileId::Disk(s, d) => disk(s, |x| x.mknod(d, &name, S_IFIFO | perm, c.euid, gid)).map(|_| ()),
         _ => Err(SysError::Access),
     }
 }
@@ -515,7 +878,7 @@ pub fn mksock(path: &str, perm: u32) -> Result<FileId, SysError> {
     let gid = new_gid(dir, &c);
     let r = match dir {
         FileId::Ram(d) => ram(|r| r.mksock(d, &name, perm, c.euid, gid)).map(FileId::Ram),
-        FileId::Disk(d) => disk(|x| x.mknod(d, &name, S_IFSOCK | perm, c.euid, gid)).map(FileId::Disk),
+        FileId::Disk(s, d) => disk(s, |x| x.mknod(d, &name, S_IFSOCK | perm, c.euid, gid)).map(|i| FileId::Disk(s, i)),
         _ => Err(SysError::Access),
     };
     match r {
@@ -537,7 +900,7 @@ pub fn symlink(target: &str, path: &str) -> Result<(), SysError> {
     let gid = new_gid(dir, &c);
     match dir {
         FileId::Ram(d) => ram(|r| r.symlink(d, &name, target, c.euid, gid)).map(|_| ()),
-        FileId::Disk(d) => disk(|x| x.symlink(d, &name, target, c.euid, gid)).map(|_| ()),
+        FileId::Disk(s, d) => disk(s, |x| x.symlink(d, &name, target, c.euid, gid)).map(|_| ()),
         _ => Err(SysError::Access),
     }
 }
@@ -553,7 +916,7 @@ pub fn link(old: &str, new: &str, follow: bool) -> Result<(), SysError> {
     may_create(dir, &c)?;
     match (dir, src) {
         (FileId::Ram(d), FileId::Ram(s)) => ram(|r| r.link(d, &name, s)),
-        (FileId::Disk(d), FileId::Disk(s)) => disk(|x| x.link(d, &name, s)),
+        (FileId::Disk(a, d), FileId::Disk(b, s)) if a == b => disk(a, |x| x.link(d, &name, s)),
         (FileId::Proc(_) | FileId::Dev(_), _) | (_, FileId::Proc(_) | FileId::Dev(_)) => Err(SysError::Perm),
         _ => Err(SysError::CrossDevice),
     }
@@ -575,13 +938,14 @@ fn sticky_ok(dir: FileId, victim: FileId, c: &Cred) -> Result<(), SysError> {
 
 /// 이 디렉터리 칸이 마운트 자리인가요? (지우거나 옮기지 못해요)
 fn is_mountpoint(dir: FileId, name: &str) -> bool {
-    match dir {
-        FileId::Ram(d) => {
-            let Ok(i) = ram(|r| r.lookup(d, name)) else { return false };
-            let m = mounts();
-            m.disk == Some(i) || m.proc_ == Some(i) || m.dev == Some(i)
-        }
-        _ => false,
+    let raw = match dir {
+        FileId::Ram(d) => ram(|r| r.lookup(d, name)).map(FileId::Ram),
+        FileId::Disk(s, d) => disk(s, |x| x.lookup(d, name)).map(|i| FileId::Disk(s, i)),
+        _ => return false,
+    };
+    match raw {
+        Ok(i) => MOUNTS.lock().iter().any(|m| m.at == Some(i)),
+        Err(_) => false,
     }
 }
 
@@ -599,7 +963,7 @@ pub fn unlink(path: &str) -> Result<(), SysError> {
     }
     match dir {
         FileId::Ram(d) => ram(|r| r.unlink(d, &name)),
-        FileId::Disk(d) => disk(|x| x.unlink(d, &name)),
+        FileId::Disk(s, d) => disk(s, |x| x.unlink(d, &name)),
         _ => Err(SysError::Access),
     }
 }
@@ -621,7 +985,7 @@ pub fn rmdir(path: &str) -> Result<(), SysError> {
     sticky_ok(dir, victim, &c)?;
     match dir {
         FileId::Ram(d) => ram(|r| r.rmdir(d, &name)),
-        FileId::Disk(d) => disk(|x| x.rmdir(d, &name)),
+        FileId::Disk(s, d) => disk(s, |x| x.rmdir(d, &name)),
         _ => Err(SysError::Access),
     }
 }
@@ -662,7 +1026,7 @@ pub fn rename(old: &str, new: &str) -> Result<(), SysError> {
     }
     match (odir, ndir) {
         (FileId::Ram(a), FileId::Ram(b)) => ram(|r| r.rename(a, &oname, b, &nname)),
-        (FileId::Disk(a), FileId::Disk(b)) => disk(|x| x.rename(a, &oname, b, &nname)),
+        (FileId::Disk(s, a), FileId::Disk(t, b)) if s == t => disk(s, |x| x.rename(a, &oname, b, &nname)),
         _ => Err(SysError::CrossDevice),
     }
 }
@@ -713,7 +1077,11 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, SysError> {
 pub fn meta(id: FileId) -> Result<Meta, SysError> {
     match id {
         FileId::Ram(i) => ram(|r| r.meta(i)),
-        FileId::Disk(i) => disk(|d| d.meta(i)),
+        FileId::Disk(s, i) => {
+            let mut m = disk(s, |d| d.meta(i))?;
+            m.dev = disk_devno(s);
+            Ok(m)
+        }
         FileId::Proc(p) => crate::procfs::meta(p),
         FileId::Dev(d) => dev_meta(d),
     }
@@ -737,7 +1105,7 @@ pub fn size(id: FileId) -> Result<usize, SysError> {
 pub fn readlink_id(id: FileId) -> Result<String, SysError> {
     match id {
         FileId::Ram(i) => ram(|r| r.readlink(i)),
-        FileId::Disk(i) => disk(|d| d.readlink(i)),
+        FileId::Disk(s, i) => disk(s, |d| d.readlink(i)),
         FileId::Proc(p) => crate::procfs::readlink(p),
         FileId::Dev(d) => dev_readlink(d),
     }
@@ -747,16 +1115,16 @@ pub fn readlink_id(id: FileId) -> Result<String, SysError> {
 pub fn readdir(id: FileId) -> Result<Vec<DirEnt>, SysError> {
     let mut list = match id {
         FileId::Ram(i) => ram(|r| r.readdir(i))?,
-        FileId::Disk(i) => disk(|d| d.readdir(i))?,
+        FileId::Disk(s, i) => disk(s, |d| d.readdir(i))?,
         FileId::Proc(p) => crate::procfs::readdir(p)?,
         FileId::Dev(d) => dev_readdir(d)?,
     };
     // 마운트 자리는 건너간 쪽의 번호로 보여 줘요(ls -i, find).
-    if let FileId::Ram(_) = id {
+    if matches!(id, FileId::Ram(_) | FileId::Disk(..)) {
         for e in list.iter_mut() {
             if e.mode == S_IFDIR {
                 if let Ok(child) = lookup_in(id, &e.name) {
-                    if !matches!(child, FileId::Ram(_)) {
+                    if core::mem::discriminant(&child) != core::mem::discriminant(&id) || child != raw_child(id, &e.name) {
                         if let Ok(m) = meta(child) {
                             e.ino = m.ino;
                         }
@@ -768,10 +1136,22 @@ pub fn readdir(id: FileId) -> Result<Vec<DirEnt>, SysError> {
     Ok(list)
 }
 
+/// 마운트를 건너지 않은 디렉터리 칸
+fn raw_child(dir: FileId, name: &str) -> FileId {
+    match dir {
+        FileId::Ram(d) => ram(|r| r.lookup(d, name)).map(FileId::Ram).unwrap_or(dir),
+        FileId::Disk(s, d) => disk(s, |x| x.lookup(d, name)).map(|i| FileId::Disk(s, i)).unwrap_or(dir),
+        _ => dir,
+    }
+}
+
 pub fn setattr(id: FileId, attr: &SetAttr) -> Result<(), SysError> {
     match id {
         FileId::Ram(i) => ram(|r| r.setattr(i, attr)),
-        FileId::Disk(i) => disk(|d| d.setattr(i, attr)),
+        FileId::Disk(s, i) => {
+            writable(id)?;
+            disk(s, |d| d.setattr(i, attr))
+        }
         // (20단계) /dev/pts/N은 주인과 권한을 기억해요(login, grantpt). 다른 장치는 조용히 받아 줘요.
         FileId::Dev(d) => {
             if let Some(t) = dev_pty(d) {
@@ -846,11 +1226,11 @@ pub fn read(id: FileId, offset: usize, buf: &mut [u8]) -> Result<usize, SysError
             crate::shm::overlay_read(i, offset, &mut buf[..n]);
             Ok(n)
         }
-        FileId::Disk(i) => {
+        FileId::Disk(s, i) => {
             let mut done = 0;
             while done < buf.len() {
                 let want = DISK_CHUNK.min(buf.len() - done);
-                let n = disk(|d| d.read(i, (offset + done) as u64, &mut buf[done..done + want]))?;
+                let n = disk(s, |d| d.read(i, (offset + done) as u64, &mut buf[done..done + want]))?;
                 done += n;
                 if n < want {
                     break;
@@ -884,11 +1264,12 @@ pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError>
             crate::shm::write_through(i, offset, &bytes[..n]);
             Ok(n)
         }
-        FileId::Disk(i) => {
+        FileId::Disk(s, i) => {
+            writable(id)?;
             let mut done = 0;
             while done < bytes.len() {
                 let end = (done + DISK_CHUNK).min(bytes.len());
-                let n = match disk(|d| d.write(i, (offset + done) as u64, &bytes[done..end])) {
+                let n = match disk(s, |d| d.write(i, (offset + done) as u64, &bytes[done..end])) {
                     Ok(n) => n,
                     Err(e) if done == 0 => return Err(e),
                     Err(_) => break,
@@ -921,7 +1302,10 @@ pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
             crate::shm::truncate(i, len as usize);
             Ok(())
         }
-        FileId::Disk(i) => disk(|d| d.set_size(i, len)),
+        FileId::Disk(s, i) => {
+            writable(id)?;
+            disk(s, |d| d.set_size(i, len))
+        }
         FileId::Dev(_) => Ok(()),
         FileId::Proc(_) => Err(SysError::Perm),
     }
@@ -940,8 +1324,8 @@ pub fn opened(id: FileId) {
                 r.opened(i);
             }
         }
-        FileId::Disk(i) => {
-            if let Some(d) = DISK.lock().as_mut() {
+        FileId::Disk(s, i) => {
+            if let Some(d) = DISK.lock().get_mut(s as usize).and_then(|d| d.fs.as_mut()) {
                 d.opened(i);
             }
         }
@@ -956,8 +1340,8 @@ pub fn closed(id: FileId) {
                 r.closed(i);
             }
         }
-        FileId::Disk(i) => {
-            if let Some(d) = DISK.lock().as_mut() {
+        FileId::Disk(s, i) => {
+            if let Some(d) = DISK.lock().get_mut(s as usize).and_then(|d| d.fs.as_mut()) {
                 d.closed(i);
             }
         }
@@ -1009,7 +1393,7 @@ pub fn statfs_id(id: FileId) -> Result<(u64, FsStat), SysError> {
                 persistent: 0,
             }))
         }),
-        FileId::Disk(_) => disk(|d| {
+        FileId::Disk(s, _) => disk(s, |d| {
             let s = d.stats()?;
             let bs = diskfs::BLOCK_SIZE as u64;
             Ok((MYFS_MAGIC, FsStat {
@@ -1032,10 +1416,12 @@ pub fn stat(path: &str) -> Result<FsStat, SysError> {
 }
 
 pub fn sync() -> Result<(), SysError> {
-    match DISK.lock().as_ref() {
-        Some(d) => d.sync(),
-        None => Ok(()),
+    for d in DISK.lock().iter() {
+        if let Some(f) = d.fs.as_ref() {
+            f.sync()?;
+        }
     }
+    Ok(())
 }
 
 /// /disk를 모두 지우고 새로 포맷해요. 디스크 파일을 열어 둔 프로세스가 있으면 거절해요.
@@ -1043,11 +1429,26 @@ pub fn format_disk() -> Result<(), SysError> {
     if crate::scheduler::any_task(|t| t.files.lock().fds.iter().flatten().any(|h| h.is_disk_file())) {
         return Err(SysError::Busy);
     }
+    // /disk에 붙은 칸만 다시 포맷해요(루트 디스크는 안 돼요).
+    let slot = MOUNTS
+        .lock()
+        .iter()
+        .rev()
+        .find(|m| m.path == MOUNT_POINT)
+        .and_then(|m| if let FileId::Disk(s, _) = m.root { Some(s) } else { None })
+        .ok_or(SysError::NotFound)?;
+    if matches!(root_id(), FileId::Disk(r, _) if r == slot) {
+        return Err(SysError::Busy);
+    }
     let mut guard = DISK.lock();
-    let old = guard.take().ok_or(SysError::NotFound)?;
+    let d = &mut guard[slot as usize];
+    if d.ro {
+        return Err(SysError::ReadOnly);
+    }
+    let old = d.fs.take().ok_or(SysError::NotFound)?;
     match old.reformat() {
         Ok(fresh) => {
-            *guard = Some(fresh);
+            d.fs = Some(fresh);
             Ok(())
         }
         Err(e) => Err(e),
@@ -1055,19 +1456,25 @@ pub fn format_disk() -> Result<(), SysError> {
 }
 
 pub fn unmount_all() -> Result<(), SysError> {
-    match DISK.lock().as_mut() {
-        Some(d) => d.unmount(),
-        None => Ok(()),
+    let mut r = Ok(());
+    for d in DISK.lock().iter_mut() {
+        if d.ro {
+            continue;
+        }
+        if let Some(f) = d.fs.as_mut() {
+            if let Err(e) = f.unmount() {
+                r = Err(e);
+            }
+        }
     }
+    r
 }
 
 /// /proc/mounts의 줄들
 pub fn mounts_text() -> String {
-    let mut s = String::from(
-        "rootfs / ramfs rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ndevfs /dev devtmpfs rw,nosuid,relatime 0 0\n",
-    );
-    if DISK.lock().is_some() {
-        s.push_str("/dev/hdb /disk myfs rw,relatime 0 0\n");
+    let mut s = String::new();
+    for m in mount_table() {
+        s.push_str(&alloc::format!("{} {} {} {},relatime 0 0\n", m.source, m.path, m.fstype, if m.ro { "ro" } else { "rw" }));
     }
     s
 }
@@ -1086,13 +1493,33 @@ pub const DEV_TTY: u16 = 6;
 pub const DEV_CONSOLE: u16 = 7;
 pub const DEV_TTY1: u16 = 8;
 pub const DEV_KMSG: u16 = 9;
-pub const DEV_HDB: u16 = 10;
+// 10번은 예전 /dev/hdb 자리예요(32단계부터 블록 장치는 dev_blk로 만들어요).
 pub const DEV_PTS: u16 = 11;
 pub const DEV_SHM: u16 = 12;
 pub const DEV_TTYS0: u16 = 13;
 /// (20단계) /dev/ptmx(새 가상 터미널)와 /dev/pts/N(번호 = DEV_PTS_BASE + N)
 pub const DEV_PTMX: u16 = 14;
 pub const DEV_PTS_BASE: u16 = 0x4000;
+/// (32단계) /dev/vda, /dev/hdb ...(번호 = DEV_BLK_BASE + 디스크 칸)
+pub const DEV_BLK_BASE: u16 = 0x3000;
+
+/// 블록 장치 칸 번호(없으면 None)
+fn dev_blk(d: u16) -> Option<u8> {
+    if (DEV_BLK_BASE..DEV_BLK_BASE + MAX_DISKS as u16).contains(&d) {
+        let slot = (d - DEV_BLK_BASE) as u8;
+        (DISK.lock().len() > slot as usize).then_some(slot)
+    } else {
+        None
+    }
+}
+
+/// /dev/vda 같은 블록 장치 파일이면 그 디스크 칸
+pub fn block_slot(id: FileId) -> Option<u8> {
+    match id {
+        FileId::Dev(d) => dev_blk(d),
+        _ => None,
+    }
+}
 const DEV_STDIN: u16 = 20;
 const DEV_STDOUT: u16 = 21;
 const DEV_STDERR: u16 = 22;
@@ -1112,7 +1539,6 @@ const DEV_TABLE: &[(u16, &str, u32, u64)] = &[
     (DEV_CONSOLE, "console", S_IFCHR | 0o600, 0x501),
     (DEV_TTY1, "tty1", S_IFCHR | 0o620, 0x401),
     (DEV_TTYS0, "ttyS0", S_IFCHR | 0o660, 0x440),
-    (DEV_HDB, "hdb", S_IFBLK | 0o660, 0x340),
     (DEV_PTS, "pts", S_IFDIR | 0o755, 0),
     (DEV_PTMX, "ptmx", S_IFCHR | 0o666, 0x502),
     // (27단계) /dev/shm -> /run/shm: musl의 sem_open과 shm_open이 여기에 파일을 만들어요(램디스크라 MAP_SHARED가 돼요).
@@ -1152,6 +1578,9 @@ fn dev_lookup(dir: u16, name: &str) -> Result<u16, SysError> {
     if dir != DEV_ROOT {
         return Err(if dir == DEV_PTS { SysError::NotFound } else { SysError::NotDir });
     }
+    if let Some(i) = DISK.lock().iter().position(|d| d.name == name) {
+        return Ok(DEV_BLK_BASE + i as u16);
+    }
     DEV_TABLE.iter().find(|e| e.1 == name).map(|e| e.0).ok_or(SysError::NotFound)
 }
 
@@ -1178,13 +1607,15 @@ fn dev_meta(d: u16) -> Result<Meta, SysError> {
     }
     let (mode, rdev) = if d == DEV_ROOT {
         (S_IFDIR | 0o755, 0)
+    } else if let Some(slot) = dev_blk(d) {
+        (S_IFBLK | 0o660, disk_devno(slot))
     } else {
         let e = DEV_TABLE.iter().find(|e| e.0 == d).ok_or(SysError::NotFound)?;
         (e.2, e.3)
     };
     let gid = match d {
         DEV_TTY1 | DEV_TTY | DEV_TTYS0 => 5, // tty 그룹
-        DEV_HDB => 6,                         // disk 그룹
+        _ if dev_blk(d).is_some() => 6,       // disk 그룹
         _ => 0,
     };
     Ok(Meta {
@@ -1206,10 +1637,16 @@ fn dev_meta(d: u16) -> Result<Meta, SysError> {
 
 fn dev_readdir(d: u16) -> Result<Vec<DirEnt>, SysError> {
     match d {
-        DEV_ROOT => Ok(DEV_TABLE
-            .iter()
-            .map(|e| DirEnt { name: String::from(e.1), ino: 1000 + e.0 as u64, mode: e.2 & S_IFMT })
-            .collect()),
+        DEV_ROOT => {
+            let mut v: Vec<DirEnt> = DEV_TABLE
+                .iter()
+                .map(|e| DirEnt { name: String::from(e.1), ino: 1000 + e.0 as u64, mode: e.2 & S_IFMT })
+                .collect();
+            for (i, d) in DISK.lock().iter().enumerate() {
+                v.push(DirEnt { name: d.name.clone(), ino: 1000 + (DEV_BLK_BASE + i as u16) as u64, mode: S_IFBLK });
+            }
+            Ok(v)
+        }
         DEV_PTS => {
             let mut v: Vec<DirEnt> = crate::pty::list()
                 .into_iter()

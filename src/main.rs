@@ -30,11 +30,21 @@
 //!   MYOS_LEGACY=off     (25단계) microvm을 PIT·PIC 없이(Cloud Hypervisor처럼). 커널은 I/O APIC과 로컬 APIC 타이머를 써요.
 //!   MYOS_AUDIT=파일      (30단계) 두 번째 시리얼(COM2)을 붙여 커널 기록(JSON 줄)을 VM 바깥 파일로 받기
 //!   MYOS_ACPI=on        (25단계) microvm에 ACPI 표를 줘요(축소 하드웨어 ACPI, 전원은 ACPI 잠자기 레지스터로 꺼요).
+//!
+//! (32단계) 루트(/)를 디스크 이미지로(microvm, pvh):
+//!   MYOS_ROOT=disk      램디스크 대신 target/rootfs.img(MyFS)를 첫 virtio-blk(vda)로 붙이고 `root=/dev/vda`로 켜요.
+//!                       이미지는 램디스크 내용이 바뀔 때만 다시 만들어요(그때 안에서 바꾼 것은 사라져요). 데이터 디스크는 /disk(vdb).
+//!   MYOS_ROOT=이미지파일   그 이미지를 루트로(다시 만들지 않아요). 없으면 램디스크에서 만들어요.
+//!   MYOS_ROOT_RO=1      루트를 읽기 전용으로(readonly=on, `ro`). 쓰기는 /tmp, /run(tmpfs)과 /disk에만.
+//!   MYOS_ROOT_SIZE=MiB  새로 만들 이미지 크기(기본 256)
+//!   MYOS_ROOT_FRESH=1   initrd 내용이 같아도 target/rootfs.img를 새로 만들어요(보통은 내용이 바뀔 때만).
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
+
+mod mkmyfs;
 
 const UEFI_IMAGE: &str = env!("UEFI_IMAGE");
 const BIOS_IMAGE: &str = env!("BIOS_IMAGE");
@@ -107,6 +117,18 @@ fn main() {
         _ => UEFI_IMAGE,
     };
     let kvm = use_kvm();
+    let root = root_image(&project, &mode);
+    // (32단계) 루트 이미지로 켤 때 인자의 -append는 root=/dev/vda 뒤에 붙여요(QEMU는 마지막 -append만 써요).
+    if root.is_some() {
+        if let Some(i) = args.iter().position(|a| a == "-append") {
+            if i + 1 < args.len() {
+                let extra = args.remove(i + 1);
+                args.remove(i);
+                let prev = env::var("MYOS_APPEND").unwrap_or_default();
+                env::set_var("MYOS_APPEND", format!("{} {}", prev, extra).trim().to_string());
+            }
+        }
+    }
 
     if mode == "microvm" {
         // (22단계) Firecracker를 흉내 내는 작은 기계: PCI, ACPI, 펌웨어 옵션 ROM 없음. 시리얼, PIC, PIT, RTC만.
@@ -117,7 +139,10 @@ fn main() {
         // 이때 virtio-mmio 장치는 명령줄이 아니라 ACPI(DSDT)에 적혀서 Ferrox는 아직 못 찾아요.
         let roms = if acpi == "on" { "on" } else { "off" };
         cmd.args(["-M", &format!("microvm,x-option-roms={roms},isa-serial=on,rtc=on,pit={legacy},pic={legacy},acpi={acpi},pcie=off"), "-nodefaults", "-no-user-config"]);
-        cmd.args(["-kernel", VMLINUX, "-initrd", INITRD]);
+        cmd.args(["-kernel", VMLINUX]);
+        if root.is_none() {
+            cmd.args(["-initrd", INITRD]);
+        }
         cmd.args(["-m", &env::var("MYOS_MEM").unwrap_or_else(|_| "512M".into())]);
         cmd.args(["-serial", "stdio"]);
         add_audit(&mut cmd);
@@ -129,6 +154,11 @@ fn main() {
         add_net(&mut cmd, "virtio-net-device");
         // (24단계) 데이터 디스크도 virtio-mmio(virtio-blk)로 붙여요. Firecracker도 디스크는 virtio-blk뿐이에요.
         // MYOS_DISK=""이면 디스크 없이 켜요.
+        // (32단계) 루트 이미지를 먼저 붙여요. QEMU microvm은 붙인 순서대로 virtio_mmio.device=를 명령줄에 적고,
+        // 커널(리눅스도)은 그 순서로 vda, vdb ...를 매겨요. 그래서 루트가 vda, 데이터 디스크가 vdb예요.
+        if let Some((img, ro)) = &root {
+            add_root_drive(&mut cmd, img, *ro, "virtio-blk-device");
+        }
         if !no_disk {
             cmd.arg("-drive").arg(format!("id=data,file={},format=raw,if=none", disk.display()));
             cmd.args(["-device", "virtio-blk-device,drive=data"]);
@@ -168,7 +198,13 @@ fn main() {
     if mode == "pvh" {
         // (22단계) 펌웨어(SeaBIOS)는 켜지지만 디스크에서 부트로더를 읽지 않아요. QEMU가 커널 파일의 "Xen" ELF 노트를 보고
         // 커널과 램디스크를 메모리에 바로 넣은 뒤 32비트 진입 코드로 뛰어요.
-        cmd.args(["-kernel", VMLINUX, "-initrd", INITRD]);
+        cmd.args(["-kernel", VMLINUX]);
+        match &root {
+            Some((img, ro)) => add_root_drive(&mut cmd, img, *ro, "virtio-blk-pci"),
+            None => {
+                cmd.args(["-initrd", INITRD]);
+            }
+        }
     } else {
         // 부팅 디스크: IDE 0번 자리(주 버스 마스터)
         // snapshot=on: 부팅 이미지에 쓰는 것은 임시 파일로 가서 원본이 바뀌지 않고, QEMU 여러 대가 같이 열 수 있어요.
@@ -204,6 +240,69 @@ fn main() {
         exit(1);
     });
     exit(status.code().unwrap_or(1));
+}
+
+/// (32단계) MYOS_ROOT가 있으면 루트 이미지 (경로, 읽기 전용인지). microvm, pvh에서만 돼요.
+fn root_image(project: &Path, mode: &str) -> Option<(PathBuf, bool)> {
+    let want = env::var("MYOS_ROOT").ok().filter(|v| !v.is_empty())?;
+    if mode != "microvm" && mode != "pvh" {
+        eprintln!("[run] MYOS_ROOT는 microvm, pvh에서만 돼요(지금: {}). 램디스크로 켜요.", mode);
+        return None;
+    }
+    let ro = env::var("MYOS_ROOT_RO").map(|v| v == "1").unwrap_or(false);
+    let (img, regen) = if want == "disk" {
+        (project.join("target/rootfs.img"), true)
+    } else {
+        (PathBuf::from(&want), false)
+    };
+    // initrd는 빌드할 때마다 다시 써지므로 시각이 아니라 내용(FNV-1a)으로 봐요. 내용이 같으면 이미지를 그대로 둬서
+    // 디스크 루트에 쓴 파일이 다음 부팅에도 남아요. MYOS_ROOT_FRESH=1이면 새로 만들어요.
+    let stamp_path = img.with_extension("img.src");
+    let stamp = fs::read(INITRD).map(|d| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in &d {
+            h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        format!("{} {:016x}", d.len(), h)
+    });
+    let fresh = env::var("MYOS_ROOT_FRESH").map(|v| v == "1").unwrap_or(false);
+    let stale = !img.exists()
+        || (regen && (fresh || stamp.as_ref().ok() != fs::read_to_string(&stamp_path).ok().as_ref()));
+    if stale {
+        let mib: u64 = env::var("MYOS_ROOT_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        let t = std::time::Instant::now();
+        match mkmyfs::build(Path::new(INITRD), &img, mib * 1024 * 1024) {
+            Ok((files, blocks)) => {
+                if let Ok(st) = &stamp {
+                    let _ = fs::write(&stamp_path, st);
+                }
+                eprintln!(
+                    "[run] 루트 이미지를 만들었어요: {} ({} MiB, 파일 {}개, {} KiB 씀, {:.2}초)",
+                    img.display(), mib, files, blocks as u64 * 4, t.elapsed().as_secs_f64()
+                )
+            }
+            Err(e) => {
+                eprintln!("[run] 루트 이미지를 만들 수 없어요: {}", e);
+                exit(1);
+            }
+        }
+    }
+    Some((img, ro))
+}
+
+/// 루트 이미지 드라이브와 커널 명령줄(root=/dev/vda)
+fn add_root_drive(cmd: &mut Command, img: &Path, ro: bool, device: &str) {
+    cmd.arg("-drive").arg(format!("id=root,file={},format=raw,if=none{}", img.display(), if ro { ",readonly=on" } else { "" }));
+    cmd.args(["-device", &format!("{},drive=root", device)]);
+    let mut line = String::from("root=/dev/vda");
+    if ro {
+        line.push_str(" ro");
+    }
+    if let Ok(extra) = env::var("MYOS_APPEND") {
+        line.push(' ');
+        line.push_str(&extra);
+    }
+    cmd.args(["-append", &line]);
 }
 
 /// 네트워크 카드와 QEMU 사용자 모드 네트워크. MYOS_NET이 있으면 그것을 통째로 써요.

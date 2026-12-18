@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **31단계**까지 왔어요. 커널은 약 31,900줄, 리눅스 시스템 호출은 약 186개이고, 자동 테스트 315개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **32단계**까지 왔어요. 커널은 약 32,600줄, 리눅스 시스템 호출은 약 186개이고, 자동 테스트 326개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -67,6 +67,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 
 **25단계에서 4번을 QEMU로 흉내 낼 수 있는 만큼 했어요.** Cloud Hypervisor에는 옛 PC의 타이머 칩(PIT)과 인터럽트 칩(PIC)이 없어요. QEMU `microvm`에서 둘을 빼고(`MYOS_LEGACY=off`), 축소 하드웨어 ACPI도 켜서(`MYOS_ACPI=on`) 로그인, 네트워크, 디스크, 전원 끄기까지 돼요. 진짜 Cloud Hypervisor와 Kata는 KVM이 있어야 해서 아직 못 켜 봤어요([25단계 기록](stages/stage-25.md)).
 
+**32단계에서 3번의 나머지를 했어요.** 커널 명령줄 `root=/dev/vda`면 initrd 없이 디스크 이미지를 `/`로 켜고, 그 안에 쓴 것이 껐다 켜도 남아요. 실행기는 `MYOS_ROOT=disk`로 램디스크 내용에서 이미지를 만들어요. `mount`·`umount`(tmpfs, bind, remount ro, MyFS 디스크)가 되고, 블록 캐시가 메모리에 맞춰 커지고 이어진 블록을 미리 읽어요. microvm TCG 커널 시간이 690 ms에서 444 ms로 줄었어요. 파일 단위 페이지 캐시(디스크 파일 `mmap` 공유)는 아직이에요([32단계 기록](stages/stage-32.md)).
+
 1. **KVM에서 켜고 부팅 시간 재기**
    - QEMU + KVM에서 켜고, 전원을 넣은 때부터 첫 프로그램이 뜰 때까지 시간을 재요. 목표는 Firecracker가 약속하는 125ms 안쪽이에요.
    - 부팅 시간과 메모리 사용량을 자동 테스트에 넣어서 느려지면 바로 알게 해요.
@@ -74,7 +76,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
    - Firecracker가 받는 커널 진입 방식(PVH 또는 리눅스 부트 프로토콜)에 맞추기.
    - Firecracker는 장치가 아주 적어요(virtio-net, virtio-blk, 시리얼). 그 장치만으로 켜지게.
 3. **virtio-blk와 페이지 캐시**
-   - 18단계의 `virtio.rs`(공통 전송 계층)로 디스크를 붙여요. 루트 파일 시스템을 이미지 하나로 넘겨받게.
+   - 18단계의 `virtio.rs`(공통 전송 계층)로 디스크를 붙여요. 루트 파일 시스템을 이미지 하나로 넘겨받게. **[24][32]**
 4. **Cloud Hypervisor·Kata 게스트로도 시험**
    - 다른 microVM에서도 켜지는지 확인해요.
 
@@ -133,7 +135,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 - **IOAPIC**: 나머지 장치 인터럽트를 여러 CPU로
 - **진짜 PC에서 켜기**: NVMe, ACPI 전체(AML 해석기)
 - **네트워크**: IPv6, TCP 강화(혼잡 제어, 순서가 바뀐 조각 다시 맞추기, TIME_WAIT), 이름 풀이 다듬기(`nslookup localhost`가 아직 안 돼요)
-- **파일 시스템**: 저널, 새 파일 시스템 `mount`, 여러 디스크, ext2 읽기
+- **파일 시스템**: 저널, ext2 읽기
 - **메모리**: 메모리 부족 대처(OOM), 스왑
 - **보안**: SMAP(먼저 copy_from_user 같은 통로 만들기)
 - **업데이트**: 커널 업데이트(패키지는 10단계부터 서명된 업데이트가 돼요)
@@ -173,8 +175,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | 잠금 나누기 | 여러 CPU가 같은 데이터를 고칠 때 깨지지 않고 빠르게 | **[15][16][17][18][일부]** 네트워크, 파이프, epoll, poll/select, 타이머, 스케줄러가 BKL 밖에서 돌아요. CPU별 실행 대기열, 연결별 TCP 락, 대기열별 받기([LOCKING.md](LOCKING.md)). 페이지 폴트, fork/exec, 파일 시스템, 화면은 아직 BKL 아래 |
 | 터미널(termios) | vi, less, top 같은 화면 프로그램 | **[19]** raw/cooked 모드, 창 크기(TIOCGWINSZ), 작업 제어 |
 | 가상 터미널(pty) | SSH, screen, script, sudo | **[20]** `/dev/ptmx`, `/dev/pts/N`(64개), 제어 터미널과 세션, 행업(SIGHUP, EIO). **[21]** SSH 로그인마다 하나씩 |
-| 파일 시스템 | 크고 많은 파일, 정전에도 안전 | **[5][19][일부]** MyFS 버전 2: 4 KiB 블록, 파일 하나 4 GiB, 255바이트 이름, 권한과 시각, 링크, 블록 캐시. 저널과 `mount`는 앞으로 |
-| 페이지 캐시 | 디스크 읽기를 메모리에 기억 | 앞으로 |
+| 파일 시스템 | 크고 많은 파일, 정전에도 안전 | **[5][19][32][일부]** MyFS 버전 2: 4 KiB 블록, 파일 하나 4 GiB, 255바이트 이름, 권한과 시각, 링크, 블록 캐시. **[32]** 디스크 루트(`root=/dev/vda`), `mount`·`umount`(tmpfs, bind, remount ro, 디스크 여러 개), `/proc/mounts`·`mountinfo`. 저널, ext4, 마운트 네임스페이스는 앞으로 |
+| 페이지 캐시 | 디스크 읽기를 메모리에 기억 | **[32][일부]** 블록 캐시가 메모리에 맞춰 커지고(최대 64 MiB) 이어진 블록 32개를 미리 읽어요. 파일 단위 페이지 캐시와 디스크 파일 `mmap` 공유는 앞으로 |
 | 사용자와 권한 | 서비스마다 다른 사용자로 돌려 피해를 줄여요 | **[19][일부]** `/etc/passwd`, `/etc/group`, 파일 주인과 권한 검사, `chmod`, `chown` **[20]** 로그인 화면, SHA-512 비밀번호, setuid, `su`, `sudo`, wheel 그룹. 서비스마다 다른 UID는 앞으로 |
 | /proc, /dev | `ps`, `top`, `free` 같은 도구 | **[19]** |
 | epoll | nginx 같은 서버 프로그램 | **[14]** |

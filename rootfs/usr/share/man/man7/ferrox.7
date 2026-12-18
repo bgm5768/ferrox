@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-18 "Ferrox 31" "Ferrox Manual"
+.TH FERROX 7 2026-12-18 "Ferrox 32" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -224,6 +224,42 @@ If the VM has a second serial port (COM2) every line is also sent there
 as it happens; with the QEMU runner set
 .B MYOS_AUDIT=FILE
 to collect them on the host.
+.SH DISKS AND MOUNTS
+Block devices are named like Linux: virtio disks
+.BR vda ,
+.BR vdb ,
+\&... in the order the machine manager attached them, IDE disks
+.BR hdb ,
+.BR hdc .
+They are in
+.B /dev
+and
+.BR /proc/partitions .
+With
+.B root=/dev/vda
+on the kernel command line (see below) the root file system is that disk
+and no initrd is needed; files written in
+.B /
+survive a reboot.
+.B /tmp
+and
+.B /run
+are then tmpfs. The next disk is mounted on
+.BR /disk .
+.PP
+root can mount and unmount:
+.PP
+.EX
+mount -t tmpfs -o mode=700 scratch /mnt
+mount --bind /etc /mnt
+mount -o remount,ro /disk
+mount /dev/vdb /mnt
+umount /mnt
+.EE
+.PP
+.B cat /proc/mounts
+lists what is mounted.
+Supported types: MyFS (on a block device), tmpfs, proc, devtmpfs, bind.
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -251,6 +287,11 @@ the time (seconds since 1970) when the machine has no RTC.
 .TP
 .B ferrox.ntp=SERVER[:PORT]
 an NTP server for the time service (see CLOCK).
+.TP
+.B root=/dev/vda [ro]
+the root file system on a disk, read-only with
+.B ro
+(see DISKS AND MOUNTS).
 .SH FERROX COMMANDS
 .TP
 .B lockstat
@@ -299,9 +340,8 @@ notes for every stage.
 .B /proc/audit, /proc/audit_status
 the kernel's audit log and its counters.
 .SH LIMITS
-No IPv6, no C compiler,
-no mounting of new file systems, and the console font has no Korean
-characters.
+No IPv6, no C compiler, no ext4 or other Linux file systems (only MyFS),
+and the console font has no Korean characters.
 .SH SEE ALSO
 .BR bash (1),
 .BR dropbear (8),

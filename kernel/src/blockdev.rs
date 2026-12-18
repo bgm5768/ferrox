@@ -30,6 +30,11 @@ impl Disk {
         Disk { sectors: disk.sectors.min(u32::MAX as u64) as u32, model, kind: Kind::Virtio(disk) }
     }
 
+    /// (32단계) 장치가 읽기 전용인가요(virtio-blk VIRTIO_BLK_F_RO, QEMU readonly=on)
+    pub fn read_only(&self) -> bool {
+        matches!(&self.kind, Kind::Virtio(d) if d.read_only)
+    }
+
     pub fn size_bytes(&self) -> u64 {
         self.sectors as u64 * crate::ata::SECTOR_SIZE as u64
     }

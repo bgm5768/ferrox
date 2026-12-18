@@ -338,6 +338,21 @@ fn audit_before(number: u64, regs: &Registers) -> Option<crate::audit::Pending> 
             let _ = write!(f, ",\"mode\":\"{:04o}\"", mode & 0o7777);
             if matches!(number, nr::MKDIR | nr::MKDIRAT) { "mkdir" } else { "mknod" }
         }
+        nr::MOUNT => {
+            field(&mut f, "path", &lfs::path_at(AT_FDCWD, b).ok()?);
+            if let Ok(src) = lfs::c_text(a) {
+                field(&mut f, "src", &src);
+            }
+            if let Ok(t) = lfs::c_text(c) {
+                field(&mut f, "fstype", &t);
+            }
+            let _ = write!(f, ",\"flags\":{}", d);
+            "mount"
+        }
+        nr::UMOUNT2 => {
+            field(&mut f, "path", &lfs::path_at(AT_FDCWD, a).ok()?);
+            "umount"
+        }
         nr::RMDIR | nr::UNLINK | nr::UNLINKAT => {
             let (dirfd, ptr, flags) = match number {
                 nr::RMDIR => (AT_FDCWD, a, lfs::AT_REMOVEDIR),
@@ -593,9 +608,9 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::FALLOCATE => Err(SysError::OpNotSupp),
         nr::SENDFILE => Err(SysError::Invalid), // busybox는 이러면 read/write로 바꿔 복사해요.
         nr::CHROOT => Err(SysError::Perm),
-        // (19단계) 마운트 표는 부팅 때 정해져요(/, /proc, /dev, /disk). 새로 붙이거나 떼는 건 아직 없어요.
-        nr::MOUNT => if vfs::cred().euid != 0 { Err(SysError::Perm) } else { Err(SysError::NoDevice) },
-        nr::UMOUNT2 => if vfs::cred().euid != 0 { Err(SysError::Perm) } else { Err(SysError::Busy) },
+        // (32단계) mount, umount2: tmpfs, proc, devtmpfs, bind, 디스크(MyFS), remount ro/rw. root만.
+        nr::MOUNT => lfs::sys_mount(a, b, c, d, e),
+        nr::UMOUNT2 => lfs::sys_umount2(a, b),
         nr::SETHOSTNAME => lfs::sys_sethostname(a, b, false),
         nr::SETDOMAINNAME => lfs::sys_sethostname(a, b, true),
         nr::SYSLOG => sys_syslog(a, b, c),

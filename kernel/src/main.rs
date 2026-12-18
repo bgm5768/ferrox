@@ -270,22 +270,46 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // (7단계) initrd는 커널 안에 넣지 않고 따로 된 파일(디스크 이미지 안의 "ramdisk")이에요.
     // 부트로더가 그 파일을 메모리에 올리고 주소와 길이를 알려 줘요. 6단계까지는 include_bytes!로
     // 커널 파일 안에 통째로 넣었어요. 이제 프로그램을 바꿔도 커널을 다시 컴파일할 필요가 없어요.
-    let ramdisk = match boot_info.ramdisk_addr.into_option() {
-        Some(addr) => unsafe { core::slice::from_raw_parts(addr as *const u8, boot_info.ramdisk_len as usize) },
+    // (32단계) 명령줄 root=/dev/vda면 루트(/)가 디스크예요. 그때는 램디스크가 없어도 돼요.
+    let cmd = pvh::cmdline();
+    let root_dev = cmd.split_whitespace().find_map(|w| w.strip_prefix("root=")).filter(|d| d.starts_with("/dev/vd") || d.starts_with("/dev/hd"));
+    let root_ro = cmd.split_whitespace().any(|w| w == "ro");
+    match boot_info.ramdisk_addr.into_option() {
+        Some(addr) => {
+            let ramdisk = unsafe { core::slice::from_raw_parts(addr as *const u8, boot_info.ramdisk_len as usize) };
+            let (files, bytes) = fs::init(ramdisk).expect("initrd is broken");
+            ok_fmt(format_args!("RAM disk: {} files ({} KiB) unpacked from the initrd the bootloader loaded at {:#x}",
+                files, bytes / 1024, ramdisk.as_ptr() as u64));
+        }
+        None if root_dev.is_some() => fs::init_empty(),
         None => panic!("the bootloader did not load a ramdisk (initrd). build the image with `cargo run` in the project folder"),
-    };
-    let (files, bytes) = fs::init(ramdisk).expect("initrd is broken");
+    }
     vfs::mount_virtual();
     clock::mark_tsc();
-    ok_fmt(format_args!("RAM disk: {} files ({} KiB) unpacked from the initrd the bootloader loaded at {:#x}",
-        files, bytes / 1024, ramdisk.as_ptr() as u64));
 
     // --- 4-2. 디스크 --------------------------------------------------------
-    // 두 번째 디스크(QEMU의 disk.img)를 찾아 /disk에 붙여요. 빈 디스크면 먼저 포맷해요.
+    // (32단계) 블록 장치를 모두 찾아요(virtio-blk → vda, vdb ..., ATA → hdb, hdc).
+    // root=가 있으면 그 디스크를 루트로, 루트로 안 쓴 첫 디스크를 /disk에 붙여요. 빈 디스크면 먼저 포맷해요.
     // 디스크가 없어도 커널은 계속 돌아요. /disk만 없을 뿐이에요.
-    // (24단계) virtio-blk-pci를 찾으려고 PCI를 먼저 훑어요(장치 목록은 아래 4-3에서 씀).
     let devices = pci::scan();
-    match vfs::mount_data_disk(&devices) {
+    let ndisks = vfs::probe_disks(&devices);
+    serial_println!("[disk] {} block devices", ndisks);
+    if let Some(dev) = root_dev {
+        match vfs::mount_root(dev, root_ro) {
+            Ok((source, info)) => {
+                let sb = vfs::root_superblock();
+                ok_fmt(format_args!("root filesystem: MyFS on {} ({}), {} blocks of 4 KiB, {} inodes, mount #{}",
+                    source, if root_ro { "ro" } else { "rw" }, sb.map(|s| s.total_blocks).unwrap_or(0),
+                    sb.map(|s| s.inode_count).unwrap_or(0), sb.map(|s| s.mount_count).unwrap_or(0)));
+                serial_println!("[disk] root {} mounted", source);
+                if info.is_some_and(|i| i.was_unclean) {
+                    println!("[!!] root disk was not shut down cleanly last time.");
+                }
+            }
+            Err(e) => panic!("cannot mount root {}: {:?}", dev, e),
+        }
+    }
+    match vfs::mount_data_disk() {
         Ok((model, bytes, info)) => {
             ok_fmt(format_args!("disk found: {}, {} KiB", model, bytes / 1024));
             if info.formatted {
@@ -303,9 +327,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             if info.orphans > 0 {
                 ok_fmt(format_args!("freed {} deleted-but-open files left from last time", info.orphans));
             }
-            let sb = vfs::DISK.lock().as_ref().map(|d| *d.superblock()).unwrap();
-            ok_fmt(format_args!("MyFS v2 mounted on {}: {} blocks of 4 KiB, {} inodes, mount #{}",
-                vfs::MOUNT_POINT, sb.total_blocks, sb.inode_count, sb.mount_count));
+            if let Some(sb) = vfs::data_superblock() {
+                ok_fmt(format_args!("MyFS v2 mounted on {}: {} blocks of 4 KiB, {} inodes, mount #{}",
+                    vfs::MOUNT_POINT, sb.total_blocks, sb.inode_count, sb.mount_count));
+            }
         }
         Err(e) => {
             WRITER.lock().set_color(Color::Yellow, Color::Black);

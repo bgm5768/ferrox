@@ -62,8 +62,12 @@ pub const MAX_NAME: usize = DIRENT_SIZE - 6;
 const STATE_CLEAN: u32 = 1;
 const STATE_MOUNTED: u32 = 2;
 
-/// 캐시에 들고 있을 블록 수
+/// 캐시에 들고 있을 블록 수(가장 적게). (32단계) 마운트할 때 힙에 남은 자리를 보고 늘려요(cache_limit).
 const CACHE_BLOCKS: usize = 1024;
+/// (32단계) 캐시 최대 블록 수(64 MiB)
+const CACHE_MAX: usize = 16384;
+/// (32단계) 한 번에 미리 읽을 블록 수(128 KiB)
+const READAHEAD: usize = 32;
 
 impl From<AtaError> for SysError {
     fn from(e: AtaError) -> SysError {
@@ -228,40 +232,74 @@ pub struct DiskFs {
     opens: BTreeMap<u32, u32>,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    /// (32단계) 미리 읽은 블록 수
+    pub readahead_blocks: u64,
+    /// (32단계) 캐시에 들고 있을 수 있는 블록 수
+    cache_limit: usize,
+    /// (32단계) 읽기 전용 마운트: 디스크에 아무것도 쓰지 않아요.
+    ro: bool,
+}
+
+/// (32단계) 힙(192 MiB) 가운데 비어 있는 곳의 1/4까지 캐시로 써요. 디스크 칸 여러 개가 나눠 써요.
+fn cache_limit() -> usize {
+    let st = crate::allocator::stats();
+    let free = (st.size - st.used) as usize;
+    (free / 4 / (BLOCK_SIZE + 64)).clamp(CACHE_BLOCKS, CACHE_MAX)
 }
 
 impl DiskFs {
     /// 디스크를 마운트해요. 빈 디스크면 포맷하고, 버전 1이면 옮겨 담아요.
-    pub fn mount(disk: Disk) -> Result<(DiskFs, MountInfo), SysError> {
+    /// (32단계) ro면 디스크에 아무것도 쓰지 않아요: 빈 디스크·옛 버전은 포맷하지 않고 거절해요(EINVAL).
+    /// 안 되면 디스크를 돌려줘요(다시 마운트할 수 있게).
+    pub fn mount(disk: Disk, ro: bool) -> Result<(DiskFs, MountInfo), (SysError, Option<Disk>)> {
         let disk_blocks = disk.sectors / SECTORS_PER_BLOCK;
         let mut info = MountInfo { formatted: false, was_unclean: false, migrated: None, orphans: 0 };
         let mut first = vec![0u8; BLOCK_SIZE];
-        disk.read_sectors(0, &mut first)?;
-        let mut old_files = None;
+        if let Err(e) = disk.read_sectors(0, &mut first) {
+            return Err((e.into(), Some(disk)));
+        }
         let sb = match SuperBlock::from_block(&first, disk_blocks) {
             Some(sb) => sb,
             None => {
+                if ro {
+                    return Err((SysError::Invalid, Some(disk)));
+                }
                 if &first[..8] == MAGIC && get_u32(&first, 8) == 1 {
                     // 버전 1: 먼저 모두 읽어 둬요.
-                    let (files, disk_back) = read_v1(disk)?;
-                    old_files = Some(files);
-                    let sb = format(&disk_back)?;
-                    return Self::finish_mount(disk_back, sb, info, old_files);
+                    let (files, disk_back) = read_v1(disk).map_err(|e| (e, None))?;
+                    let sb = match format(&disk_back) {
+                        Ok(sb) => sb,
+                        Err(e) => return Err((e, Some(disk_back))),
+                    };
+                    return Self::finish_mount(disk_back, sb, info, Some(files), false);
                 }
                 info.formatted = true;
-                format(&disk)?
+                match format(&disk) {
+                    Ok(sb) => sb,
+                    Err(e) => return Err((e, Some(disk))),
+                }
             }
         };
         info.was_unclean = sb.state == STATE_MOUNTED;
-        Self::finish_mount(disk, sb, info, old_files.take())
+        Self::finish_mount(disk, sb, info, None, ro)
     }
 
-    fn finish_mount(disk: Disk, sb: SuperBlock, mut info: MountInfo, old: Option<Vec<V1File>>)
-        -> Result<(DiskFs, MountInfo), SysError> {
+    fn finish_mount(disk: Disk, sb: SuperBlock, info: MountInfo, old: Option<Vec<V1File>>, ro: bool)
+        -> Result<(DiskFs, MountInfo), (SysError, Option<Disk>)> {
         let mut fs = DiskFs {
             disk, sb, bitmap: Vec::new(), free_blocks: 0, free_inodes: 0, block_hint: sb.data_start, inode_hint: 2,
             cache: BTreeMap::new(), clock: 0, opens: BTreeMap::new(), cache_hits: 0, cache_misses: 0,
+            readahead_blocks: 0, cache_limit: cache_limit(), ro,
         };
+        match fs.load(info, old) {
+            Ok(info) => Ok((fs, info)),
+            Err(e) => Err((e, Some(fs.disk))),
+        }
+    }
+
+    fn load(&mut self, mut info: MountInfo, old: Option<Vec<V1File>>) -> Result<MountInfo, SysError> {
+        let fs = self;
+        let sb = fs.sb;
         fs.bitmap = vec![0u8; sb.bitmap_blocks as usize * BLOCK_SIZE];
         for i in 0..sb.bitmap_blocks {
             let b = fs.get_block(sb.bitmap_start + i)?;
@@ -279,6 +317,10 @@ impl DiskFs {
                 orphans.push(ino);
             }
         }
+        if fs.ro {
+            // 읽기 전용: 고아 아이노드도 그대로 두고 슈퍼블록도 안 건드려요.
+            return Ok(info);
+        }
         for ino in &orphans {
             fs.destroy(*ino)?;
         }
@@ -289,7 +331,37 @@ impl DiskFs {
         if let Some(files) = old {
             info.migrated = Some(fs.restore_v1(files)?);
         }
-        Ok((fs, info))
+        Ok(info)
+    }
+
+    /// (32단계) 열린 파일이 있나요(umount가 EBUSY를 낼지)
+    pub fn has_open_files(&self) -> bool {
+        !self.opens.is_empty()
+    }
+
+    /// (32단계) 내린 뒤 장치를 돌려받아요.
+    pub fn into_disk(self) -> Disk {
+        self.disk
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.ro
+    }
+
+    /// (32단계) mount -o remount,ro / rw. ro로 바꿀 때는 깔끔하게(CLEAN) 적어 두고, rw로 돌아오면 다시 MOUNTED.
+    pub fn remount(&mut self, ro: bool) -> Result<(), SysError> {
+        if ro == self.ro {
+            return Ok(());
+        }
+        if ro {
+            self.unmount()?;
+            self.ro = true;
+        } else {
+            self.ro = false;
+            self.sb.state = STATE_MOUNTED;
+            self.write_superblock()?;
+        }
+        Ok(())
     }
 
     /// 버전 1에서 읽어 둔 파일들을 다시 만들어요.
@@ -323,7 +395,7 @@ impl DiskFs {
     pub fn reformat(self) -> Result<DiskFs, SysError> {
         let sb = format(&self.disk)?;
         let info = MountInfo { formatted: true, was_unclean: false, migrated: None, orphans: 0 };
-        DiskFs::finish_mount(self.disk, sb, info, None).map(|(fs, _)| fs)
+        DiskFs::finish_mount(self.disk, sb, info, None, false).map(|(fs, _)| fs).map_err(|(e, _)| e)
     }
 
     pub fn disk(&self) -> &Disk {
@@ -371,6 +443,9 @@ impl DiskFs {
 
     /// 캐시와 디스크에 함께 써요.
     fn put_block(&mut self, block: u32, data: &Block) -> Result<(), SysError> {
+        if self.ro {
+            return Err(SysError::ReadOnly);
+        }
         self.disk.write_sectors(block * SECTORS_PER_BLOCK, &data[..])?;
         self.clock += 1;
         match self.cache.get_mut(&block) {
@@ -384,11 +459,13 @@ impl DiskFs {
     }
 
     fn remember(&mut self, block: u32, data: Box<Block>) {
-        if self.cache.len() >= CACHE_BLOCKS {
-            // 가장 오래 안 쓴 블록을 빼요.
-            if let Some((&old, _)) = self.cache.iter().min_by_key(|(_, e)| e.used) {
-                self.cache.remove(&old);
-            }
+        if self.cache.len() >= self.cache_limit {
+            // (32단계) 가장 오래 안 쓴 블록 1/16을 한꺼번에 빼요(한 블록씩 빼면 넣을 때마다 다 훑어요).
+            let n = (self.cache_limit / 16).max(1);
+            let mut ages: Vec<u64> = self.cache.values().map(|e| e.used).collect();
+            ages.sort_unstable();
+            let cut = ages[n.min(ages.len()) - 1];
+            self.cache.retain(|_, e| e.used > cut);
         }
         self.cache.insert(block, CacheEntry { data, used: self.clock });
     }
@@ -653,6 +730,9 @@ impl DiskFs {
             let n = (BLOCK_SIZE - within).min(total - done);
             match self.block_of(inode, pos / BLOCK_SIZE, false)? {
                 Some((b, _)) => {
+                    if !self.cache.contains_key(&b) {
+                        self.read_ahead(inode, pos / BLOCK_SIZE, b)?;
+                    }
                     let block = self.get_block(b)?;
                     buf[done..done + n].copy_from_slice(&block[within..within + n]);
                 }
@@ -661,6 +741,37 @@ impl DiskFs {
             done += n;
         }
         Ok(total)
+    }
+
+    /// (32단계) 캐시에 없는 블록을 읽을 때, 그 뒤로 디스크에 붙어 있는 파일 블록을 한 요청으로 함께 읽어 둬요.
+    fn read_ahead(&mut self, inode: &mut Inode, index: usize, first: u32) -> Result<(), SysError> {
+        if inode.size == 0 {
+            return Ok(());
+        }
+        let last = ((inode.size - 1) / BLOCK_SIZE as u64) as usize;
+        let mut run = 1usize;
+        while run < READAHEAD && index + run <= last {
+            match self.block_of(inode, index + run, false)? {
+                Some((b, _)) if b == first + run as u32 && !self.cache.contains_key(&b) => run += 1,
+                _ => break,
+            }
+        }
+        if run == 1 {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; run * BLOCK_SIZE];
+        self.disk.read_sectors(first * SECTORS_PER_BLOCK, &mut buf)?;
+        self.cache_misses += 1;
+        self.readahead_blocks += run as u64 - 1;
+        self.clock += 1;
+        for i in 0..run {
+            let mut data = Box::new([0u8; BLOCK_SIZE]);
+            data.copy_from_slice(&buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]);
+            self.remember(first + i as u32, data);
+        }
+        // 첫 블록은 곧 get_block이 다시 세요.
+        self.cache_misses -= 1;
+        Ok(())
     }
 
     fn write_data(&mut self, ino: u32, inode: &mut Inode, offset: u64, bytes: &[u8]) -> Result<usize, SysError> {

@@ -235,7 +235,7 @@ fn statfs_bytes(id: FileId) -> Result<[u8; 120], SysError> {
     for (i, v) in fields.iter().enumerate() {
         b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
     }
-    let fsid = match id { FileId::Disk(_) => vfs::DEV_DISK, FileId::Ram(_) => vfs::DEV_RAM, FileId::Proc(_) => vfs::DEV_PROC, FileId::Dev(_) => vfs::DEV_DEV };
+    let fsid = match id { FileId::Disk(s, _) => vfs::disk_devno(s), FileId::Ram(_) => vfs::DEV_RAM, FileId::Proc(_) => vfs::DEV_PROC, FileId::Dev(_) => vfs::DEV_DEV };
     b[56..64].copy_from_slice(&fsid.to_le_bytes());
     b[64..72].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
     b[72..80].copy_from_slice(&bs.to_le_bytes()); // f_frsize
@@ -250,7 +250,7 @@ pub fn sys_statfs(ptr: u64, out: u64) -> SysResult {
 }
 
 pub fn sys_fstatfs(fd: u64, out: u64) -> SysResult {
-    let b = statfs_bytes(fd_id(fd as i64).unwrap_or(vfs::ROOT_ID))?;
+    let b = statfs_bytes(fd_id(fd as i64).unwrap_or_else(|_| vfs::root_id()))?;
     write_user(out, &b)?;
     Ok(0)
 }
@@ -265,7 +265,7 @@ static FIFOS: crate::lock::IrqLock<BTreeMap<u64, Arc<crate::pipe::Pipe>>> = crat
 pub(crate) fn fifo_key(id: FileId) -> u64 {
     match id {
         FileId::Ram(i) => i as u64,
-        FileId::Disk(i) => (1 << 40) | i as u64,
+        FileId::Disk(s, i) => (1 << 40) | ((s as u64) << 32) | i as u64,
         _ => u64::MAX,
     }
 }
@@ -883,4 +883,57 @@ pub fn exec_cred(path: &str) -> Result<Cred, SysError> {
     c.suid = c.euid;
     c.sgid = c.egid;
     Ok(c)
+}
+
+// ---------------------------------------------------------------------------
+// (32단계) mount, umount2
+// ---------------------------------------------------------------------------
+
+/// 사용자 공간의 C 문자열(NULL이면 Err)
+pub fn c_text(ptr: u64) -> Result<String, SysError> {
+    if ptr == 0 {
+        return Err(SysError::Fault);
+    }
+    let raw = c_string(ptr, 4096)?;
+    String::from_utf8(raw).map_err(|_| SysError::Invalid)
+}
+
+/// mount(source, target, fstype, flags, data). root만 할 수 있어요.
+pub fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> SysResult {
+    if vfs::cred().euid != 0 {
+        return Err(SysError::Perm);
+    }
+    let target = path_at(AT_FDCWD, target)?;
+    let fstype = if fstype == 0 { None } else { Some(c_text(fstype)?) };
+    // source가 장치나 bind 원본이면 경로로 풀어요(상대 경로도 돼요). tmpfs의 "none" 같은 이름은 그대로.
+    let src = if source == 0 {
+        None
+    } else {
+        let raw = c_text(source)?;
+        if flags & vfs::MS_BIND != 0 || raw.starts_with('/') || raw.starts_with('.') {
+            Some(path_at(AT_FDCWD, source)?)
+        } else {
+            Some(raw)
+        }
+    };
+    // data는 파일 시스템마다 다른 옵션 문자열이에요(mode=1777 같은). 4 KiB까지만 봐요.
+    let data = if data == 0 || matches!(fstype.as_deref(), Some("proc" | "devtmpfs")) && flags & vfs::MS_REMOUNT == 0 {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&c_string(data, 4096).unwrap_or_default()).into_owned()
+    };
+    vfs::do_mount(src.as_deref(), &target, fstype.as_deref(), flags, &data)?;
+    Ok(0)
+}
+
+pub fn sys_umount2(target: u64, flags: u64) -> SysResult {
+    if vfs::cred().euid != 0 {
+        return Err(SysError::Perm);
+    }
+    if flags & !(vfs::MNT_FORCE | vfs::MNT_DETACH | 4 | 8) != 0 {
+        return Err(SysError::Invalid);
+    }
+    let target = path_at(AT_FDCWD, target)?;
+    vfs::do_umount(&target, flags)?;
+    Ok(0)
 }
