@@ -1,0 +1,132 @@
+//! (33단계) 메모리가 모자랄 때(OOM, out of memory): 프로세스 하나를 골라 끝내고 그 메모리로 계속해요.
+//!
+//! 32단계까지는 사용자 페이지를 붙일 프레임이 없으면 그 자리에서 폴트를 낸 프로세스를 "잘못된 메모리 접근"으로
+//! 끝냈어요. 셸에는 `Segmentation fault`(139)로 보였고, 진짜 이유는 시리얼 로그에만 남았어요.
+//! 이제 리눅스의 OOM killer처럼 해요.
+//!   1. 프레임을 못 받은 곳(vm::fault_in, vm::break_cow)이 `out_of_memory`를 불러요.
+//!   2. 사용자 프로세스 중 점수가 가장 높은 것을 골라요. 점수 = 붙어 있는 페이지 수
+//!      + oom_score_adj × 전체 페이지 / 1000. oom_score_adj가 -1000이면 고르지 않아요.
+//!   3. 그 프로세스에 SIGKILL을 보내고, 커널 메시지(dmesg)와 감사 기록(/proc/audit, "oom")에 남겨요.
+//!   4. 프레임을 기다리던 쪽은 잠깐 자고 다시 해 봐요. 끝낸 프로세스의 메모리는 스케줄러가 치울 때 돌아와요.
+//! 고른 게 자기 자신이면 그 자리에서 SIGKILL로 끝나요(셸에는 `Killed`, 137).
+//! 끝내는 중인 프로세스가 있으면 새로 고르지 않고 끝나기를 기다려요(한꺼번에 여럿을 끝내지 않게요).
+
+use crate::scheduler;
+use alloc::string::String;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// 끝내라고 한 프로세스(0이면 없음)와 그때의 틱
+static VICTIM: AtomicU64 = AtomicU64::new(0);
+static VICTIM_AT: AtomicU64 = AtomicU64::new(0);
+/// 지금까지 끝낸 수(/proc/vmstat의 oom_kill)
+pub static KILLS: AtomicU64 = AtomicU64::new(0);
+
+/// 끝내라고 한 프로세스가 이만큼(틱) 지나도 안 끝나면 다른 것을 골라요.
+const WAIT_TICKS: u64 = 300;
+/// 이만큼 다시 해 봐도 프레임이 안 나오면 포기하고 지금 프로세스를 끝내요(10 ms × 1000 = 10초).
+const GIVE_UP: u32 = 1000;
+
+struct Candidate {
+    tgid: u64,
+    name: String,
+    uid: u32,
+    adj: i32,
+    pages: usize,
+    vsize: u64,
+    dying: bool,
+}
+
+fn candidates() -> alloc::vec::Vec<Candidate> {
+    let mut v: alloc::vec::Vec<Candidate> = alloc::vec::Vec::new();
+    scheduler::with_each(|t| {
+        let Some(u) = t.user.as_ref() else { return };
+        if let Some(c) = v.iter_mut().find(|c| c.tgid == t.tgid) {
+            c.dying |= t.exiting.is_some();
+            if t.id == t.tgid {
+                c.name = t.name.clone();
+            }
+            return;
+        }
+        let mm = u.mm();
+        let vsize: u64 = mm.regions.iter().map(|r| r.end - r.start).sum::<u64>() + mm.pages as u64 * 4096;
+        v.push(Candidate {
+            tgid: t.tgid,
+            name: t.name.clone(),
+            uid: t.cred.uid,
+            adj: t.oom_score_adj,
+            pages: mm.pages,
+            vsize,
+            dying: t.exiting.is_some(),
+        });
+    });
+    v
+}
+
+/// /proc/<pid>/oom_score: 0 ~ 1000(전체 메모리 중 몫 + adj)
+pub fn score(pages: usize, adj: i32) -> u64 {
+    let total = (crate::memory::frame_stats().1 / 4096).max(1) as i64;
+    let points = pages as i64 * 1000 / total + adj as i64;
+    points.clamp(0, 1000) as u64
+}
+
+fn points(c: &Candidate, total: i64) -> i64 {
+    c.pages as i64 + c.adj as i64 * total / 1000
+}
+
+/// 프레임이 모자라서 부르는 곳이에요. 돌아오면 다시 해 보세요. 지금 프로세스를 끝내기로 했으면 돌아오지 않아요.
+/// tries: 이번 폴트에서 몇 번째로 부르는지(0부터)
+pub fn out_of_memory(tries: u32) {
+    let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
+    let me = scheduler::current_tgid();
+    let list = candidates();
+    // 끝내는 중인 프로세스(내가 보낸 SIGKILL이든 다른 이유든)가 있으면 그게 끝나기를 기다려요.
+    let v = VICTIM.load(Ordering::Relaxed);
+    let waiting = (v != 0 && scheduler::tgid_present(v) && now.saturating_sub(VICTIM_AT.load(Ordering::Relaxed)) < WAIT_TICKS)
+        || list.iter().any(|c| c.dying && c.tgid != me)
+        || scheduler::unreaped_user();
+    if tries >= GIVE_UP {
+        kill(me, &list, "gave up waiting");
+    }
+    if waiting {
+        scheduler::sleep(1);
+        return;
+    }
+    let total = (crate::memory::frame_stats().1 / 4096).max(1) as i64;
+    let victim = list.iter().filter(|c| c.adj > -1000 && !c.dying).max_by_key(|c| (points(c, total), c.tgid)).map(|c| c.tgid);
+    let victim = victim.unwrap_or(me);
+    VICTIM.store(victim, Ordering::Relaxed);
+    VICTIM_AT.store(now, Ordering::Relaxed);
+    kill(victim, &list, "");
+    scheduler::sleep(1);
+}
+
+/// victim에게 SIGKILL을 보내고 기록해요. victim이 지금 프로세스면 돌아오지 않아요.
+fn kill(victim: u64, list: &[Candidate], why: &str) {
+    let me = scheduler::current_tgid();
+    let (my_name, my_adj) = scheduler::with_current(|t| (t.name.clone(), t.oom_score_adj));
+    crate::serial_println!("[oom] {} invoked oom-killer: order=0, oom_score_adj={}", my_name, my_adj);
+    if let Some(c) = list.iter().find(|c| c.tgid == victim) {
+        crate::console::kernel_message(format_args!(
+            "Out of memory: Killed process {} ({}) total-vm:{}kB, anon-rss:{}kB, file-rss:0kB, shmem-rss:0kB, UID:{} oom_score_adj:{}",
+            c.tgid,
+            c.name,
+            c.vsize / 1024,
+            c.pages * 4,
+            c.uid,
+            c.adj
+        ));
+        crate::audit::oom(c.tgid, &c.name, c.uid, c.pages as u64 * 4);
+    }
+    if !why.is_empty() {
+        crate::serial_println!("[oom] {}", why);
+    }
+    KILLS.fetch_add(1, Ordering::Relaxed);
+    // SI_KERNEL(0x80): 커널이 보낸 시그널
+    let doomed = match scheduler::signal_ex(victim as i64, scheduler::SIGKILL, 0x80) {
+        Ok(r) => r.current_terminated,
+        Err(_) => victim == me,
+    };
+    if doomed || victim == me {
+        scheduler::exit_current(-(scheduler::SIGKILL as i64));
+    }
+}

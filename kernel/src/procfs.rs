@@ -92,6 +92,9 @@ const K_PMOUNTS: u16 = 113;
 const K_PTASK: u16 = 114;
 const K_PMAPS: u16 = 115;
 const K_PMOUNTINFO: u16 = 116;
+const K_PLIMITS: u16 = 117;
+const K_POOMADJ: u16 = 118;
+const K_POOMSCORE: u16 = 119;
 
 /// (번호, 이름, 종류)
 const TOP: &[(u16, &str, u32)] = &[
@@ -153,6 +156,9 @@ const PID: &[(u16, &str, u32)] = &[
     (K_PMOUNTS, "mounts", S_IFREG | 0o444),
     (K_PMAPS, "maps", S_IFREG | 0o444),
     (K_PMOUNTINFO, "mountinfo", S_IFREG | 0o444),
+    (K_PLIMITS, "limits", S_IFREG | 0o444),
+    (K_POOMADJ, "oom_score_adj", S_IFREG | 0o644),
+    (K_POOMSCORE, "oom_score", S_IFREG | 0o444),
     (K_PTASK, "task", S_IFDIR | 0o555),
 ];
 
@@ -160,8 +166,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "32.0-ferrox";
-pub const VERSION_TEXT: &str = "#32 SMP Ferrox stage 32 (hobby OS in Rust)";
+pub const RELEASE: &str = "33.0-ferrox";
+pub const VERSION_TEXT: &str = "#33 SMP Ferrox stage 33 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -282,6 +288,9 @@ pub struct PInfo {
     pub is_user: bool,
     pub cpu: usize,
     pub vsize: u64,
+    /// (33단계) 자원 한도와 oom_score_adj
+    pub rlimits: crate::rlimit::Limits,
+    pub oom_score_adj: i32,
 }
 
 fn state_char(t: &crate::task::Task) -> char {
@@ -366,6 +375,8 @@ fn init_info() -> PInfo {
         is_user: true,
         cpu: 0,
         vsize: 0,
+        rlimits: crate::rlimit::defaults(),
+        oom_score_adj: 0,
     }
 }
 
@@ -438,6 +449,8 @@ fn gather_task(pid: u64, thread: bool, with_fds: bool) -> Option<PInfo> {
                 is_user: true,
                 cpu: t.cpu.load(Ordering::Relaxed),
                 vsize,
+                rlimits: t.rlimits,
+                oom_score_adj: t.oom_score_adj,
             });
         }
     });
@@ -676,6 +689,28 @@ pub fn write(id: ProcId, bytes: &[u8]) -> Result<usize, SysError> {
             });
             Ok(bytes.len())
         }
+        // (33단계) oom_score_adj: -1000 ~ 1000. 낮추기(덜 끝내지게)는 root만, 남의 프로세스는 root만.
+        K_POOMADJ => {
+            let text = core::str::from_utf8(bytes).map_err(|_| SysError::Invalid)?.trim();
+            let adj: i32 = text.parse().map_err(|_| SysError::Invalid)?;
+            if !(-1000..=1000).contains(&adj) {
+                return Err(SysError::Invalid);
+            }
+            let info = gather(id.pid as u64, false, false).ok_or(SysError::NotFound)?;
+            if !info.is_user || info.tgid == 1 && !user_pid_exists(1) {
+                return Err(SysError::Access);
+            }
+            if c.euid != 0 && (info.cred.uid != c.uid || adj < info.oom_score_adj) {
+                return Err(SysError::Access);
+            }
+            let tgid = info.tgid;
+            crate::scheduler::with_each(|t| {
+                if t.tgid == tgid {
+                    t.oom_score_adj = adj;
+                }
+            });
+            Ok(bytes.len())
+        }
         _ => Err(SysError::Access),
     }
 }
@@ -760,7 +795,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
             let _ = writeln!(s, "{}", VERSION_TEXT);
         }
         K_PIDMAX => s.push_str("32768\n"),
-        K_PSTAT | K_PSTATUS | K_PSTATM | K_PCMDLINE | K_PCOMM | K_PENVIRON | K_PMAPS => {
+        K_PSTAT | K_PSTATUS | K_PSTATM | K_PCMDLINE | K_PCOMM | K_PENVIRON | K_PMAPS | K_PLIMITS | K_POOMADJ | K_POOMSCORE => {
             let info = gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?;
             match id.kind {
                 K_PSTAT => pid_stat(&info, &mut s),
@@ -774,6 +809,13 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
                     let _ = writeln!(s, "{}", info.name);
                 }
                 K_PMAPS => {}
+                K_PLIMITS => crate::rlimit::table(&info.rlimits, &mut s),
+                K_POOMADJ => {
+                    let _ = writeln!(s, "{}", info.oom_score_adj);
+                }
+                K_POOMSCORE => {
+                    let _ = writeln!(s, "{}", crate::oom::score(info.pages, info.oom_score_adj));
+                }
                 _ => {}
             }
         }

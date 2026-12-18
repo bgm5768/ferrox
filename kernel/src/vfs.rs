@@ -1307,6 +1307,8 @@ pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
             disk(s, |d| d.set_size(i, len))
         }
         FileId::Dev(_) => Ok(()),
+        // (33단계) /proc 파일을 O_TRUNC로 열면(셸의 `echo 500 > /proc/self/oom_score_adj`) 리눅스처럼 그냥 넘어가요.
+        FileId::Proc(_) if len == 0 => Ok(()),
         FileId::Proc(_) => Err(SysError::Perm),
     }
 }

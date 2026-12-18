@@ -149,6 +149,7 @@ mod nr {
     pub const UMASK: u64 = 95;
     pub const GETTIMEOFDAY: u64 = 96;
     pub const GETRLIMIT: u64 = 97;
+    pub const SETRLIMIT: u64 = 160;
     pub const GETRUSAGE: u64 = 98;
     pub const SYSINFO: u64 = 99;
     pub const TIMES: u64 = 100;
@@ -695,8 +696,9 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::SYSINFO => sys_sysinfo(a),
         nr::TIMES => sys_times(a),
         nr::GETRUSAGE => sys_getrusage(b),
-        nr::GETRLIMIT => getrlimit(a, b),
-        nr::PRLIMIT64 => if c != 0 && b != 3 { Ok(0) } else { getrlimit(b, d) },
+        nr::GETRLIMIT => sys_prlimit64(0, a, 0, b),
+        nr::SETRLIMIT => sys_prlimit64(0, a, b, 0),
+        nr::PRLIMIT64 => sys_prlimit64(a, b, c, d),
         nr::GETCPU => {
             let cpu = crate::smp::cpu_id() as u32;
             if a != 0 {
@@ -943,7 +945,9 @@ fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     match syscall::handle(fd)? {
         Handle::File { file, writable: true } => chunked(ptr, len, |p, n| {
             let bytes = syscall::user_bytes(p, n)?;
-            vfs::write(file.clone(), (offset + (p - ptr)) as usize, bytes).map(|n| n as u64)
+            let at = offset + (p - ptr);
+            let room = crate::rlimit::file_room(at, n)? as usize; // (33단계) RLIMIT_FSIZE
+            vfs::write(file.clone(), at as usize, &bytes[..room]).map(|n| n as u64)
         }),
         Handle::File { .. } => Err(SysError::BadFd),
         _ => Err(SysError::Spipe),
@@ -1645,6 +1649,10 @@ fn sys_brk(addr: u64) -> SysResult {
             return Ok(end);
         }
     }
+    // (33단계) RLIMIT_AS / RLIMIT_DATA를 넘으면 늘리지 않아요(brk는 실패하면 옛 끝을 돌려줘요. malloc이 mmap으로 넘어가요).
+    if new_top > old_top && !vm::within_limits(new_top - start, true, Some((start, start + process::BRK_MAX))) {
+        return Ok(end);
+    }
     if new_top < old_top {
         vm::unmap_range(l4, new_top, old_top);
     }
@@ -1707,6 +1715,10 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
     let kind = if shared_kind { Kind::Shared } else { Kind::Mmap };
     let region = |start: u64| Region { start, end: start + len, flags: page_flags, kind };
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+    // (33단계) RLIMIT_AS / RLIMIT_DATA
+    if !vm::within_limits(len, !shared && prot & 2 != 0, fixed.then(|| (addr, addr.saturating_add(len)))) {
+        return Err(SysError::NoMemory);
+    }
     let (l4, start) = if fixed {
         if addr % PAGE_SIZE != 0 || addr < USER_START || addr.checked_add(len).map_or(true, |e| e > USER_STACK_GUARD) {
             return Err(SysError::Invalid);
@@ -2620,19 +2632,28 @@ fn sys_getrandom(ptr: u64, len: u64) -> SysResult {
     Ok(len)
 }
 
-fn getrlimit(resource: u64, out: u64) -> SysResult {
-    if out == 0 {
-        return Ok(0);
-    }
-    let (cur, max) = match resource {
-        3 => (process::USER_STACK_SIZE, process::USER_STACK_SIZE), // RLIMIT_STACK
-        7 => (crate::task::MAX_FILES as u64, crate::task::MAX_FILES as u64), // RLIMIT_NOFILE
-        _ => (u64::MAX, u64::MAX), // 제한 없음(RLIM_INFINITY)
+/// (33단계) getrlimit, setrlimit, prlimit64(pid, resource, new, old). 몸통은 rlimit.rs예요.
+fn sys_prlimit64(pid: u64, resource: u64, new: u64, old: u64) -> SysResult {
+    let new_limit = if new != 0 {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(syscall::user_bytes(new, 16)?);
+        Some(crate::rlimit::decode(&b))
+    } else {
+        None
     };
-    let mut b = [0u8; 16];
-    b[0..8].copy_from_slice(&cur.to_le_bytes());
-    b[8..16].copy_from_slice(&max.to_le_bytes());
-    write_user(out, &b)?;
+    let pid = pid as u32 as i32;
+    if pid < 0 {
+        return Err(SysError::Invalid);
+    }
+    let result = crate::rlimit::prlimit(pid as u64, resource, new_limit);
+    if let Some(l) = new_limit {
+        let target = if pid == 0 { scheduler::current_tgid() } else { pid as u64 };
+        crate::audit::rlimit(target, resource, l.cur, l.max, &result.map(|_| 0));
+    }
+    let prev = result?;
+    if old != 0 {
+        write_user(old, &crate::rlimit::encode(prev))?;
+    }
     Ok(0)
 }
 

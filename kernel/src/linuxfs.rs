@@ -699,6 +699,9 @@ pub fn sys_truncate(ptr: u64, len: u64) -> SysResult {
     if (len as i64) < 0 {
         return Err(SysError::Invalid);
     }
+    if len > vfs::size(id)? as u64 {
+        crate::rlimit::check_size(len)?; // (33단계) RLIMIT_FSIZE
+    }
     vfs::set_size(id, len).map(|_| 0)
 }
 
@@ -707,7 +710,12 @@ pub fn sys_ftruncate(fd: u64, len: u64) -> SysResult {
         return Err(SysError::Invalid);
     }
     match syscall::handle(fd)? {
-        Handle::File { file, writable: true } => vfs::set_size(file, len).map(|_| 0),
+        Handle::File { file, writable: true } => {
+            if len > vfs::size(file.clone())? as u64 {
+                crate::rlimit::check_size(len)?; // (33단계) RLIMIT_FSIZE
+            }
+            vfs::set_size(file, len).map(|_| 0)
+        }
         Handle::File { .. } => Err(SysError::BadFd),
         _ => Err(SysError::Invalid),
     }

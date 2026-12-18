@@ -291,7 +291,7 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u
     // 나눠 쓰는(copy-on-write) 페이지라면 잘못이 아니에요. 지금 복사해 주고 그냥 돌아가면,
     // CPU가 같은 명령을 다시 실행하고 이번에는 잘 써져요.
     if from_user(&frame) && code & 3 == 3 && (memory::USER_START..memory::USER_END).contains(&address)
-        && memory::break_cow(memory::current_l4(), address)
+        && crate::vm::break_cow(memory::current_l4(), address)
     {
         return;
     }

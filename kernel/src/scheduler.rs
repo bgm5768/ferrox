@@ -576,7 +576,11 @@ fn tick_current(cpu: usize) {
             return;
         }
         let t = unsafe { c.get() };
-        t.cpu_ticks.fetch_add(1, Ordering::Relaxed);
+        let ticks = t.cpu_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+        // (33단계) RLIMIT_CPU가 있는 태스크면 1초마다 timed_events가 한도를 보게 해요.
+        if ticks % crate::pic::TIMER_HZ as u64 == 0 && t.rlimits[crate::rlimit::CPU].cur != crate::rlimit::INFINITY {
+            CPU_CHECK.store(true, Ordering::Relaxed);
+        }
         rq.slice_used += 1;
         if c == rq.idle {
             STATS.idle_ticks[cpu].fetch_add(1, Ordering::Relaxed);
@@ -672,6 +676,26 @@ fn with_current_unlocked<R>(f: impl FnOnce(&Task) -> R) -> R {
 /// (13단계) 지금 태스크의 프로세스 번호(스레드 그룹 번호). getpid가 돌려주는 값이에요.
 pub fn current_tgid() -> u64 {
     with_current_unlocked(|t| t.tgid)
+}
+
+/// (33단계) 이 번호의 프로세스가 아직 태스크 목록에 있나요? 끝났지만 아직 치우지 않은(메모리를 돌려주기 전) 것도 쳐요.
+pub fn tgid_present(tgid: u64) -> bool {
+    let guard = SCHED.lock();
+    guard.as_ref().unwrap().tasks.iter().any(|t| t.tgid == tgid && t.is_user())
+}
+
+/// (33단계) 끝났지만 아직 정리(reap)되지 않아 메모리를 쥐고 있는 사용자 태스크가 있나요? OOM이 그 메모리가
+/// 돌아오기를 기다릴지 정할 때 봐요.
+pub fn unreaped_user() -> bool {
+    let guard = SCHED.lock();
+    guard.as_ref().unwrap().tasks.iter().any(|t| t.state == State::Finished && t.user.is_some())
+}
+
+/// (33단계) RLIMIT_NPROC: 이 사용자의 살아 있는 프로세스 수
+pub fn processes_of(uid: u32) -> usize {
+    let guard = SCHED.lock();
+    let s = guard.as_ref().unwrap();
+    s.tasks.iter().filter(|t| t.is_user() && t.state != State::Finished && t.id == t.tgid && t.cred.uid == uid).count()
 }
 
 /// (13단계) 지금 프로세스의 살아 있는 스레드 모두(자기 자신 포함)에 f를 해요.
@@ -1807,6 +1831,8 @@ fn block_current_seq(state: State, seq: Option<u64>, net_mask: u64) {
 /// 가장 이른 "시각이 정해진 일"의 틱. 이 시각 전에는 타이머가 스케줄러 락을 잡고 목록을 돌지 않아요.
 /// 잠들 때(note_deadline), alarm을 정할 때 앞당겨지고, 목록을 돌 때 다시 계산돼요.
 static NEXT_DUE: AtomicU64 = AtomicU64::new(0);
+/// (33단계) RLIMIT_CPU를 볼 때가 됐어요(tick_current가 켜요).
+static CPU_CHECK: AtomicBool = AtomicBool::new(false);
 
 /// 이 시각(틱)에 할 일이 생겼어요.
 pub fn note_deadline(tick: u64) {
@@ -1827,7 +1853,7 @@ fn state_deadline(state: State) -> Option<u64> {
 /// 타이머 인터럽트 처리 함수가 CPU 0에서 매번 불러요(인터럽트는 꺼져 있어요).
 pub fn on_timer_tick(now: u64) {
     crate::nic::doorbell();
-    if now >= NEXT_DUE.load(Ordering::SeqCst) {
+    if now >= NEXT_DUE.load(Ordering::SeqCst) || CPU_CHECK.swap(false, Ordering::Relaxed) {
         timed_events(now);
     }
     tick_current(cpu_id());
@@ -1870,6 +1896,32 @@ fn timed_events(now: u64) {
     for id in stuck {
         serial_println!("[sched] #{} 끝나지 않고 잠들어 있어서 대신 끝내요", id);
         finish(s, id, 0);
+    }
+    // (33단계) RLIMIT_CPU: 프로세스가 쓴 CPU 시간(모든 스레드의 합, 초)이 soft를 넘으면 SIGXCPU(넘은 뒤 1초마다),
+    // hard를 넘으면 SIGKILL.
+    let mut cpu_sigs: Vec<(u64, u64)> = Vec::new();
+    let mut seen: Vec<u64> = Vec::new();
+    for t in s.tasks.iter() {
+        let lim = t.rlimits[crate::rlimit::CPU];
+        if lim.cur == crate::rlimit::INFINITY || !t.is_user() || t.state == State::Finished || seen.contains(&t.tgid) {
+            continue;
+        }
+        seen.push(t.tgid);
+        let ticks: u64 = s.tasks.iter().filter(|o| o.tgid == t.tgid).map(|o| o.cpu_ticks.load(Ordering::Relaxed)).sum();
+        let secs = ticks / crate::pic::TIMER_HZ as u64;
+        if lim.max != crate::rlimit::INFINITY && secs >= lim.max {
+            cpu_sigs.push((t.tgid, SIGKILL));
+        } else if secs >= lim.cur && secs > t.cpu_warned {
+            cpu_sigs.push((t.tgid, crate::rlimit::SIGXCPU));
+        }
+    }
+    for &(tgid, sig) in &cpu_sigs {
+        let secs = s.tasks.iter().filter(|o| o.tgid == tgid).map(|o| o.cpu_ticks.load(Ordering::Relaxed)).sum::<u64>() / crate::pic::TIMER_HZ as u64;
+        for t in s.tasks.iter_mut().filter(|t| t.tgid == tgid) {
+            t.cpu_warned = secs;
+        }
+        serial_println!("[sched] #{} CPU 시간 한도({}초)를 넘었어요: 시그널 {}", tgid, secs, sig);
+        post_process(s, tgid, sig, crate::task::SigInfo { code: 0x80, pid: 0, status: 0 });
     }
     for id in alarms {
         // (13단계) alarm은 프로세스에게 가요.

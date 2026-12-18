@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **32단계**까지 왔어요. 커널은 약 32,600줄, 리눅스 시스템 호출은 약 186개이고, 자동 테스트 326개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **33단계**까지 왔어요. 커널은 약 33,200줄, 리눅스 시스템 호출은 약 187개이고, 자동 테스트 336개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -136,7 +136,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 - **진짜 PC에서 켜기**: NVMe, ACPI 전체(AML 해석기)
 - **네트워크**: IPv6, TCP 강화(혼잡 제어, 순서가 바뀐 조각 다시 맞추기, TIME_WAIT), 이름 풀이 다듬기(`nslookup localhost`가 아직 안 돼요)
 - **파일 시스템**: 저널, ext2 읽기
-- **메모리**: 메모리 부족 대처(OOM), 스왑
+- **메모리**: 스왑, 메모리 cgroup
 - **보안**: SMAP(먼저 copy_from_user 같은 통로 만들기)
 - **업데이트**: 커널 업데이트(패키지는 10단계부터 서명된 업데이트가 돼요)
 
@@ -186,7 +186,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | eventfd | 이벤트 루프를 쓰는 프로그램 | **[28]** 숫자 세기·세마포어 모드, `EFD_NONBLOCK`, `poll`·`epoll`, `/proc/self/fd`에 `anon_inode:[eventfd]`. 21단계에 만든 curl은 아직 파이프를 써요 |
 | TCP 강화 | 느린 회선과 많은 접속 | 앞으로 |
 | IPv6 | 요즘 클라우드 | 앞으로 |
-| OOM, 스왑 | 오래 돌아도 멈추지 않게 | 앞으로 |
+| OOM, 스왑 | 오래 돌아도 멈추지 않게 | **[33][일부]** 메모리가 모자라면 가장 많이 쓰는 프로세스를 끝내요(`oom_score_adj`, `dmesg`·감사 기록). `setrlimit`·`prlimit64`로 주소 공간·파일 수·파일 크기·CPU 시간·프로세스 수 한도, `/proc/<pid>/limits`. 스왑과 메모리 cgroup은 앞으로 |
 | 시계 + NTP | 로그 시각, TLS 인증서 확인 | **[11][23][29]** RTC, 23단계부터 RTC가 없으면 명령줄 `ferrox.time=`. 21단계부터 curl이 인증서 날짜를 이 시계로 확인해요. 29단계부터 `ferrox.ntp=`로 부팅 때 `sntp -s`와 `ntpd`, `adjtimex`·`clock_adjtime`, KVM이면 kvmclock 벽시계(시험 못 함). 천천히 밀기(slew)는 없어요 |
 
 ### 사용자 공간과 운영

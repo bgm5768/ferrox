@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-18 "Ferrox 32" "Ferrox Manual"
+.TH FERROX 7 2026-12-18 "Ferrox 33" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -260,6 +260,35 @@ umount /mnt
 .B cat /proc/mounts
 lists what is mounted.
 Supported types: MyFS (on a block device), tmpfs, proc, devtmpfs, bind.
+.SH MEMORY AND LIMITS
+When memory runs out the kernel kills the process that uses the most
+memory, like Linux's OOM killer, and logs
+.B Out of memory: Killed process
+in
+.B dmesg
+and an
+.B oom
+event in the audit log.
+.B /proc/PID/oom_score_adj
+(-1000 to 1000) moves a process up or down that list; -1000 protects it.
+Only root can lower it.
+.PP
+.BR setrlimit ,
+.B getrlimit
+and
+.B prlimit64
+work, so
+.B ulimit
+does:
+.PP
+.EX
+ulimit -v 60000      address space in KiB (ENOMEM, Python MemoryError)
+ulimit -n 10         open files (EMFILE), at most 64
+ulimit -f 1          file size in 512-byte blocks (SIGXFSZ)
+ulimit -S -t 1       CPU seconds (SIGXCPU, then SIGKILL at the hard limit)
+ulimit -u 5          processes of a user other than root (EAGAIN)
+cat /proc/self/limits
+.EE
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP

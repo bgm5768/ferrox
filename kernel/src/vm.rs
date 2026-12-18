@@ -130,14 +130,35 @@ fn find_gap_from(regions: &[Region], len: u64, base: u64) -> Option<u64> {
 /// 그 접근이 허락된 것이면 0으로 채운 프레임을 붙이고 true. 아니면 false(진짜 잘못된 접근).
 /// write: 쓰기였나요, exec: 명령 실행이었나요.
 pub fn fault_in(address: u64, write: bool, exec: bool) -> bool {
-    // (13단계) 스레드들이 같은 주소 공간을 쓰니, "이미 붙어 있나 확인"과 "붙이기" 사이에 다른 스레드가 끼어들지 않게
-    // 인터럽트를 끈 채로 해요(CPU가 하나라 이걸로 충분해요).
-    crate::interrupts::without_interrupts(|| fault_in_locked(address, write, exec))
+    // (33단계) 프레임이 모자라면 oom.rs가 프로세스 하나를 끝내고(또는 끝나기를 기다리고) 돌아와요. 그러면 다시 해 봐요.
+    // 지금 프로세스를 끝내기로 했으면 out_of_memory가 돌아오지 않아요.
+    let mut tries = 0;
+    loop {
+        // (13단계) 스레드들이 같은 주소 공간을 쓰니, "이미 붙어 있나 확인"과 "붙이기" 사이에 다른 스레드가 끼어들지 않게
+        // 인터럽트를 끈 채로 해요(CPU가 하나라 이걸로 충분해요).
+        match crate::interrupts::without_interrupts(|| fault_in_locked(address, write, exec)) {
+            Fault::Mapped => return true,
+            Fault::No => return false,
+            Fault::NoMemory => {
+                crate::oom::out_of_memory(tries);
+                tries += 1;
+            }
+        }
+    }
 }
 
-fn fault_in_locked(address: u64, write: bool, exec: bool) -> bool {
+/// (33단계) 페이지 붙이기의 결과
+enum Fault {
+    Mapped,
+    /// 붙일 곳이 아니에요(진짜 잘못된 접근)
+    No,
+    /// 프레임이 모자라요
+    NoMemory,
+}
+
+fn fault_in_locked(address: u64, write: bool, exec: bool) -> Fault {
     if !(USER_START..USER_END).contains(&address) {
-        return false;
+        return Fault::No;
     }
     let page = page_down(address);
     let found = scheduler::with_current(|t| {
@@ -146,27 +167,68 @@ fn fault_in_locked(address: u64, write: bool, exec: bool) -> bool {
         let r = mm.regions.iter().find(|r| r.start <= address && address < r.end)?;
         Some((user.l4, r.flags, r.kind))
     });
-    let Some((l4, flags, kind)) = found else { return false };
+    let Some((l4, flags, kind)) = found else { return Fault::No };
     if kind == Kind::Shared || flags == 0 || (write && flags & WRITABLE == 0) || (exec && flags & NO_EXECUTE != 0) {
-        return false;
+        return Fault::No;
     }
     if memory::translate(l4, page).is_some() {
-        return false; // 이미 붙어 있는데 폴트가 났다면 권한 문제예요(여기서 고칠 일이 아니에요).
+        return Fault::No; // 이미 붙어 있는데 폴트가 났다면 권한 문제예요(여기서 고칠 일이 아니에요).
     }
     let Some(frame) = memory::alloc_zeroed_frame() else {
-        crate::serial_println!("[vm] #{} 프레임이 모자라서 {:#x}에 페이지를 붙이지 못했어요", scheduler::current_id(), page);
-        return false;
+        return Fault::NoMemory;
     };
     if memory::map(l4, page, frame, flags).is_err() {
         memory::free_frame(frame);
-        return false;
+        return Fault::NoMemory; // 페이지 테이블에 쓸 프레임이 모자랐어요.
     }
     scheduler::with_current(|t| {
         if let Some(u) = t.user.as_mut() {
             u.mm().pages += 1;
         }
     });
-    true
+    Fault::Mapped
+}
+
+/// (33단계) fork 뒤 나눠 쓰는(copy-on-write) 페이지에 쓰기: 복사본을 만들어 갈아타요. 그런 페이지가 아니면 false.
+/// 복사본 프레임이 모자라면 fault_in처럼 oom.rs에게 맡기고 다시 해 봐요.
+pub fn break_cow(l4: u64, address: u64) -> bool {
+    let mut tries = 0;
+    loop {
+        match memory::break_cow(l4, address) {
+            Some(done) => return done,
+            None => {
+                crate::oom::out_of_memory(tries);
+                tries += 1;
+            }
+        }
+    }
+}
+
+/// (33단계) RLIMIT_AS / RLIMIT_DATA: 지금 프로세스가 구역을 len바이트 더 받아도 되나요?
+/// data면 RLIMIT_DATA(brk와 쓰기 가능한 비공유 mmap)도 봐요. replace는 새 구역이 덮어쓸 범위(그만큼은 빼고 세요).
+pub fn within_limits(len: u64, data: bool, replace: Option<(u64, u64)>) -> bool {
+    use crate::rlimit::{AS, DATA, INFINITY};
+    scheduler::with_current(|t| {
+        let as_limit = t.rlimits[AS].cur;
+        let data_limit = if data { t.rlimits[DATA].cur } else { INFINITY };
+        if as_limit == INFINITY && data_limit == INFINITY {
+            return true;
+        }
+        let Some(u) = t.user.as_ref() else { return true };
+        let mm = u.mm();
+        let (mut total, mut data_total) = (0u64, 0u64);
+        for r in mm.regions.iter() {
+            let mut size = r.end - r.start;
+            if let Some((s, e)) = replace {
+                size -= r.end.min(e).saturating_sub(r.start.max(s));
+            }
+            total += size;
+            if r.kind == Kind::Brk || (r.kind == Kind::Mmap && r.flags & WRITABLE != 0) {
+                data_total += size;
+            }
+        }
+        total.saturating_add(len) <= as_limit && data_total.saturating_add(len) <= data_limit
+    })
 }
 
 /// [start, end)에 붙어 있는 페이지를 모두 떼요(munmap, brk 줄이기). 뗀 페이지 수를 돌려줘요.

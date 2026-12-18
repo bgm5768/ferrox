@@ -508,19 +508,20 @@ pub fn fork_address_space(parent_l4: u64) -> Option<(u64, usize)> {
 }
 
 /// 페이지 폴트(또는 커널이 사용자 메모리에 쓰기 전)에 불러요: page가 copy-on-write 페이지면
-/// 자기만의 쓰기 가능한 페이지로 만들고 true. COW 페이지가 아니면 false(진짜 잘못된 접근).
-pub fn break_cow(l4: u64, address: u64) -> bool {
+/// 자기만의 쓰기 가능한 페이지로 만들고 Some(true). COW 페이지가 아니면 Some(false)(진짜 잘못된 접근).
+/// (33단계) 복사본 프레임이 모자라면 None: vm::break_cow가 oom.rs에게 맡기고 다시 해요.
+pub fn break_cow(l4: u64, address: u64) -> Option<bool> {
     let page = address & !(PAGE_SIZE - 1);
-    let Some(entry) = l1_entry(l4, page) else { return false };
+    let Some(entry) = l1_entry(l4, page) else { return Some(false) };
     if *entry & PRESENT == 0 || *entry & COPY_ON_WRITE == 0 {
-        return false;
+        return Some(false);
     }
     let old = *entry & ADDRESS_MASK;
     let flags = (*entry & !ADDRESS_MASK & !COPY_ON_WRITE) | WRITABLE;
     let still_shared = SHARED.lock().contains_key(&old);
     if still_shared {
         // 다른 프로세스도 쓰고 있어요: 복사본을 만들어 갈아타요.
-        let Some(new) = alloc_frame() else { return false };
+        let Some(new) = alloc_frame() else { return None };
         unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(old) as *const u8, phys_to_virt(new) as *mut u8, PAGE_SIZE as usize) };
         release_frame(old); // 나눠 쓰는 수를 하나 줄여요(아직 누가 쓰니 반납은 안 돼요).
         *entry = new | flags;
@@ -532,7 +533,7 @@ pub fn break_cow(l4: u64, address: u64) -> bool {
     }
     flush(page);
     crate::smp::shootdown(l4, Some(page));
-    true
+    Some(true)
 }
 
 /// (27단계) addr이 MAP_SHARED 페이지 안이면 그 물리 주소(futex 열쇠로 써요).

@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 32!
+Welcome to Ferrox stage 33!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -257,6 +257,19 @@ vda, vdb, ... like Linux and show in /dev and /proc/partitions. Try:
   mount --bind /etc /mnt               /etc seen again under /mnt
   mount -o remount,ro /disk            make /disk read-only
   umount /mnt
+
+New in stage 33: running out of memory and resource limits. When memory
+runs out the kernel kills the process using the most (like Linux's OOM
+killer) and logs "Out of memory: Killed process ..." in dmesg and the audit
+log, instead of the program crashing. /proc/<pid>/oom_score_adj (-1000 to
+1000) moves a process up or down that list; -1000 protects it. setrlimit,
+getrlimit and prlimit64 work, so ulimit does: -v (address space), -n (open
+files), -f (file size, SIGXFSZ), -t (CPU seconds, SIGXCPU then SIGKILL),
+-u (processes). /proc/<pid>/limits shows them. Try:
+  ulimit -a                            all limits of this shell
+  (ulimit -v 60000; python3 -c 'b=bytearray(10**8)')   MemoryError
+  cat /proc/self/limits
+  cat /proc/self/oom_score
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

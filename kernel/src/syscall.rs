@@ -363,7 +363,7 @@ pub(crate) fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), SysError
             // (15단계) 페이지 테이블을 고치는 일은 아직 큰 커널 잠금 아래에서 해요(잠금 없이 들어온 시스템 호출도요).
             Some(t) if t.user && write && {
                 let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_USERMEM);
-                memory::break_cow(l4, page)
+                crate::vm::break_cow(l4, page)
             } => {}
             // (11단계) 아직 안 붙인 스택/brk/mmap 페이지면 지금 붙여요(프로그램이 직접 건드린 것처럼).
             None if {
@@ -458,7 +458,9 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
             let append = open.flags.load(Ordering::Relaxed) & 0x400 != 0;
             let offset = if append { vfs::size(file)? } else { open.offset.load(Ordering::Relaxed) };
             drop(open); // 디스크 쓰기 중에 인터럽트가 잠깐 켜져요. Arc를 쥐고 있지 않아요.
-            let n = vfs::write(file, offset, bytes)?;
+            // (33단계) RLIMIT_FSIZE: 한도까지만 써요. 한 바이트도 못 쓰면 SIGXFSZ와 EFBIG.
+            let room = crate::rlimit::file_room(offset as u64, bytes.len() as u64)? as usize;
+            let n = vfs::write(file, offset, &bytes[..room])?;
             if let Ok(open) = self::file(fd) {
                 open.offset.store(offset + n, Ordering::Relaxed);
             }
@@ -586,14 +588,20 @@ pub(crate) fn alloc_fd_from(open: Fd, min: usize) -> SysResult {
         return Err(SysError::Invalid);
     }
     let result = scheduler::with_current(|t| {
+        // (33단계) RLIMIT_NOFILE: 이 번호 이상은 주지 않아요.
+        let limit = (t.rlimits[crate::rlimit::NOFILE].cur.min(MAX_FILES as u64)) as usize;
+        if min >= limit {
+            return Err(open);
+        }
         let mut table = t.files.lock();
         if table.fds.len() < min {
             table.fds.resize(min, None);
         }
         // 비어 있는 가장 작은 번호를 줘요.
         let fd = match table.fds.iter().skip(min).position(|f| f.is_none()) {
-            Some(free) => free + min,
-            None if table.fds.len() < MAX_FILES => {
+            Some(free) if free + min < limit => free + min,
+            Some(_) => return Err(open),
+            None if table.fds.len() < limit => {
                 table.fds.push(None);
                 table.fds.len() - 1
             }
@@ -720,8 +728,27 @@ fn sys_fork(regs: &Registers) -> SysResult {
 /// (11단계) fork의 몸통. 리눅스의 clone(자식 스택을 따로 주는 posix_spawn/vfork 방식)도 이걸 써요.
 /// child_stack이 있으면 자식은 그 스택에서 돌아가고, tls가 있으면 자식의 FS 기준 주소가 그 값이 돼요.
 pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -> SysResult {
+    // (33단계) RLIMIT_NPROC: root가 아니면 이 사용자의 프로세스 수를 넘게 만들 수 없어요.
+    let (uid, nproc) = scheduler::with_current(|t| (t.cred.uid, t.rlimits[crate::rlimit::NPROC].cur));
+    if uid != 0 && nproc != crate::rlimit::INFINITY && scheduler::processes_of(uid) as u64 >= nproc {
+        return Err(SysError::Again);
+    }
     let parent_l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
-    let (child_l4, pages) = memory::fork_address_space(parent_l4).ok_or(SysError::NoMemory)?;
+    // (33단계) 프레임이 모자라면 리눅스처럼 OOM 처리를 불러요. 막 끝난 프로세스의 메모리가 아직
+    // 정리되기 전이면 잠깐 기다렸다 다시 해 봐요(기다리는 셸이 그 사이에 fork하다 실패하지 않게요).
+    let mut tries = 0u32;
+    let (child_l4, pages) = loop {
+        match memory::fork_address_space(parent_l4) {
+            Some(x) => break x,
+            None => {
+                tries += 1;
+                if tries > 200 {
+                    return Err(SysError::NoMemory);
+                }
+                crate::oom::out_of_memory(tries);
+            }
+        }
+    };
 
     let mut child_regs = *regs;
     child_regs.rax = 0; // 자식이 받는 fork의 결과
@@ -755,6 +782,8 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         child.cmdline = parent.cmdline.clone();
         child.exe = parent.exe.clone();
         child.nice = parent.nice;
+        child.rlimits = parent.rlimits;
+        child.oom_score_adj = parent.oom_score_adj;
         // (12단계) 기다리던 시그널과 alarm은 물려주지 않고, sigaltstack은 물려줘요(리눅스와 같아요).
         child.altstack = parent.altstack;
         child.fpu = fpu;
@@ -814,6 +843,8 @@ pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u
         child.cmdline = parent.cmdline.clone();
         child.exe = parent.exe.clone();
         child.nice = parent.nice;
+        child.rlimits = parent.rlimits;
+        child.oom_score_adj = parent.oom_score_adj;
         child.fpu = fpu;
         if flags & CLONE_CHILD_CLEARTID != 0 {
             child.clear_child_tid = ctid;
@@ -916,7 +947,7 @@ pub(crate) fn sys_dup(fd: u64) -> SysResult {
 /// dup2(old, new): new 번호가 old와 같은 열린 파일을 가리키게 해요. new가 열려 있었으면 먼저 닫아요.
 /// 셸이 리다이렉션과 파이프에 써요: dup2(파이프의 쓰는 쪽, 1) 하면 표준 출력이 파이프로 가요.
 pub(crate) fn sys_dup2(old: u64, new: u64) -> SysResult {
-    if new as usize >= MAX_FILES {
+    if new as usize >= MAX_FILES || new >= crate::rlimit::current(crate::rlimit::NOFILE) {
         return Err(SysError::BadFd);
     }
     let open = file(old)?;

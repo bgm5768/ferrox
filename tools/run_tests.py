@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (32.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 32.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (33.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 33.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 32.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 33.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n32.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n33.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -2030,6 +2030,53 @@ def stage32_main(m, check):
           "#blocks" in out and bool(re.search(r"^brw-rw----\s+1 root\s+disk\s+\d+,\s+\d+ .* (hd|vd)[a-z]\s*$", out, re.M)), out)
 
 
+def stage33_main(m, check):
+    """(33단계) 메모리가 모자랄 때(OOM killer)와 자원 한도(setrlimit·prlimit64·ulimit, /proc/<pid>/limits, oom_score_adj)."""
+    free_kb = "$(awk '/^MemFree/{print $2}' /proc/meminfo)"
+    out = m.run("T=$(awk '/^MemTotal/{print $2}' /proc/meminfo); python3 -c \"b=bytearray(($T+65536)*1024)\"; echo rc=$?; "
+                "dmesg | grep 'Out of memory' | tail -1; grep '\"ev\":\"oom\"' /proc/audit | tail -1; echo alive33", 240) or ""
+    check("OOM: asking for more than all memory ends that program with SIGKILL (Killed, 137) instead of a segfault, the shell survives",
+          "Killed" in out and "rc=137" in out and "Segmentation" not in out and "alive33" in out, out)
+    check("OOM: the kill is logged in dmesg like Linux (Out of memory: Killed process N (python3) ... anon-rss) and as an audit 'oom' event",
+          bool(re.search(r"Out of memory: Killed process \d+ \(python3\) total-vm:\d+kB, anon-rss:\d+kB", out))
+          and '"ev":"oom"' in out and '"victim_comm":"python3"' in out, out)
+    hold = ("F=" + free_kb + "; python3 -c \"import time; b=bytearray($F*1024*55//100); print('held33', flush=True); time.sleep(60)\" & P=$!; "
+            "sleep 6; ")
+    out = m.run(hold + "python3 -c \"b=bytearray($F*1024*60//100); print('second33')\"; echo rc=$?; sleep 1; "
+                "kill -0 $P 2>/dev/null && echo holder-alive || echo holder-gone; wait", 240) or ""
+    check("OOM: the process using the most memory is chosen (a 55% holder is killed, the 60% newcomer finishes)",
+          "held33" in out and "second33" in out and "rc=0" in out and "holder-gone" in out, out)
+    out = m.run(hold + "echo -1000 > /proc/$P/oom_score_adj; cat /proc/$P/oom_score_adj; "
+                "python3 -c \"b=bytearray($F*1024*60//100); print('second33')\"; echo rc=$?; "
+                "kill -0 $P 2>/dev/null && echo holder-alive; kill $P; wait", 240) or ""
+    check("OOM: oom_score_adj -1000 protects a process, so the newcomer is the one killed",
+          "-1000" in out and "second33" not in out and "rc=137" in out and "holder-alive" in out, out)
+    out = m.run("(ulimit -v 60000; python3 -c 'print(\"small33\")'; python3 -c 'b=bytearray(100*1024*1024)' 2>&1 | tail -1; "
+                "grep 'address space' /proc/self/limits)", 120) or ""
+    check("RLIMIT_AS: ulimit -v lets a small program run, makes a 100 MiB allocation fail with MemoryError, shows in /proc/self/limits",
+          "small33" in out and "MemoryError" in out and bool(re.search(r"Max address space\s+61440000\s+61440000\s+bytes", out)), out)
+    out = m.run(r"""printf 'import os\nfds=[]\ntry:\n    while True: fds.append(os.open("/dev/null",0))\nexcept OSError as e: print(max(fds), e.errno)\n' > /tmp/n33.py; """
+                "(ulimit -n 10; python3 /tmp/n33.py; grep 'open files' /proc/self/limits); rm /tmp/n33.py", 120) or ""
+    check("RLIMIT_NOFILE: ulimit -n 10 stops a program at fd 9 with EMFILE (24)",
+          "9 24" in out and bool(re.search(r"Max open files\s+10\s+10\s+files", out)), out)
+    out = m.run("(ulimit -f 1; dd if=/dev/zero of=/tmp/f33 bs=1k count=10 2>/dev/null; echo rc=$?); stat -c %s /tmp/f33; rm -f /tmp/f33", 60) or ""
+    check("RLIMIT_FSIZE: writing past ulimit -f stops at the limit (512 bytes) with SIGXFSZ (153)",
+          "rc=153" in out and "512" in out.split(), out)
+    out = m.run("(ulimit -S -t 1; python3 -c 'while True: pass'; echo rc=$?); (ulimit -t 1; python3 -c 'while True: pass'; echo rc=$?)", 120) or ""
+    check("RLIMIT_CPU: the soft limit sends SIGXCPU (152), the hard limit SIGKILL (137)",
+          "CPU time limit exceeded" in out and "rc=152" in out and "rc=137" in out, out)
+    out = m.run(r"""printf 'import resource as r\nr.setrlimit(r.RLIMIT_NOFILE,(8,20))\ntry:\n    r.setrlimit(r.RLIMIT_NOFILE,(8,30))\nexcept ValueError as e: print("raise33:", e)\nprint(r.getrlimit(r.RLIMIT_NOFILE))\n' > /tmp/r33.py; """
+                "su user -c 'python3 /tmp/r33.py; sh -c \"ulimit -u 1; sleep 0 & echo fork33\"'; "
+                "su user -c 'echo -5 > /proc/self/oom_score_adj' 2>&1; rm /tmp/r33.py; "
+                "sleep 30 & P=$!; python3 -c \"import resource as r; r.prlimit($P, r.RLIMIT_NOFILE, (5, 5))\"; "
+                "grep 'open files' /proc/$P/limits; kill $P; grep '\"ev\":\"rlimit\"' /proc/audit | tail -1", 120) or ""
+    check("limits: a user may lower but not raise a hard limit (EPERM), RLIMIT_NPROC stops fork, only root lowers oom_score_adj",
+          "raise33: not allowed to raise maximum limit" in out and "(8, 20)" in out and "can't fork" in out
+          and "Permission denied" in out, out)
+    check("limits: prlimit64 changes another process (root), /proc/<pid>/limits shows it and the audit log records an rlimit event",
+          bool(re.search(r"Max open files\s+5\s+5\s+files", out)) and '"ev":"rlimit"' in out and '"resource":7' in out, out)
+
+
 def stage32_tests(check):
     """(32단계) 디스크 이미지를 루트로(microvm, root=/dev/vda): 쓰고, 끄고, 다시 켜면 남아요. ro로 켜면 / 는 못 쓰고 /tmp는 써요."""
     env = {"MYOS_ROOT": "disk", "MYOS_ROOT_FRESH": "1"}
@@ -2644,6 +2691,7 @@ def main():
 
         # ---- (32단계) mount, umount -----------------------------------------------------------
         stage32_main(m, check)
+        stage33_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

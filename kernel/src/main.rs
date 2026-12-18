@@ -77,6 +77,8 @@ mod unix;
 mod port;
 mod process;
 mod random;
+mod rlimit;
+mod oom;
 mod scheduler;
 mod security;
 mod signal;

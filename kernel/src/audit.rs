@@ -4,6 +4,7 @@
 //!   - 프로그램 실행(execve): 경로와 인자
 //!   - 파일 바꾸기: 쓰려고 열기, 만들기·지우기·이름 바꾸기·링크·권한·주인·크기 바꾸기
 //!   - 네트워크: connect, bind, listen, accept, 처음 보는 상대에게 보내는 UDP(sendto)
+//!   - (33단계) 메모리가 모자라 커널이 끝낸 프로세스("oom"), 자원 한도 바꾸기("rlimit")
 //!
 //! 한 줄은 JSON 하나예요. 예:
 //!   {"seq":12,"t":1765878000.123456,"pid":57,"ppid":56,"uid":0,"comm":"sh","ev":"exec","path":"/bin/ls","argv":["ls","-l"],"ret":0}
@@ -261,6 +262,29 @@ pub fn exec(path: &str, argv: &[Vec<u8>], child: Option<u64>, result: &Result<u6
         s.push_str(",\"cut\":true");
     }
     let _ = write!(s, ",\"ret\":{}", ret_of(result));
+    push(s);
+}
+
+/// (33단계) 메모리가 모자라서 커널이 프로세스를 끝냈어요. pid·comm은 그때 프레임을 달라던 프로세스, victim은 끝낸 프로세스.
+pub fn oom(victim: u64, name: &str, uid: u32, rss_kb: u64) {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut s = head("oom");
+    let _ = write!(s, ",\"victim\":{},\"victim_uid\":{}", victim, uid);
+    field(&mut s, "victim_comm", name);
+    let _ = write!(s, ",\"rss_kb\":{},\"sig\":9", rss_kb);
+    push(s);
+}
+
+/// (33단계) 자원 한도를 바꿨어요(setrlimit, prlimit64). 실패한 "허락 안 됨"도 적어요.
+pub fn rlimit(target: u64, resource: u64, cur: u64, max: u64, result: &Result<u64, SysError>) {
+    if !READY.load(Ordering::Acquire) || !worth(result) {
+        return;
+    }
+    let mut s = head("rlimit");
+    let lim = |v: u64| if v == u64::MAX { alloc::string::String::from("-1") } else { alloc::format!("{}", v) };
+    let _ = write!(s, ",\"target\":{},\"resource\":{},\"cur\":{},\"max\":{},\"ret\":{}", target, resource, lim(cur), lim(max), ret_of(result));
     push(s);
 }
 

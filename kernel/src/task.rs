@@ -445,6 +445,12 @@ pub struct Task {
     pub stop_report: u32,
     /// (19단계) 프로세스 전체를 멈추라는 시그널(SIGSTOP 등). 스레드마다 사용자 모드로 돌아가는 순간 멈춰요.
     pub stop_sig: u64,
+    /// (33단계) 자원 한도(rlimit.rs). fork와 스레드가 물려받고 exec 뒤에도 남아요.
+    pub rlimits: crate::rlimit::Limits,
+    /// (33단계) 메모리가 모자랄 때 누구를 끝낼지 고르는 데 더하는 값(-1000 ~ 1000). -1000이면 고르지 않아요.
+    pub oom_score_adj: i32,
+    /// (33단계) RLIMIT_CPU: SIGXCPU를 마지막으로 보낸 CPU 시간(초)
+    pub cpu_warned: u64,
 }
 
 impl Task {
@@ -496,6 +502,9 @@ impl Task {
             nice: 0,
             stop_report: 0,
             stop_sig: 0,
+            rlimits: crate::rlimit::defaults(),
+            oom_score_adj: 0,
+            cpu_warned: 0,
         }
     }
 
