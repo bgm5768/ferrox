@@ -247,6 +247,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 31 | [`79795b3`](https://github.com/bgm5768/ferrox/tree/79795b3a83e1c22f5d3886651544615aee4c2dd0) | Python·git·pip에 TLS: Python 안 OpenSSL 3.5(`ssl`, `urllib` https), git https clone, pip 24.0, `openssl` 명령 | [31단계](docs/stages/stage-31.md) |
 | 32 | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) | 디스크를 루트로(`root=/dev/vda`, initrd 없이, 바꾼 것이 재부팅 뒤에도 남음), `mount`·`umount`(tmpfs, bind, 읽기 전용 다시 마운트, `vda`·`vdb`… 디스크 여러 개), 더 큰 블록 캐시와 미리 읽기 | [32단계](docs/stages/stage-32.md) |
 | 33 | [`d1e89ef`](https://github.com/bgm5768/ferrox/tree/d1e89ef94dbbd2872c935e0c040cd4474efa6f7a) | 메모리가 모자랄 때와 자원 한도: 가장 많이 쓰는 프로세스를 끝내는 OOM killer(`oom_score_adj`, `dmesg`·감사 기록), 주소 공간·열린 파일·파일 크기·CPU 시간·프로세스 수 `setrlimit`·`prlimit64` 한도, `/proc/<pid>/limits` | [33단계](docs/stages/stage-33.md) |
+| 34 | [`3e58f09`](https://github.com/bgm5768/ferrox/tree/3e58f09147cfac4c021902d58e770bdaffa8324b) | 이벤트 루프와 여러 프로세스 프로그램을 위한 리눅스 시스템 호출: `timerfd`, `signalfd`, `inotify`, `memfd_create`, `waitid`, `preadv`·`pwritev`, `copy_file_range`, `close_range`, System V 공유 메모리·세마포어·메시지 큐(`ipcs`, `/proc/sysvipc`) | [34단계](docs/stages/stage-34.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 
