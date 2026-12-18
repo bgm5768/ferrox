@@ -48,6 +48,7 @@ mod diskfs;
 mod diskfs1;
 mod klog;
 mod procfs;
+mod sysfs;
 mod e1000;
 mod nic;
 mod virtio;

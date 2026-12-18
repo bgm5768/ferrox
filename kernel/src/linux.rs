@@ -1378,8 +1378,50 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
             }
             Ok(0)
         }
+        // (36단계) /dev/rtc0: hwclock이 쓰는 날짜·시각 읽기와 쓰기
+        _ if matches!(h, Handle::File { file: vfs::FileId::Dev(vfs::DEV_RTC), .. }) => rtc_ioctl(request, arg),
         // (19단계) 소켓의 장치 ioctl(ifconfig, route)
         _ if matches!(h, Handle::Socket(_)) => crate::netif::ioctl(request, arg).unwrap_or(Err(SysError::NotTty)),
+        _ => Err(SysError::NotTty),
+    }
+}
+
+// (36단계) RTC ioctl 번호. struct rtc_time은 int 9개(36바이트): 초, 분, 시, 일, 달(0~11), 해(-1900), 요일, 해의 날, 서머타임.
+const RTC_RD_TIME: u64 = 0x8024_7009;
+const RTC_SET_TIME: u64 = 0x4024_700a;
+const RTC_AIE_ON: u64 = 0x7001;
+const RTC_PIE_OFF: u64 = 0x7006;
+const RTC_ALM_READ: u64 = 0x8024_7008;
+const RTC_WKALM_RD: u64 = 0x8028_7010;
+const RTC_IRQP_READ: u64 = 0x8008_700b;
+
+fn rtc_ioctl(request: u64, arg: u64) -> SysResult {
+    match request {
+        RTC_RD_TIME => {
+            let t = crate::clock::rtc_read().ok_or(SysError::Io)?;
+            let f = [t.sec, t.min, t.hour, t.day, t.month - 1, t.year - 1900, t.wday(), t.yday(), 0];
+            let mut b = [0u8; 36];
+            for (i, v) in f.iter().enumerate() {
+                b[i * 4..i * 4 + 4].copy_from_slice(&(*v as i32).to_le_bytes());
+            }
+            write_user(arg, &b)?;
+            Ok(0)
+        }
+        RTC_SET_TIME => {
+            // 리눅스는 CAP_SYS_TIME이 있어야 해요.
+            if vfs::cred().euid != 0 {
+                return Err(SysError::Perm);
+            }
+            let b = syscall::user_bytes(arg, 36)?;
+            let f = |i: usize| i32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()) as i64;
+            let t = crate::clock::RtcTime { sec: f(0), min: f(1), hour: f(2), day: f(3), month: f(4) + 1, year: f(5) + 1900 };
+            if !crate::clock::rtc_write(&t) {
+                return Err(SysError::Invalid);
+            }
+            Ok(0)
+        }
+        // 인터럽트(1초마다, 알람, 주기)와 알람은 없어요. hwclock은 EINVAL이면 바쁘게 기다리며 초가 바뀌는 때를 찾아요.
+        RTC_AIE_ON..=RTC_PIE_OFF | RTC_ALM_READ | RTC_WKALM_RD | RTC_IRQP_READ => Err(SysError::Invalid),
         _ => Err(SysError::NotTty),
     }
 }

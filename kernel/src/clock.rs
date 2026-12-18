@@ -49,6 +49,7 @@ pub enum Source {
 pub fn init_any() -> (u64, Source) {
     let rtc = read_rtc();
     if let Some(epoch) = rtc {
+        RTC_PRESENT.store(true, Ordering::Relaxed);
         set_boot_epoch(epoch);
         return (epoch, Source::Rtc);
     }
@@ -100,8 +101,68 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// RTC를 읽어 유닉스 시간으로. RTC가 없거나 값이 말이 안 되면 None.
-fn read_rtc() -> Option<u64> {
+/// (36단계) CMOS 포트(0x70, 0x71)는 칸 번호를 쓰고 값을 읽는 두 단계라, 두 CPU가 섞이지 않게 잠가요.
+static CMOS_LOCK: crate::lock::IrqLock<()> = crate::lock::IrqLock::new(());
+
+/// (36단계) RTC가 있나요(부팅 때 읽혔나요)? /dev/rtc0과 /sys/class/rtc/rtc0이 이걸 봐요.
+static RTC_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn rtc_present() -> bool {
+    RTC_PRESENT.load(Ordering::Relaxed)
+}
+
+/// (36단계) RTC의 날짜와 시각(UTC). 달은 1~12.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RtcTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub min: i64,
+    pub sec: i64,
+}
+
+impl RtcTime {
+    pub fn epoch(&self) -> i64 {
+        days_from_civil(self.year, self.month, self.day) * 86400 + self.hour * 3600 + self.min * 60 + self.sec
+    }
+
+    /// 1970-01-01부터 며칠째인지(요일 셈용)
+    pub fn days(&self) -> i64 {
+        days_from_civil(self.year, self.month, self.day)
+    }
+
+    /// 1월 1일부터 며칠째인지(0부터)
+    pub fn yday(&self) -> i64 {
+        self.days() - days_from_civil(self.year, 1, 1)
+    }
+
+    /// 요일(0 = 일요일). 1970-01-01은 목요일이에요.
+    pub fn wday(&self) -> i64 {
+        (self.days() + 4).rem_euclid(7)
+    }
+
+    pub fn valid(&self) -> bool {
+        let leap = (self.year % 4 == 0 && self.year % 100 != 0) || self.year % 400 == 0;
+        let mdays = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        (1900..=2099).contains(&self.year)
+            && (1..=12).contains(&self.month)
+            && self.day >= 1
+            && self.day <= mdays[(self.month - 1) as usize]
+            && (0..24).contains(&self.hour)
+            && (0..60).contains(&self.min)
+            && (0..60).contains(&self.sec)
+    }
+}
+
+/// RTC를 읽어 날짜와 시각으로. RTC가 없거나 값이 말이 안 되면 None.
+pub fn rtc_read() -> Option<RtcTime> {
+    let _g = CMOS_LOCK.lock();
+    rtc_read_unlocked()
+}
+
+/// 부팅 때(락을 쓰기 전)에도 부를 수 있게 락 없이 읽는 쪽
+fn rtc_read_unlocked() -> Option<RtcTime> {
     // 두 번 같은 값이 나올 때까지 읽어요(읽는 도중에 초가 넘어갈 수 있어서요).
     let mut a = read_raw()?;
     let mut same = false;
@@ -138,8 +199,50 @@ fn read_rtc() -> Option<u64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
-    let epoch = days_from_civil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec;
-    Some(epoch.max(0) as u64)
+    Some(RtcTime { year, month, day, hour, min, sec: sec.min(59) })
+}
+
+/// (36단계) RTC에 날짜와 시각(UTC)을 써요(hwclock -w). 시스템 시계는 그대로예요.
+pub fn rtc_write(t: &RtcTime) -> bool {
+    if !t.valid() || !rtc_present() {
+        return false;
+    }
+    let _g = CMOS_LOCK.lock();
+    let status_b = cmos(0x0b);
+    let bcd = status_b & 0x04 == 0;
+    let enc = |v: i64| -> u8 {
+        let v = v as u8;
+        if bcd { ((v / 10) << 4) | (v % 10) } else { v }
+    };
+    let hour = if status_b & 0x02 == 0 {
+        // 12시간 표기: 0시는 12, 오후면 비트 7
+        let h12 = if t.hour % 12 == 0 { 12 } else { t.hour % 12 };
+        enc(h12) | if t.hour >= 12 { 0x80 } else { 0 }
+    } else {
+        enc(t.hour)
+    };
+    let w = |reg: u8, v: u8| unsafe {
+        outb(0x70, reg | 0x80);
+        outb(0x71, v);
+    };
+    // SET 비트(0x0B 칸의 비트 7)를 켜는 동안에는 시계가 값을 바꾸지 않아요.
+    w(0x0b, status_b | 0x80);
+    w(0x00, enc(t.sec));
+    w(0x02, enc(t.min));
+    w(0x04, hour);
+    w(0x06, enc(t.wday() + 1));
+    w(0x07, enc(t.day));
+    w(0x08, enc(t.month));
+    w(0x09, enc(t.year % 100));
+    w(0x32, enc(t.year / 100));
+    w(0x0b, status_b & !0x80);
+    true
+}
+
+/// RTC를 읽어 유닉스 시간으로.
+fn read_rtc() -> Option<u64> {
+    let t = rtc_read_unlocked()?;
+    Some(t.epoch().max(0) as u64)
 }
 
 /// 부팅 뒤 지난 시간(나노초). 타이머 틱이 10 ms라서 10 ms 단위로 늘어요.

@@ -908,6 +908,15 @@ fn tcp_conn_lines(v6: bool) -> alloc::vec::Vec<(wire::Addr, u16, wire::Addr, u16
 }
 
 /// kind: 0=dev 1=route 2=tcp 3=udp 4=arp 5=unix 6=tcp6 7=udp6 8=raw 9=raw6 10=if_inet6 11=ipv6_route
+/// (36단계) eth0 세기: (받은 바이트, 받은 패킷, 받다 버린 것, 보낸 바이트, 보낸 패킷, 보내다 버린 것). /sys/class/net이 읽어요.
+pub fn eth_stats() -> (u64, u64, u64, u64, u64, u64) {
+    if !present() {
+        return (0, 0, 0, 0, 0, 0);
+    }
+    let (tp, tb, td, rp, rb) = crate::nic::counters();
+    (rb, rp, STATS.dropped.load(Ordering::Relaxed), tb, tp, td)
+}
+
 pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
     use core::fmt::Write;
     match kind {

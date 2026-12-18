@@ -26,6 +26,13 @@ pub struct ProcId {
     pub arg: u32,
 }
 
+/// (36단계) /sys의 뿌리. kind가 sysfs::BASE 이상인 자리는 sysfs.rs가 맡아요.
+pub const SYSFS_ROOT: ProcId = ProcId { pid: 0, kind: crate::sysfs::ROOT, arg: 0 };
+
+fn is_sys(id: ProcId) -> bool {
+    id.pid == 0 && id.kind >= crate::sysfs::BASE
+}
+
 impl ProcId {
     pub const ROOT: ProcId = ProcId { pid: 0, kind: K_ROOT, arg: 0 };
     const fn top(kind: u16) -> ProcId {
@@ -183,8 +190,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "35.0-ferrox";
-pub const VERSION_TEXT: &str = "#35 SMP Ferrox stage 35 (hobby OS in Rust)";
+pub const RELEASE: &str = "36.0-ferrox";
+pub const VERSION_TEXT: &str = "#36 SMP Ferrox stage 36 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -550,6 +557,9 @@ fn mode_of(id: ProcId) -> Result<u32, SysError> {
 }
 
 pub fn lookup(dir: ProcId, name: &str) -> Result<ProcId, SysError> {
+    if is_sys(dir) {
+        return crate::sysfs::lookup(dir, name);
+    }
     match dir.kind {
         K_ROOT => {
             if let Ok(n) = name.parse::<u32>() {
@@ -604,8 +614,27 @@ pub fn lookup(dir: ProcId, name: &str) -> Result<ProcId, SysError> {
 }
 
 pub fn meta(id: ProcId) -> Result<Meta, SysError> {
-    let mode = mode_of(id)?;
     let boot = boot_time();
+    if is_sys(id) {
+        let mode = crate::sysfs::mode_of(id)?;
+        return Ok(Meta {
+            mode,
+            uid: 0,
+            gid: 0,
+            nlink: if mode & 0o170000 == S_IFDIR { 2 } else { 1 },
+            // 리눅스 sysfs처럼 파일 크기는 4096으로 보여요(진짜 길이는 읽어 봐야 알아요).
+            size: if mode & 0o170000 == S_IFREG { 4096 } else { 0 },
+            atime: boot,
+            mtime: boot,
+            ctime: boot,
+            rdev: 0,
+            blocks: 0,
+            blksize: 4096,
+            ino: crate::sysfs::ino_of(id),
+            dev: crate::vfs::DEV_SYSFS,
+        });
+    }
+    let mode = mode_of(id)?;
     let (mut uid, mut gid, mut t) = (0, 0, boot);
     if id.pid != 0 {
         let info = gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?;
@@ -633,6 +662,9 @@ pub fn meta(id: ProcId) -> Result<Meta, SysError> {
 }
 
 pub fn readdir(id: ProcId) -> Result<Vec<DirEnt>, SysError> {
+    if is_sys(id) {
+        return crate::sysfs::readdir(id);
+    }
     let mut out = Vec::new();
     let push = |out: &mut Vec<DirEnt>, name: String, kind: u16, mode: u32, pid: u32, arg: u32| {
         let ino = ((pid as u64) << 24) | ((kind as u64) << 12) | (arg as u64 & 0xfff);
@@ -673,6 +705,9 @@ pub fn readdir(id: ProcId) -> Result<Vec<DirEnt>, SysError> {
 }
 
 pub fn readlink(id: ProcId) -> Result<String, SysError> {
+    if is_sys(id) {
+        return crate::sysfs::readlink(id);
+    }
     match id.kind {
         K_SELF => Ok(crate::scheduler::current_tgid().to_string()),
         K_THREAD_SELF => Ok(format!("{}/task/{}", crate::scheduler::current_tgid(), crate::scheduler::current_id())),
@@ -737,6 +772,9 @@ pub fn write(id: ProcId, bytes: &[u8]) -> Result<usize, SysError> {
 
 /// 파일 내용(읽을 때마다 새로 만들어요)
 pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
+    if is_sys(id) {
+        return crate::sysfs::content(id);
+    }
     let mut s = String::new();
     match id.kind {
         K_MEMINFO => meminfo(&mut s),
@@ -773,7 +811,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         K_VERSION => {
             let _ = writeln!(s, "Linux version {} (ferrox@build) (rustc nightly, musl userland) {}", RELEASE, VERSION_TEXT);
         }
-        K_FILESYSTEMS => s.push_str("nodev\tramfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\n\tmyfs\n"),
+        K_FILESYSTEMS => s.push_str("nodev\tsysfs\nnodev\tramfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\n\tmyfs\n"),
         K_CMDLINE => {
             // (23단계) PVH로 켜졌으면 VMM(QEMU, Firecracker)이 준 진짜 명령줄을 보여 줘요.
             let given = crate::pvh::cmdline().trim();

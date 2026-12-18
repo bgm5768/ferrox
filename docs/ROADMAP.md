@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **35단계**까지 왔어요. 커널은 약 37,000줄, 리눅스 시스템 호출은 약 229개이고, 자동 테스트 356개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **36단계**까지 왔어요. 커널은 약 37,600줄, 리눅스 시스템 호출은 약 229개이고, 자동 테스트 365개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -178,7 +178,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | 파일 시스템 | 크고 많은 파일, 정전에도 안전 | **[5][19][32][일부]** MyFS 버전 2: 4 KiB 블록, 파일 하나 4 GiB, 255바이트 이름, 권한과 시각, 링크, 블록 캐시. **[32]** 디스크 루트(`root=/dev/vda`), `mount`·`umount`(tmpfs, bind, remount ro, 디스크 여러 개), `/proc/mounts`·`mountinfo`. 저널, ext4, 마운트 네임스페이스는 앞으로 |
 | 페이지 캐시 | 디스크 읽기를 메모리에 기억 | **[32][일부]** 블록 캐시가 메모리에 맞춰 커지고(최대 64 MiB) 이어진 블록 32개를 미리 읽어요. 파일 단위 페이지 캐시와 디스크 파일 `mmap` 공유는 앞으로 |
 | 사용자와 권한 | 서비스마다 다른 사용자로 돌려 피해를 줄여요 | **[19][일부]** `/etc/passwd`, `/etc/group`, 파일 주인과 권한 검사, `chmod`, `chown` **[20]** 로그인 화면, SHA-512 비밀번호, setuid, `su`, `sudo`, wheel 그룹. 서비스마다 다른 UID는 앞으로 |
-| /proc, /dev | `ps`, `top`, `free` 같은 도구 | **[19]** |
+| /proc, /dev, /sys | `ps`, `top`, `free` 같은 도구, CPU·장치를 찾는 프로그램 | **[19]** `/proc`, `/dev` **[36]** `/sys`(CPU, 네트워크 카드와 통계, 디스크, 시계 칩, 읽기 전용), `/dev/rtc0`과 `hwclock`. `/sys/devices` 장치 나무·`/sys/bus`·cgroup·uevent는 앞으로 |
 | epoll | nginx 같은 서버 프로그램 | **[14]** |
 | AF_UNIX 소켓 | 프로그램끼리 통신 | **[20]** stream/dgram/seqpacket, `socketpair`, 경로·추상 이름, `SCM_RIGHTS`, `SO_PEERCRED`, `/dev/log` |
 | 동적 링크(ld.so) | 배포판 프로그램 대부분 | **[26][일부]** musl 로더(`/lib/ld-musl-x86_64.so.1`), 공유 라이브러리, `dlopen`, `ldd`. glibc 로더와 라이브러리 페이지 나눠 쓰기는 앞으로 |
@@ -189,7 +189,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | TCP 강화 | 느린 회선과 많은 접속 | 앞으로 |
 | IPv6 | 요즘 클라우드 | **[35][일부]** 링크 로컬·SLAAC 주소(명령줄 `ipv6=`로 고정도), 이웃 찾기, ICMPv6(`ping6`), TCP·UDP `AF_INET6`, `::`에 묶으면 IPv4도(매핑 주소), `IPV6_V6ONLY`, `/proc/net/if_inet6`·`tcp6`, `ip -6`. DAD·MLD·조각·DHCPv6는 앞으로 |
 | OOM, 스왑 | 오래 돌아도 멈추지 않게 | **[33][일부]** 메모리가 모자라면 가장 많이 쓰는 프로세스를 끝내요(`oom_score_adj`, `dmesg`·감사 기록). `setrlimit`·`prlimit64`로 주소 공간·파일 수·파일 크기·CPU 시간·프로세스 수 한도, `/proc/<pid>/limits`. 스왑과 메모리 cgroup은 앞으로 |
-| 시계 + NTP | 로그 시각, TLS 인증서 확인 | **[11][23][29]** RTC, 23단계부터 RTC가 없으면 명령줄 `ferrox.time=`. 21단계부터 curl이 인증서 날짜를 이 시계로 확인해요. 29단계부터 `ferrox.ntp=`로 부팅 때 `sntp -s`와 `ntpd`, `adjtimex`·`clock_adjtime`, KVM이면 kvmclock 벽시계(시험 못 함). 천천히 밀기(slew)는 없어요 |
+| 시계 + NTP | 로그 시각, TLS 인증서 확인 | **[11][23][29][36]** RTC, 23단계부터 RTC가 없으면 명령줄 `ferrox.time=`. 21단계부터 curl이 인증서 날짜를 이 시계로 확인해요. 29단계부터 `ferrox.ntp=`로 부팅 때 `sntp -s`와 `ntpd`, `adjtimex`·`clock_adjtime`, KVM이면 kvmclock 벽시계(시험 못 함). 36단계부터 `/dev/rtc0`으로 `hwclock`이 시계 칩을 읽고 써요. 천천히 밀기(slew)는 없어요 |
 
 ### 사용자 공간과 운영
 | 항목 | 왜 필요한가 | 상태 |

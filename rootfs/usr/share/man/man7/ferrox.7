@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-18 "Ferrox 35" "Ferrox Manual"
+.TH FERROX 7 2026-12-18 "Ferrox 36" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -334,6 +334,30 @@ python3 -m http.server --bind :: 8000
 No duplicate address detection, multicast listener reports, fragments,
 extension headers other than skipping hop-by-hop/routing/destination
 options, privacy addresses or DHCPv6.
+.SH SYSFS AND RTC
+.B /sys
+shows devices as files, like on Linux, and is read-only:
+the CPUs in /sys/devices/system/cpu (online, present, cpuN),
+network cards in /sys/class/net (address, mtu, operstate, flags,
+statistics), disks in /sys/block (dev, size, ro, queue/rotational) with
+links in /sys/class/block and /sys/dev/block, and the clock chip in
+/sys/class/rtc/rtc0 (date, time, since_epoch).
+.PP
+.B /dev/rtc0
+(and the link /dev/rtc) reads and sets the clock chip for root with the
+RTC_RD_TIME and RTC_SET_TIME ioctls. /etc/adjtime says the chip keeps UTC.
+On a machine with no clock chip there is no /dev/rtc0 and no
+/sys/class/rtc/rtc0.
+.PP
+.EX
+cat /sys/devices/system/cpu/online
+cat /sys/class/net/eth0/address /sys/class/net/eth0/statistics/rx_bytes
+cat /sys/block/vda/size
+hwclock -r; hwclock -w -u; hwclock -s -u
+.EE
+.PP
+No device tree under /sys/devices, no /sys/bus or cgroup, no writes to
+/sys, no uevents, and no RTC alarms or update interrupts.
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -413,6 +437,9 @@ ssh host keys and the HTTPS key and certificate.
 .TP
 .B /README.txt
 notes for every stage.
+.TP
+.B /sys, /dev/rtc0
+devices as files, and the clock chip (see SYSFS AND RTC).
 .TP
 .B /proc/audit, /proc/audit_status
 the kernel's audit log and its counters.

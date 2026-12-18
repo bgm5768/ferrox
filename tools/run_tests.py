@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (35.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 35.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (36.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 36.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 35.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 36.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n35.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n36.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1717,12 +1717,14 @@ def stage23_tests(check):
         check("microvm without an RTC: the clock comes from ferrox.time= on the command line (no hang)",
               "명령줄의 ferrox.time=을 썼어요: 유닉스 시간 1800000000초" in boot,
               "\n".join(l for l in boot.split("\n") if "clock" in l))
-        out = m.run("svc; date +%s; wget -qO- http://127.0.0.1:8080/") if up and m.wait_for(r"TCP 포트 8080", 0, 30) else ""
+        out = m.run("svc; date +%s; wget -qO- http://127.0.0.1:8080/; test -e /dev/rtc0 || echo nortc36 $(ls /sys/class/rtc | wc -l)") if up and m.wait_for(r"TCP 포트 8080", 0, 30) else ""
         secs = re.search(r"^(\d{10})$", out or "", re.M)
         check("microvm without a card: svd's services run and talk over 127.0.0.1",
               bool(out) and re.search(r"^web\s+running", out, re.M) is not None and "hello from my_os" in out, out or "")
         check("microvm without an RTC: date counts on from ferrox.time=",
               bool(secs) and 1800000000 <= int(secs.group(1)) < 1800000000 + 600, out or "")
+        check("microvm without an RTC (36): no /dev/rtc0 and /sys/class/rtc is empty",
+              "nortc36 0" in (out or ""), out or "")
     finally:
         m.quit()
 
@@ -2032,6 +2034,57 @@ def stage32_main(m, check):
     out = m.run("cat /proc/partitions; ls -l /dev | grep '^b'; cat /proc/filesystems | grep -c tmpfs") or ""
     check("disks: /proc/partitions and /dev list the block devices as brw-rw---- root disk",
           "#blocks" in out and bool(re.search(r"^brw-rw----\s+1 root\s+disk\s+\d+,\s+\d+ .* (hd|vd)[a-z]\s*$", out, re.M)), out)
+
+
+def stage36_main(m, check):
+    """(36단계) /sys(CPU·네트워크·디스크·RTC)와 /dev/rtc0, hwclock."""
+    script = b"""mount | grep sysfs; grep -c sysfs /proc/filesystems; ls /sys | tr '\\n' ' '; echo
+echo cpus=$(nproc) online=$(cat /sys/devices/system/cpu/online) present=$(cat /sys/devices/system/cpu/present) dirs=$(ls -d /sys/devices/system/cpu/cpu[0-9]* | wc -l)
+n=/sys/class/net
+echo eth0 $(cat $n/eth0/address $n/eth0/mtu $n/eth0/operstate $n/eth0/ifindex $n/eth0/type $n/eth0/flags) lo $(cat $n/lo/mtu $n/lo/type $n/lo/ifindex)
+ip link show eth0 | grep -o 'link/ether [0-9a-f:]*'
+echo rxb=$(cat $n/eth0/statistics/rx_bytes)
+for d in /sys/block/*; do b=${d##*/}; echo blk $b $(cat $d/dev) $(stat -c '%t:%T' /dev/$b) $(cat $d/size) $(awk -v b=$b '$4==b{print $3*2}' /proc/partitions) $(readlink /sys/dev/block/$(cat $d/dev)); done
+echo devrtc $(stat -c '%A %t:%T' /dev/rtc0) $(stat -c %A /dev/rtc) $(readlink /dev/rtc)
+echo rtc=$(cat /sys/class/rtc/rtc0/since_epoch) now=$(date +%s) name=$(cat /sys/class/rtc/rtc0/name) $(readlink /sys/dev/char/252:0)
+hwclock -r -u >/dev/null && echo hwr=ok
+python3 -c 'import fcntl,struct,calendar;b=fcntl.ioctl(open("/dev/rtc0"),0x80247009,bytes(36));s,mi,h,d,mo,y=struct.unpack("9i",b)[:6];print("ioc=%d sys=%s" % (calendar.timegm((y+1900,mo+1,d,h,mi,s)), open("/sys/class/rtc/rtc0/since_epoch").read().strip()))'
+echo adj $(TZ=KST-9 hwclock -r | cut -c12-13) $(TZ=KST-9 date +%H)
+t=$(date +%s); date -s @$((t+3600)) >/dev/null; hwclock -w -u; echo shifted=$(( $(cat /sys/class/rtc/rtc0/since_epoch) - t ))
+date -s @$t >/dev/null; hwclock -s -u; echo back=$(( $(date +%s) - t ))
+date -s @$t >/dev/null; hwclock -w -u; echo restored=$(( $(cat /sys/class/rtc/rtc0/since_epoch) - $(date +%s) ))
+su user -c 'cat /dev/rtc0 >/dev/null 2>&1 || echo user-rtc-denied; { echo 9000 > /sys/class/net/eth0/mtu; } 2>/dev/null || echo user-sys-denied'; cat /sys/class/net/eth0/mtu
+"""
+    out = (m.run("sh /tmp/t36.sh; rm -f /tmp/t36.sh", 120) or "") if put_file(m, "/tmp/t36.sh", script) else "put_file failed"
+    check("/sys: sysfs is mounted on /sys (and listed in /proc/filesystems) with block, class, dev, devices, fs, kernel",
+          "sysfs on /sys type sysfs" in out and "block class dev devices fs kernel" in out, out)
+    cpu = re.search(r"cpus=(\d+) online=(\S+) present=(\S+) dirs=(\d+)", out)
+    want = lambda n: "0" if n == 1 else "0-%d" % (n - 1)
+    check("/sys/devices/system/cpu: online and present match nproc, one cpuN directory per CPU",
+          bool(cpu) and cpu.group(2) == cpu.group(3) == want(int(cpu.group(1))) and cpu.group(4) == cpu.group(1), out)
+    eth = re.search(r"eth0 ([0-9a-f:]{17}) 1500 up 2 1 0x1003 lo 65536 772 1", out)
+    rxb = re.search(r"rxb=(\d+)", out)
+    check("/sys/class/net: eth0's MAC matches ip link, MTU 1500, up, index 2, flags 0x1003; lo is type 772; rx_bytes counts",
+          bool(eth) and ("link/ether " + eth.group(1)) in out and bool(rxb) and int(rxb.group(1)) > 0, out)
+    blks = re.findall(r"^blk (\S+) (\d+):(\d+) ([0-9a-f]+):([0-9a-f]+) (\d+) (\d+) \.\./\.\./block/(\S+)$", out, re.M)
+    check("/sys/block: each disk's dev matches /dev's numbers, size matches /proc/partitions, /sys/dev/block links back",
+          bool(blks) and all(int(b[3], 16) == int(b[1]) and int(b[4], 16) == int(b[2]) and b[5] == b[6] and b[7] == b[0] for b in blks), out)
+    rtc = re.search(r"rtc=(\d+) now=(\d+) name=rtc_cmos \.\./\.\./class/rtc/rtc0", out)
+    ioc = re.search(r"^ioc=(\d+) sys=(\d+)$", out, re.M)
+    # RTC_RD_TIME와 /sys가 같은 칩을 읽는지 2초 안으로 봐요. 시스템 시계와는 넉넉히 봐요: TCG는 오래 돌면 시스템 시계가
+    # 시계 칩보다 몇 초 늦어져요(pvh 전체 시험 14분 뒤 8초).
+    check("/dev/rtc0 (252, 0, root only) and /dev/rtc; RTC_RD_TIME and /sys/class/rtc/rtc0 read the same battery clock, near the system clock; hwclock -r works",
+          "devrtc crw------- fc:0 lrwxrwxrwx rtc0" in out and bool(rtc) and bool(ioc)
+          and abs(int(ioc.group(1)) - int(ioc.group(2))) <= 2
+          and abs(int(rtc.group(1)) - int(rtc.group(2))) <= 60 and "hwr=ok" in out, out)
+    adj = re.search(r"^adj (\d\d) (\d\d)$", out, re.M)
+    check("/etc/adjtime says the RTC keeps UTC, so hwclock shows local time (TZ=KST-9) like date",
+          bool(adj) and adj.group(1) == adj.group(2), out)
+    nums = {k: int(v) for k, v in re.findall(r"^(shifted|back|restored)=(-?\d+)$", out, re.M)}
+    check("hwclock -w writes the RTC (an hour ahead shows +3600), hwclock -s sets the clock from it, then both go back",
+          len(nums) == 3 and 3595 <= nums["shifted"] <= 3605 and 3595 <= nums["back"] <= 3605 and abs(nums["restored"]) <= 3, out)
+    check("a normal user cannot open /dev/rtc0 or write /sys files",
+          "user-rtc-denied" in out and "user-sys-denied" in out, out)
 
 
 def stage35_main(m, check):
@@ -2780,6 +2833,7 @@ def main():
         stage33_main(m, check)
         stage34_main(m, check)
         stage35_main(m, check)
+        stage36_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 35!
+Welcome to Ferrox stage 36!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -291,6 +291,16 @@ the address. Try:
   ping6 -c 3 fec0::2                   ping the QEMU router (= the host)
   ping6 -c 3 ::1                       loopback
   cat /proc/net/if_inet6 /proc/net/tcp6
+
+New in stage 36: /sys and /dev/rtc0. /sys shows the CPUs, network cards,
+disks and clock chip as files, like on Linux, and /dev/rtc0 lets root read
+and set the clock chip with hwclock (the chip keeps UTC, see /etc/adjtime).
+Try:
+  cat /sys/devices/system/cpu/online   CPUs that are on (0-3)
+  ls /sys/class/net; cat /sys/class/net/eth0/address
+  cat /sys/block/vda/size              disk size in 512-byte sectors
+  hwclock -r                           read the clock chip
+  hwclock -w -u                        copy the system time to the chip
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

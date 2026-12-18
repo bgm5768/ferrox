@@ -272,6 +272,10 @@ pub fn mount_virtual() {
     if let Ok(d) = ram(|r| r.lookup(fs::ROOT, "dev")) {
         add_mount(Some(FileId::Ram(d)), FileId::Dev(DEV_ROOT), "/dev", "devtmpfs", "devtmpfs", false, false);
     }
+    // (36단계) /sys
+    if let Ok(d) = ram(|r| r.lookup(fs::ROOT, "sys")) {
+        add_mount(Some(FileId::Ram(d)), FileId::Proc(crate::procfs::SYSFS_ROOT), "/sys", "sysfs", "sysfs", false, false);
+    }
 }
 
 /// (32단계) 블록 장치를 모두 찾아 칸에 넣어요. virtio-blk(명령줄의 virtio-mmio, 그다음 PCI), 그다음 ATA.
@@ -370,7 +374,11 @@ pub fn mount_root(dev: &str, ro: bool) -> Result<(String, Option<MountInfo>), Sy
         m.source = source.clone();
         m.ro = ro;
     }
-    for (name, target, fstype) in [("proc", FileId::Proc(crate::procfs::ProcId::ROOT), "proc"), ("dev", FileId::Dev(DEV_ROOT), "devtmpfs")] {
+    for (name, target, fstype) in [
+        ("proc", FileId::Proc(crate::procfs::ProcId::ROOT), "proc"),
+        ("dev", FileId::Dev(DEV_ROOT), "devtmpfs"),
+        ("sys", FileId::Proc(crate::procfs::SYSFS_ROOT), "sysfs"),
+    ] {
         if let Ok(i) = disk(slot, |d| d.lookup(root, name)) {
             add_mount(Some(FileId::Disk(slot, i)), target, &alloc::format!("/{}", name), fstype, fstype, false, false);
         } else {
@@ -542,6 +550,10 @@ pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags:
         }
         "proc" => {
             add_mount(Some(at), FileId::Proc(crate::procfs::ProcId::ROOT), &canon, "proc", source.unwrap_or("proc"), false, false);
+            Ok(())
+        }
+        "sysfs" => {
+            add_mount(Some(at), FileId::Proc(crate::procfs::SYSFS_ROOT), &canon, "sysfs", source.unwrap_or("sysfs"), false, false);
             Ok(())
         }
         "devtmpfs" | "devfs" => {
@@ -1600,6 +1612,13 @@ pub const DEV_TTYS0: u16 = 13;
 /// (20단계) /dev/ptmx(새 가상 터미널)와 /dev/pts/N(번호 = DEV_PTS_BASE + N)
 pub const DEV_PTMX: u16 = 14;
 pub const DEV_PTS_BASE: u16 = 0x4000;
+/// (36단계) /dev/rtc0(배터리 시계)와 그리로 가는 링크 /dev/rtc. RTC가 있는 기계에서만 보여요.
+pub const DEV_RTC: u16 = 15;
+const DEV_RTC_LINK: u16 = 16;
+/// (36단계) RTC의 장치 번호(252:0)
+pub const RTC_DEVNO: u64 = 252 << 8;
+/// (36단계) /sys의 장치 번호(stat의 st_dev)
+pub const DEV_SYSFS: u64 = 0x0007;
 /// (32단계) /dev/vda, /dev/hdb ...(번호 = DEV_BLK_BASE + 디스크 칸)
 pub const DEV_BLK_BASE: u16 = 0x3000;
 
@@ -1648,7 +1667,14 @@ const DEV_TABLE: &[(u16, &str, u32, u64)] = &[
     (DEV_STDERR, "stderr", S_IFLNK | 0o777, 0),
     (DEV_FD, "fd", S_IFLNK | 0o777, 0),
     (DEV_LOG, "log", S_IFLNK | 0o777, 0),
+    (DEV_RTC, "rtc0", S_IFCHR | 0o600, RTC_DEVNO),
+    (DEV_RTC_LINK, "rtc", S_IFLNK | 0o777, 0),
 ];
+
+/// (36단계) 표에 있어도 지금 기계에 없는 장치(RTC가 없으면 rtc0, rtc)
+fn dev_hidden(d: u16) -> bool {
+    matches!(d, DEV_RTC | DEV_RTC_LINK) && !crate::clock::rtc_present()
+}
 
 /// 터미널 장치인가요? (열면 키보드+화면 핸들이 돼요)
 pub fn dev_is_tty(d: u16) -> bool {
@@ -1681,7 +1707,7 @@ fn dev_lookup(dir: u16, name: &str) -> Result<u16, SysError> {
     if let Some(i) = DISK.lock().iter().position(|d| d.name == name) {
         return Ok(DEV_BLK_BASE + i as u16);
     }
-    DEV_TABLE.iter().find(|e| e.1 == name).map(|e| e.0).ok_or(SysError::NotFound)
+    DEV_TABLE.iter().find(|e| e.1 == name && !dev_hidden(e.0)).map(|e| e.0).ok_or(SysError::NotFound)
 }
 
 fn dev_meta(d: u16) -> Result<Meta, SysError> {
@@ -1710,7 +1736,7 @@ fn dev_meta(d: u16) -> Result<Meta, SysError> {
     } else if let Some(slot) = dev_blk(d) {
         (S_IFBLK | 0o660, disk_devno(slot))
     } else {
-        let e = DEV_TABLE.iter().find(|e| e.0 == d).ok_or(SysError::NotFound)?;
+        let e = DEV_TABLE.iter().find(|e| e.0 == d && !dev_hidden(d)).ok_or(SysError::NotFound)?;
         (e.2, e.3)
     };
     let gid = match d {
@@ -1740,6 +1766,7 @@ fn dev_readdir(d: u16) -> Result<Vec<DirEnt>, SysError> {
         DEV_ROOT => {
             let mut v: Vec<DirEnt> = DEV_TABLE
                 .iter()
+                .filter(|e| !dev_hidden(e.0))
                 .map(|e| DirEnt { name: String::from(e.1), ino: 1000 + e.0 as u64, mode: e.2 & S_IFMT })
                 .collect();
             for (i, d) in DISK.lock().iter().enumerate() {
@@ -1767,6 +1794,7 @@ fn dev_readlink(d: u16) -> Result<String, SysError> {
         DEV_FD => Ok(String::from("/proc/self/fd")),
         DEV_LOG => Ok(String::from("/run/log")),
         DEV_SHM => Ok(String::from("/run/shm")),
+        DEV_RTC_LINK => Ok(String::from("rtc0")),
         _ => Err(SysError::Invalid),
     }
 }
@@ -1783,6 +1811,8 @@ fn dev_read(d: u16, buf: &mut [u8]) -> Result<usize, SysError> {
             Ok(buf.len())
         }
         DEV_KMSG => Ok(0),
+        // (36단계) 리눅스는 RTC 인터럽트를 기다려요. 인터럽트를 켜는 ioctl이 없으니 기다릴 것도 없어요.
+        DEV_RTC => Err(SysError::Invalid),
         DEV_ROOT | DEV_PTS => Err(SysError::IsDir),
         _ => Err(SysError::NoDevice),
     }
