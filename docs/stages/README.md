@@ -4,10 +4,11 @@
 
 Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨는지, 잰 숫자, 그때의 한계와 다음 계획이 들어 있어요. 앞 단계의 설명은 그 단계 때 쓴 그대로라서, 파일 경로나 명령이 지금과 조금 다를 수 있어요.
 
-> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-34-stages) show the full source at that point.
+> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-35-stages) show the full source at that point.
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 35 | [IPv6(링크 로컬·SLAAC, 이웃 찾기, ping6, AF_INET6)](stage-35.md) | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) |
 | 34 | [리눅스 시스템 호출 묶음(timerfd·signalfd·inotify·memfd·SysV IPC)](stage-34.md) | [`3e58f09`](https://github.com/bgm5768/ferrox/tree/3e58f09147cfac4c021902d58e770bdaffa8324b) |
 | 33 | [메모리가 모자랄 때(OOM)와 자원 한도](stage-33.md) | [`d1e89ef`](https://github.com/bgm5768/ferrox/tree/d1e89ef94dbbd2872c935e0c040cd4474efa6f7a) |
 | 32 | [디스크를 루트로, mount·umount](stage-32.md) | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) |

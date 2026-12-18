@@ -248,6 +248,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 32 | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) | ディスクをルートに（`root=/dev/vda`、initrd なし、変更は再起動後も残る）、`mount`・`umount`（tmpfs、bind、読み取り専用の再マウント、`vda`・`vdb`… 複数ディスク）、大きくなったブロックキャッシュと先読み | [段階 32](docs/stages/stage-32.md) |
 | 33 | [`d1e89ef`](https://github.com/bgm5768/ferrox/tree/d1e89ef94dbbd2872c935e0c040cd4474efa6f7a) | メモリ不足とリソース制限: 最もメモリを使うプロセスを終わらせる OOM killer（`oom_score_adj`、`dmesg`・監査記録）、アドレス空間・開いたファイル・ファイルサイズ・CPU 時間・プロセス数の `setrlimit`・`prlimit64` 制限、`/proc/<pid>/limits` | [段階 33](docs/stages/stage-33.md) |
 | 34 | [`3e58f09`](https://github.com/bgm5768/ferrox/tree/3e58f09147cfac4c021902d58e770bdaffa8324b) | イベントループと複数プロセスのプログラム向けの Linux システムコール：`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`・`pwritev`、`copy_file_range`、`close_range`、System V の共有メモリ・セマフォ・メッセージキュー（`ipcs`、`/proc/sysvipc`） | [段階 34](docs/stages/stage-34.md) |
+| 35 | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) | IPv6：リンクローカル・SLAAC アドレス、近隣探索、`ping6`、デュアルスタックと `IPV6_V6ONLY` に対応した `AF_INET6` の TCP・UDP ソケット、`/proc/net/if_inet6`、`ip -6` | [段階 35](docs/stages/stage-35.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 

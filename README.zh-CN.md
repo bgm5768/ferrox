@@ -248,6 +248,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 32 | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) | 根文件系统放在磁盘上（`root=/dev/vda`，不用 initrd，改动重启后保留），`mount`/`umount`（tmpfs、bind、只读重新挂载、`vda`、`vdb`… 多块磁盘），更大的块缓存和预读 | [阶段 32](docs/stages/stage-32.md) |
 | 33 | [`d1e89ef`](https://github.com/bgm5768/ferrox/tree/d1e89ef94dbbd2872c935e0c040cd4474efa6f7a) | 内存不足与资源限制：结束占用内存最多进程的 OOM killer（`oom_score_adj`，记入 `dmesg` 和审计记录），地址空间、打开文件数、文件大小、CPU 时间和进程数的 `setrlimit`/`prlimit64` 限制，`/proc/<pid>/limits` | [阶段 33](docs/stages/stage-33.md) |
 | 34 | [`3e58f09`](https://github.com/bgm5768/ferrox/tree/3e58f09147cfac4c021902d58e770bdaffa8324b) | 面向事件循环和多进程程序的 Linux 系统调用：`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`/`pwritev`、`copy_file_range`、`close_range`，以及 System V 共享内存、信号量和消息队列（`ipcs`、`/proc/sysvipc`） | [阶段 34](docs/stages/stage-34.md) |
+| 35 | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) | IPv6：链路本地和 SLAAC 地址、邻居发现、`ping6`、支持双栈和 `IPV6_V6ONLY` 的 `AF_INET6` TCP/UDP 套接字、`/proc/net/if_inet6` 和 `ip -6` | [阶段 35](docs/stages/stage-35.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 
