@@ -246,6 +246,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 30 | [`cf9f88e`](https://github.com/bgm5768/ferrox/tree/cf9f88e0d489f35e4cd6dc7eff44cbe982c7af56) | 内核审计记录：程序启动、文件修改和网络连接各记一行 JSON，写入 `/proc/audit` 并经第二个串口送出虚拟机，无法关闭 | [阶段 30](docs/stages/stage-30.md) |
 | 31 | [`79795b3`](https://github.com/bgm5768/ferrox/tree/79795b3a83e1c22f5d3886651544615aee4c2dd0) | 为 Python、git 和 pip 加上 TLS：Python 内置 OpenSSL 3.5（`ssl`、`urllib` 的 https），git 通过 https clone，pip 24.0，`openssl` 命令 | [阶段 31](docs/stages/stage-31.md) |
 | 32 | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) | 根文件系统放在磁盘上（`root=/dev/vda`，不用 initrd，改动重启后保留），`mount`/`umount`（tmpfs、bind、只读重新挂载、`vda`、`vdb`… 多块磁盘），更大的块缓存和预读 | [阶段 32](docs/stages/stage-32.md) |
+| 33 | [`d1e89ef`](https://github.com/bgm5768/ferrox/tree/d1e89ef94dbbd2872c935e0c040cd4474efa6f7a) | 内存不足与资源限制：结束占用内存最多进程的 OOM killer（`oom_score_adj`，记入 `dmesg` 和审计记录），地址空间、打开文件数、文件大小、CPU 时间和进程数的 `setrlimit`/`prlimit64` 限制，`/proc/<pid>/limits` | [阶段 33](docs/stages/stage-33.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 

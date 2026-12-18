@@ -246,6 +246,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 30 | [`cf9f88e`](https://github.com/bgm5768/ferrox/tree/cf9f88e0d489f35e4cd6dc7eff44cbe982c7af56) | カーネルの監査記録: プログラムの起動・ファイルの変更・ネットワーク接続を 1 行ずつ JSON で、`/proc/audit` と 2 つ目のシリアルポートで VM の外へ、止められない | [段階 30](docs/stages/stage-30.md) |
 | 31 | [`79795b3`](https://github.com/bgm5768/ferrox/tree/79795b3a83e1c22f5d3886651544615aee4c2dd0) | Python・git・pip に TLS: Python 内の OpenSSL 3.5（`ssl`、`urllib` の https）、git の https clone、pip 24.0、`openssl` コマンド | [段階 31](docs/stages/stage-31.md) |
 | 32 | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) | ディスクをルートに（`root=/dev/vda`、initrd なし、変更は再起動後も残る）、`mount`・`umount`（tmpfs、bind、読み取り専用の再マウント、`vda`・`vdb`… 複数ディスク）、大きくなったブロックキャッシュと先読み | [段階 32](docs/stages/stage-32.md) |
+| 33 | [`d1e89ef`](https://github.com/bgm5768/ferrox/tree/d1e89ef94dbbd2872c935e0c040cd4474efa6f7a) | メモリ不足とリソース制限: 最もメモリを使うプロセスを終わらせる OOM killer（`oom_score_adj`、`dmesg`・監査記録）、アドレス空間・開いたファイル・ファイルサイズ・CPU 時間・プロセス数の `setrlimit`・`prlimit64` 制限、`/proc/<pid>/limits` | [段階 33](docs/stages/stage-33.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 

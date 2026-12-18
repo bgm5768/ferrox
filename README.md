@@ -246,6 +246,7 @@ Every stage is one commit, so you can watch an OS grow from nothing. Click a com
 | 30 | [`cf9f88e`](https://github.com/bgm5768/ferrox/tree/cf9f88e0d489f35e4cd6dc7eff44cbe982c7af56) | Kernel audit log: every program started, file changed and network connection as one JSON line, in `/proc/audit` and out of the VM on a second serial port, with no way to turn it off | [stage 30](docs/stages/stage-30.md) |
 | 31 | [`79795b3`](https://github.com/bgm5768/ferrox/tree/79795b3a83e1c22f5d3886651544615aee4c2dd0) | TLS for Python, git and pip: OpenSSL 3.5 inside Python (`ssl`, https in `urllib`), git clones over https, pip 24.0, and the `openssl` command | [stage 31](docs/stages/stage-31.md) |
 | 32 | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) | The root file system on a disk (`root=/dev/vda`, no initrd, changes survive a reboot), `mount`/`umount` (tmpfs, bind, read-only remount, more disks named `vda`, `vdb`, …), a larger block cache with read-ahead | [stage 32](docs/stages/stage-32.md) |
+| 33 | [`d1e89ef`](https://github.com/bgm5768/ferrox/tree/d1e89ef94dbbd2872c935e0c040cd4474efa6f7a) | Running out of memory and resource limits: an OOM killer that ends the process using the most memory (`oom_score_adj`, logged in `dmesg` and the audit log), `setrlimit`/`prlimit64` limits on address space, open files, file size, CPU time and processes, `/proc/<pid>/limits` | [stage 33](docs/stages/stage-33.md) |
 
 More reading (Korean): [locking design](docs/LOCKING.md) · [roadmap](docs/ROADMAP.md)
 
