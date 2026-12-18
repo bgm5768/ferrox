@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 30!
+Welcome to Ferrox stage 31!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -231,6 +231,19 @@ turn it off. root reads it in /proc/audit. If the VM has a second serial
 port (COM2), every line also goes out of the VM as it happens. Try:
   tail -n 5 /proc/audit      the last five things that happened
   cat /proc/audit_status     how many lines, how many were dropped
+
+New in stage 31: TLS for Python, git and pip. OpenSSL 3.5 is inside
+python3, so ssl, https in urllib and the OpenSSL hashes (pbkdf2, scrypt)
+work, and the openssl command makes keys and certificates. git clones
+and fetches over https (git-remote-https, libcurl). pip 24.0 installs
+pure Python wheels into /usr/lib/python3.12/site-packages (RAM disk, so
+they are gone after a reboot; packages that need a C compiler do not
+build here). All of them trust the Mozilla roots in /etc/ssl/cert.pem.
+Try:
+  python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"
+  openssl s_client -connect localhost:443 -CAfile /etc/ssl/ferrox.crt
+  git clone https://github.com/bgm5768/ferrox   (needs the internet)
+  pip install requests                           (needs the internet)
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

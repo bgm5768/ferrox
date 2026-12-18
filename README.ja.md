@@ -14,12 +14,12 @@
   <img alt="Rust で記述" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI と BIOS で起動" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="自動テスト 308 件" src="https://img.shields.io/badge/tests-308%20automated-2ea44f">
+  <img alt="自動テスト 315 件" src="https://img.shields.io/badge/tests-315%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状態: 実験的" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。段階 21 からは、手元のコンピューターから `ssh` でログインし、`scp` と `sftp` でファイルを転送し、HTTPS で Web ページを配信できます。`curl` は mbedTLS で証明書を検証します。段階 22 からは、Firecracker のように仮想マシンマネージャーがファームウェアやブートローダーなしでカーネルを直接起動でき (PVH)、カーネルが自分の起動時間を測って表示します。段階 23 からは、Firecracker のような microVM の少ないデバイスでも動きます。virtio-mmio のネットワーク、ログインできるシリアルコンソール、カーネルコマンドラインから受け取る IP アドレス・時刻・デバイスです。段階 24 からは、Firecracker が提供する唯一のディスクである virtio-blk にも `/disk` を置けます。段階 25 からは、Cloud Hypervisor のように古い PC のタイマーチップ (PIT) と割り込みコントローラー (PIC) がないマシンでも起動します。I/O APIC とローカル APIC タイマーで動き、縮小ハードウェア ACPI で電源を切ります。段階 26 からは動的リンクしたプログラムも動きます。カーネルが musl のローダー `/lib/ld-musl-x86_64.so.1` を一緒に読み込み、ローダーが `/lib` の共有ライブラリをつなぎます (`dlopen` も使えます)。段階 27 からは、エージェントが bash の次によく呼ぶ git 2.43 と Python 3.12 (sqlite3、ctypes、asyncio、multiprocessing) も動きます。その下には本物の共有メモリ (`mmap` の `MAP_SHARED`) があります。段階 28 からは `ls`、`cp`、`sort`、`date`、`df` など約 90 のコマンドが GNU coreutils 9.7 になり、オプションが Linux と同じです。イベントループを使うプログラムのための `eventfd` もあります。段階 29 からは時計がホストに合わせて動きます。カーネルのコマンドラインに `ferrox.ntp=` を渡すと、起動時に NTP で 1 秒よりずっと小さな差まで合わせ、その後は `ntpd` が保ちます。KVM ではカーネルが kvmclock からホストの時刻を読みます。段階 30 からは、VM の中の誰も止められないカーネルの監査記録が残ります。起動したプログラム、変更したファイル、ネットワーク接続を、誰が行い結果がどうだったかとともに 1 行ずつ JSON で書き、`/proc/audit` で読めるほか、2 つ目のシリアルポートからその場で VM の外へ送ります。カーネル全体は約 3 万行で、一人で読み切れる大きさです。
+**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。段階 21 からは、手元のコンピューターから `ssh` でログインし、`scp` と `sftp` でファイルを転送し、HTTPS で Web ページを配信できます。`curl` は mbedTLS で証明書を検証します。段階 22 からは、Firecracker のように仮想マシンマネージャーがファームウェアやブートローダーなしでカーネルを直接起動でき (PVH)、カーネルが自分の起動時間を測って表示します。段階 23 からは、Firecracker のような microVM の少ないデバイスでも動きます。virtio-mmio のネットワーク、ログインできるシリアルコンソール、カーネルコマンドラインから受け取る IP アドレス・時刻・デバイスです。段階 24 からは、Firecracker が提供する唯一のディスクである virtio-blk にも `/disk` を置けます。段階 25 からは、Cloud Hypervisor のように古い PC のタイマーチップ (PIT) と割り込みコントローラー (PIC) がないマシンでも起動します。I/O APIC とローカル APIC タイマーで動き、縮小ハードウェア ACPI で電源を切ります。段階 26 からは動的リンクしたプログラムも動きます。カーネルが musl のローダー `/lib/ld-musl-x86_64.so.1` を一緒に読み込み、ローダーが `/lib` の共有ライブラリをつなぎます (`dlopen` も使えます)。段階 27 からは、エージェントが bash の次によく呼ぶ git 2.43 と Python 3.12 (sqlite3、ctypes、asyncio、multiprocessing) も動きます。その下には本物の共有メモリ (`mmap` の `MAP_SHARED`) があります。段階 28 からは `ls`、`cp`、`sort`、`date`、`df` など約 90 のコマンドが GNU coreutils 9.7 になり、オプションが Linux と同じです。イベントループを使うプログラムのための `eventfd` もあります。段階 29 からは時計がホストに合わせて動きます。カーネルのコマンドラインに `ferrox.ntp=` を渡すと、起動時に NTP で 1 秒よりずっと小さな差まで合わせ、その後は `ntpd` が保ちます。KVM ではカーネルが kvmclock からホストの時刻を読みます。段階 30 からは、VM の中の誰も止められないカーネルの監査記録が残ります。起動したプログラム、変更したファイル、ネットワーク接続を、誰が行い結果がどうだったかとともに 1 行ずつ JSON で書き、`/proc/audit` で読めるほか、2 つ目のシリアルポートからその場で VM の外へ送ります。段階 31 からは curl 以外でも TLS が使えます。Python に OpenSSL 3.5 の `ssl` が入り、git が https で clone し、`pip` が https のパッケージ一覧から純 Python パッケージを入れ、`openssl` コマンドで鍵と証明書を作れます。カーネル全体は約 3 万行で、一人で読み切れる大きさです。
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,7 +43,7 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 | 💾 **ファイルが残る** | `/disk` は本物のディスク上のファイルシステムです。書いたファイルは再起動後もそのまま残り、バックアップ対象のリストを管理する必要はありません。 |
 | 🔁 **落ちても戻るサービス** | サービスマネージャー `svd` が起動時にサーバーを立ち上げ、落ちたら 1、2、4 … 30 秒の間隔で再起動し、ログを `/var/log` に残します。操作は `svc` で行います。 |
 | ⚡ **マルチコア向け設計** | CPU ごとの実行キューとワークスティーリング、TCP 接続ごとのロック、CPU ごとに受信キューと MSI-X 割り込みを割り当てる virtio-net。組み込みのロック順序チェッカーは負荷の下でも違反 0 件です。 |
-| ✅ **段階ごとに自動テスト** | 308 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
+| ✅ **段階ごとに自動テスト** | 315 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
 
 ## ひと目で
 
@@ -52,7 +52,7 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 | カーネル | Rust で約 3 万行 |
 | ブートイメージ | 約 11.6 MB (UEFI)、12 MB (BIOS) |
 | メモリ | 256 MB で動作 |
-| 同梱プログラム | bash、sudo、nano、man (mandoc)、git、Python 3.12、GNU coreutils、BusyBox (約 400 コマンド)、Rust 製ツール 25 個、C プログラム 29 個、Lua、pigz |
+| 同梱プログラム | bash、sudo、nano、man (mandoc)、OpenSSL、git、Python 3.12 と pip、GNU coreutils、BusyBox (約 400 コマンド)、Rust 製ツール 25 個、C プログラム 29 個、Lua、pigz |
 | ネットワーク | 自作の TCP/IP スタック、virtio-net (マルチキュー) と e1000 ドライバー |
 | Web サーバー | 4 CPU で毎秒約 9,200 リクエスト (KVM なしの QEMU、tap ネットワーク、同時接続 32) |
 
@@ -200,7 +200,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 - **QEMU でしか試していません。** 実機の PC で USB から起動する方法は書いてありますが、実機では確認していません。
 - **テキスト画面のみです。** グラフィックスとマウスはまだありません。
 - **動的リンクは musl のものだけです。** glibc でビルドしたプログラム (多くの Linux ディストリビューション) と IPv6 はまだです。
-- **一部はまだ BusyBox です。** bash、nano、man、sudo、git、Python、GNU coreutils (`ls`、`cp`、`sort` …) は本物ですが、`grep`、`sed`、`awk`、`find`、`tar` とシェル `/bin/sh` は BusyBox 版なので、GNU のまれなオプションはないことがあります。git と Python はまだ https が使えません。
+- **一部はまだ BusyBox です。** bash、nano、man、sudo、git、Python、GNU coreutils (`ls`、`cp`、`sort` …) は本物ですが、`grep`、`sed`、`awk`、`find`、`tar` とシェル `/bin/sh` は BusyBox 版なので、GNU のまれなオプションはないことがあります。
 - **ジャーナルはまだありません。** `/disk` (MyFS v2) はファイル 1 つ 4 GiB まで扱えますが、書き込み中に電源が切れると不整合が残ることがあります。
 - **画面は 1 つ、パスワードは公開されています。** QEMU の画面か SSH でログインします (2 つ目の端末はまだ)。初期パスワードは公開されていて (SSH は 127.0.0.1 にだけ開いています)、HTTPS の証明書は自己署名で、サービスはまだ root で動きます。
 - **ページフォールトはまだ巨大カーネルロックの下で処理します。** そのため fork を多用するサーバーは CPU を増やしてもあまり速くなりません。
@@ -208,7 +208,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 
 [ロードマップ](docs/ROADMAP.md) の次の予定: KVM 上の本物の Firecracker・Cloud Hypervisor・Kata での起動、ルートファイルシステムをディスクイメージから、その後 プロセスごとの権限・エージェントのための取り消し・署名されたプログラムだけの実行。
 
-## 30 段階で作った OS
+## 31 段階で作った OS
 
 1 コミットが 1 段階なので、何もないところから OS が育つ様子をそのまま追えます。コミットをクリックするとその時点のソース全体が見られます (`git checkout <コミット>` でも可)。各段階の詳しい解説は [docs/stages](docs/stages/README.md) にあります (韓国語)。
 

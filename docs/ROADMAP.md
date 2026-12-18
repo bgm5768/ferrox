@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **30단계**까지 왔어요. 커널은 약 31,900줄, 리눅스 시스템 호출은 약 186개이고, 자동 테스트 308개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **31단계**까지 왔어요. 커널은 약 31,900줄, 리눅스 시스템 호출은 약 186개이고, 자동 테스트 315개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -114,6 +114,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 
 **30단계에서 8번을 했어요.** 커널이 프로그램 실행(`exec`, `spawn`), 파일 바꾸기(쓰기로 열기, 만들기, 지우기, 이름 바꾸기, 권한·주인 바꾸기), 네트워크(`connect`, `bind`, `listen`, `accept`, 새 상대에게 `sendto`)를 JSON 한 줄씩 적어요. 줄마다 번호(`seq`), 시각, pid, uid, 프로그램 이름, 결과가 있어요. `/proc/audit`(root만)로 읽고, VM에 두 번째 시리얼 포트가 있으면 같은 줄이 그때그때 바깥으로 나가요(QEMU 실행기 `MYOS_AUDIT=파일`). 끄는 방법은 없어요. 부팅 시간은 그대로였고, 바깥으로 내보내면 TCG에서 줄 하나에 약 0.5 ms가 더 들어요. Firecracker에는 시리얼이 하나뿐이라 바깥으로 보내는 길은 D단계 vsock에서 만들어요([30단계 기록](stages/stage-30.md)).
 
+**31단계에서 TLS를 채웠어요.** Alpine과 비교해 꼭 필요한데 빠진 것 가운데 하나였어요. OpenSSL 3.5.5를 넣어 Python `ssl`, git https(libcurl), pip 24.0이 돼요. initrd가 30.9MB에서 49.0MB로 커져 microvm TCG 로그인이 0.606초에서 0.705초가 됐어요([31단계 기록](stages/stage-31.md)).
+
 ### D. 쓰게 만들기
 
 13. **호스트 SDK와 CLI**: VM 켜기, 명령 보내기, 결과와 기록을 JSON으로 받기. vsock으로 주고받아요.
@@ -193,7 +195,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | 로그 | 문제를 나중에 찾기 | **[14][19]** `/var/log/이름.log`(크면 돌려 쓰기), 커널 기록 `dmesg`. 램디스크라 재부팅하면 사라져요 |
 | 패키지와 업데이트 | 보안 수정 받기 | **[9][10][일부]** 서명된 패키지. 커널 업데이트는 앞으로 |
 | 원격 접속(SSH) | 서버 관리의 기본 | **[21]** dropbear 2026.95 서버(22번 포트, 호스트에서는 5522)와 `ssh`/`dbclient`, `scp`, SFTP(OpenSSH sftp-server), 비밀번호와 공개 키 로그인, 호스트 키는 처음 켤 때 `/disk/etc/dropbear`에 |
-| TLS | HTTPS 서버, 인증서 확인 | **[21]** mbedTLS 3.6.7로 만든 `tlsd`(443번 포트, 호스트에서는 5543, 자체 서명 인증서는 `/disk/etc/ssl`), curl 8.23과 모질라 루트 인증서 112개 |
+| TLS | HTTPS 서버, 인증서 확인 | **[21]** mbedTLS 3.6.7로 만든 `tlsd`(443번 포트, 호스트에서는 5543, 자체 서명 인증서는 `/disk/etc/ssl`), curl 8.23과 모질라 루트 인증서 112개. **[31]** OpenSSL 3.5.5로 Python `ssl`, git https, pip 24.0, `openssl` 명령 |
 | 한글 화면 | 한국어 파일 이름과 글 보기 | 앞으로 (지금은 ■로 보여요) |
 
 ---

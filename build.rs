@@ -176,6 +176,28 @@ fn main() {
             Err(_) => println!("cargo:warning=c/ports/bin/{} is missing: {} is left out (run sh c/ports/build.sh)", name, path),
         }
     }
+    // (31단계) openssl 명령: 인증서·키 만들기, s_client로 TLS 서버 보기, 해시, 난수.
+    match fs::read(ports.join("openssl")) {
+        Ok(data) => {
+            entries.insert("/usr/bin/openssl".to_string(), file(0o755, data));
+            if let Ok(cnf) = fs::read(ports.join("openssl.cnf")) {
+                entries.insert("/etc/ssl/openssl.cnf".to_string(), file(0o644, cnf));
+            }
+        }
+        Err(_) => println!("cargo:warning=c/ports/bin/openssl is missing: openssl is left out (run sh c/ports/build.sh openssl)"),
+    }
+    // (31단계) git의 http·https 전송: git이 https://... 주소를 보면 git-remote-https를 불러요(libcurl).
+    // git이 하위 프로그램을 찾는 자리(exec-path)는 /usr/libexec/git-core예요.
+    match fs::read(ports.join("git-remote-http")) {
+        Ok(data) => {
+            entries.insert("/usr/libexec/git-core/git-remote-http".to_string(), file(0o755, data));
+            for link in ["git-remote-https", "git-remote-ftp", "git-remote-ftps"] {
+                entries.insert(format!("/usr/libexec/git-core/{}", link),
+                               Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"git-remote-http".to_vec() });
+            }
+        }
+        Err(_) => println!("cargo:warning=c/ports/bin/git-remote-http is missing: git has no https (run sh c/ports/build.sh git)"),
+    }
     // (27단계) git: 하위 명령은 대부분 git 안에 있어요. ssh로 clone/push할 때 상대가 부르는 이름도 git으로 이어요.
     match fs::read(ports.join("git")) {
         Ok(data) => {
@@ -197,6 +219,31 @@ fn main() {
             }
         }
         _ => println!("cargo:warning=c/ports/bin/python3 or python312.zip is missing: python is left out (run sh c/ports/build.sh python)"),
+    }
+    // (31단계) pip: 미리 컴파일한 pip.zip을 site-packages에 두고, pip.pth가 그 zip을 sys.path에 넣어요.
+    // pip install은 같은 site-packages(램 디스크)에 풀어요. 설정은 /etc/pip.conf.
+    match fs::read(ports.join("pip.zip")) {
+        Ok(zip) if entries.contains_key("/usr/bin/python3") => {
+            entries.insert("/usr/lib/python3.12/site-packages/pip.zip".to_string(), file(0o644, zip));
+            entries.insert("/usr/lib/python3.12/site-packages/pip.pth".to_string(), file(0o644, b"pip.zip\n".to_vec()));
+            let script = b"#!/usr/bin/python3\n# pip from /usr/lib/python3.12/site-packages/pip.zip\nimport sys\nfrom pip._internal.cli.main import main\nsys.exit(main())\n";
+            for name in ["/usr/bin/pip", "/usr/bin/pip3", "/usr/bin/pip3.12"] {
+                entries.insert(name.to_string(), file(0o755, script.to_vec()));
+            }
+            // 설치 기록(pip-24.0.dist-info): pip list에 pip가 보이고, pip install -U pip가 옛 것을 지울 수 있어요.
+            if let Ok(dir) = fs::read_dir(&ports) {
+                for d in dir.flatten().filter(|d| d.file_name().to_string_lossy().ends_with(".dist-info")) {
+                    let di = d.file_name().to_string_lossy().into_owned();
+                    for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                        entries.insert(format!("/usr/lib/python3.12/site-packages/{}/{}", di, f.file_name().to_string_lossy()),
+                                       file(0o644, fs::read(f.path()).unwrap()));
+                    }
+                    entries.insert(format!("/usr/lib/python3.12/site-packages/{}", di),
+                                   Entry { mode: S_IFDIR | 0o755, uid: 0, gid: 0, data: Vec::new() });
+                }
+            }
+        }
+        _ => println!("cargo:warning=c/ports/bin/pip.zip is missing: pip is left out (run sh c/ports/build.sh python)"),
     }
     // (28단계) GNU coreutils: 프로그램 하나(/usr/bin/coreutils)가 부른 이름대로 ls, sort, date ...가 돼요.
     // busybox와 이름이 겹치면 GNU가 이겨요(에이전트와 스크립트는 GNU의 옵션과 출력을 기대해요).
@@ -282,6 +329,7 @@ fn main() {
                              ("/var/db/sudo", 0o700, 0), ("/var/db/sudo/lectured", 0o700, 0), ("/usr/share/man", 0o755, 0),
                              // (27단계) python3는 lib-dynload가 있어야 exec_prefix를 찾았다고 봐요(빈 폴더). git init은 templates를 봐요.
                              ("/usr/lib/python3.12", 0o755, 0), ("/usr/lib/python3.12/lib-dynload", 0o755, 0), ("/run/shm", 0o1777, 0),
+                             ("/usr/lib/python3.12/site-packages", 0o755, 0), ("/usr/libexec/git-core", 0o755, 0),
                              ("/usr/share/git-core", 0o755, 0), ("/usr/share/git-core/templates", 0o755, 0)] {
         entries.insert(dir.to_string(), Entry { mode: S_IFDIR | mode, uid, gid: uid, data: Vec::new() });
     }

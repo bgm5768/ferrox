@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-16 "Ferrox 30" "Ferrox Manual"
+.TH FERROX 7 2026-12-18 "Ferrox 31" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -137,11 +137,24 @@ checks servers against the Mozilla root certificates in
 .B git
 (2.43) and
 .B python3
-(3.12) are the real programs. git has no https transport (there is no
-OpenSSL): it clones local paths and over ssh. Python's standard library is
+(3.12) are the real programs. git clones local paths, over ssh and over
+https (git-remote-https, with libcurl). Python's standard library is
 .BR /usr/lib/python312.zip ;
-sqlite3, ctypes, asyncio, threads and multiprocessing work, ssl, readline,
-lzma, bz2 and curses are left out.
+sqlite3, ctypes, asyncio, threads, multiprocessing and ssl (OpenSSL 3.5)
+work, readline, lzma, bz2 and curses are left out.
+.B pip
+(24.0) runs from
+.B /usr/lib/python3.12/site-packages/pip.zip
+and installs wheels into the same folder, which is on the RAM disk; its
+settings are in
+.BR /etc/pip.conf .
+Packages that must compile C code do not build (there is no C compiler).
+.B openssl
+(3.5) makes keys and certificates, checks servers with s_client and
+reads
+.BR /etc/ssl/openssl.cnf .
+Python, git, pip and curl trust the Mozilla roots in
+.BR /etc/ssl/cert.pem .
 .BR mmap (2)
 with MAP_SHARED is shared memory between processes;
 .B /dev/shm
@@ -286,7 +299,7 @@ notes for every stage.
 .B /proc/audit, /proc/audit_status
 the kernel's audit log and its counters.
 .SH LIMITS
-No IPv6, no https in git or Python,
+No IPv6, no C compiler,
 no mounting of new file systems, and the console font has no Korean
 characters.
 .SH SEE ALSO

@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (30.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 30.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (31.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 31.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 30.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 31.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n30.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n31.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1394,9 +1394,9 @@ def https_get(path, cafile, host="127.0.0.1", timeout=10):
         c.close()
 
 
-def make_test_ca():
+def make_test_ca(where=None):
     """호스트에서 openssl로 시험용 CA와, 그 CA가 서명한 서버 인증서(이름 host, 10.0.2.2)를 만들어요."""
-    where = os.path.join(TLS_DIR, "host-ca")
+    where = where or os.path.join(TLS_DIR, "host-ca")
     os.makedirs(where, exist_ok=True)
     d = lambda n: os.path.join(where, n)
     q = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
@@ -1892,6 +1892,105 @@ def stage30_tests(check):
               out + "\nhost lines %d" % len(hseq))
     finally:
         m.quit()
+
+
+def put_file(m, path, data):
+    """(31단계) 작은 파일을 시리얼 콘솔로 Ferrox에 넣어요(base64 한 줄씩). ssh가 없는 컴퓨터에서도 돼요.
+    콘솔 입력이 가끔 깨져서, sha256으로 확인하고 다르면 다시 넣어요."""
+    import base64, hashlib
+    b64 = base64.b64encode(data).decode()
+    want = hashlib.sha256(data).hexdigest()
+    for _ in range(3):
+        m.run("rm -f %s.b64" % path)
+        for i in range(0, len(b64), 256):
+            m.run("echo %s >> %s.b64" % (b64[i:i + 256], path))
+        out = m.run("base64 -d %s.b64 > %s; rm -f %s.b64; sha256sum %s" % (path, path, path, path)) or ""
+        if want in out:
+            return True
+    return False
+
+
+def stage31_tests(m, check):
+    """(31단계) TLS 채우기: Python ssl·hashlib(OpenSSL 3.5), openssl 명령, git의 https, pip."""
+    import hashlib
+    out = ""
+    for _ in range(30):
+        out = m.run("svc status | grep https; ls /disk/etc/ssl/ferrox.crt") or ""
+        if "running" in out and "ferrox.crt" in out:
+            break
+        time.sleep(1)
+    out = m.run("python3 -c 'import ssl, hashlib; print(ssl.OPENSSL_VERSION, ssl.HAS_TLSv1_3); "
+                "print(ssl.get_default_verify_paths().cafile, len(ssl.create_default_context().get_ca_certs()) >= 100); "
+                "print(hashlib.pbkdf2_hmac(\"sha256\", b\"pw\", b\"salt\", 1000).hex()[:16], "
+                "hashlib.scrypt(b\"pw\", salt=b\"salt\", n=16, r=1, p=1, dklen=8).hex(), "
+                "\"sha512_256\" in hashlib.algorithms_available)'; echo rc=$?", timeout=60) or ""
+    want_pbkdf2 = hashlib.pbkdf2_hmac("sha256", b"pw", b"salt", 1000).hex()[:16]
+    want_scrypt = hashlib.scrypt(b"pw", salt=b"salt", n=16, r=1, p=1, dklen=8).hex()
+    check("tls: Python has ssl (OpenSSL 3.5, TLS 1.3) and trusts the Mozilla bundle in /etc/ssl/cert.pem; hashlib uses OpenSSL (pbkdf2, scrypt)",
+          "OpenSSL 3.5." in out and "True" in out and "/etc/ssl/cert.pem True" in out
+          and "%s %s True" % (want_pbkdf2, want_scrypt) in out and "rc=0" in out, out)
+    out = m.run("python3 -c 'import ssl, urllib.request as u; c = ssl.create_default_context(cafile=\"/etc/ssl/ferrox.crt\"); "
+                "r = u.urlopen(\"https://localhost/\", context=c); print(r.status, r.fp.raw._sock.version())'; "
+                "python3 -c 'import urllib.request as u; u.urlopen(\"https://localhost/\")' 2>&1 | tail -1", timeout=60) or ""
+    check("tls: Python's urllib verifies Ferrox's own https server (TLS 1.3) and refuses it without that certificate",
+          "200 TLSv1.3" in out and "CERTIFICATE_VERIFY_FAILED" in out, out)
+    out = m.run("openssl version; cd /tmp && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout k.pem "
+                "-out c.pem -days 1 -subj /CN=agent 2>/dev/null && openssl x509 -in c.pem -noout -subject; "
+                "echo | openssl s_client -connect localhost:443 -servername localhost -CAfile /etc/ssl/ferrox.crt 2>/dev/null "
+                "| grep -E 'Protocol|Verify return code'; rm -f k.pem c.pem; cd /", timeout=60) or ""
+    check("tls: the openssl command makes a key and certificate and checks Ferrox's https server with s_client",
+          "OpenSSL 3.5." in out and "subject=CN=agent" in out and "TLSv1.3" in out and "Verify return code: 0 (ok)" in out, out)
+    out = m.run("rm -rf /tmp/gs /tmp/gc /www/r.git && git init -q /tmp/gs && cd /tmp/gs && echo over-https > f && git add f && "
+                "git -c user.name=T -c user.email=t@ferrox commit -qm one && git clone -q --bare /tmp/gs /www/r.git && "
+                "cd /www/r.git && git update-server-info && cd /tmp && "
+                "GIT_SSL_CAINFO=/etc/ssl/ferrox.crt git clone -q https://localhost/r.git /tmp/gc && cat /tmp/gc/f; echo rc=$?; "
+                "git clone -q https://localhost/r.git /tmp/gc2 2>&1 | grep fatal; cd /; rm -rf /tmp/gs /tmp/gc /tmp/gc2 /www/r.git",
+                timeout=90) or ""
+    check("tls: git clones over https (git-remote-https) and refuses a certificate it doesn't trust",
+          "over-https\nrc=0" in out.replace("\r", "") and "unable to access" in out
+          and "not correctly signed by the trusted CA" in out, out)
+    out = m.run("pip --version; pip list 2>&1", timeout=90) or ""
+    check("tls: pip 24.0 runs from site-packages/pip.zip and lists itself once, with no warning",
+          "pip 24.0 from /usr/lib/python3.12/site-packages/pip.zip" in out and out.count("pip     24.0") == 1
+          and "DEPRECATION" not in out, out)
+    m.run("python3 -c 'import zipfile, os; d = \"/www/simple/ferrox-hello\"; os.makedirs(d, exist_ok=True); "
+          "w = \"ferrox_hello-1.0-py3-none-any.whl\"; z = zipfile.ZipFile(d + \"/\" + w, \"w\"); "
+          "z.writestr(\"ferrox_hello/__init__.py\", \"def hi(): return 42\\n\"); "
+          "z.writestr(\"ferrox_hello-1.0.dist-info/METADATA\", \"Metadata-Version: 2.1\\nName: ferrox-hello\\nVersion: 1.0\\n\"); "
+          "z.writestr(\"ferrox_hello-1.0.dist-info/WHEEL\", \"Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n\"); "
+          "z.writestr(\"ferrox_hello-1.0.dist-info/RECORD\", \"\"); z.close(); "
+          "open(d + \"/index.html\", \"w\").write(\"<a href=\\\"%s\\\">%s</a>\" % (w, w))'")
+    out = m.run("pip install -q --index-url https://localhost/simple --cert /etc/ssl/ferrox.crt ferrox-hello; echo rc=$?; "
+                "python3 -c 'import ferrox_hello; print(\"hi\", ferrox_hello.hi())'; pip uninstall -qy ferrox-hello; "
+                "python3 -c 'import ferrox_hello' 2>&1 | tail -1; rm -rf /www/simple", timeout=180) or ""
+    check("tls: pip installs a wheel from an https package index and uninstalls it",
+          "rc=0" in out and "hi 42" in out and "No module named 'ferrox_hello'" in out, out)
+
+    if not shutil.which("openssl"):
+        print("  (skip) python https to a host server: this computer has no openssl")
+        return
+    where = os.path.join(ROOT, "target", "test-tls31")
+    if os.path.isdir(where):
+        shutil.rmtree(where)
+    ca, scrt, skey = make_test_ca(where)
+    made_at = time.time()
+    put_file(m, "/tmp/testca.crt", open(ca, "rb").read())
+    time.sleep(max(0, made_at + 5 - time.time()))
+    server = start_https_server(scrt, skey)
+    port = server.server_address[1]
+    try:
+        out = m.run("python3 -c 'import ssl, urllib.request as u; c = ssl.create_default_context(cafile=\"/tmp/testca.crt\"); "
+                    "print(u.urlopen(\"https://host:%d/\", context=c).read().decode().strip())'; echo rc=$?; "
+                    "python3 -c 'import urllib.request as u; u.urlopen(\"https://host:%d/\")' 2>&1 | tail -1; "
+                    "python3 -c 'import ssl, socket; c = ssl.create_default_context(cafile=\"/tmp/testca.crt\"); "
+                    "c.wrap_socket(socket.create_connection((\"10.0.2.2\", %d)), server_hostname=\"wrong\")' 2>&1 | tail -1"
+                    % (port, port, port), timeout=90) or ""
+        check("tls: Python reaches an https server on the host, checks its CA and refuses an unknown CA and a wrong name",
+              "hello over TLS from the host\nrc=0" in out.replace("\r", "") and "CERTIFICATE_VERIFY_FAILED" in out
+              and "Hostname mismatch" in out, out)
+    finally:
+        server.shutdown()
+        m.run("rm -f /tmp/testca.crt")
 
 
 def stage28_tests(m, check):
@@ -2463,6 +2562,9 @@ def main():
         stage28_tests(m, check)
         stage29_main(m, check)
         stage30_main(m, check)
+
+        # ---- (31단계) TLS: Python ssl, openssl, git https, pip ---------------------------------
+        stage31_tests(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

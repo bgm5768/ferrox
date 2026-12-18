@@ -1,6 +1,6 @@
 #!/bin/sh
 # (20단계) bash, nano, man(mandoc), sudo, (21단계) dropbear(ssh), sftp-server, mbedTLS, curl, tlsd(HTTPS),
-# (27단계) git, Python(libffi, SQLite), (28단계) GNU coreutils를
+# (27단계) git, Python(libffi, SQLite), (28단계) GNU coreutils, (31단계) OpenSSL, pip를
 # musl로 정적 링크해서 만들어요. 인증서 묶음(ca-certificates.crt)도 모질라 원본 목록에서 직접 만들어요.
 # 이 폴더의 bin/ 파일들은 이 스크립트로 만든 거예요. 그대로 써도 되고, 직접 다시 만들어도 돼요.
 #
@@ -179,8 +179,10 @@ mbedtls() {
     cd "$WORK"
 }
 
-build_curl() {
+libcurl() {
     # (21단계) curl: https, http, ftp(s), ws(s)만 켜요. 암호는 mbedTLS, 믿는 인증서는 /etc/ssl/certs/ca-certificates.crt.
+    # (31단계) 라이브러리(libcurl.a)도 sysroot에 넣어서 git의 https(git-remote-http)가 같이 써요.
+    [ -f "$SYS/usr/lib/libcurl.a" ] && [ -f curl-8.23.0/src/curl ] && return
     zlib; mbedtls
     fetch curl_8.23.0.orig.tar.gz $UB/main/c/curl/curl_8.23.0.orig.tar.gz \
         e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49
@@ -193,8 +195,13 @@ build_curl() {
         --disable-gopher --disable-mqtt --disable-manual --disable-docs \
         --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt --with-ca-path=no --disable-threaded-resolver > /dev/null
     make -j"$(nproc)" LDFLAGS="-all-static -L$SYS/usr/lib" > /dev/null
-    strip -o "$HERE/bin/curl" src/curl
+    make -C lib install DESTDIR="$SYS" > /dev/null && make -C include install DESTDIR="$SYS" > /dev/null
     cd "$WORK"
+}
+
+build_curl() {
+    libcurl
+    strip -o "$HERE/bin/curl" curl-8.23.0/src/curl
 }
 
 build_certs() {
@@ -209,6 +216,30 @@ build_certs() {
     echo "$(grep -c BEGIN "$HERE/bin/ca-certificates.crt") certificates"
 }
 
+openssl() {
+    # (31단계) OpenSSL 3.5(LTS). Python의 ssl·hashlib이 써요. 라이브러리는 정적(.a)이고 -fPIC로 만들어서
+    # 동적 링크 python3 안에도 들어가요. 설정 폴더(OPENSSLDIR)는 /etc/ssl이라 cert.pem과 certs/를 봐요.
+    [ -f "$SYS/usr/lib/libssl.a" ] && return
+    fetch openssl_3.5.5.orig.tar.gz $UB/main/o/openssl/openssl_3.5.5.orig.tar.gz \
+        b28c91532a8b65a1f983b4c28b7488174e4a01008e29ce8e69bd789f28bc2a89
+    rm -rf openssl-3.5.5 && tar xzf openssl_3.5.5.orig.tar.gz && cd openssl-3.5.5
+    # Configure에 -static을 주면 스레드와 PIC를 꺼 버려요(Python은 스레드 안전한 OpenSSL이 필요해요).
+    # 그래서 라이브러리는 보통대로 만들고, openssl 명령만 make의 LDFLAGS로 정적 링크해요.
+    CC=musl-gcc ./Configure linux-x86_64 --prefix=/usr --openssldir=/etc/ssl --libdir=lib threads no-shared \
+        no-tests no-docs no-engine no-async no-afalgeng no-dso no-module -Os -fPIC -idirafter "$KH" > /dev/null
+    make -j"$(nproc)" LDFLAGS=-static > /dev/null && make install_sw DESTDIR="$SYS" > /dev/null
+    cd "$WORK"
+}
+
+build_openssl() {
+    # (31단계) openssl 명령(인증서 만들기, s_client, 해시, 난수). 라이브러리를 만들 때 같이 나온 걸 정적으로 써요.
+    [ -f openssl-3.5.5/apps/openssl ] || rm -f "$SYS/usr/lib/libssl.a"
+    openssl
+    strip -o "$HERE/bin/openssl" openssl-3.5.5/apps/openssl
+    # openssl req 같은 명령은 설정 파일(/etc/ssl/openssl.cnf)이 없으면 멈춰요. OpenSSL에 든 기본 파일을 그대로 써요.
+    cp openssl-3.5.5/apps/openssl.cnf "$HERE/bin/openssl.cnf"
+}
+
 build_tlsd() {
     # (21단계) Ferrox의 HTTPS 앞단 서버. 소스는 src/tlsd.c예요.
     mbedtls
@@ -218,16 +249,19 @@ build_tlsd() {
 }
 
 build_git() {
-    # (27단계) git. 로컬 저장소(init, add, commit, log, diff, branch, merge...)를 위한 것이라
-    # HTTPS(curl), Perl·Python·Tcl 도구, 번역은 빼요. 하위 명령 대부분은 git 하나 안에 들어 있어요.
-    zlib
+    # (27단계) git. 로컬 저장소(init, add, commit, log, diff, branch, merge...)와 ssh를 위한 것이라
+    # Perl·Python·Tcl 도구, 번역은 빼요. 하위 명령 대부분은 git 하나 안에 들어 있어요.
+    # (31단계) http·https로 clone/fetch/push하는 git-remote-http도 만들어요. 암호는 libcurl(mbedTLS)이 해요.
+    zlib; libcurl
     fetch git_2.43.0.orig.tar.xz $UB/main/g/git/git_2.43.0.orig.tar.xz \
         5446603e73d911781d259e565750dcd277a42836c8e392cac91cf137aa9b76ec
     rm -rf git-2.43.0 && tar xJf git_2.43.0.orig.tar.xz && cd git-2.43.0
     make -j"$(nproc)" CC=musl-gcc prefix=/usr CFLAGS="-Os -I$SYS/usr/include" LDFLAGS="-static -L$SYS/usr/lib" \
-        NO_OPENSSL=1 NO_CURL=1 NO_EXPAT=1 NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_ICONV=1 \
-        NO_REGEX=NeedsStartEnd NO_INSTALL_HARDLINKS=1 git > /dev/null
+        NO_OPENSSL=1 CURLDIR="$SYS/usr" CURL_LDFLAGS="-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz" \
+        NO_EXPAT=1 NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_ICONV=1 \
+        NO_REGEX=NeedsStartEnd NO_INSTALL_HARDLINKS=1 git git-remote-http > /dev/null
     strip -o "$HERE/bin/git" git
+    strip -o "$HERE/bin/git-remote-http" git-remote-http
     cd "$WORK"
 }
 
@@ -258,8 +292,9 @@ sqlite() {
 build_python() {
     # (27단계) Python 3.12. 확장 모듈(ctypes, sqlite3, zlib, hashlib의 md5/sha, json, socket, select ...)을
     # 모두 python3 안에 넣고(*static*), C 라이브러리만 musl 동적 링크로 써요(26단계). 그래야 ctypes가
-    # dlopen(NULL)로 자기 자신을 열 수 있어요. ssl(OpenSSL), readline, lzma, bz2, curses, tkinter는 빼요.
-    zlib; libffi; sqlite
+    # dlopen(NULL)로 자기 자신을 열 수 있어요. readline, lzma, bz2, curses, tkinter는 빼요.
+    # (31단계) ssl과 hashlib을 OpenSSL로 켜요(OpenSSL도 python3 안에 정적으로 들어가요).
+    zlib; libffi; sqlite; openssl
     fetch python3.12_3.12.3.orig.tar.xz $UB/main/p/python3.12/python3.12_3.12.3.orig.tar.xz \
         56bfef1fdfc1221ce6720e43a661e3eb41785dd914ce99698d8c7896af4bdaa1
     rm -rf Python-3.12.3 && tar xJf python3.12_3.12.3.orig.tar.xz && cd Python-3.12.3
@@ -270,12 +305,29 @@ build_python() {
         LIBFFI_CFLAGS="-I$SYS/usr/include" LIBFFI_LIBS=-lffi LIBSQLITE3_CFLAGS="-I$SYS/usr/include" LIBSQLITE3_LIBS="-lsqlite3 -lm" \
         py_cv_module_readline=n/a py_cv_module__uuid=n/a py_cv_module__lzma=n/a py_cv_module__bz2=n/a \
         py_cv_module__dbm=n/a py_cv_module__gdbm=n/a py_cv_module__crypt=n/a py_cv_module_nis=n/a \
-        ./configure --prefix=/usr --disable-shared --without-ensurepip --disable-test-modules > /dev/null
+        ./configure --prefix=/usr --disable-shared --without-ensurepip --disable-test-modules \
+        --with-openssl="$SYS/usr" --with-ssl-default-suites=openssl > /dev/null
     sed -i 's/^\*shared\*/*static*/' Modules/Setup.stdlib
     make -j"$(nproc)" > /dev/null
     strip -o "$HERE/bin/python3" python
     rm -rf "$WORK/pyroot" && make install DESTDIR="$WORK/pyroot" > /dev/null
     ./python -I "$HERE/src/pyzip.py" "$WORK/pyroot/usr/lib/python3.12" "$HERE/bin/python312.zip"
+    # (31단계) pip: Python 소스에 들어 있는 pip 휠을 ensurepip로 풀고, 같은 방식으로 zip 하나(pip.zip)로 묶어요.
+    # 루트 파일 시스템에서는 site-packages/pip.pth가 이 zip을 sys.path에 넣어요.
+    rm -rf "$WORK/piproot" && ./python -m ensurepip --root "$WORK/piproot" > /dev/null
+    ./python -I "$HERE/src/pyzip.py" "$WORK/piproot/usr/lib/python3.12/site-packages" "$HERE/bin/pip.zip" \
+        /usr/lib/python3.12/site-packages/pip.zip --data
+    # 설치 기록(dist-info)은 zip 밖의 진짜 폴더로 둬요. RECORD에는 Ferrox에 실제로 있는 파일만 적어서
+    # pip install -U pip가 옛 pip(pip.zip, pip.pth, /usr/bin/pip*)를 깨끗이 지우고 새 pip를 깔 수 있어요.
+    di=pip-24.0.dist-info
+    rm -rf "$HERE/bin/$di" && mkdir "$HERE/bin/$di"
+    for f in METADATA WHEEL entry_points.txt top_level.txt LICENSE.txt; do
+        cp "$WORK/piproot/usr/lib/python3.12/site-packages/$di/$f" "$HERE/bin/$di/"
+    done
+    echo pip > "$HERE/bin/$di/INSTALLER"
+    (cd "$HERE/bin/$di" && for f in *; do echo "$di/$f,,"; done
+     echo "$di/RECORD,,"; echo "pip.zip,,"; echo "pip.pth,,"
+     for b in pip pip3 pip3.12; do echo "../../../bin/$b,,"; done) > "$WORK/RECORD" && mv "$WORK/RECORD" "$HERE/bin/$di/RECORD"
     cp Misc/python.man "$HERE/man/python3.1"
     cd "$WORK"
 }
@@ -295,7 +347,7 @@ build_coreutils() {
 }
 
 mkdir -p "$HERE/man"
-for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd git python coreutils}; do
+for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd git python coreutils openssl}; do
     echo "== $p"
     "build_$p"
 done
