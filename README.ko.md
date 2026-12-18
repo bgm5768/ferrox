@@ -249,6 +249,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 33 | [`d1e89ef`](https://github.com/bgm5768/ferrox/tree/d1e89ef94dbbd2872c935e0c040cd4474efa6f7a) | 메모리가 모자랄 때와 자원 한도: 가장 많이 쓰는 프로세스를 끝내는 OOM killer(`oom_score_adj`, `dmesg`·감사 기록), 주소 공간·열린 파일·파일 크기·CPU 시간·프로세스 수 `setrlimit`·`prlimit64` 한도, `/proc/<pid>/limits` | [33단계](docs/stages/stage-33.md) |
 | 34 | [`3e58f09`](https://github.com/bgm5768/ferrox/tree/3e58f09147cfac4c021902d58e770bdaffa8324b) | 이벤트 루프와 여러 프로세스 프로그램을 위한 리눅스 시스템 호출: `timerfd`, `signalfd`, `inotify`, `memfd_create`, `waitid`, `preadv`·`pwritev`, `copy_file_range`, `close_range`, System V 공유 메모리·세마포어·메시지 큐(`ipcs`, `/proc/sysvipc`) | [34단계](docs/stages/stage-34.md) |
 | 35 | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) | IPv6: 링크 로컬·SLAAC 주소, 이웃 찾기, `ping6`, 이중 스택과 `IPV6_V6ONLY`를 지원하는 `AF_INET6` TCP·UDP 소켓, `/proc/net/if_inet6`, `ip -6` | [35단계](docs/stages/stage-35.md) |
+| 36 | [`b963c93`](https://github.com/bgm5768/ferrox/tree/b963c93856ae92bfd8165abd4bca0a62aa06f4b9) | `/sys`(CPU, 네트워크 카드와 통계, 디스크, 시계 칩), `/dev/rtc0`과 `hwclock` | [36단계](docs/stages/stage-36.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 
