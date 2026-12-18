@@ -245,6 +245,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 29 | [`256b398`](https://github.com/bgm5768/ferrox/tree/256b398488e1af67c91516765bd1d1241c11dc35) | 호스트 시계에 맞추기: `ferrox.ntp=`로 부팅 때 `sntp`와 `ntpd`, `adjtimex`·`clock_adjtime`, 나노초 시계, KVM에서 kvmclock 벽시계 | [29단계](docs/stages/stage-29.md) |
 | 30 | [`cf9f88e`](https://github.com/bgm5768/ferrox/tree/cf9f88e0d489f35e4cd6dc7eff44cbe982c7af56) | 커널이 남기는 기록: 실행·파일 바꾸기·네트워크 접속을 JSON 한 줄씩, `/proc/audit`와 두 번째 시리얼 포트로 VM 바깥에, 끌 수 없음 | [30단계](docs/stages/stage-30.md) |
 | 31 | [`79795b3`](https://github.com/bgm5768/ferrox/tree/79795b3a83e1c22f5d3886651544615aee4c2dd0) | Python·git·pip에 TLS: Python 안 OpenSSL 3.5(`ssl`, `urllib` https), git https clone, pip 24.0, `openssl` 명령 | [31단계](docs/stages/stage-31.md) |
+| 32 | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) | 디스크를 루트로(`root=/dev/vda`, initrd 없이, 바꾼 것이 재부팅 뒤에도 남음), `mount`·`umount`(tmpfs, bind, 읽기 전용 다시 마운트, `vda`·`vdb`… 디스크 여러 개), 더 큰 블록 캐시와 미리 읽기 | [32단계](docs/stages/stage-32.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

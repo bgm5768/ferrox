@@ -245,6 +245,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 29 | [`256b398`](https://github.com/bgm5768/ferrox/tree/256b398488e1af67c91516765bd1d1241c11dc35) | ホストに時計を合わせる: `ferrox.ntp=` で起動時に `sntp` と `ntpd`、`adjtimex`・`clock_adjtime`、ナノ秒の時計、KVM では kvmclock の壁時計 | [段階 29](docs/stages/stage-29.md) |
 | 30 | [`cf9f88e`](https://github.com/bgm5768/ferrox/tree/cf9f88e0d489f35e4cd6dc7eff44cbe982c7af56) | カーネルの監査記録: プログラムの起動・ファイルの変更・ネットワーク接続を 1 行ずつ JSON で、`/proc/audit` と 2 つ目のシリアルポートで VM の外へ、止められない | [段階 30](docs/stages/stage-30.md) |
 | 31 | [`79795b3`](https://github.com/bgm5768/ferrox/tree/79795b3a83e1c22f5d3886651544615aee4c2dd0) | Python・git・pip に TLS: Python 内の OpenSSL 3.5（`ssl`、`urllib` の https）、git の https clone、pip 24.0、`openssl` コマンド | [段階 31](docs/stages/stage-31.md) |
+| 32 | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) | ディスクをルートに（`root=/dev/vda`、initrd なし、変更は再起動後も残る）、`mount`・`umount`（tmpfs、bind、読み取り専用の再マウント、`vda`・`vdb`… 複数ディスク）、大きくなったブロックキャッシュと先読み | [段階 32](docs/stages/stage-32.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 

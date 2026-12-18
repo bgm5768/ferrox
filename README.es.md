@@ -245,6 +245,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 29 | [`256b398`](https://github.com/bgm5768/ferrox/tree/256b398488e1af67c91516765bd1d1241c11dc35) | Reloj sincronizado con el anfitrión: `sntp` y `ntpd` al arrancar con `ferrox.ntp=`, `adjtimex` y `clock_adjtime`, un reloj de nanosegundos y el reloj de pared de kvmclock en KVM | [etapa 29](docs/stages/stage-29.md) |
 | 30 | [`cf9f88e`](https://github.com/bgm5768/ferrox/tree/cf9f88e0d489f35e4cd6dc7eff44cbe982c7af56) | Registro de auditoría del núcleo: cada programa iniciado, archivo cambiado y conexión de red como una línea JSON, en `/proc/audit` y fuera de la VM por un segundo puerto serie, sin forma de apagarlo | [etapa 30](docs/stages/stage-30.md) |
 | 31 | [`79795b3`](https://github.com/bgm5768/ferrox/tree/79795b3a83e1c22f5d3886651544615aee4c2dd0) | TLS para Python, git y pip: OpenSSL 3.5 dentro de Python (`ssl`, https en `urllib`), git clona por https, pip 24.0 y la orden `openssl` | [etapa 31](docs/stages/stage-31.md) |
+| 32 | [`c1f005a`](https://github.com/bgm5768/ferrox/tree/c1f005a0bfce84ae7da7ea6c153b6c658f00b470) | El sistema de archivos raíz en un disco (`root=/dev/vda`, sin initrd, los cambios sobreviven al reinicio), `mount`/`umount` (tmpfs, bind, remontaje de solo lectura, varios discos `vda`, `vdb`, …), una caché de bloques mayor con lectura anticipada | [etapa 32](docs/stages/stage-32.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 
