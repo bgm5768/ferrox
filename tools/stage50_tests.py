@@ -402,7 +402,7 @@ def after_reboot(kind, check):
 # /disk에서는 디스크에서만 뜻이 있는 것(빈자리, 꽉 찬 디스크, 읽기 전용)과 아무 일이나 하기.
 PLACES = {
     "ram": [("RAM", "/tmp/u50", ["all", "!ondisk"]), ("/disk", "/disk/u50", ["ondisk"])],
-    "disk": [("disk root", "/root/u50", ["all", "!ram", "!fill"]), ("/disk, disk root", "/disk/u50", ["ondisk"])],
+    "disk": [("disk root", "/var/u50", ["all", "!ram", "!fill"]), ("/disk, disk root", "/disk/u50", ["ondisk"])],
 }
 
 
@@ -418,7 +418,7 @@ def machine_tests(kind, check, seconds=12, seed=None, only=None, fake=False):
         if not fake and not only:
             typed_ash(m, check)
             typed_bash(m, check)
-        m.run("mkdir -p /disk/u50 /disk/etc /root/u50; rm -rf /disk/u50 /root/u50")
+        m.run("mkdir -p /disk/u50 /disk/etc /var/u50; rm -rf /disk/u50 /var/u50")
         if not fake:
             m.run("undo forget all")
         measured = ["/disk"] + (["/"] if kind == "disk" else [])
@@ -431,7 +431,7 @@ def machine_tests(kind, check, seconds=12, seed=None, only=None, fake=False):
             return
         for where, base, _tags in PLACES[kind]:
             fuzz(m, check, where, base, seconds, seed, fake)
-        m.run("rm -rf /tmp/u50 /disk/u50 /root/u50", 60)
+        m.run("rm -rf /tmp/u50 /disk/u50 /var/u50", 60)
         if fake:
             return
         m.run("undo forget all")

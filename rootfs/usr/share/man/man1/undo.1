@@ -230,9 +230,10 @@ lists such things as \(dqnot undoable\(dq.
 The history is in the kernel's memory: it is gone after a reboot. The files
 themselves are safe on a disk.
 .PP
-BusyBox ash adds every typed line to its history file, which would make
-each line a command that changed a file. A login ash that records therefore
-does not write ~/.ash_history (the arrow keys still work).
+The shell adds typed lines to its own history file ($HISTFILE). That would make
+every line a command that changed a file, so a login shell that records asks the
+kernel to leave that one file out. It is not brought back by
+.BR undo .
 .SH SEE ALSO
 .BR ferrox (7),
 .BR sandbox

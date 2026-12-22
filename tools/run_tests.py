@@ -2830,7 +2830,7 @@ def stage18_other_nics(mode, check, cpus):
 # ---------------------------------------------------------------------------------------------
 
 CORE_INITRD_BUDGET = 2_600_000   # 계획 문서의 39단계 목표: 핵심판 램디스크 2.6 MB 이하
-CORE_TOOLS = ("/bin/busybox", "/bin/pkg", "/bin/svd", "/bin/svc", "/bin/sandbox", "/bin/sntp", "/bin/cepoll",
+CORE_TOOLS = ("/bin/busybox", "/bin/pkg", "/bin/svd", "/bin/svc", "/bin/sandbox", "/bin/undo", "/bin/sntp", "/bin/cepoll",
               "/bin/fsh", "/bin/http", "/bin/login", "/lib/ld-musl-x86_64.so.1")
 BIG_PROGRAMS = ("/usr/bin/python3", "/usr/bin/git", "/usr/bin/openssl", "/usr/bin/curl", "/bin/bash", "/usr/bin/sudo",
                 "/usr/bin/nano", "/usr/bin/coreutils", "/usr/sbin/dropbearmulti", "/usr/bin/mandoc")

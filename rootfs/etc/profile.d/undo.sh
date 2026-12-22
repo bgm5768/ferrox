@@ -18,9 +18,8 @@ if [ "${FERROX_UNDO:-}" != $$ ] && [ -w /proc/self/undo ] && [ -r /etc/ferrox/un
     fi
     unset _undo_k _undo_v
 fi
-# busybox ash는 줄을 칠 때마다 그 줄을 $HISTFILE에 덧붙여요. 그러면 ls만 쳐도 "파일을 바꾼 명령"이 되어 undo가 엉뚱한
-# 것을 되돌려요. 그래서 기록하는 ash는 친 줄을 파일에 남기지 않아요(위 화살표는 그대로 돼요). bash는 끝날 때만 써서 괜찮아요.
-# (/dev/null로 하면 안 돼요: 줄이 많아지면 ash가 새 파일을 만들어 그 이름으로 바꿔치기해요.)
-if [ "${FERROX_UNDO:-}" = $$ ] && [ -z "${BASH_VERSION:-}" ]; then
-    HISTFILE=
+# 셸은 친 줄을 $HISTFILE에 적어요(busybox ash는 줄마다, bash는 끝날 때). 그걸 "명령이 바꾼 파일"로 치면 ls만 쳐도 undo가
+# 엉뚱한 것을 되돌리니까, 이 파일은 커널에게 빼 달라고 해요.
+if [ "${FERROX_UNDO:-}" = $$ ] && [ -n "${HISTFILE:-}" ]; then
+    { echo "ignore $HISTFILE" > /proc/self/undo; } 2>/dev/null
 fi

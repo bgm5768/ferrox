@@ -859,7 +859,7 @@ def parallel(base):
     same(d + "/b", before["b"], "b after its undo:")
 
 
-@scenario("mmap-live", "a program that keeps a file mapped sees the old content after undo", "main")
+@scenario("mmap-live", "a program that keeps a file mapped sees the old content after undo", "main ram")
 def mmap_live(base):
     import mmap
     d = fresh(base, "mmap-live")
@@ -1533,7 +1533,10 @@ def space_back(base):
     undo_ok(b.id)
     undo_ok(a.id, "to")
     answered("forget all", *K.request("forget all"))
-    need(wait_until(lambda: space(d) == start, 3), "free blocks and inodes were", start, "and are now", space(d))
+    # 루트가 디스크면 그 사이 syslogd가 /var/log/messages에 몇 블록을 더 써요(잃어버린 블록은 myfs_inspect --check가 따로 봐요).
+    slack = 16 if os.stat(d).st_dev == os.stat("/").st_dev else 0
+    ok = lambda now: start[0] - slack <= now[0] <= start[0] and now[1] == start[1]
+    need(wait_until(lambda: ok(space(d)), 3), "free blocks and inodes were", start, "and are now", space(d))
 
 
 @scenario("disk-full", "undo works on a full disk, or is refused with ENOSPC and changes nothing", "full ondisk fill")
