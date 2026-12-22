@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 41!
+Welcome to Ferrox stage 42!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -366,6 +366,17 @@ boot. Try:
   crontab -e                           edit root's crontab (crontab -l shows it)
   TZ=Asia/Seoul date; TZ=America/New_York date
   python3 -c 'import zoneinfo; print(zoneinfo.ZoneInfo("Europe/Paris"))'
+
+New in stage 42: release files. The kernel can unpack an xz-compressed initrd
+by itself, the release kernel is 1.49 MB (only Hangul and Latin glyphs are
+inside; the full edition loads the complete font from
+/usr/share/consolefonts/unifont.bin at boot), and on the host
+python3 tools/mkdist.py writes the microVM files (kernel + initrd.xz, 2.55 MB
+for the core edition) and ISOs that boot with BIOS and UEFI (core 3.60 MB).
+Try:
+  dmesg | grep -E 'unpacked xz|Console font'
+  printf '\352\260\200 \344\270\200\n'   a Hangul syllable and a kanji; on the core
+                                       edition the kanji shows as U+FFFD
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

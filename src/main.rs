@@ -14,6 +14,11 @@
 //!                                  장치는 bios/uefi와 같아요(ATA 데이터 디스크, virtio-net, CPU 4개).
 //!   cargo run -- microvm           (22단계) Firecracker처럼 장치가 아주 적은 QEMU microvm 기계로 PVH 부팅.
 //!                                  PCI도 디스크도 네트워크도 없고 시리얼만 있어요. 부팅 시간 재기용이에요.
+//!   cargo run -- iso               (42단계) PC용 ISO(target/ferrox-<판>.iso)를 만들어 CD로 켜요(BIOS).
+//!   cargo run -- iso-uefi          (42단계) 같은 ISO를 UEFI(OVMF)로 켜요. ISO는 tools/mkiso.py가 만들어요.
+//!
+//! (42단계) MYOS_INITRD_XZ=1이면 xz로 압축한 램디스크를 써요(빌드할 때와 켤 때 같은 값을 주세요).
+//!   부팅 디스크 이미지, ISO, pvh·microvm의 -initrd 모두요. 커널이 켤 때 풀어요(kernel/src/xz.rs).
 //!
 //! (22단계) MYOS_ACCEL=kvm이면 KVM(하드웨어 가상화)으로 켜요(-accel kvm -cpu host). 기본은 지금까지처럼 KVM 없이(TCG).
 //!
@@ -59,6 +64,17 @@ const INITRD_FULL_BOOT: &str = env!("INITRD");
 const INITRD_CORE: &str = env!("INITRD_CORE");
 const INITRD_FULL: &str = env!("INITRD_FULL");
 const VMLINUX: &str = env!("VMLINUX");
+// (42단계) 배포용 파일: 심볼을 뺀 PVH 커널, xz 램디스크. MYOS_INITRD_XZ=1로 빌드하면 이미지와 -initrd가 xz를 써요.
+const VMLINUX_STRIP: &str = env!("VMLINUX_STRIP");
+const INITRD_CORE_XZ: &str = env!("INITRD_CORE_XZ");
+const INITRD_FULL_XZ: &str = env!("INITRD_FULL_XZ");
+const INITRD_XZ: &str = env!("INITRD_XZ");
+const BUILT_XZ: &str = env!("MYOS_INITRD_XZ");
+
+/// (42단계) 켤 때 넘길 램디스크: MYOS_INITRD_XZ=1로 빌드했으면 xz, 아니면 그대로.
+fn boot_initrd() -> &'static str {
+    if BUILT_XZ == "1" { pick(INITRD_CORE_XZ, INITRD_XZ) } else { pick(INITRD_CORE, INITRD_FULL_BOOT) }
+}
 
 /// (39단계) MYOS_PROFILE=core면 핵심판, 아니면 전체판(시험할 때는 시험 프로그램이 든 시험판).
 fn core_profile() -> bool {
@@ -100,7 +116,7 @@ const OVMF_CANDIDATES: &[(&str, &str)] = &[
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let mode = match args.first().map(String::as_str) {
-        Some("bios") | Some("uefi") | Some("images") | Some("pvh") | Some("microvm") => args.remove(0),
+        Some("bios") | Some("uefi") | Some("images") | Some("pvh") | Some("microvm") | Some("iso") | Some("iso-uefi") => args.remove(0),
         _ => "uefi".to_string(),
     };
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -110,7 +126,9 @@ fn main() {
         if args.first().map(String::as_str) == Some("list") {
             for (k, v) in [("uefi", UEFI_FULL), ("bios", BIOS_FULL), ("uefi_core", UEFI_CORE), ("bios_core", BIOS_CORE),
                            ("kernel", env!("KERNEL_ELF")), ("vmlinux", VMLINUX), ("initrd", INITRD_FULL_BOOT),
-                           ("initrd_full", INITRD_FULL), ("initrd_core", INITRD_CORE), ("c_build", env!("C_BUILD_DIR")), ("test_image", env!("MYOS_TEST_IMAGE"))] {
+                           ("initrd_full", INITRD_FULL), ("initrd_core", INITRD_CORE), ("c_build", env!("C_BUILD_DIR")), ("test_image", env!("MYOS_TEST_IMAGE")),
+                           ("vmlinux_strip", VMLINUX_STRIP), ("initrd_core_xz", INITRD_CORE_XZ), ("initrd_full_xz", INITRD_FULL_XZ),
+                           ("initrd_xz", INITRD_XZ), ("initrd_xz_boot", BUILT_XZ)] {
                 println!("{}={}", k, v);
             }
             return;
@@ -123,6 +141,9 @@ fn main() {
         println!("PVH 커널:    {}", VMLINUX);
         println!("램디스크:    {} (전체판{})", INITRD_FULL_BOOT, if env!("MYOS_TEST_IMAGE") == "1" { ", 시험 프로그램 포함" } else { "" });
         println!("핵심판 램디스크: {}", INITRD_CORE);
+        println!("배포용 커널(심볼 뺌): {}", VMLINUX_STRIP);
+        println!("xz 램디스크: 핵심판 {}, 전체판 {}", INITRD_CORE_XZ, INITRD_FULL_XZ);
+        println!("이미지 안 램디스크: {}", if BUILT_XZ == "1" { "xz (MYOS_INITRD_XZ=1)" } else { "압축 안 함" });
         return;
     }
 
@@ -148,10 +169,13 @@ fn main() {
 
     let qemu = env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into());
     let mut cmd = Command::new(&qemu);
-    let image = match mode.as_str() {
-        "bios" => pick(BIOS_CORE, BIOS_FULL),
-        "pvh" | "microvm" => VMLINUX,
-        _ => pick(UEFI_CORE, UEFI_FULL),
+    // (42단계) iso, iso-uefi: 지금 판의 BIOS·UEFI 이미지로 ISO를 만들어요.
+    let iso = if mode == "iso" || mode == "iso-uefi" { Some(make_iso(&project)) } else { None };
+    let image: String = match mode.as_str() {
+        "bios" => pick(BIOS_CORE, BIOS_FULL).to_string(),
+        "pvh" | "microvm" => VMLINUX.to_string(),
+        "iso" | "iso-uefi" => iso.clone().unwrap().display().to_string(),
+        _ => pick(UEFI_CORE, UEFI_FULL).to_string(),
     };
     let kvm = use_kvm();
     let root = root_image(&project, &mode);
@@ -178,7 +202,7 @@ fn main() {
         cmd.args(["-M", &format!("microvm,x-option-roms={roms},isa-serial=on,rtc=on,pit={legacy},pic={legacy},acpi={acpi},pcie=off"), "-nodefaults", "-no-user-config"]);
         cmd.args(["-kernel", VMLINUX]);
         if root.is_none() {
-            cmd.args(["-initrd", pick(INITRD_CORE, INITRD_FULL_BOOT)]);
+            cmd.args(["-initrd", boot_initrd()]);
         }
         cmd.args(["-m", &env::var("MYOS_MEM").unwrap_or_else(|_| "512M".into())]);
         cmd.args(["-serial", "stdio"]);
@@ -213,7 +237,7 @@ fn main() {
         exit(status.code().unwrap_or(1));
     }
 
-    if mode == "uefi" {
+    if mode == "uefi" || mode == "iso-uefi" {
         let (code, vars) = find_ovmf().unwrap_or_else(|| {
             eprintln!("[run] OVMF(UEFI 펌웨어)를 찾지 못했어요.");
             eprintln!("      설치하거나(README의 \"준비물\"), OVMF_CODE와 OVMF_VARS 환경 변수로 경로를 알려 주세요.");
@@ -239,9 +263,12 @@ fn main() {
         match &root {
             Some((img, ro)) => add_root_drive(&mut cmd, img, *ro, "virtio-blk-pci"),
             None => {
-                cmd.args(["-initrd", pick(INITRD_CORE, INITRD_FULL_BOOT)]);
+                cmd.args(["-initrd", boot_initrd()]);
             }
         }
+    } else if iso.is_some() {
+        // (42단계) ISO를 CD 드라이브(IDE 1번 버스)에 넣고 CD로 켜요. 데이터 디스크는 그대로 IDE 0번 버스 슬레이브.
+        cmd.args(["-drive", &format!("file={},media=cdrom,index=2,readonly=on", image), "-boot", "d"]);
     } else {
         // 부팅 디스크: IDE 0번 자리(주 버스 마스터)
         // snapshot=on: 부팅 이미지에 쓰는 것은 임시 파일로 가서 원본이 바뀌지 않고, QEMU 여러 대가 같이 열 수 있어요.
@@ -278,6 +305,30 @@ fn main() {
         exit(1);
     });
     exit(status.code().unwrap_or(1));
+}
+
+/// (42단계) tools/mkiso.py로 target/ferrox-<판>.iso를 만들어요. BIOS·UEFI 이미지에서는 부트로더만 가져오고,
+/// 커널은 심볼을 뺀 PVH 커널, 램디스크는 지금 판의 것(MYOS_INITRD_XZ=1이면 xz)을 넣어요.
+fn make_iso(project: &Path) -> PathBuf {
+    let edition = if core_profile() { "core" } else { "full" };
+    let out = project.join(format!("target/ferrox-{}.iso", edition));
+    let initrd = boot_initrd();
+    let initrd_name = if BUILT_XZ == "1" { "initrd.xz" } else { "initrd.img" };
+    let status = Command::new("python3")
+        .arg(project.join("tools/mkiso.py"))
+        .args(["--bios", pick(BIOS_CORE, BIOS_FULL), "--uefi", pick(UEFI_CORE, UEFI_FULL), "--out"])
+        .arg(&out)
+        // FAT 하나에 커널(PVH 커널: bootloader는 가상 주소만 봐요)과 램디스크를 한 벌만 넣고, ISO의 보통 파일도 그걸 가리켜요.
+        .args(["--kernel", VMLINUX_STRIP, "--ramdisk", initrd])
+        .arg("--file").arg(format!("vmlinux={}", VMLINUX_STRIP))
+        .arg("--file").arg(format!("{}={}", initrd_name, initrd))
+        .arg("--file").arg(format!("README.txt={}", project.join("rootfs/README.txt").display()))
+        .status();
+    if !status.map(|s| s.success()).unwrap_or(false) {
+        eprintln!("[run] ISO를 만들 수 없어요(python3 tools/mkiso.py)");
+        exit(1);
+    }
+    out
 }
 
 /// (32단계) MYOS_ROOT가 있으면 루트 이미지 (경로, 읽기 전용인지). microvm, pvh에서만 돼요.

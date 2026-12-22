@@ -1,7 +1,10 @@
-GNU Unifont 15.1.01 glyphs, used by kernel/src/unifont.bin (made by tools/mkfont.py
-from the Ubuntu package unifont 1:15.1.01: unifont.hex and unifont_all.hex).
-Only the glyphs were converted to a different file format and a subset was taken
-(plane 0 and U+1F000-1FAFF); the glyph shapes are unchanged.
+GNU Unifont 15.1.01 glyphs, used by c/fonts/unifont.bin and kernel/src/unifont-ko.bin
+(made by tools/mkfont.py from the Ubuntu package unifont 1:15.1.01: unifont.hex and
+unifont_all.hex). Only the glyphs were converted to a different file format and a subset
+was taken (c/fonts/unifont.bin: plane 0 and U+1F000-1FAFF, put in the full profile RAM disk
+as /usr/share/consolefonts/unifont.bin; kernel/src/unifont-ko.bin, stage 42: Latin, Greek,
+Cyrillic, punctuation, symbols, box drawing, Hangul and fullwidth forms, built into the
+kernel); the glyph shapes are unchanged.
 
 Copyright (C) 1998-2023 Roman Czyborra, Paul Hardy, Qianqian Fang, Andrew Miller,
 Johnnie Weaver, David Corbett, Jungshik Shin, Luis Alejandro Gonzalez Miranda,

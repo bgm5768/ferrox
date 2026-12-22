@@ -29,3 +29,17 @@ opt-level = 1
 
 [profile.release]
 panic = "abort"
+# (42단계) release 커널은 크기를 먼저 봐요(microVM에 내려받는 파일이라서).
+# 커널 크레이트만 "s"(크기 우선)로 줄이고, 한 덩어리(codegen-units = 1)로 묶어 LTO로 안 쓰는 코드를 버려요.
+# 기호표도 빼요(strip). 디버거로 따라갈 때는 debug 빌드를 써요.
+# 잰 숫자(TCG microvm, 다른 빌드가 같이 돌아 흔들림 있음): 코드(.text) 1.40 → 0.74 MB, strip한 커널 3.67 → 2.99 MB,
+# xz 1.06 → 0.93 MB. 로그인 시간·dd 20만 번·fork 200번·ls -R은 opt-level 3과 흔들림 안에서 같았어요.
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# 표준 라이브러리 쪽(core, alloc, compiler_builtins의 memcpy 등)은 속도를 위해 3으로 둬요.
+# 커널까지 "s"로 하면 시스템 호출(dd bs=1)이 약 1.4배 느려졌는데, 이것만 3으로 두니 원래 빠르기로 돌아왔어요.
+[profile.release.package."*"]
+opt-level = 3

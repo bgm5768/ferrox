@@ -621,6 +621,14 @@ impl FileSystem {
         }
     }
 
+    /// (42단계) 램디스크 이미지 그대로인(고친 적 없는) 파일이면 그 내용을 'static으로 줘요. 아니면 None.
+    pub fn static_data(&self, ino: usize) -> Option<&'static [u8]> {
+        match &self.inode(ino).ok()?.kind {
+            Kind::File(FileData::Static(s)) => Some(s),
+            _ => None,
+        }
+    }
+
     /// (40단계) 램디스크 이미지의 파일: 내용을 복사하지 않고 그 자리를 가리켜요.
     fn set_static(&mut self, ino: usize, bytes: &'static [u8]) -> Result<(), SysError> {
         if bytes.len() > MAX_FILE_SIZE {

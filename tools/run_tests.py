@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (41.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 41.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (42.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 42.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 41.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 42.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1281,7 +1281,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n41.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n42.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1858,7 +1858,9 @@ def stage30_main(m, check):
           bool(audit_find(audit_lines(out), ev="open", path="/etc/audit30", uid=1000, ret=-13))
           and "ermission denied" in out, out)
     out = m.run("grep '^lines' /proc/audit_status; echo off > /proc/audit; echo rc=$?; chmod 666 /proc/audit;"
-                " ls -l /proc/audit; /bin/true still-on-30; grep '^lines' /proc/audit_status; tail -n 3 /proc/audit") or ""
+                " ls -l /proc/audit; /bin/true still-on-30; grep '^lines' /proc/audit_status; tail -n 20 /proc/audit | grep still-on-30") or ""
+    # (42단계) 41단계부터 syslogd가 줄마다 /var/log/messages를 다시 열어서(감사 기록 한 줄씩), 끝 3줄만 보면 /bin/true 줄이 밀려나요.
+    # 고리 버퍼가 꽉 차면 줄이 계속 밀려서 grep으로 전체를 읽는 것도 믿을 수 없어요. 끝 20줄에서 찾아요.
     counts = [int(n) for n in re.findall(r"^lines\s+(\d+)", out, re.M)]
     check("audit log: even root cannot turn it off (writing /proc/audit fails, chmod fails, lines keep coming)",
           "rc=0" not in out and "-r--------" in out and len(counts) == 2 and counts[1] > counts[0]
@@ -2093,9 +2095,10 @@ su user -c 'cat /dev/rtc0 >/dev/null 2>&1 || echo user-rtc-denied; { echo 9000 >
 
 
 def unifont_glyph(cp):
-    """(37단계) kernel/src/unifont.bin에서 글자 모양을 꺼내요: 16줄, 줄마다 (16비트 값, 넓은 글자인가)."""
+    """(37단계) 전체 글꼴에서 글자 모양을 꺼내요: 16줄, 줄마다 (16비트 값, 넓은 글자인가).
+    (42단계) 전체 글꼴은 c/fonts/unifont.bin이에요(커널에는 작은 글꼴만, 전체판 램디스크에 이 파일)."""
     import struct
-    data = open(os.path.join(ROOT, "kernel", "src", "unifont.bin"), "rb").read()
+    data = open(os.path.join(ROOT, "c", "fonts", "unifont.bin"), "rb").read()
     count = struct.unpack_from("<I", data, 8)[0]
     page = struct.unpack_from("<H", data, 12 + (cp >> 8) * 2)[0]
     slots = 12 + 0x200 * 2
@@ -2290,9 +2293,9 @@ print('allowed38', ask('www.allowed.test'), conn())
 def stage38_main(m, check, host_port=None):
     """(38단계) 프로세스별 권한: 정책 파일(읽기·쓰기·실행·접속), 커널이 지키고 뗄 수 없어요. 서비스는 www-data로."""
     out = m.run("ps -o pid,user,args | grep -E '[c]epoll|[h]ttpd|[t]lsd' | while read p u a; do echo $u $a; grep ^name /proc/$p/policy; done; head -2 /etc/motd") or ""
-    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 41",
+    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 42",
           len(re.findall(r"^www-data\s", out, re.M)) >= 3 and not re.search(r"^root ", out, re.M)
-          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 41" in out, out)
+          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 42" in out, out)
     out = m.run("wget -q -O - http://127.0.0.1:8080/ | head -c 20; echo; wget -q -O - http://127.0.0.1:8081/ | grep -c Hello") or ""
     check("policy: the sandboxed web and www services still answer", "hello from my_os" in out and out.strip().endswith("1"), out)
     m.run("echo top > /root/s38; chmod 600 /root/s38; ln -sf /root/s38 /tmp/l38; rm -f /tmp/h38 /tmp/w38")
@@ -2885,6 +2888,76 @@ echo pipe40 $(dd if=/dev/zero bs=1M count=50 2>/dev/null | gzip -c | wc -c) $(se
             m.quit()
 
 
+def stage42_main(m, check):
+    """(42단계) 커널 안 글꼴은 한글·라틴만, 전체판은 램디스크의 전체 Unifont를 켤 때 읽어요."""
+    # 커널 기록(dmesg)은 시험 중에 넘쳐서 앞부분이 지워져요. 부팅 때 시리얼에 찍힌 줄로 봐요.
+    out = m.run("cat /etc/ferrox/edition; ls /usr/share/consolefonts/unifont.bin 2>/dev/null | wc -l", 30) or ""
+    loaded = "Console font: 59902 glyphs" in m.output()
+    words = out.split()[:1] + ["1" if loaded else "0"] + out.split()[1:2]
+    if words[:1] == ["full"]:
+        check("font (42): the full image loads the whole Unifont (59902 glyphs) from /usr/share/consolefonts at boot",
+              words[1:3] == ["1", "1"], out)
+    else:
+        check("font (42): the core image has no font file and keeps the Korean and Latin font inside the kernel",
+              words[1:3] == ["0", "0"], out)
+
+
+def stage42_tests(check, profiles):
+    """(42단계) xz로 압축한 램디스크를 커널이 풀어요(microvm), PC용 ISO가 BIOS와 UEFI로 켜져요."""
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "test_xz.py")], cwd=ROOT,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    last = (r.stdout.strip().splitlines() or [""])[-1]
+    check("xz (42): the kernel's xz decoder, built for the host, unpacks python lzma and xz files and rejects broken ones (%s)" % last,
+          r.returncode == 0 and last.endswith(" 0 failed"), r.stdout[-1500:])
+    saved = os.environ.get("MYOS_INITRD_XZ")
+    os.environ["MYOS_INITRD_XZ"] = "1"
+    # 스위치를 바꾸면 build.rs가 이미지를 다시 만들어요(시험판 램디스크 xz -9e가 수십 초). 기계를 띄우기 전에 미리 빌드해요.
+    subprocess.run(["cargo", "build", "-q"], cwd=ROOT, check=True)
+    try:
+        for profile, mem in (("core", "48M"), ("full", "128M")):
+            if profile not in profiles:
+                continue
+            m = SerialMachine([], {"MYOS_PROFILE": profile, "MYOS_MEM": mem})
+            try:
+                up = m.boot(300)
+                boot = m.output()
+                ms = re.search(r"\[boot\] xz initrd unpack: (\d+) ms", boot)
+                check("xz (42): the %s image boots in %s from an xz initrd (unpacked in %s ms)" % (profile, mem, ms.group(1) if ms else "?"),
+                      bool(up) and bool(ms) and "initrd: unpacked xz" in boot, boot[-1500:])
+                if up:
+                    out = m.run("cat /etc/ferrox/edition; md5sum /etc/motd | cut -c1-8; echo xz42 > /tmp/x; cat /tmp/x", 30) or ""
+                    check("xz (42, %s): files from the unpacked initrd read and a new file writes" % profile,
+                          out.split()[:1] == [profile] and out.split()[-1:] == ["xz42"], out)
+            finally:
+                m.quit()
+        if "core" in profiles:
+            saved_profile = os.environ.get("MYOS_PROFILE")
+            os.environ["MYOS_PROFILE"] = "core"
+            try:
+                for mode in ("iso", "iso-uefi"):
+                    disk = os.path.join(ROOT, "target", "test-disk-iso.img")
+                    if os.path.exists(disk):
+                        os.remove(disk)
+                    m = Machine(mode, disk)
+                    try:
+                        up = m.boot(240)
+                        out = (m.run("cat /etc/ferrox/edition; dmesg | grep -c 'initrd: unpacked xz'; ls /disk >/dev/null && echo disk42", 30) or "") if up else m.output()[-1500:]
+                        check("iso (42): the core ISO boots with %s from the CD (xz initrd inside) to a root shell"
+                              % ("BIOS" if mode == "iso" else "UEFI"), bool(up) and out.split()[:3] == ["core", "1", "disk42"], out)
+                    finally:
+                        m.quit()
+            finally:
+                if saved_profile is None:
+                    os.environ.pop("MYOS_PROFILE", None)
+                else:
+                    os.environ["MYOS_PROFILE"] = saved_profile
+    finally:
+        if saved is None:
+            os.environ.pop("MYOS_INITRD_XZ", None)
+        else:
+            os.environ["MYOS_INITRD_XZ"] = saved
+
+
 def stage41_main(m, check):
     """(41단계) 부팅 때 syslogd·klogd·crond, /var/log/messages, crontab, 시간대 자료(zoneinfo)."""
     # crond는 1분마다 보므로 crontab을 먼저 넣고 다른 것을 확인한 뒤 결과를 봐요.
@@ -3030,8 +3103,8 @@ def core_main(mode):
             sys.exit(1)
         print("booted the core image (%s). running commands:" % mode)
         out = m.run("cat /etc/ferrox/edition; uname -r; grep -E '^(root|user):' /etc/passwd | cut -d: -f7") or ""
-        check("core: /etc/ferrox/edition says core, uname 41.0-ferrox, root and user log in to ash (/bin/sh)",
-              out.split() == ["core", "41.0-ferrox", "/bin/sh", "/bin/sh"], out)
+        check("core: /etc/ferrox/edition says core, uname 42.0-ferrox, root and user log in to ash (/bin/sh)",
+              out.split() == ["core", "42.0-ferrox", "/bin/sh", "/bin/sh"], out)
         out = m.run("readlink /bin/ls; readlink /usr/bin/sort; ls --help 2>&1 | head -n 1") or ""
         check("core: ls and sort are busybox", out.split()[:2] == ["/bin/busybox", "/bin/busybox"] and "BusyBox" in out, out)
         out = m.run("for p in python3 git bash curl openssl sudo nano mandoc; do command -v $p || echo no-$p; done") or ""
@@ -3050,6 +3123,7 @@ def core_main(mode):
               "hello from my_os" in got and "Hello from my_os!" in got2, got[:200] + "\n" + got2[:200])
         out = m.run("free -m | head -n 2") or ""
         print("        (core, %s: %s)" % (mode, " ".join(out.split())))
+        stage42_main(m, check)
 
         # ---- 패키지로 받기 ----
         m.run("pkg repo 10.0.2.2 %d" % ports["ports"])
@@ -3115,6 +3189,7 @@ def core_main(mode):
             print("        (%s, microvm, %s: login %.3f s, kernel %.1f ms, memory in use %.1f MiB)"
                   % (profile, boot_time.accel(), login, kernel, mem / 1024))
     os.environ.pop("MYOS_PROFILE", None)
+    stage42_tests(check, ("core",))
     passed = sum(results)
     print("%d / %d passed" % (passed, len(results)))
     sys.exit(0 if passed == len(results) else 1)
@@ -3423,6 +3498,7 @@ def main():
         stage37_main(m, check)
         stage38_main(m, check, ports.get("repo"))
         stage41_main(m, check)
+        stage42_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
@@ -3494,6 +3570,7 @@ def main():
     stage32_tests(check)
     stage39_images(check)
     stage40_memory(check, ("core", "full"))
+    stage42_tests(check, ("core", "full"))
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)
