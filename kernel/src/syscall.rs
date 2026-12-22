@@ -797,7 +797,7 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         child.sigmask = parent.sigmask;
         // (19단계) 사용자, 세션, 실행 정보도 물려받아요.
         child.cred = parent.cred.clone();
-        child.cred.undo = crate::undo::forked(&parent.cred.undo); // (50단계)
+        child.cred.undo = crate::undo::forked_from(parent); // (50단계)
         child.sid = parent.sid;
         child.ctty = parent.ctty.clone();
         child.cmdline = parent.cmdline.clone();

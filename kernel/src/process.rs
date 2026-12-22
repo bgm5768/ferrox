@@ -165,7 +165,7 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
             scheduler::with_each(|t| {
                 if t.id == pid {
                     t.cred = built.cred.clone();
-                    t.cred.undo = crate::undo::forked(&built.cred.undo); // (50단계)
+                    t.cred.undo = crate::undo::forked(&built.cred.undo, |_| false); // (50단계)
                     t.cmdline = built.cmdline.clone();
                     t.exe = built.exe.clone();
                 }

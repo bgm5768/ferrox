@@ -1541,7 +1541,8 @@ def disk_full(base):
     d = fresh(base, "disk-full")
     must("mkdir a; for i in $(seq 60); do echo $i > a/$i; done; seq 20000 > b", d)
     before = snap(d + "/a"), snap(d + "/b")
-    c = K.run("rm -rf a; printf X | dd of=b bs=1 seek=50000 conv=notrunc 2>/dev/null; truncate -s 70000 b", cwd=d)
+    # strict: 디스크가 꽉 차도 이 기록은 안 밀려나요(보통 기록은 새로 쓰는 일에 자리를 내줘요. budget 상황이 봐요).
+    c = K.run("rm -rf a; printf X | dd of=b bs=1 seek=50000 conv=notrunc 2>/dev/null; truncate -s 70000 b", cwd=d, words="run strict")
     outside("dd if=/dev/zero of=fill bs=65536 2>/dev/null; dd if=/dev/zero of=fill2 bs=4096 2>/dev/null; true", d, 100)
     try:
         need(space(d)[0] == 0, "the disk is not full:", space(d))

@@ -249,6 +249,11 @@ fn writable(id: FileId) -> Result<(), SysError> {
     Ok(())
 }
 
+/// (50단계) 읽기 전용으로 마운트한 디스크 칸인가요
+pub fn disk_is_ro(slot: u8) -> bool {
+    DISK.lock().get(slot as usize).is_some_and(|d| d.ro)
+}
+
 /// 디스크 칸의 장치 번호
 pub fn disk_devno(slot: u8) -> u64 {
     DISK.lock().get(slot as usize).map(|d| d.devno).unwrap_or(DEV_DISK)
@@ -494,9 +499,6 @@ pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags:
             return if ro { Err(SysError::Invalid) } else { Ok(()) };
         };
         drop(t);
-        if ro {
-            crate::undo::leave_disk(slot, "remount")?; // (50단계)
-        }
         {
             let mut g = DISK.lock();
             let d = g.get_mut(slot as usize).ok_or(SysError::NoDevice)?;

@@ -429,6 +429,9 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
             _ => Handle::File { file, writable },
         },
         _ => {
+            if writable {
+                crate::undo::opened(file, &path); // (50단계)
+            }
             if writable && flags & O_TRUNC != 0 && m.mode & S_IFMT == S_IFREG {
                 vfs::set_size(file, 0)?;
             }
