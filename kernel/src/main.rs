@@ -59,6 +59,8 @@ mod font;
 mod unifont;
 mod wcwidth;
 mod xz;
+/// (43단계) flock(2) 파일 잠금
+mod flock;
 mod fs;
 mod gdt;
 mod interrupts;

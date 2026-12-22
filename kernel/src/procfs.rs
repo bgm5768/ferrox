@@ -724,8 +724,25 @@ pub fn readlink(id: ProcId) -> Result<String, SysError> {
         K_THREAD_SELF => Ok(format!("{}/task/{}", crate::scheduler::current_tgid(), crate::scheduler::current_id())),
         K_MOUNTS => Ok(String::from("self/mounts")),
         K_PEXE => Ok(gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?.exe),
-        K_PCWD => Ok(gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?.cwd),
-        K_PROOT => Ok(String::from("/")),
+        // (43단계) chroot한 프로세스의 cwd·root: 진짜 루트에서 보는 사람에게는 진짜 경로로 보여요.
+        // 읽는 쪽이 chroot 안이면 root는 "/", cwd는 그 프로세스가 아는 그대로예요(밖의 경로를 알려 주지 않아요).
+        K_PCWD | K_PROOT => {
+            let info = gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?;
+            let outside = crate::vfs::cred().root.is_none();
+            let root = match (&info.cred.root, outside) {
+                (Some(r), true) => r.path.clone(),
+                _ => String::from("/"),
+            };
+            if id.kind == K_PROOT {
+                Ok(root)
+            } else if root == "/" {
+                Ok(info.cwd)
+            } else if info.cwd == "/" {
+                Ok(root)
+            } else {
+                Ok(format!("{}{}", root, info.cwd))
+            }
+        }
         K_PFDN => {
             let info = gather(id.pid as u64, id.arg == 1, true).ok_or(SysError::NotFound)?;
             info.fds.into_iter().find(|(n, _)| *n == id.arg as usize).map(|(_, s)| s).ok_or(SysError::NotFound)

@@ -130,11 +130,20 @@ pub struct Cred {
     pub umask: u32,
     /// (38단계) 정책(프로세스별 권한). 붙이면 fork·스레드·exec가 그대로 물려받고 뗄 수 없어요.
     pub policy: Option<alloc::sync::Arc<crate::policy::Layers>>,
+    /// (43단계) chroot로 바꾼 루트. None이면 진짜 루트예요. fork·스레드·exec가 그대로 물려받아요.
+    pub root: Option<alloc::sync::Arc<Chroot>>,
+}
+
+#[derive(Debug)]
+/// (43단계) chroot로 바꾼 루트: 그 디렉터리와 진짜 루트에서 본 경로(/proc/PID/root, 기록용)
+pub struct Chroot {
+    pub id: FileId,
+    pub path: String,
 }
 
 impl Cred {
     pub const fn root() -> Cred {
-        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022, policy: None }
+        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022, policy: None, root: None }
     }
     pub fn in_group(&self, gid: u32) -> bool {
         self.egid == gid || self.groups.contains(&gid)
@@ -692,7 +701,14 @@ pub fn walk_as(path: &str, follow_last: bool, c: &Cred) -> Result<Walked, SysErr
     }
     let must_be_dir = path.ends_with('/') && path.len() > 1;
     let mut comps = split(path);
-    let mut stack: Vec<FileId> = vec![root_id()];
+    // (43단계) chroot한 프로세스는 그 디렉터리에서 시작해요. ".."도, 절대 경로 심볼릭 링크도 여기 밑으로는 못 나가요
+    // (스택 맨 아래 칸이 그 루트라서요). 경로는 모두 글자로 기억하니까, chroot 전에 연 디렉터리 번호나
+    // 지금 디렉터리도 새 루트 안에서 다시 풀려요. 그래서 리눅스와 달리 그런 것으로도 빠져나갈 수 없어요.
+    let top = match &c.root {
+        Some(r) => r.id,
+        None => root_id(),
+    };
+    let mut stack: Vec<FileId> = vec![top];
     let mut links = 0;
     while let Some(name) = comps.pop_front() {
         let cur = *stack.last().unwrap();

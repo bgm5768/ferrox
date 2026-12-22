@@ -3005,6 +3005,30 @@ python3 -c "import zoneinfo, datetime; print('py41', datetime.datetime(2026, 7, 
 
 
 
+def stage43_main(m, check):
+    """(43단계) chroot(2)와 apk가 쓰는 시스템 호출(*at, flock, 링크, mmap, 설치 스크립트를 chroot 안에서)."""
+    out = m.run("capk > /tmp/capk.out 2>&1; echo rc=$?; grep -c '^ok ' /tmp/capk.out; grep '^FAIL' /tmp/capk.out | head -n 5", 120) or ""
+    check("chroot (43): capk runs the calls apk makes (mkdirat, flock, renameat, fchownat, linkat, mmap, chroot + install script) without a failure",
+          out.split()[:2] == ["rc=0", "34"], out)
+    # 긴 명령은 키보드 콘솔(BIOS·UEFI)에서 깨지기 쉬워서 파일로 넣어요.
+    script = b"""cd /tmp
+chroot /tmp/capk-r /bin/sh -c 'cd /; cd ../../..; echo pwd43 $(busybox pwd); echo ls43 $(busybox ls /)'
+chroot /tmp/capk-r /bin/sh -c 'busybox cat /etc/ferrox/edition 2>/dev/null || echo edition43 none'
+su user -c 'chroot /tmp/capk-r /bin/sh -c true' >/dev/null 2>&1; echo user43 $?
+sandbox -r / -w /tmp -x / -- chroot /tmp/capk-r /bin/sh -c true >/dev/null 2>&1; echo pol43 $?
+grep '"ev":"chroot"' /proc/audit | grep '"ret":0' | tail -n 1
+"""
+    out = (m.run("sh /tmp/t43.sh; rm -f /tmp/t43.sh", 60) or "") if put_file(m, "/tmp/t43.sh", script) else "put_file failed"
+    ls = re.search(r"^ls43 (.*)$", out, re.M)
+    check("chroot (43): a shell inside chroot sees only the new root (cd .. stays at /, no /etc/ferrox outside)",
+          "pwd43 /" in out and bool(ls) and "lib" in ls.group(1).split() and "proc" not in ls.group(1).split()
+          and "edition43 none" in out, out)
+    check("chroot (43): a normal user and a process inside a policy are refused; the audit log has a chroot line with \"root\"",
+          bool(re.search(r"^user43 [1-9]", out, re.M)) and bool(re.search(r"^pol43 [1-9]", out, re.M))
+          and '"root":"/tmp/capk-r"' in out, out)
+    m.run("rm -rf /tmp/capk-r /tmp/capk.out", 60)
+
+
 def stage39_images(check):
     """(39단계) 빌드한 램디스크 세 개(핵심판, 전체판, 시험판)를 이 컴퓨터에서 열어 봐요."""
     import size_report

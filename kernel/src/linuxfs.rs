@@ -517,6 +517,40 @@ pub fn sys_fchdir(fd: u64) -> SysResult {
     }
 }
 
+/// (43단계) chroot(2): 이 프로세스(스레드 모두)의 루트를 path로 바꿔요. root만, 정책 밖에서만 돼요.
+/// - 경로 풀기(vfs::walk_as)가 새 루트에서 시작하고 ".."과 절대 경로 링크도 그 밑에서 멈춰요.
+/// - 리눅스와 달리 지금 디렉터리를 새 루트("/")로 옮겨요. 경로를 글자로 기억해서, 옛 지금 디렉터리를
+///   새 루트 안에서 다시 풀면 엉뚱한 곳이 되니까요. 보통 프로그램(busybox chroot, apk)은 어차피 바로 chdir("/")해요.
+/// - 정책(38단계) 안에서는 EPERM이에요. 정책의 경로 규칙은 진짜 경로라서, 루트를 바꾸면 규칙을 비켜 갈 수 있어요.
+pub fn sys_chroot(ptr: u64) -> SysResult {
+    let p = path_at(AT_FDCWD, ptr)?;
+    let c = vfs::cred();
+    if c.euid != 0 || crate::policy::active() {
+        return Err(SysError::Perm);
+    }
+    let id = vfs::walk(&p, true)?.id;
+    let m = vfs::meta(id)?;
+    if !m.is_dir() {
+        return Err(SysError::NotDir);
+    }
+    if !vfs::permitted(&m, &c, vfs::X_OK) {
+        return Err(SysError::Access);
+    }
+    let canon = vfs::canonical(&p)?;
+    let real = match &c.root {
+        Some(r) if canon == "/" => r.path.clone(),
+        Some(r) if r.path == "/" => canon,
+        Some(r) => alloc::format!("{}{}", r.path, canon),
+        None => canon,
+    };
+    let root = Some(alloc::sync::Arc::new(vfs::Chroot { id, path: real }));
+    scheduler::with_group(|t| {
+        t.cred.root = root.clone();
+        t.cwd = String::from("/");
+    });
+    Ok(0)
+}
+
 pub fn sys_getcwd(ptr: u64, size: u64) -> SysResult {
     let cwd = scheduler::with_current(|t| t.cwd.clone());
     if cwd.len() + 1 > size as usize {
@@ -988,7 +1022,8 @@ pub fn c_text(ptr: u64) -> Result<String, SysError> {
 
 /// mount(source, target, fstype, flags, data). root만 할 수 있어요.
 pub fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> SysResult {
-    if vfs::cred().euid != 0 {
+    // (43단계) chroot 안에서는 마운트를 못 해요(마운트 표는 진짜 루트 기준 경로로 적어요).
+    if vfs::cred().euid != 0 || vfs::cred().root.is_some() {
         return Err(SysError::Perm);
     }
     crate::policy::deny_admin("mount")?;
@@ -1016,7 +1051,7 @@ pub fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -
 }
 
 pub fn sys_umount2(target: u64, flags: u64) -> SysResult {
-    if vfs::cred().euid != 0 {
+    if vfs::cred().euid != 0 || vfs::cred().root.is_some() {
         return Err(SysError::Perm);
     }
     crate::policy::deny_admin("umount")?;

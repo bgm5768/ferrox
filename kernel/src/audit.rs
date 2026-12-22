@@ -156,8 +156,8 @@ pub fn field(out: &mut String, key: &str, value: &str) {
 
 /// 지금 프로세스 정보로 몸통을 시작해요.
 fn head(ev: &str) -> String {
-    let (pid, ppid, uid, euid, name, pol) = crate::scheduler::with_current(|t| {
-        (t.tgid, t.parent, t.cred.uid, t.cred.euid, t.name.clone(), crate::policy::audit_tag(&t.cred.policy))
+    let (pid, ppid, uid, euid, name, pol, root) = crate::scheduler::with_current(|t| {
+        (t.tgid, t.parent, t.cred.uid, t.cred.euid, t.name.clone(), crate::policy::audit_tag(&t.cred.policy), t.cred.root.as_ref().map(|r| r.path.clone()))
     });
     let mut s = String::with_capacity(160);
     s.push_str("\"t\":");
@@ -171,6 +171,10 @@ fn head(ev: &str) -> String {
     if let Some((pname, id)) = pol {
         field(&mut s, "policy", &pname);
         let _ = write!(s, ",\"sbx\":{}", id);
+    }
+    // (43단계) chroot 안 프로세스: 아래 경로들은 이 루트 안 기준이에요.
+    if let Some(r) = root {
+        field(&mut s, "root", &r);
     }
     let _ = write!(s, ",\"ev\":\"{}\"", ev);
     s
