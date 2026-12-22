@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""52단계: tools/secret_proxy.py 시험. VM 없이 호스트에서만, 몇 초면 끝나요.
+"""52단계: tools/secret_proxy.py 시험. VM 없이 호스트에서만, 30초쯤이면 끝나요.
 
     python3 tools/test_secret_proxy.py
 
+(느린 손님이 정말 10초 뒤에 끊기는지 보느라 그만큼은 기다려요.)
 127.0.0.1에 가짜 upstream을 띄우고 진짜 프로그램(secret_proxy.py serve)을 따로 띄워서, 공격하는 쪽처럼 불러 봐요.
 키는 모두 여기서 지어낸 가짜예요. 바깥 인터넷은 쓰지 않아요.
 FakeUpstream은 VM까지 켜는 시험(tools/stage52_tests.py)도 같이 써요.
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -33,7 +35,8 @@ KEY_A = "sk-FAKE52a-0123456789abcdefghijklmnopqrstuvwxyz"
 KEY_H = "fake-52-header-key-ABCDEFGHIJKLMNOP"
 KEY_G = "ghp_FAKE52gitgitgitgitgitgitgitgitgit"
 KEY_ODD = "odd/52+\"q'uote\\s&<tag>=FAKE~0123"
-KEYS = (KEY_A, KEY_H, KEY_G, KEY_ODD)
+KEY_N = "fake-52-name-key-0123456789-ABCDEFGH"      # 36글자라서 base64로 바꿔도 끝에 =가 없어요
+KEYS = (KEY_A, KEY_H, KEY_G, KEY_ODD, KEY_N)
 
 
 class FakeUpstream(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -44,6 +47,7 @@ class FakeUpstream(socketserver.ThreadingMixIn, socketserver.TCPServer):
     def __init__(self, git_dir=None, tls=None):
         self.seen = []                      # [{"method", "target", "headers": [(이름, 값)], "body"}]
         self.gate = threading.Event()       # SSE 시험: 손님이 첫 사건을 받아야 다음 사건을 보내요
+        self.done = threading.Event()       # /long이 연결을 붙잡고 있는 것을 그만두게
         self.git_dir = git_dir
         socketserver.TCPServer.__init__(self, ("127.0.0.1", 0), UpstreamHandler)
         if tls:
@@ -111,6 +115,15 @@ class UpstreamHandler(socketserver.StreamRequestHandler):
             self.reply(302, [("Location", "http://127.0.0.1.evil.test/v1/next"), ("Content-Length", "0")])
         elif path.endswith("/short"):       # 100바이트라고 하고 5바이트만 보내고 끊기
             self.reply(200, [("Content-Length", "100")], b"12345")
+        elif path.endswith("/long"):        # 둘로 나눠서 보내고, 약속보다 더 보내고, 연결도 바로 끊지 않기
+            self.reply(200, [("Content-Length", "300000")], b"a" * 100000)
+            time.sleep(0.05)
+            self.wfile.write(b"b" * 200000 + b"EXTRA")
+            self.wfile.flush()
+            self.server.done.wait(5)
+        elif path.endswith("/names"):
+            key = auth.split()[-1]
+            self.reply(200, [("X-" + key, "1"), (base64.b64encode(key.encode()).decode(), "2"), (key.encode().hex(), "3"), ("X-After", "ok"), ("Content-Length", "0")])
         elif path.endswith("/switch"):
             self.reply(101, [("Upgrade", "x")])
         elif self.server.git_dir and ".git/" in path:
@@ -137,13 +150,13 @@ class UpstreamHandler(socketserver.StreamRequestHandler):
 class Proxy:
     """진짜 프로그램을 따로 띄워요. 출력은 모두 모아서 끝에 키가 없는지 봐요."""
 
-    def __init__(self, folder, config, env, args=(), port=0):
+    def __init__(self, folder, config, env, args=(), port=0, program=(PROXY,)):
         self.folder = folder
         self.log = os.path.join(folder, "proxy.log")
         self.err = os.path.join(folder, "proxy.err")
         path = write_config(folder, config)
         with open(self.err, "ab") as err:
-            self.proc = subprocess.Popen([sys.executable, PROXY, "serve", "--config", path, "--port", str(port), "--log", self.log] + list(args),
+            self.proc = subprocess.Popen([sys.executable] + list(program) + ["serve", "--config", path, "--port", str(port), "--log", self.log] + list(args),
                                          env=dict(os.environ, **env), stdout=subprocess.PIPE, stderr=err)
         atexit.register(self.proc.kill)     # 시험이 중간에 죽어도 프록시가 남지 않게
         self.out = ""
@@ -285,6 +298,18 @@ def scrubber_tests(check):
     speed = len(data) / 1e6 / (time.time() - t)
     check("scrubber: binary data passes unchanged (%.0f MB/s)" % speed, n == len(data))
 
+    class Busy(sp.Scrubber):
+        """켤 때 재는 동안 다섯 번에 네 번은 다른 일에 밀리는 컴퓨터"""
+        calls = 0
+
+        def _where(self, data):
+            Busy.calls += 1
+            time.sleep(0.02 if Busy.calls % 5 else 0)
+            return sp.Scrubber._where(self, data)
+
+    cost = Busy(s.table).cost * 65536
+    check("scrubber: a busy moment while calibrating does not make the proxy slow for good", 0 < cost < 0.02, "%.4f s for 64 KiB" % cost)
+
 
 def scrub_with(sp, key, token):
     return sp.Scrubber(dict(zip(sp.encodings(key, ("bearer",)), sp.encodings(token, ("bearer",)))))
@@ -315,6 +340,13 @@ def config_tests(check, folder):
           all(c == 2 and "Traceback" not in o for c, o in outs), [(i, o) for i, (c, o) in enumerate(outs) if c != 2])
     outs = [run(good, env={"FAKE52": v}) for v in ("short", "has space in the key", "line\nbreak-0123456789", "k" * 20 + "\r")]
     check("check: short keys and keys with spaces or line breaks are refused", all(c == 2 for c, _ in outs), outs)
+    git = "service g\n  preset github-git\n  secret env:FAKE52\n"
+    push = "allow%s POST */git-receive-pack\n"
+    outs = [re.findall(r"^  allow    (.*)$", run(t)[1], re.M) for t in (git, git + "  " + push % "+", git.replace("  preset", "  " + push % "+" + "  preset"),
+                                                                       git + "  " + push % "", git + "  allow GET /x\n  allow+ GET /y\n")]
+    pull = ["GET */info/refs", "POST */git-upload-pack"]
+    check("check: 'allow+' adds to the preset's allow lines, 'allow' replaces them",
+          outs == [pull, pull + ["POST */git-receive-pack"], ["POST */git-receive-pack"] + pull, ["POST */git-receive-pack"], ["GET /x", "GET /y"]], outs)
     keyfile = os.path.join(folder, "keyfile")
     with open(keyfile, "w") as f:
         f.write(KEY_A + "\n")
@@ -362,7 +394,7 @@ service closed
   secret env:FAKE_A
   env CLOSED_KEY=${token}
 """
-KEY_ENV = {"FAKE_A": KEY_A, "FAKE_H": KEY_H, "FAKE_G": KEY_G, "FAKE_O": KEY_ODD}
+KEY_ENV = {"FAKE_A": KEY_A, "FAKE_H": KEY_H, "FAKE_G": KEY_G, "FAKE_O": KEY_ODD, "FAKE_N": KEY_N}
 
 
 def proxy_tests(check, folder):
@@ -393,11 +425,17 @@ def proxy_tests(check, folder):
         r = p.get("/git/a/b.git/info/refs?service=git-upload-pack", {"Authorization": basic})
         want = "Basic " + base64.b64encode(("x-access-token:" + KEY_G).encode()).decode()
         check("Basic: the token is the password, the upstream gets the configured user", r[0] == 200 and dict(up.seen[-1]["headers"])["Authorization"] == want, up.seen[-1])
-        tries = [{}, {"Authorization": "Bearer nope"}, {"Authorization": "Bearer " + main[:-1]}, {"Authorization": "Bearer " + main + "x"},
+        got = []
+        for scheme in ("token", "Token", "TOKEN", "bearer"):
+            got.append((p.get("/main/v1/models", {"Authorization": scheme + " " + main})[0], dict(up.seen[-1]["headers"])["Authorization"]))
+        check("'Authorization: token ...' (PyGithub, Octokit) works like Bearer, in any case", got == [(200, "Bearer " + KEY_A)] * 4, got)
+        tries = [{}, {"Authorization": "Bearer nope"}, {"Authorization": "token " + main[:-1]}, {"Authorization": "tokens " + main}, {"Authorization": "Bearer " + main[:-1]}, {"Authorization": "Bearer " + main + "x"},
                  {"Authorization": "Bearer " + head}, {"Authorization": main}, {"Authorization": "Basic %%%"}, {"X-Api-Key": main},
                  {"Cookie": "token=" + main}, {"Authorization": "Bearer " + p.session}]
         got = [untouched(lambda: p.get("/main/v1/models", h)) for h in tries] + [untouched(lambda: p.get("/main/v1/models?token=" + main))]
         check("a wrong, missing, truncated or other service's token gets 401 and nothing goes upstream", got == [401] * len(got), got)
+        r = p.get("/main/v1/models", {"Authorization": "Bearer fxs_main_from-before-the-restart"})
+        check("the 401 for an old token says how to connect the VM again", b"secrets connect HOST:PORT NEW-SESSION" in r[2] and b"restarted" in r[2], r)
         r = p.get("/git/a/b.git/info/refs")
         check("a Basic service asks for a password (WWW-Authenticate), a Bearer one does not", r[0] == 401 and r[1].get("www-authenticate", "").startswith("Basic ")
               and "www-authenticate" not in p.get("/main/v1/models")[1], r)
@@ -540,6 +578,18 @@ def proxy_tests(check, folder):
                untouched(lambda: p.request("POST", "/main/v1/x", dict(auth, **{"Content-Length": "99999999999"}))),
                p.request("POST", "/main/v1/x", auth, b"a" * 102400)[0]]
         check("body limit: 413 over 100K (also chunked), 200 at the limit", got == [413, 413, 413, 200], got)
+        s = socket.create_connection(("127.0.0.1", p.port), 10)
+        got = b""
+        try:
+            s.sendall(("POST /main/v1/x HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nContent-Length: 200000\r\n\r\n" % main).encode())
+            for _ in range(5):              # 2.5초에 걸쳐 다 보낸 다음에야 답을 읽는 손님
+                time.sleep(0.5)
+                s.sendall(b"a" * 40000)
+            got = s.recv(65536)
+        except OSError as e:
+            got = str(e).encode()
+        s.close()
+        check("a slow client that sends its whole over-limit body still gets to read the 413", got.startswith(b"HTTP/1.1 413 "), got)
         got = [p.get("/odd/x", {"Authorization": "Bearer " + odd})[0] for _ in range(2)]
         r = p.get("/odd/x", {"Authorization": "Bearer " + odd})
         check("rate limit: the 4th request in a minute gets 429 with Retry-After", got == [200, 200] and r[0] == 429 and 0 < int(r[1]["retry-after"]) <= 61, (got, r))
@@ -597,6 +647,88 @@ def proxy_tests(check, folder):
     check("the session is not in the log or in error answers", p.session not in logs + errs + b"\n".join(refused).decode("latin-1"))
 
 
+# 3.11.7과 3.12.1까지의 http.client.HTTPResponse.read1: 읽은 만큼 length를 줄이지 않아요. 그런 파이썬인 것처럼 프록시를 띄워요.
+OLD_READ1 = """
+import http.client, sys
+def read1(self, n=-1):
+    if self.fp is None or self._method == "HEAD":
+        return b""
+    if self.chunked:
+        return self._read1_chunked(n)
+    if self.length is not None and (n < 0 or n > self.length):
+        n = self.length
+    result = self.fp.read1(n)
+    if not result and n:
+        self._close_conn()
+    return result
+http.client.HTTPResponse.read1 = read1
+sys.path.insert(0, %r)
+import secret_proxy
+sys.exit(secret_proxy.main())
+""" % HERE
+
+
+def answer_tests(check, folder):
+    """답의 길이와 머리: 새 파이썬의 read1과 옛 read1 둘 다로"""
+    text = "service n\n  upstream http://127.0.0.1:%d\n  auth bearer\n  secret env:FAKE_N\n  allow * *\n  env N=${token}\n"
+    for name, program in (("this Python's", (PROXY,)), ("an old Python's", ("-c", OLD_READ1))):
+        up = FakeUpstream()
+        up.gate.set()
+        p = Proxy(folder, text % up.port, KEY_ENV, program=program)
+        auth = {"Authorization": "Bearer " + p.env["N"]}
+        started = time.time()
+        r = p.get("/n/long", auth)
+        took = time.time() - started
+        short, sse, plain = p.get("/n/short", auth), p.get("/n/sse", auth), p.get("/n/x", auth)
+        check("read1 of %s http.client: a Content-Length answer arrives whole and ends there, a short one is cut short" % name,
+              r[0] == 200 and r[3] and r[2] == b"a" * 100000 + b"b" * 200000 and took < 3 and not short[3] and sse[3] and sse[2].count(b"event") == 3 and plain[3],
+              (r[0], r[3], len(r[2]), took, short, sse, plain))
+        up.done.set()
+        r = p.get("/n/names", auth)
+        text_ = json.dumps(sorted(r[1].items())).lower()
+        left = [f for f in (KEY_N, base64.b64encode(KEY_N.encode()).decode(), KEY_N.encode().hex()) if f.lower() in text_]
+        check("the whole head of an answer is scrubbed, and it stays a valid head (%s http.client)" % name,
+              r[0] == 200 and not left and r[1].get("x-after") == "ok" and "x-" + p.env["N"].lower() in r[1] and all(re.match(r"[a-z0-9_-]+\Z", n) for n in r[1]), r)
+        p.stop()
+        up.shutdown()
+
+
+def crowd_test(check, folder):
+    """말 없는 손님과 한 글자씩 보내는 손님이 자리 64개를 다 차지해요."""
+    up = FakeUpstream()
+    p = Proxy(folder, "service a\n  upstream http://127.0.0.1:%d\n  auth bearer\n  secret env:FAKE_A\n  allow * *\n  env A=${token}\n" % up.port, KEY_ENV)
+    auth = {"Authorization": "Bearer " + p.token("a")}
+    started = time.time()
+    idle = [socket.create_connection(("127.0.0.1", p.port), 30) for _ in range(64)]
+    time.sleep(0.5)
+    t = time.time()
+    got = [p.get("/a/x", auth) for _ in range(100)]
+    took = time.time() - t
+    logged = [l for l in p.log_lines() if l["status"] == 503]
+    check("all 64 places taken: the next clients get 503 at once (100 of them in %.2f s) and a log line" % took,
+          all(r[0] == 503 and r[1].get("retry-after") and b"too many connections" in r[2] for r in got) and took < 5
+          and len(logged) == 100 and logged[0].get("error") == "connections", (took, got[0], logged[:2]))
+    drip = b""
+    while not drip and time.time() - started < 30:      # 하나는 0.2초마다 한 글자씩 보내요
+        try:
+            idle[0].sendall(b"G")
+            idle[0].settimeout(0.2)
+            drip = idle[0].recv(4096) or b"closed"
+        except socket.timeout:
+            pass
+        except OSError as e:
+            drip = str(e).encode()
+    took = time.time() - started
+    time.sleep(1.5)
+    r = p.get("/a/x", auth)
+    check("a client that sends its head slowly is stopped after 10 s (408, %.1f s), and the places are free again" % took,
+          drip.startswith(b"HTTP/1.1 408 ") and 9 < took < 15 and r[0] == 200, (drip, took, r))
+    for s in idle:
+        s.close()
+    p.stop()
+    up.shutdown()
+
+
 def other_user_test(check, folder):
     """ps로 세션을 본 다른 사용자(nobody)가 대역 토큰을 받아 가려고 해요. root로 돌릴 때만 해 볼 수 있어요."""
     if not hasattr(os, "geteuid") or os.geteuid() != 0 or not os.path.exists("/proc/net/tcp"):
@@ -624,7 +756,8 @@ def other_run_tests(check, folder):
     time.sleep(1.6)
     r2, r3 = p.get("/a/x", {"Authorization": "Bearer " + first}), p.get("/_ferrox/env", {"X-Ferrox-Session": p.session})
     p.stop()
-    check("--ttl: after the time is up the token and the session stop working", (r1[0], r2[0], r3[0]) == (200, 401, 401) and b"expired" in r2[2], (r1, r2, r3))
+    check("--ttl: after the time is up the token and the session stop working", (r1[0], r2[0], r3[0]) == (200, 401, 401)
+          and all(b"expired" in r[2] and b"secrets connect HOST:PORT NEW-SESSION" in r[2] for r in (r2, r3)), (r1, r2, r3))
     p = Proxy(folder, text.replace(str(up.port), str(dead.port)), KEY_ENV, ["--host", "0.0.0.0"])
     r = p.get("/a/x", {"Authorization": "Bearer " + p.token("a")})
     again = p.token("a")
@@ -642,6 +775,12 @@ def other_run_tests(check, folder):
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     s.close()
     check("a port already in use is an error, not a silent share", out.returncode == 1 and b"cannot start" in out.stderr, out)
+    outs = [subprocess.run([sys.executable, PROXY, "serve", "--config", path] + a, env=dict(os.environ, **KEY_ENV), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for a in (["--port", "99999"], ["--port", "-1"], ["--port", "0", "--log", "/nonexistent/dir/log"], ["--port", "0", "--log", folder])]
+    check("a bad --port or --log is one line, not a traceback", all(o.returncode in (1, 2) and o.stderr.count(b"\n") == 1 and not o.stdout for o in outs), outs)
+    import secret_proxy as sp
+    got = [sp.vm_address(types.SimpleNamespace(server_address=a)) for a in (("127.0.0.1", 1), ("0.0.0.0", 2), ("192.168.7.5", 3), ("fd00::5", 4, 0, 0))]
+    check("the printed address is one the VM can use, also with --host", got == ["10.0.2.2:1", "10.0.2.2:2", "192.168.7.5:3", "[fd00::5]:4"], got)
     up.shutdown()
 
 
@@ -680,7 +819,7 @@ def main():
 
     started = time.time()
     scrubber_tests(check)
-    for group in (config_tests, proxy_tests, other_run_tests, other_user_test, tls_tests):
+    for group in (config_tests, proxy_tests, answer_tests, crowd_test, other_run_tests, other_user_test, tls_tests):
         folder = tempfile.mkdtemp(prefix="secret-proxy-test-")
         try:
             group(check, folder)

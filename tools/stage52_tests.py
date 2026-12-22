@@ -5,7 +5,7 @@
     python3 tools/stage52_tests.py core       핵심판만
 
 tools/run_tests.py도 stage52_tests(check)를 불러요. 키는 모두 지어낸 가짜이고, 바깥 인터넷은 쓰지 않아요.
-프록시만 따로 보는 시험은 tools/test_secret_proxy.py(VM 없이 몇 초)예요.
+프록시만 따로 보는 시험은 tools/test_secret_proxy.py(VM 없이 30초쯤)예요.
 """
 
 import base64
@@ -154,6 +154,10 @@ def vm_tests(check, profile, up, proxy):
         check("%s: 'secrets' lists services and variable names, no values" % name, "openai: OPENAI_BASE_URL OPENAI_API_KEY" in out and "github-git: git" in out
               and "fxs_" not in out, out)
 
+        out = m.run("env -i /bin/sh -c 'echo before52 [$OPENAI_API_KEY]; eval \"$(secrets env)\"; echo after52 $OPENAI_BASE_URL $OPENAI_API_KEY'") or ""
+        check("%s: a shell that is not a login shell (cron, ssh host command) has the variables after eval \"$(secrets env)\"" % name,
+              "before52 []" in out and "after52 %s/openai/v1 %s" % (url, token) in out, out)
+
         # 2. 부르기
         real = ("Authorization", "Bearer " + KEY_A)
         before = len(up.seen)
@@ -227,6 +231,28 @@ def by_hand_tests(check, proxy):
         m.quit()
 
 
+def down_tests(check, proxy):
+    """프록시가 꺼져 있는데 ferrox.secrets=로 켠 VM: 로그인마다 2초씩 기다리지 않아요. 나중에 손으로 이으면 돼요."""
+    with socket.socket() as s:          # 아무도 듣지 않는 포트
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    m = boot("ferrox.secrets=10.0.2.2:%d,old-session" % port, "core")
+    seconds = lambda text: [60 * int(a) + float(b) for a, b in re.findall(r"^real\s+(\d+)m ([\d.]+)s", text, re.M)]
+    try:
+        up_ok = m.boot(120)
+        out = (m.run("for i in 1 2 3 4 5 6 7 8 9 10; do [ -e /run/ferrox/secrets.failed ] && break; sleep 1; done; svc stop secrets; ls -A /run/ferrox; "
+                     "cat /var/log/secrets.log; time sh -lc 'echo in52 [$OPENAI_API_KEY]'; rm /run/ferrox/secrets.failed; time sh -lc 'echo in52 again'", 60) or "") if up_ok else ""
+        took = seconds(out)
+        check("secrets (52): the proxy is down: a login shell does not wait (%.2f s; 2 s without the mark secrets.failed), the log says what to do" % (took + [-1])[0],
+              re.search(r"^secrets.failed$", out, re.M) and "secrets connect HOST:PORT NEW-SESSION" in out and "in52 []" in out
+              and len(took) == 2 and took[0] < 1.5 and took[1] >= 2, out)
+        out = m.run("touch /run/ferrox/secrets.failed; secrets connect 10.0.2.2:%d %s; ls -A /run/ferrox; sh -lc 'echo in52 $OPENAI_API_KEY'" % (proxy.port, proxy.session)) or ""
+        check("secrets (52): 'secrets connect' with the new session removes the mark, and new login shells have the variables",
+              "secrets.failed" not in out and re.search(r"^secrets.env$", out, re.M) and "in52 " + proxy.token("openai") in out, out)
+    finally:
+        m.quit()
+
+
 def stage52_tests(check, profiles=("full", "core")):
     folder = tempfile.mkdtemp(prefix="stage52-")
     up = proxy = None
@@ -236,6 +262,7 @@ def stage52_tests(check, profiles=("full", "core")):
         for profile in profiles:
             vm_tests(check, profile, up, proxy)
         by_hand_tests(check, proxy)
+        down_tests(check, proxy)
         proxy.stop()
         with open(proxy.log) as f, open(proxy.err) as e:
             text = proxy.out + f.read() + e.read()
