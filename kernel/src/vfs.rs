@@ -1172,7 +1172,12 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, SysError> {
     if is_dir(id)? {
         return Err(SysError::IsDir);
     }
-    let mut data = vec![0u8; size(id)?];
+    // (53단계) 자리가 없으면 오류예요: 메모리가 거의 찼을 때 프로그램을 띄우거나, 실행 비트를 단 아주 큰 파일을
+    // 실행하는 것만으로 커널이 멈추면 안 돼요.
+    let size = size(id)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(size).map_err(|_| SysError::NoMemory)?;
+    data.resize(size, 0);
     let n = read(id, 0, &mut data)?;
     data.truncate(n);
     Ok(data)

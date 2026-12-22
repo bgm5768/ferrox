@@ -520,6 +520,9 @@ impl Big {
         crate::smp::shootdown(memory::kernel_l4(), None);
         memory::flush_all();
         while self.ndirty > 0 {
+            if self.nclean == RANGES {
+                self.join();
+            }
             self.ndirty -= 1;
             let r = self.dirty[self.ndirty];
             if self.nclean < RANGES {
@@ -527,6 +530,25 @@ impl Big {
                 self.nclean += 1;
             } // 자리가 없으면 그 가상 주소는 버려요(512 GiB라 넉넉해요).
         }
+        self.join();
+    }
+
+    /// (53단계) 맞닿은 자리를 하나로 이어요. 잇지 않으면 쪼개진 조각만 남아 목록이 차고, 새 주소만 쓰게 되면서
+    /// 페이지 테이블이 프로그램 실행 1000번에 1.4 MiB씩 늘었어요.
+    fn join(&mut self) {
+        let n = self.nclean;
+        self.clean[..n].sort_unstable();
+        let mut last = 0;
+        for i in 1..n {
+            let (start, pages) = self.clean[i];
+            if self.clean[last].0 + self.clean[last].1 * PAGE_SIZE == start {
+                self.clean[last].1 += pages;
+            } else {
+                last += 1;
+                self.clean[last] = (start, pages);
+            }
+        }
+        self.nclean = if n == 0 { 0 } else { last + 1 };
     }
 
     fn give_back(&mut self, start: u64, pages: u64) {
