@@ -740,8 +740,12 @@ fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, target: u64) -> SysR
             return Err(SysError::NoMemory);
         }
         // (38단계) 정책 안에서는 실행할 수 있는 새 메모리를 만들 수 없어요.
-        if r.flags != 0 && r.flags & memory::NO_EXECUTE == 0 && crate::policy::active() {
-            return Err(crate::policy::deny_new_exec(old));
+        // (51단계) 서명된 프로그램만 도는 곳에서도요.
+        if r.flags != 0 && r.flags & memory::NO_EXECUTE == 0 {
+            if crate::policy::active() {
+                return Err(crate::policy::deny_new_exec(old));
+            }
+            crate::signed::check_new_exec(old)?;
         }
         if !vm::within_limits(new_len - old_len, r.flags & WRITABLE != 0, None) {
             return Err(SysError::NoMemory);

@@ -505,6 +505,12 @@ pub fn access_mm(tid: u64) -> Result<(MmRef, bool), SysError> {
     Ok((MmRef::of(t).ok_or(SysError::Perm)?, own))
 }
 
+/// (51단계) 이 태스크의 정책
+pub fn policy_of(tid: u64) -> Option<alloc::sync::Arc<crate::policy::Layers>> {
+    let guard = SCHED.lock();
+    guard.as_ref().unwrap().tasks.iter().find(|t| t.id == tid).and_then(|t| t.cred.policy.clone())
+}
+
 /// 감사 기록용: 태스크 이름
 pub fn name_of(tid: u64) -> Option<String> {
     let guard = SCHED.lock();

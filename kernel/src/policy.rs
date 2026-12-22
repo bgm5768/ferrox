@@ -195,7 +195,12 @@ fn deny(layers: &Layers, who: &Policy, op: &str, what: &str) -> SysError {
 
 /// (51단계) 서명된 프로그램만 실행하라는 정책이 하나라도 쌓여 있나요?
 pub fn requires_signed() -> bool {
-    active() && current().is_some_and(|l| l.list.iter().any(|p| p.signed))
+    active() && requires_signed_in(&current())
+}
+
+/// (51단계) 어떤 태스크의 정책(cred.policy)이 그런가요?
+pub fn requires_signed_in(layers: &Option<Arc<Layers>>) -> bool {
+    layers.as_ref().is_some_and(|l| l.list.iter().any(|p| p.signed))
 }
 
 /// (51단계) 그 규칙이 막은 것을 정책의 "막은 횟수"에도 더해요. 기록 줄은 signed.rs가 남겨요.

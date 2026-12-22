@@ -2,6 +2,7 @@
 //   cptrace            모두
 //   cptrace 이름 ...   고른 것만
 // 도우미로 자기 자신을 다시 실행할 때: cptrace @exit N, cptrace @euid, cptrace @policy PID
+// (51단계) cptrace @signed PID: 서명된 프로그램만 도는 곳에서는 남을 보기만 하고 고치지 못해요. PID 0이면 내 자식에게 해 봐요.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -917,6 +918,42 @@ static void t_killclone(void) {
 
 // ---- (38단계) 정책 안에서: tools/stage48_ptrace.py가 sandbox로 불러요. 인자는 정책 밖 프로세스 번호 ----------
 
+static int denied(long rc) { return rc == -1 && errno == EACCES; }
+static void c_loop(void *a) { for (;;) raw0(SYS_getppid); }
+
+static void signed_main(int outside) {
+    pid_t p = outside;
+    if (!p) {
+        p = traced(c_loop, NULL);
+        ck("signed_traceme", p > 0, "");
+    } else {
+        ck("signed_attach", pt(PTRACE_ATTACH, p, 0, 0) == 0 && stopped_by(wstat(p), SIGSTOP), "errno %d", errno);
+    }
+    struct user_regs_struct r, now;
+    memset(&r, 0, sizeof r);
+    ck("signed_getregs", pt(PTRACE_GETREGS, p, 0, (long)&r) == 0 && r.rip && r.rsp, "errno %d", errno);
+    long text = 0, data = 0, v = 0;
+    ck("signed_peek", peek(p, (void *)r.rip, &text) == 0 && peek(p, (void *)r.rsp, &data) == 0, "errno %d", errno);
+    ck("signed_poketext", denied(pt(PTRACE_POKETEXT, p, r.rip, 0xcccccccccccccccc)), "errno %d", errno);
+    ck("signed_pokedata", denied(pt(PTRACE_POKEDATA, p, r.rsp, ~data)), "errno %d", errno);
+    struct iovec io = { &r, sizeof r };
+    ck("signed_setregs", denied(pt(PTRACE_SETREGS, p, 0, (long)&r)) && denied(pt(PTRACE_SETREGSET, p, 1, (long)&io)), "errno %d", errno);
+    ck("signed_pokeuser", denied(pt(PTRACE_POKEUSER, p, offsetof(struct user, regs.rip), r.rip)), "errno %d", errno);
+    char buf[8] = { 0 };
+    struct iovec l = { buf, 8 }, far = { (void *)r.rsp, 8 };
+    ck("signed_vm_readv", process_vm_readv(p, &l, 1, &far, 1, 0) == 8 && !memcmp(buf, &data, 8), "errno %d", errno);
+    ck("signed_vm_writev", denied(process_vm_writev(p, &l, 1, &far, 1, 0)), "errno %d", errno);
+    ck("signed_unchanged", peek(p, (void *)r.rip, &v) == 0 && v == text && peek(p, (void *)r.rsp, &v) == 0 && v == data
+       && pt(PTRACE_GETREGS, p, 0, (long)&now) == 0 && !memcmp(&r, &now, sizeof r), "");
+    // strace가 하는 일은 그대로 돼요.
+    ck("signed_syscall_stop", pt(PTRACE_SETOPTIONS, p, 0, PO_SYSGOOD) == 0 && pt(PTRACE_SYSCALL, p, 0, 0) == 0 && (outside || stopped_by(wstat(p), SIGTRAP | 0x80)), "errno %d", errno);
+    // 내 메모리에 쓰는 것은 남을 고치는 게 아니에요.
+    long mine = 1, want = 51;
+    struct iovec from = { &want, 8 }, to = { &mine, 8 };
+    ck("signed_self", process_vm_writev(getpid(), &from, 1, &to, 1, 0) == 8 && mine == 51, "errno %d", errno);
+    if (!outside) reap(p);
+}
+
 static int policy_main(int outside) {
     long v = 0;
     ck("policy_outside_attach", pt(PTRACE_ATTACH, outside, 0, 0) == -1 && errno == EPERM, "");
@@ -960,6 +997,8 @@ int main(int argc, char **argv) {
     counts = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (argc > 2 && !strcmp(argv[1], "@policy")) {
         policy_main(atoi(argv[2]));
+    } else if (argc > 2 && !strcmp(argv[1], "@signed")) {
+        signed_main(atoi(argv[2]));
     } else {
         for (unsigned i = 0; i < sizeof tests / sizeof *tests; i++) {
             int want = argc == 1;

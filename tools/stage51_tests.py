@@ -213,6 +213,11 @@ def unsigned_lines(out, **want):
     return audit_find(audit_lines(out), ev="unsigned", **want)
 
 
+def ptrace_ok(out):
+    """cptrace가 실패 없이 끝난 횟수"""
+    return 0 if re.search(r"^(FAIL|skip) ", out, re.M) else len(re.findall(r"^cptrace: [1-9]\d* ok, 0 fail", out, re.M))
+
+
 def csecure_ok(out, what):
     return re.search(r"csecure %s: (\d+) of \1 checks passed" % what, out) is not None
 
@@ -269,6 +274,9 @@ rm -rf /tmp/m51
 
         out = m.run("sandbox -S -n c51 -r / -x / -w /tmp -- csecure signed", 60) or ""
         check("signed (51): csecure signed inside 'sandbox -S': no new code from anonymous, written or shared memory, a memfd or a copy", csecure_ok(out, "signed"), out)
+        out = m.run("sandbox -S -n t51 -r / -x / -w /tmp -- sleep 300 & sp=$!; sleep 1; cptrace @signed $sp; kill -9 $sp; cptrace text", 60) or ""
+        check("signed (51): a process inside 'sandbox -S' cannot be changed with ptrace from outside either (only looked at); other processes still can",
+              ptrace_ok(out) == 2, out)
         out = m.run("su user -c 'csecure sharedro; csecure sharedro /bin/busybox'", 60) or ""
         check("signed (51): a normal user cannot turn a read-only shared mapping of a root-owned file into a writable one (csecure sharedro)",
               len(re.findall(r"csecure sharedro: (\d+) of \1 checks passed", out)) == 2 and "WRITABLE" not in out, out)
@@ -320,6 +328,10 @@ cat /proc/signed
         out = m.run("csecure signed", 60) or ""
         check("%s: csecure signed: no new code from anonymous, written or shared memory, a memfd or a copy in /tmp" % name, csecure_ok(out, "signed"), out)
 
+        out = m.run("cptrace @signed 0; cptrace seize strace attach; grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 20", 90) or ""
+        check("%s: ptrace and process_vm_writev can look at another process but not change its memory or registers; what strace needs still works" % name,
+              ptrace_ok(out) == 2 and bool(unsigned_lines(out, how="ptrace", mode="enforce", ret=-13)) and bool(unsigned_lines(out, how="process_vm_writev", ret=-13)), out)
+
         out = www.run(m, "a51.sh", ATTACK + "grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 60\ncat /proc/signed\n", 180)
         r, st = Results(out), status(out)
         check("%s: a copy of busybox in /tmp and a copied dynamic program are refused, although their contents are the image's" % name, r.refused("copy", "dynamic"), out)
@@ -364,6 +376,9 @@ def log_vm(check):
               re.search(r"csecure: all \d+ checks passed", out) is not None and st.get("mode") == ["log"] and bool(unsigned_lines(out, how="memory", mode="log", ret=0)), out)
         out = www.run(m, "a51.sh", ATTACK + "grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 60\ncat /proc/signed\n", 180)
         r, st = Results(out), status(out)
+        got = m.run("cptrace text; grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 5", 60) or ""
+        check("%s: writing into another process's code with ptrace works and is written down as how=ptrace with ret 0" % name,
+              ptrace_ok(got) == 1 and bool(unsigned_lines(got, how="ptrace", mode="log", ret=0)), got)
         # 여기서 모두 돌아야, enforce에서 막힌 까닭이 서명이라고 말할 수 있어요.
         check("%s: everything that enforce refuses does run here (copies, script, loader, LD_PRELOAD, dlopen, ctypes callbacks, tmpfs over /bin, changed programs)" % name,
               r.ran("copy", "script", "preload", "dlopen", "callback", "over-bin") and r.ran("dynamic", text="dynamic linking works") and "dynamic linking works" in r["loader"][1]

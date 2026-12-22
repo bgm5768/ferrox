@@ -724,8 +724,10 @@ fn parse_siginfo(b: &[u8]) -> (u64, SigInfo) {
 }
 
 /// 남의 메모리나 레지스터를 고치는 일: 정책 안에서는 안 돼요(감사 기록에 남아요).
-fn may_modify() -> Result<(), SysError> {
-    crate::policy::deny_admin("ptrace-write")
+/// (51단계) 서명된 프로그램만 도는 곳에서도 안 돼요(코드를 고쳐 넣는 길이에요).
+fn may_modify(tid: u64) -> Result<(), SysError> {
+    crate::policy::deny_admin("ptrace-write")?;
+    crate::signed::check_modify(tid, "ptrace")
 }
 
 /// 대상의 레지스터 등을 봐도 되나요? (요청마다)
@@ -830,7 +832,7 @@ fn sys_ptrace(request: u64, pid: i64, addr: u64, data: u64) -> SysResult {
             Ok(0)
         }
         SETSIGINFO => {
-            may_modify()?;
+            may_modify(tid)?;
             let b = crate::syscall::user_bytes(data, 128)?;
             let new = parse_siginfo(b);
             stopped(tid, |t| {
@@ -849,7 +851,7 @@ fn sys_ptrace(request: u64, pid: i64, addr: u64, data: u64) -> SysResult {
             if addr != 8 {
                 return Err(SysError::Invalid);
             }
-            may_modify()?;
+            may_modify(tid)?;
             let mask = crate::linux::read_u64(data)? & !scheduler::UNBLOCKABLE_BITS;
             stopped(tid, |t| {
                 match t.saved_mask.as_mut() {
@@ -867,7 +869,7 @@ fn sys_ptrace(request: u64, pid: i64, addr: u64, data: u64) -> SysResult {
             Ok(0)
         }
         SETREGS => {
-            may_modify()?;
+            may_modify(tid)?;
             let mut b = [0u8; REGS_BYTES];
             b.copy_from_slice(crate::syscall::user_bytes(data, REGS_BYTES as u64)?);
             stopped(tid, |t| write_regs(t, &regs_from(&b))).map(|_| 0)
@@ -894,7 +896,7 @@ fn sys_ptrace(request: u64, pid: i64, addr: u64, data: u64) -> SysResult {
             if addr % 8 != 0 || addr >= USER_AREA {
                 return Err(SysError::Io);
             }
-            may_modify()?;
+            may_modify(tid)?;
             let i = addr as usize / 8;
             stopped(tid, |t| {
                 if i >= REGS {
@@ -915,7 +917,7 @@ fn sys_ptrace(request: u64, pid: i64, addr: u64, data: u64) -> SysResult {
             Ok(0)
         }
         POKETEXT | POKEDATA => {
-            may_modify()?;
+            may_modify(tid)?;
             let mm = tracing::stopped_mm(tid)?;
             write_all(&mm, addr, &data.to_le_bytes(), true).map_err(|e| if e == SysError::NoMemory { e } else { SysError::Io })?;
             Ok(0)
@@ -935,7 +937,7 @@ fn check_options(data: u64) -> Result<(), SysError> {
 }
 
 fn set_fpu(tid: u64, b: &[u8; 512]) -> SysResult {
-    may_modify()?;
+    may_modify(tid)?;
     if !fpu_ok(b) {
         return Err(SysError::Invalid);
     }
@@ -963,7 +965,7 @@ fn regset(tid: u64, which: u64, iov: u64, set: bool) -> SysResult {
         return Err(SysError::Invalid);
     }
     if set {
-        may_modify()?;
+        may_modify(tid)?;
         let src = alloc::vec::Vec::from(crate::syscall::user_bytes(base, n as u64)?);
         if which == NT_PRSTATUS {
             stopped(tid, |t| {
@@ -1180,6 +1182,7 @@ fn sys_process_vm(pid: i64, lvec: u64, lcount: u64, rvec: u64, rcount: u64, flag
     let own = tracing::access_mm(pid as u64)?.1;
     if write && !own {
         crate::policy::deny_admin("process_vm_writev")?;
+        crate::signed::check_modify(pid as u64, "process_vm_writev")?;
     }
     let mut buf = alloc::vec![0u8; VM_CHUNK.min(total) as usize];
     let mut done = 0u64;

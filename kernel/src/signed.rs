@@ -362,6 +362,18 @@ pub fn check_new_exec(addr: u64) -> Result<(), SysError> {
     }
 }
 
+/// 다른 프로세스(tid)의 메모리나 레지스터를 고치기: ptrace의 쓰기와 process_vm_writev(48단계).
+/// ptrace는 읽기만 되는 코드 페이지에도 쓸 수 있어서, 허락하면 믿는 프로그램 안에 아무 코드나 넣을 수 있어요.
+/// 보기만 하는 것(strace)은 그대로 돼요. 부르는 쪽이 밖에 있어도 대상이 require signed 정책 안이면 막아요.
+pub fn check_modify(tid: u64, op: &str) -> Result<(), SysError> {
+    let scope = match scope() {
+        Scope::Off | Scope::Log if crate::policy::requires_signed_in(&crate::scheduler::tracing::policy_of(tid)) => Scope::Policy,
+        Scope::Off => return Ok(()),
+        s => s,
+    };
+    refuse(scope, op, &format!("(pid {})", tid), None)
+}
+
 // ---------------------------------------------------------------------------
 // 서명된 파일 목록
 // ---------------------------------------------------------------------------
