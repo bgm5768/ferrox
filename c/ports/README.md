@@ -12,13 +12,17 @@ OS 이미지를 만들 때 `build.rs`가 이 파일들을 넣어요.
 | `bin/visudo` | `/usr/sbin/visudo` | sudo 1.9.17p2 | 0.4 MB |
 | `bin/dropbearmulti` | `/usr/sbin/dropbear`, `/usr/bin/ssh`(= `dbclient`), `scp`, `dropbearkey`, `dropbearconvert` | dropbear 2026.95 (21단계, zlib을 안에 넣음) | 0.5 MB |
 | `bin/sftp-server` | `/usr/libexec/sftp-server` | OpenSSH 10.2p1의 sftp-server만 (21단계, OpenSSL 없이) | 0.2 MB |
-| `bin/curl` | `/usr/bin/curl` | curl 8.23.0 + mbedTLS 3.6.7 + zlib (21단계) | 1.5 MB |
+| `bin/curl` | `/usr/bin/curl` | curl 8.23.0 (21단계). 45단계부터 `lib/libcurl.so.4`(OpenSSL)를 써요 | 0.2 MB |
 | `bin/tlsd` | `/usr/sbin/tlsd` | Ferrox의 HTTPS 앞단 서버(`src/tlsd.c`, 이 저장소에서 새로 씀) + mbedTLS 3.6.7 (21단계) | 0.7 MB |
 | `bin/ca-certificates.crt` | `/etc/ssl/certs/ca-certificates.crt` | 모질라 루트 인증서 112개 (우분투 ca-certificates 20261130의 certdata.txt를 변환) | 0.2 MB |
-| `bin/git` | `/usr/bin/git`, `git-upload-pack`, `git-receive-pack`, `git-upload-archive` | git 2.43.0 (27단계, zlib을 안에 넣음) | 3.0 MB |
-| `bin/python3` | `/usr/bin/python3`, `python`, `python3.12` | CPython 3.12.3 (27단계, 확장 모듈 86개를 안에 넣음, libffi 3.4.6·SQLite 3.45.1·zlib 포함) | 10.2 MB |
+| `bin/git` | `/usr/bin/git`, `git-upload-pack`, `git-receive-pack`, `git-upload-archive`, `git-remote-http(s)` | git 2.43.0 (27단계). 45단계부터 https 도우미와 합쳐서, 그 이름으로 불리면 `lib/git-remote-curl.so`를 불러요 | 2.9 MB |
+| `bin/python3` | `/usr/bin/python3`, `python`, `python3.12` | CPython 3.12.3 (27단계, 확장 모듈 86개를 안에 넣음, libffi 3.4.6·SQLite 3.45.1·zlib 포함). 45단계부터 OpenSSL은 `lib/`의 것을 써요 | 10.4 MB |
 | `bin/coreutils` | `/usr/bin/coreutils`, 그리고 `ls`, `cp`, `sort`, `date`, `df`, `stat`, `timeout` 등 98개 이름의 심볼릭 링크 | GNU coreutils 9.7 (28단계, 프로그램 하나에 모두) | 1.4 MB |
 | `bin/python312.zip` | `/usr/lib/python312.zip` | CPython 3.12.3 표준 라이브러리 513개 모듈(.pyc, `src/pyzip.py`로 묶음) | 4.2 MB |
+| `bin/openssl` | `/usr/bin/openssl` | OpenSSL 3.5.5의 `openssl` 명령 (31단계). 45단계부터 `lib/`의 libssl·libcrypto를 써요 | 1.0 MB |
+| `bin/lib/libcrypto.so.3`, `libssl.so.3` | `/usr/lib/` (핵심판은 `libs` 패키지로 `/disk/lib/`) | (45단계) OpenSSL 3.5.5. python3, openssl, curl, git이 한 벌을 나눠 써요 | 5.7 MB, 1.0 MB |
+| `bin/lib/libcurl.so.4`, `libz.so.1` | 같은 곳 | (45단계) libcurl 8.23.0(OpenSSL로), zlib 1.3.1 | 0.7 MB, 0.1 MB |
+| `bin/lib/git-remote-curl.so` | `/usr/lib/` (핵심판은 `git` 패키지로 `/disk/lib/`) | (45단계) git의 https 도우미(remote-curl.c, http.c). git이 https 주소를 볼 때만 불러요 | 0.1 MB |
 
 `man/`에는 각 프로그램이 함께 내는 설명서 원본(`bash.1`, `nano.1`, `man.1`, `sudo.8`, `sudoers.5`, `visudo.8` ...)이 있어요.
 `build.rs`가 `/usr/share/man/manN/`에 넣고, 빌드하는 컴퓨터에서 `makewhatis`를 돌려 `mandoc.db`(apropos 목록)도 만들어요.
@@ -40,6 +44,7 @@ musl-gcc, make, xz, wget(또는 curl), 리눅스 커널 헤더가 필요해요. 
 - **dropbear**: `MULTI=1 STATIC=1`로 프로그램 다섯 개를 파일 하나에. `localoptions.h`로 명령 경로, `sftp-server` 위치, `ssh` 클라이언트 이름만 바꿨어요. 기록 파일(utmp, wtmp, lastlog)은 꺼요.
 - **sftp-server**: OpenSSH를 `--without-openssl`로 설정하고 `make sftp-server`만 해요. 요즘 `scp`(OpenSSH 9.0부터), WinSCP, 윈도우의 `scp`가 SFTP로 파일을 옮겨서 필요해요.
 - **mbedTLS**: `make -C library`로 라이브러리 세 개(`libmbedtls.a`, `libmbedx509.a`, `libmbedcrypto.a`)만. 설정은 기본값(TLS 1.2와 1.3).
+- **같이 쓰는 라이브러리(45단계, `build.sh shared`)**: 위에서 만든 OpenSSL `.a`를 `.so`로 묶고(`-Bsymbolic`, 켤 때 찾는 이름이 적어요), curl을 OpenSSL로 다시 만들어 `libcurl.so`로 묶고, python3·openssl·curl·git을 그걸 쓰게 다시 링크해요. 새로 받는 소스는 없어요. 실행 파일과 라이브러리의 RUNPATH는 `$ORIGIN/../lib`(라이브러리는 `$ORIGIN`)라서 `/usr/bin` → `/usr/lib`, `/disk/bin` → `/disk/lib`를 찾아요. git은 `git.o`와 `remote-curl.o`의 `cmd_main` 이름을 바꾸고 `src/git-multicall.c`로 골라요. https 쪽(`remote-curl.c`, `http.c`, `http-walker.c`)은 `-fPIC`로 다시 컴파일해 `git-remote-curl.so`로 따로 두고 그때만 `dlopen`해요. 그래서 `git status` 같은 명령은 libcurl·OpenSSL을 올리지 않아요. tlsd는 아직 mbedTLS예요.
 - **curl**: mbedTLS와 zlib으로, http(s), ftp(s), ws(s), file만 켜요. Ferrox에 아직 eventfd가 없어서 `ac_cv_func_eventfd=no`로 파이프를 쓰게 해요. 믿는 인증서는 `/etc/ssl/certs/ca-certificates.crt`.
 - **ca-certificates.crt**: 이 컴퓨터의 인증서 목록은 쓰지 않아요. 우분투 `ca-certificates` 원본의 `mozilla/certdata.txt`를 함께 들어 있는 `certdata2pem.py`로 바꿔서(`blacklist.txt`도 따라요) 하나로 이어 붙여요.
 - **tlsd**: `src/tlsd.c` 하나. 처음 켤 때 ECDSA P-256 키와 자체 서명 인증서(10년+, 이름 localhost, ferrox, 127.0.0.1)를 만들고, 연결마다 fork해서 TLS를 풀어 127.0.0.1:8081로 넘겨요.

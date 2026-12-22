@@ -38,7 +38,9 @@ TINY_CORE = {
 # 램디스크 안의 경로 -> 묶음 이름. 위에서부터 처음 맞는 것.
 GROUPS = [
     ("python", ("/usr/bin/python3", "/usr/lib/python312.zip", "/usr/lib/python3.12", "/usr/bin/pip", "/usr/bin/pip3", "/usr/bin/pip3.12")),
-    ("git", ("/usr/bin/git", "/usr/libexec/git-core", "/usr/share/git-core")),
+    ("git", ("/usr/bin/git", "/usr/lib/git-remote-curl.so", "/usr/libexec/git-core", "/usr/share/git-core")),
+    # (45단계) 같이 쓰는 라이브러리: python3, openssl, curl, git이 한 벌을 나눠 써요.
+    ("shared libs", ("/usr/lib/libcrypto.so.3", "/usr/lib/libssl.so.3", "/usr/lib/libcurl.so.4", "/usr/lib/libz.so.1")),
     ("openssl", ("/usr/bin/openssl", "/etc/ssl/openssl.cnf")),
     ("curl", ("/usr/bin/curl",)),
     ("coreutils", ("/usr/bin/coreutils",)),

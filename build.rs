@@ -189,17 +189,27 @@ fn main() {
         }
         Err(_) => println!("cargo:warning=c/ports/bin/openssl is missing: openssl is left out (run sh c/ports/build.sh openssl)"),
     }
+    // (45단계) 같이 쓰는 라이브러리: OpenSSL(libcrypto, libssl), libcurl(OpenSSL로), zlib.
+    // 전에는 python3, openssl, curl, git-remote-http가 저마다 OpenSSL이나 mbedTLS를 안에 넣었어요.
+    // 이제 /usr/lib에 한 벌만 두고 같이 써요. 프로그램의 RUNPATH($ORIGIN/../lib)와 musl의 기본 자리(/usr/lib)가 여기예요.
+    // git-remote-curl.so는 git의 https 도우미예요(git이 https 주소를 볼 때만 dlopen해요).
+    for name in ["libcrypto.so.3", "libssl.so.3", "libcurl.so.4", "libz.so.1", "git-remote-curl.so"] {
+        match fs::read(ports.join("lib").join(name)) {
+            Ok(data) => {
+                entries.insert(format!("/usr/lib/{}", name), file(0o755, data));
+            }
+            Err(_) => println!("cargo:warning=c/ports/bin/lib/{} is missing: python3, openssl, curl and git need it (run sh c/ports/build.sh)", name),
+        }
+    }
     // (31단계) git의 http·https 전송: git이 https://... 주소를 보면 git-remote-https를 불러요(libcurl).
     // git이 하위 프로그램을 찾는 자리(exec-path)는 /usr/libexec/git-core예요.
-    match fs::read(ports.join("git-remote-http")) {
-        Ok(data) => {
-            entries.insert("/usr/libexec/git-core/git-remote-http".to_string(), file(0o755, data));
-            for link in ["git-remote-https", "git-remote-ftp", "git-remote-ftps"] {
-                entries.insert(format!("/usr/libexec/git-core/{}", link),
-                               Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"git-remote-http".to_vec() });
-            }
+    // (45단계) 도우미는 git과 합쳤어요. git이 부른 이름을 보고 /usr/lib/git-remote-curl.so를 불러 도우미로 돌아요.
+    // 그래서 이 이름들은 git을 가리키는 링크예요.
+    if ports.join("git").exists() {
+        for link in ["git-remote-http", "git-remote-https", "git-remote-ftp", "git-remote-ftps"] {
+            entries.insert(format!("/usr/libexec/git-core/{}", link),
+                           Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/usr/bin/git".to_vec() });
         }
-        Err(_) => println!("cargo:warning=c/ports/bin/git-remote-http is missing: git has no https (run sh c/ports/build.sh git)"),
     }
     // (27단계) git: 하위 명령은 대부분 git 안에 있어요. ssh로 clone/push할 때 상대가 부르는 이름도 git으로 이어요.
     match fs::read(ports.join("git")) {
@@ -511,6 +521,8 @@ const FULL_ONLY: &[&str] = &[
     "/usr/bin/nano", "/usr/bin/mandoc", "/usr/bin/sudo", "/usr/sbin/visudo", "/usr/sbin/dropbearmulti",
     "/usr/bin/curl", "/usr/sbin/tlsd", "/usr/bin/openssl", "/usr/bin/git", "/usr/bin/python3", "/usr/bin/coreutils",
     "/usr/bin/pip", "/usr/bin/pip3", "/usr/bin/pip3.12",
+    // (45단계) 같이 쓰는 라이브러리. 핵심판에서는 libs 패키지가 /disk/lib에 깔아요.
+    "/usr/lib/libcrypto.so.3", "/usr/lib/libssl.so.3", "/usr/lib/libcurl.so.4", "/usr/lib/libz.so.1", "/usr/lib/git-remote-curl.so",
     // 그 프로그램들만 쓰는 설정과 시작 스크립트
     "/etc/sudoers", "/etc/pip.conf", "/etc/gitconfig", "/sbin/sshd-start", "/sbin/https-start",
     "/etc/ferrox/policy/https.policy",
