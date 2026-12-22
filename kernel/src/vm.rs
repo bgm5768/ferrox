@@ -77,7 +77,7 @@ pub fn page_down(a: u64) -> u64 {
 }
 
 pub fn page_up(a: u64) -> u64 {
-    (a + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
+    a.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
 /// 구역 목록에서 [start, end)를 빼요. 걸친 구역은 잘라서 남는 부분만 남겨요.

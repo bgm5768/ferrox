@@ -385,13 +385,13 @@ const PF_X: u32 = 1; // 실행 가능
 const PF_W: u32 = 2; // 쓰기 가능
 
 fn read_u16(b: &[u8], at: usize) -> Result<u16, SysError> {
-    b.get(at..at + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    b.get(at..).and_then(|s| s.get(..2)).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
 }
 fn read_u32(b: &[u8], at: usize) -> Result<u32, SysError> {
-    b.get(at..at + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    b.get(at..).and_then(|s| s.get(..4)).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
 }
 fn read_u64(b: &[u8], at: usize) -> Result<u64, SysError> {
-    b.get(at..at + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    b.get(at..).and_then(|s| s.get(..8)).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
 }
 
 /// 올린 프로그램에 대해 스택(보조 벡터)에 적어 줄 것들
@@ -454,8 +454,11 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
     let mut phdr = None;
     let mut interp = None;
     for i in 0..ph_count {
-        let ph = ph_offset + i * ph_size;
+        let ph = ph_offset.checked_add(i * ph_size).ok_or(SysError::BadExec)?;
         let kind = read_u32(elf, ph)?;
+        if elf.len() - ph < 56 {
+            return Err(SysError::BadExec); // (48단계) 항목이 파일 밖으로 나가요.
+        }
         if kind == PT_INTERP {
             // (26단계) 로더 경로: 파일 안의 글자(끝에 NUL). 절대 경로만 받아요.
             let offset = read_u64(elf, ph + 8)? as usize;
@@ -463,7 +466,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
             if size < 2 || size > 256 {
                 return Err(SysError::BadExec);
             }
-            let bytes = elf.get(offset..offset + size).ok_or(SysError::BadExec)?;
+            let bytes = elf.get(offset..).and_then(|s| s.get(..size)).ok_or(SysError::BadExec)?;
             let text = core::str::from_utf8(bytes.split(|&b| b == 0).next().unwrap_or(b"")).map_err(|_| SysError::BadExec)?;
             if !text.starts_with('/') {
                 return Err(SysError::BadExec);
@@ -473,7 +476,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
             continue;
         }
         if kind == PT_PHDR {
-            phdr = Some(read_u64(elf, ph + 16)? + bias);
+            phdr = Some(read_u64(elf, ph + 16)?.wrapping_add(bias));
         }
         if kind != PT_LOAD {
             continue; // LOAD가 아닌 항목(스택 설정 정보 등)은 건너뛰어요.
@@ -489,7 +492,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
         if vaddr < USER_START || end > vm::MMAP_BASE || filesz > memsz {
             return Err(SysError::BadExec);
         }
-        let file_bytes = elf.get(offset..offset + filesz as usize).ok_or(SysError::BadExec)?;
+        let file_bytes = elf.get(offset..).and_then(|s| s.get(..filesz as usize)).ok_or(SysError::BadExec)?;
         // 프로그램 헤더 표가 이 구역 안에 들어 있으면, 메모리에서 그 주소를 알 수 있어요(AT_PHDR).
         if phdr.is_none() && offset <= ph_offset && ph_offset < offset + filesz as usize {
             phdr = Some(vaddr + (ph_offset - offset) as u64);
