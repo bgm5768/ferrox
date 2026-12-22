@@ -239,9 +239,11 @@ static int sharedro_checks(const char *path) {
         return 1;
     }
     printf("  (%s: owner %d, mode %o; running as uid %d)\n", path, (int)st.st_uid, (unsigned)st.st_mode & 07777, (int)geteuid());
-    int wr = open(path, O_RDWR);
-    check(wr < 0 && errno == EACCES, "shared: this user cannot open the file for writing");
-    if (wr >= 0) close(wr);
+    if (geteuid() != 0) { /* root는 언제나 열 수 있어요. */
+        int wr = open(path, O_RDWR);
+        check(wr < 0 && errno == EACCES, "shared: this user cannot open the file for writing");
+        if (wr >= 0) close(wr);
+    }
     unsigned char first = 0;
     check(pread(fd, &first, 1, 0) == 1, "shared: this user can read the file");
     /* 두 쪽을 붙여요. 파일이 짧으면 둘째 쪽은 건드리지 않아요(파일 끝 뒤는 붙어 있지 않아요). */
