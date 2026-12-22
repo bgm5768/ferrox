@@ -46,6 +46,8 @@ import json
 import shutil
 import glob
 
+from stage52_tests import stage52_tests
+
 # (19단계) ash의 프롬프트. root는 "root@ferrox:~# ", 다른 사용자는 "$ "예요.
 PROMPT = r"(root@ferrox:[^\n]*# |\n\$ )"
 
@@ -3494,6 +3496,7 @@ def main():
     stage32_tests(check)
     stage39_images(check)
     stage40_memory(check, ("core", "full"))
+    stage52_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)
