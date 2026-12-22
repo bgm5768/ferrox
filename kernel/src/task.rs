@@ -286,6 +286,9 @@ pub struct OpenFile {
 
 /// (12단계) "기다리지 말고 바로 EAGAIN을 줘요"
 pub const O_NONBLOCK: u32 = 0x800;
+/// (48단계) 열 때 적어 두는 것(F_SETFL로는 못 바꿔요)
+pub const O_WRONLY: u32 = 1;
+pub const O_PATH: u32 = 0x20_0000;
 
 pub type Fd = Arc<OpenFile>;
 
@@ -327,6 +330,17 @@ impl OpenFile {
     /// (12단계) O_NONBLOCK이 켜져 있나요?
     pub fn nonblocking(&self) -> bool {
         self.flags.load(core::sync::atomic::Ordering::Relaxed) & O_NONBLOCK != 0
+    }
+
+    /// (48단계) 읽어도 되는 번호인가요? O_PATH나 O_WRONLY로 연 번호로는 내용을 읽을 수 없어요(EBADF).
+    /// open이 O_PATH·O_WRONLY를 flags에 적어 둬요.
+    pub fn readable(&self) -> bool {
+        self.flags.load(core::sync::atomic::Ordering::Relaxed) & (O_PATH | O_WRONLY) == 0
+    }
+
+    /// (48단계) O_PATH: 자리만 가리키는 번호
+    pub fn path_only(&self) -> bool {
+        self.flags.load(core::sync::atomic::Ordering::Relaxed) & O_PATH != 0
     }
 
     /// 디스크(/disk) 위의 파일을 가리키나요? (format이 확인해요)

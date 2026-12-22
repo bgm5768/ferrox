@@ -301,14 +301,20 @@ fn borrow_fd(pid: u64, fd: usize) -> Option<crate::task::Fd> {
 /// 리눅스처럼 같은 사용자거나 root여야 해요(전에는 아무나 됐어요). 정책 안이면 같은 세션 안의 프로세스만.
 fn may_borrow(pid: u64) -> Result<(), SysError> {
     let me = vfs::cred();
+    let mine = scheduler::current_tgid();
     let mut owner = None;
     scheduler::with_each(|t| {
         if owner.is_none() && t.id == pid {
-            owner = Some(t.cred.clone());
+            owner = Some((t.tgid, t.cred.clone()));
         }
     });
-    let owner = owner.ok_or(SysError::NotFound)?;
-    if me.euid != 0 && me.uid != owner.uid && me.euid != owner.uid {
+    let (tgid, owner) = owner.ok_or(SysError::NotFound)?;
+    if tgid == mine {
+        return Ok(());
+    }
+    // (48단계) 리눅스의 PTRACE_MODE_READ_FSCREDS처럼: 대상의 uid·gid 셋이 모두 나와 같아야 해요(setuid 프로그램은 남이에요).
+    let same = [owner.uid, owner.euid, owner.suid].iter().all(|u| *u == me.euid) && [owner.gid, owner.egid, owner.sgid].iter().all(|g| *g == me.egid);
+    if me.euid != 0 && !same {
         return Err(SysError::Access);
     }
     if !crate::policy::in_scope(&me.policy, &owner.policy) {
@@ -319,7 +325,11 @@ fn may_borrow(pid: u64) -> Result<(), SysError> {
 }
 
 pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
-    let path = path_at(dirfd, ptr)?;
+    open_abs(path_at(dirfd, ptr)?, flags, mode)
+}
+
+/// 절대 경로 path를 열어요.
+pub(crate) fn open_abs(path: String, flags: u64, mode: u64) -> SysResult {
     let acc = flags & O_ACCMODE;
     let writable = acc == O_WRONLY || acc == O_RDWR;
     let readable = acc != O_WRONLY;
@@ -331,6 +341,13 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
                 // (38단계) 남의 열린 파일을 가져가는 길이에요. 같은 사용자(또는 root)여야 하고, 정책 안이면 같은 세션이어야 해요.
                 may_borrow(pid)?;
                 let open = borrow_fd(pid, fd).ok_or(SysError::NotFound)?;
+                // (48단계) O_PATH 번호는 내용을 볼 권한을 아직 안 물었어요. 그 경로를 처음부터 다시 열어요.
+                if open.path_only() {
+                    let p = open.path.clone();
+                    drop(open);
+                    let magic = vfs::walk(&p, false).is_ok_and(|w| matches!(w.id, FileId::Proc(q) if crate::procfs::fd_target(q).is_some()));
+                    return if magic || p.is_empty() { Err(SysError::Loop) } else { open_abs(p, flags, mode) };
+                }
                 let fd = syscall::alloc_fd(open)?;
                 if flags & O_CLOEXEC != 0 {
                     crate::linux::set_cloexec(fd, true);
@@ -374,7 +391,10 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
     }
     if flags & O_PATH != 0 {
         let h = if m.is_dir() { Handle::Dir { file, path: vfs::canonical(&path)? } } else { Handle::File { file, writable: false } };
-        let fd = syscall::alloc_fd(OpenFile::with_path(h, 0, path))?;
+        let open = OpenFile::with_path(h, 0, path);
+        // (48단계) 권한도 정책도 안 물었으니, 이 번호로는 읽지 못하게 적어 둬요.
+        open.flags.store(crate::task::O_PATH, Ordering::Relaxed);
+        let fd = syscall::alloc_fd(open)?;
         if flags & O_CLOEXEC != 0 {
             crate::linux::set_cloexec(fd, true);
         }
@@ -433,6 +453,9 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
     };
     let open = OpenFile::with_path(handle, 0, path);
     let mut fl = 0u32;
+    if !readable {
+        fl |= crate::task::O_WRONLY; // (48단계) 쓰기만 물었으니 읽지 못해요.
+    }
     if flags & O_APPEND != 0 {
         fl |= O_APPEND as u32;
     }
@@ -457,6 +480,9 @@ pub fn sys_getdents64(fd: u64, ptr: u64, len: u64) -> SysResult {
         Handle::Dir { file, path } => (*file, path.clone()),
         _ => return Err(SysError::NotDir),
     };
+    if !open.readable() {
+        return Err(SysError::BadFd); // (48단계) O_PATH
+    }
     let me = vfs::meta(dir)?;
     let parent = vfs::walk(&fs::resolve(&path, ".."), true).ok().and_then(|w| vfs::meta(w.id).ok()).map(|m| m.ino).unwrap_or(me.ino);
     let mut entries: Vec<(u64, u8, String)> = Vec::new();
