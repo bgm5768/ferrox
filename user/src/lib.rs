@@ -125,6 +125,7 @@ impl Error {
 
     pub fn message(&self) -> &'static str {
         match self.0 {
+            1 => "not permitted",
             2 => "no such file or directory",
             3 => "no such process",
             5 => "disk I/O error",
@@ -132,6 +133,7 @@ impl Error {
             9 => "bad file descriptor",
             10 => "no child processes",
             12 => "out of memory",
+            13 => "permission denied",
             14 => "bad address (the kernel refused the pointer)",
             16 => "busy (in use)",
             17 => "already exists",
