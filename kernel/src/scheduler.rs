@@ -869,6 +869,7 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
     let code = task.exiting.unwrap_or(code);
     let tgid = task.tgid;
     let parent = task.parent;
+    let uid = task.cred.uid;
     let name = task.name.clone();
     if live_members(s, tgid) > 0 {
         crate::serial_println_limited!("[sched] #{} {} 스레드 끝남(프로세스 #{}은 계속), 코드 {}", id, name, tgid, code);
@@ -910,6 +911,8 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
             code: if killed { 2 } else { 1 },
             pid: id as u32,
             status: if killed { (-code) as i32 } else { (code & 0xff) as i32 },
+            uid,
+            ..Default::default()
         };
         post_process(s, parent, SIGCHLD, info);
     }
@@ -928,7 +931,7 @@ fn kill_group(s: &mut Scheduler, tgid: u64, code: i64) {
             t.exiting_since = now;
             note_deadline(now + STUCK_TICKS + 1);
         }
-        if interruptible(t.state) || t.state == State::Stopped {
+        if interruptible(t.state) || matches!(t.state, State::Stopped | State::Traced) {
             wake(t);
         }
     }
@@ -1035,9 +1038,8 @@ fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) 
     let disp = disposition(t, sig);
     if t.sigwait & bit != 0 {
         // rt_sigtimedwait가 이 시그널을 기다리는 중: 막혀 있어도 넣어 두고 깨워요.
-        t.pending |= bit;
+        crate::signal::push_pending(t, sig, info);
         crate::scheduler::attention();
-        t.siginfo[sig as usize] = info;
         if interruptible(t.state) {
             wake(t);
         }
@@ -1048,9 +1050,8 @@ fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) 
     }
     if blocked {
         // 막아 둔 시그널은 기다리게 해요. 막기를 풀면(sigprocmask) 그때 처리해요.
-        t.pending |= bit;
+        crate::signal::push_pending(t, sig, info);
         crate::scheduler::attention();
-        t.siginfo[sig as usize] = info;
         // (34단계) signalfd로 기다리는(read, poll, epoll) 같은 프로세스의 스레드를 깨워요.
         let sfd = crate::anonfd::signalfd_wait_id();
         POLL_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -1068,9 +1069,8 @@ fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) 
             Some(false)
         }
         Disposition::Handler => {
-            t.pending |= bit;
+            crate::signal::push_pending(t, sig, info);
             crate::scheduler::attention();
-            t.siginfo[sig as usize] = info;
             if interruptible(t.state) {
                 wake(t);
             }
@@ -1152,7 +1152,7 @@ fn notify_parent_job(s: &mut Scheduler, tgid: u64, code: i32, status: i32) {
         .find(|t| t.tgid == parent && t.state != State::Finished)
         .is_some_and(|p| p.is_user() && p.sigactions[SIGCHLD as usize].flags & SA_NOCLDSTOP == 0);
     if send {
-        post_process(s, parent, SIGCHLD, crate::task::SigInfo { code, pid: tgid as u32, status });
+        post_process(s, parent, SIGCHLD, crate::task::SigInfo { code, pid: tgid as u32, status, ..Default::default() });
     }
 }
 
@@ -1271,6 +1271,7 @@ fn signal_inner(target: i64, sig: u64, code: i32, from_user: bool) -> Result<Sig
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
     let sender = s.cur();
+    let sender_uid = me_mut(s).cred.uid;
     // (13단계) 받는 쪽은 프로세스(스레드 그룹) 단위예요. 스레드 번호로 불러도 그 스레드의 프로세스가 받아요.
     let mut targets: Vec<(u64, String)> = Vec::new();
     let me = if from_user { s.tasks.iter().position(|t| t.id == sender) } else { None };
@@ -1298,7 +1299,7 @@ fn signal_inner(target: i64, sig: u64, code: i32, from_user: bool) -> Result<Sig
     if sig == 0 {
         return Ok(result);
     }
-    let info = crate::task::SigInfo { code, pid: sender as u32, status: 0 };
+    let info = crate::task::SigInfo { code, pid: sender as u32, uid: sender_uid, ..Default::default() };
     for (id, name) in targets {
         if post_process(s, id, sig, info) == Some(true) {
             result.terminated.push((id, name));
@@ -1320,9 +1321,9 @@ pub fn signal_thread(tgid: i64, tid: u64, sig: u64) -> Result<bool, SysError> {
     if sig == 0 {
         return Ok(false);
     }
-    let sender = s.tasks.iter().find(|t| t.id == s.cur()).map_or(0, |t| t.tgid);
+    let (sender, sender_uid) = s.tasks.iter().find(|t| t.id == s.cur()).map_or((0, 0), |t| (t.tgid, t.cred.uid));
     // SI_TKILL(-6): tkill/tgkill로 보낸 시그널이라는 표시
-    post(s, tid, sig, crate::task::SigInfo { code: -6, pid: sender as u32, status: 0 });
+    post(s, tid, sig, crate::task::SigInfo { code: -6, pid: sender as u32, uid: sender_uid, ..Default::default() });
     Ok(current_doomed(s))
 }
 
@@ -1337,7 +1338,31 @@ pub fn signal_self(sig: u64) {
         let mut guard = SCHED.lock();
         let s = guard.as_mut().unwrap();
         let id = s.cur();
-        post(s, id, sig, crate::task::SigInfo { code: 0x80, pid: 0, status: 0 });
+        post(s, id, sig, crate::task::SigInfo { code: 0x80, ..Default::default() });
+        current_doomed(s)
+    };
+    if terminated {
+        exit_current(-(sig as i64));
+    }
+}
+
+/// (48단계) 지금 스레드가 스스로 일으킨 시그널(잘못된 메모리, 나누기 0, seccomp의 SIGSYS)을 억지로 보내요.
+/// 막아 두었거나 무시하기로 했으면 리눅스처럼 기본 동작으로 되돌리고 풀어서 꼭 처리되게 해요(대개 끝나요).
+/// 기본 동작이 끝내기면 돌아오지 않아요. 처리 함수가 있으면 사용자 모드로 돌아갈 때(deliver) 불려요.
+pub fn force_signal(sig: u64, info: crate::task::SigInfo) {
+    let terminated = {
+        let mut guard = SCHED.lock();
+        let s = guard.as_mut().unwrap();
+        let id = s.cur();
+        let t = me_mut(s);
+        let tgid = t.tgid;
+        if t.sigmask & sig_bit(sig) != 0 || t.sigactions[sig as usize].handler == 1 {
+            t.sigmask &= !sig_bit(sig);
+            for o in s.tasks.iter_mut().filter(|o| o.tgid == tgid) {
+                o.sigactions[sig as usize] = crate::task::SigAction::default();
+            }
+        }
+        post(s, id, sig, info);
         current_doomed(s)
     };
     if terminated {
@@ -1372,8 +1397,7 @@ pub fn take_signal(mask: u64) -> Option<(u64, crate::task::SigInfo)> {
     let t = s.tasks.iter_mut().find(|t| t.id == pick)?;
     let ready = t.pending & mask;
     let sig = ready.trailing_zeros() as u64 + 1;
-    t.pending &= !sig_bit(sig);
-    Some((sig, t.siginfo[sig as usize]))
+    Some((sig, crate::signal::pop_pending(t, sig)))
 }
 
 /// (34단계) signalfd poll: mask 안의 시그널이 이 프로세스에 와 있나요?
@@ -1712,6 +1736,11 @@ pub fn waitpid_ex(pid: i64, options: u64, exited: bool, nowait: bool) -> Result<
     })
 }
 
+/// (48단계) 지금 태스크의 compat 깃발(ptrace, seccomp)을 락 없이 봐요. 0이면 시스템 호출 길에서 할 일이 없어요.
+pub fn current_hot() -> u32 {
+    with_current_unlocked(|t| t.x.hot.load(Ordering::Relaxed))
+}
+
 /// 지금 프로세스를 끝내요(리눅스의 exit_group). 다시는 돌아오지 않아요.
 /// 자기 스택과 주소 공간은 자기가 지울 수 없어요(지금 그 위에서 실행 중이니까요).
 /// 다른 태스크로 넘어간 뒤 스케줄러가 대신 지워 줘요.
@@ -2029,12 +2058,12 @@ fn timed_events(now: u64) {
             t.cpu_warned = secs;
         }
         serial_println!("[sched] #{} CPU 시간 한도({}초)를 넘었어요: 시그널 {}", tgid, secs, sig);
-        post_process(s, tgid, sig, crate::task::SigInfo { code: 0x80, pid: 0, status: 0 });
+        post_process(s, tgid, sig, crate::task::SigInfo { code: 0x80, ..Default::default() });
     }
     for id in alarms {
         // (13단계) alarm은 프로세스에게 가요.
         let tgid = s.tasks.iter().find(|t| t.id == id).map_or(id, |t| t.tgid);
-        post_process(s, tgid, SIGALRM, crate::task::SigInfo { code: 0x80, pid: 0, status: 0 });
+        post_process(s, tgid, SIGALRM, crate::task::SigInfo { code: 0x80, ..Default::default() });
     }
     // 지금 태스크가 끝났으면 tick_current가 on_rq가 꺼진 걸 보고 바꿔요.
 }

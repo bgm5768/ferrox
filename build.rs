@@ -442,6 +442,8 @@ pub const TEST_PROGRAMS: &[&str] = &[
     "cconn", "ccrash", "cdlopen", "cdynamic", "cdynlib", "ceventfd", "cfile", "chello", "chttpget", "cinfo", "clinux",
     "cmem", "cnettest", "cproc", "cpty", "csched", "csecure", "cshm", "csignal", "csmp", "cstress", "ctcpserve",
     "cthread", "ctime", "cudpecho", "cunix",
+    // (48단계) 리눅스 호환
+    "cptrace", "ctrap", "cseccomp", "cposixtimer", "cpidfd", "cxattr", "cfsmisc", "cnamespace", "csysmisc", "strace",
 ];
 const TEST_FILES: &[&str] = &["/lib/libgreet.so"];
 

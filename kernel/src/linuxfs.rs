@@ -961,7 +961,8 @@ pub fn exec_cred(path: &str) -> Result<Cred, SysError> {
     }
     // (38단계) 정책 안에서는 setuid/setgid 비트를 보지 않아요(nosuid). 정책은 사용자가 바뀌어도 남지만,
     // sudo·su 같은 프로그램이 정책 때문에 반쯤 실패하며 엉뚱한 일을 하지 않게 아예 사용자를 바꾸지 않아요.
-    let suid = crate::policy::suid_allowed();
+    // (48단계) no_new_privs거나 root가 아닌 프로세스가 ptrace로 지켜보고 있어도 안 봐요.
+    let suid = crate::policy::suid_allowed() && crate::compat::suid_allowed();
     if suid && m.mode & vfs::S_ISUID != 0 {
         c.euid = m.uid;
     }

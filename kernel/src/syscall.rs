@@ -157,6 +157,12 @@ pub enum SysError {
     // 34단계: System V IPC
     IdRemoved = 43,
     NoMsg = 42,
+    // 48단계: 확장 속성, 파일 잠금, ptrace, 잡다한 호환
+    Deadlock = 35,
+    NoLock = 37,
+    NoData = 61,
+    Overflow = 75,
+    Users = 87,
 }
 
 pub(crate) type SysResult = Result<u64, SysError>;
@@ -204,6 +210,10 @@ extern "C" fn dispatch(regs: &mut Registers) {
     let pending = audit_before(regs.rax, a, b, c, d);
     // (38단계) 정책 안에서는 이 입구의 몇 가지(읽고 쓰기, 끝내기, 시간 등)만 돼요. 나머지는 리눅스 입구로만.
     let allowed = crate::policy::native_allowed(regs.rax);
+    // (48단계) seccomp가 걸린 프로세스는 이 입구를 쓸 수 없어요(거르개는 리눅스 번호만 봐요). SIGSYS로 끝나요.
+    if scheduler::current_hot() != 0 {
+        crate::compat::native_enter(regs);
+    }
     let result = if let Err(e) = allowed { Err(e) } else { match regs.rax {
         nr::EXIT => scheduler::exit_current(a as i64),
         nr::WRITE => sys_write(a, b, c),
@@ -802,6 +812,7 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         child.nice = parent.nice;
         child.rlimits = parent.rlimits;
         child.oom_score_adj = parent.oom_score_adj;
+        child.x = parent.x.inherited(false); // (48단계)
         // (12단계) 기다리던 시그널과 alarm은 물려주지 않고, sigaltstack은 물려줘요(리눅스와 같아요).
         child.altstack = parent.altstack;
         child.fpu = fpu;
@@ -864,6 +875,7 @@ pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u
         child.nice = parent.nice;
         child.rlimits = parent.rlimits;
         child.oom_score_adj = parent.oom_score_adj;
+        child.x = parent.x.inherited(true); // (48단계)
         child.fpu = fpu;
         if flags & CLONE_CHILD_CLEARTID != 0 {
             child.clear_child_tid = ctid;
@@ -1199,7 +1211,7 @@ fn sys_ps(out: u64, max: u64) -> SysResult {
             crate::task::State::WaitingForPipe { .. } => 9,
             crate::task::State::WaitingForPoll { .. } => 7,
             crate::task::State::WaitingForFutex { .. } => 2,
-            crate::task::State::Stopped => 11,
+            crate::task::State::Stopped | crate::task::State::Traced => 11,
         };
         // (8단계) 8 = 좀비
         let state = if t.zombie { 8 } else { state };

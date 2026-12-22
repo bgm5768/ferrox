@@ -158,12 +158,18 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
         }
     };
     let user = built.user_info(l4);
+    // (48단계) fork처럼 만든 쪽의 이름 공간·seccomp를 물려줘요. 부팅 때(커널 태스크)는 처음 값이에요.
+    let ext = scheduler::with_current(|t| t.x.inherited(false));
     match scheduler::add_user(name, user) {
         Some(pid) => {
             // (30단계) 커널 기록: 새 프로세스 pid가 이 프로그램을 시작했어요.
             crate::audit::exec(&resolved, &argv, Some(pid), &Ok(0));
+            let mut ext = Some(ext);
             scheduler::with_each(|t| {
                 if t.id == pid {
+                    if let Some(x) = ext.take() {
+                        t.x = x;
+                    }
                     t.cred = built.cred.clone();
                     t.cmdline = built.cmdline.clone();
                     t.exe = built.exe.clone();
@@ -243,6 +249,7 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         // (12단계) 옛 프로그램의 시그널 전용 스택은 이제 없는 메모리예요.
         t.altstack = crate::task::AltStack { sp: 0, size: 0, disabled: true };
         t.saved_mask = None;
+        t.x.on_exec(); // (48단계)
         // (11단계) FD_CLOEXEC 번호들을 닫아요(락 밖에서 버려요).
         let mut closed = Vec::new();
         let mut table = t.files.lock();

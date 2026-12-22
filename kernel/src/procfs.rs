@@ -326,6 +326,8 @@ pub struct PInfo {
     /// (33단계) 자원 한도와 oom_score_adj
     pub rlimits: crate::rlimit::Limits,
     pub oom_score_adj: i32,
+    /// (48단계) ptrace, seccomp, 이름 공간
+    pub ext: crate::compat::ProcExt,
 }
 
 fn state_char(t: &crate::task::Task) -> char {
@@ -334,6 +336,7 @@ fn state_char(t: &crate::task::Task) -> char {
         State::Ready | State::Running => 'R',
         State::Finished => 'Z',
         State::Stopped => 'T',
+        State::Traced => 't',
         _ => 'S',
     }
 }
@@ -413,6 +416,7 @@ fn init_info() -> PInfo {
         vsize: 0,
         rlimits: crate::rlimit::defaults(),
         oom_score_adj: 0,
+        ext: crate::compat::ProcExt::default(),
     }
 }
 
@@ -487,6 +491,7 @@ fn gather_task(pid: u64, thread: bool, with_fds: bool) -> Option<PInfo> {
                 vsize,
                 rlimits: t.rlimits,
                 oom_score_adj: t.oom_score_adj,
+                ext: t.x.proc_ext(),
             });
         }
     });
@@ -1099,7 +1104,7 @@ fn pid_status(i: &PInfo, s: &mut String) {
     let _ = writeln!(s, "Tgid:\t{}", i.tgid);
     let _ = writeln!(s, "Pid:\t{}", i.tid);
     let _ = writeln!(s, "PPid:\t{}", i.ppid);
-    let _ = writeln!(s, "TracerPid:\t0");
+    let _ = writeln!(s, "TracerPid:\t{}", i.ext.tracer);
     let _ = writeln!(s, "Uid:\t{}\t{}\t{}\t{}", c.uid, c.euid, c.suid, c.euid);
     let _ = writeln!(s, "Gid:\t{}\t{}\t{}\t{}", c.gid, c.egid, c.sgid, c.egid);
     let _ = writeln!(s, "FDSize:\t{}", crate::task::MAX_FILES);

@@ -49,6 +49,8 @@ pub enum State {
     WaitingForFutex { l4: u64, addr: u64, until: u64 },
     /// (19단계) 멈춤(SIGSTOP, SIGTSTP = Ctrl+Z). SIGCONT가 올 때까지 차례를 받지 않아요.
     Stopped,
+    /// (48단계) ptrace로 지켜보는 프로세스가 다시 움직이라고 할 때까지 멈춤(SIGKILL만 깨워요).
+    Traced,
     /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
     Finished,
 }
@@ -216,8 +218,16 @@ pub struct SigInfo {
     pub code: i32,
     /// 보낸 프로세스(SIGCHLD면 끝난 자식) 번호
     pub pid: u32,
-    /// SIGCHLD: 자식의 종료 코드나 시그널 번호
+    /// SIGCHLD: 자식의 종료 코드나 시그널 번호. SIGSYS: 시스템 호출 번호
     pub status: i32,
+    /// (48단계) 보낸 사용자(si_uid). SI_TIMER면 놓친 횟수(si_overrun), SIGSYS면 si_arch
+    pub uid: u32,
+    /// (48단계) sigqueue와 POSIX 타이머가 함께 보내는 값(si_value)
+    pub value: u64,
+    /// (48단계) 잘못된 메모리·명령(SIGSEGV, SIGILL ...)의 주소(si_addr), SIGSYS의 si_call_addr
+    pub addr: u64,
+    /// (48단계) si_errno (seccomp RET_TRAP이 데이터로 채워요)
+    pub errno: i32,
 }
 
 /// (12단계) sigaltstack으로 정한 "시그널 처리 함수 전용 스택"
@@ -461,6 +471,8 @@ pub struct Task {
     pub oom_score_adj: i32,
     /// (33단계) RLIMIT_CPU: SIGXCPU를 마지막으로 보낸 CPU 시간(초)
     pub cpu_warned: u64,
+    /// (48단계) ptrace, seccomp, 이름 공간 등(compat.rs)
+    pub x: crate::compat::TaskExt,
 }
 
 impl Task {
@@ -515,6 +527,7 @@ impl Task {
             rlimits: crate::rlimit::defaults(),
             oom_score_adj: 0,
             cpu_warned: 0,
+            x: crate::compat::TaskExt::new(),
         }
     }
 

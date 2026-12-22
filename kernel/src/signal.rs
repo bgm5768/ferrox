@@ -134,7 +134,7 @@ fn deliver_inner(regs: &mut Registers, interrupted: Option<u64>, mut stopped: bo
             }
             let sig = ready.trailing_zeros() as u64 + 1;
             let bit = scheduler::sig_bit(sig);
-            t.pending &= !bit;
+            let info = pop_pending(t, sig);
             match scheduler::disposition(t, sig) {
                 Disposition::Ignore => continue,
                 Disposition::Terminate => return Some(Next::Terminate(sig)),
@@ -151,7 +151,6 @@ fn deliver_inner(regs: &mut Registers, interrupted: Option<u64>, mut stopped: bo
                     if act.flags & SA_RESETHAND != 0 {
                         reset_sig = sig;
                     }
-                    let info = t.siginfo[sig as usize];
                     return Some(Next::Handle { sig, act, info, alt: t.altstack, old_mask });
                 }
             }
@@ -207,6 +206,69 @@ fn deliver_inner(regs: &mut Registers, interrupted: Option<u64>, mut stopped: bo
     }
 }
 
+// ---- (48단계) siginfo와 실시간 시그널 줄 ---------------------------------------------------
+
+/// 실시간 시그널(32~64번)은 같은 번호가 여러 번 와도 하나하나 줄을 서요(POSIX). 프로세스마다 이만큼까지.
+const RT_QUEUE_MAX: usize = 1024;
+
+/// 시그널 하나를 기다리는 시그널로 넣어요. 보통 시그널은 이미 와 있으면 새 설명으로 덮고(예전과 같아요),
+/// 실시간 시그널은 뒤에 줄을 세워요.
+pub fn push_pending(t: &mut crate::task::Task, sig: u64, info: SigInfo) {
+    let bit = scheduler::sig_bit(sig);
+    if sig >= 32 && t.pending & bit != 0 {
+        if t.x.rtq.len() < RT_QUEUE_MAX {
+            t.x.rtq.push_back((sig as u8, info));
+        }
+        return;
+    }
+    t.pending |= bit;
+    t.siginfo[sig as usize] = info;
+}
+
+/// 기다리던 시그널 하나를 꺼내요. 같은 번호가 줄에 더 있으면 비트는 켜진 채로 다음 것이 앞으로 와요.
+pub fn pop_pending(t: &mut crate::task::Task, sig: u64) -> SigInfo {
+    let info = t.siginfo[sig as usize];
+    if sig >= 32 {
+        if let Some(i) = t.x.rtq.iter().position(|e| e.0 as u64 == sig) {
+            t.siginfo[sig as usize] = t.x.rtq.remove(i).unwrap().1;
+            return info;
+        }
+    }
+    t.pending &= !scheduler::sig_bit(sig);
+    info
+}
+
+pub const SI_QUEUE: i32 = -1;
+pub const SI_TIMER: i32 = -2;
+pub const SI_KERNEL: i32 = 0x80;
+
+/// 리눅스 siginfo_t(128바이트). 어느 칸을 채우는지는 시그널과 si_code에 따라 달라요.
+pub fn siginfo_bytes(sig: u64, info: &SigInfo) -> [u8; 128] {
+    let mut b = [0u8; 128];
+    b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    b[4..8].copy_from_slice(&info.errno.to_le_bytes());
+    b[8..12].copy_from_slice(&info.code.to_le_bytes());
+    let fault = matches!(sig, 4 | 5 | 7 | 8 | 11) && info.code > 0 && info.code != SI_KERNEL;
+    if fault {
+        b[16..24].copy_from_slice(&info.addr.to_le_bytes());
+    } else if sig == 31 && info.code == 1 {
+        // SYS_SECCOMP: si_call_addr, si_syscall, si_arch
+        b[16..24].copy_from_slice(&info.addr.to_le_bytes());
+        b[24..28].copy_from_slice(&info.status.to_le_bytes());
+        b[28..32].copy_from_slice(&info.uid.to_le_bytes());
+    } else {
+        // kill: si_pid, si_uid / SI_TIMER: si_timerid, si_overrun
+        b[16..20].copy_from_slice(&info.pid.to_le_bytes());
+        b[20..24].copy_from_slice(&info.uid.to_le_bytes());
+        if sig == scheduler::SIGCHLD && info.code > 0 {
+            b[24..28].copy_from_slice(&info.status.to_le_bytes());
+        } else {
+            b[24..32].copy_from_slice(&info.value.to_le_bytes());
+        }
+    }
+    b
+}
+
 fn put(buf: &mut [u8], at: usize, value: u64) {
     buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
@@ -253,12 +315,7 @@ fn setup_frame(regs: &mut Registers, sig: u64, act: &SigAction, info: &SigInfo, 
     put(&mut frame, uc + SIGMASK, old_mask);
     // siginfo
     let si = 8 + UCONTEXT_SIZE as usize;
-    frame[si..si + 4].copy_from_slice(&(sig as i32).to_le_bytes());
-    frame[si + 8..si + 12].copy_from_slice(&info.code.to_le_bytes());
-    frame[si + 16..si + 20].copy_from_slice(&info.pid.to_le_bytes());
-    if sig == scheduler::SIGCHLD {
-        frame[si + 24..si + 28].copy_from_slice(&info.status.to_le_bytes());
-    }
+    frame[si..si + 128].copy_from_slice(&siginfo_bytes(sig, info));
     dst[..FRAME_SIZE as usize].copy_from_slice(&frame);
 
     // 부동소수점/SSE 레지스터: 지금 CPU에 이 태스크의 값이 들어 있어요. 저장하고, 처리 함수는 깨끗한 상태로 시작해요.

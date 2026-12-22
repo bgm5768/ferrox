@@ -281,19 +281,33 @@ mod nr {
 extern "C" fn linux_dispatch(regs: &mut Registers) {
     // 다른 CPU가 이 스레드를 이미 끝냈으면(kill, exit_group) 시스템 호출을 하지 않고 끝나요.
     scheduler::exit_if_dying();
+    // (48단계) ptrace로 지켜보거나 seccomp가 걸린 태스크만: 들어가기 전에 멈추고(번호·인자를 바꿀 수 있어요), 거르고.
+    // Some이면 시스템 호출을 하지 않고 그 결과를 줘요.
+    let hot = scheduler::current_hot();
+    let skip = if hot != 0 { crate::compat::syscall_enter(regs, hot) } else { None };
     let number = regs.rax;
     // (14단계) 커널 코드는 한 번에 CPU 하나만: 큰 커널 잠금을 잡아요. 함수가 끝나면 저절로 풀려요.
     // (15단계) 네트워크·파이프·epoll·시간처럼 자기 락으로 지키는 일은 잠금 없이 해요(needs_bkl 참고).
     let _bkl = needs_bkl(number, regs)
         .then(|| crate::smp::bkl_enter_at(crate::smp::SITE_LINUX + (number as usize).min(511)));
     // (30단계) 커널 기록에 남길 호출이면 경로·주소를 먼저 풀어 두고, 끝난 뒤 결과와 함께 적어요.
-    let pending = audit_before(number, regs);
-    let result = call(regs);
-    if let Some(p) = pending {
-        crate::audit::finish(p, &result);
-    }
+    let result = match skip {
+        Some(r) => r,
+        None => {
+            let pending = audit_before(number, regs);
+            let result = call(regs);
+            if let Some(p) = pending {
+                crate::audit::finish(p, &result);
+            }
+            result
+        }
+    };
     let interrupted = (result == Err(SysError::Interrupted)).then_some(number);
     set_result(regs, result);
+    // (48단계) 끝난 뒤 멈춤(ptrace). 부르는 도중에 붙었을 수도 있으니 깃발을 다시 봐요.
+    if scheduler::current_hot() != 0 {
+        crate::compat::syscall_exit(regs, number);
+    }
     // (12단계) 사용자 모드로 돌아가기 전에, 처리할 시그널이 있으면 처리 함수로 보내요.
     crate::signal::deliver(regs, interrupted);
 }
@@ -433,7 +447,7 @@ fn audit_before(number: u64, regs: &Registers) -> Option<crate::audit::Pending> 
             field(&mut f, "addr", &socket::audit_addr(e, regs.r9)?);
             "sendto"
         }
-        _ => return None,
+        _ => return crate::compat::audit_before(number, regs),
     };
     Some(Pending { ev, fields: f, post: Post::Nothing })
 }
@@ -534,7 +548,6 @@ fn call(regs: &mut Registers) -> SysResult {
         }
         nr::RT_SIGSUSPEND => sys_rt_sigsuspend(a),
         nr::RT_SIGTIMEDWAIT => sys_rt_sigtimedwait(a, b, c),
-        nr::RT_SIGQUEUEINFO => sys_kill(a as i32 as i64, b),
         nr::GETITIMER => sys_getitimer(a, b),
         nr::SETITIMER => sys_setitimer(a, b, c),
         nr::IOCTL => sys_ioctl(a, b, c),
@@ -567,7 +580,6 @@ fn call(regs: &mut Registers) -> SysResult {
             }
         }
         nr::FCNTL => sys_fcntl(a, b, c),
-        nr::FLOCK => syscall::file(a).map(|_| 0),
         nr::GETDENTS64 => lfs::sys_getdents64(a, b, c),
         nr::GETCWD => lfs::sys_getcwd(a, b),
         nr::CHDIR => lfs::sys_chdir(a),
@@ -606,8 +618,6 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::STATFS => lfs::sys_statfs(a, b),
         nr::FSTATFS => lfs::sys_fstatfs(a, b),
         nr::FADVISE64 => Ok(0),
-        nr::FALLOCATE => Err(SysError::OpNotSupp),
-        nr::SENDFILE => Err(SysError::Invalid), // busybox는 이러면 read/write로 바꿔 복사해요.
         nr::CHROOT => Err(SysError::Perm),
         // (32단계) mount, umount2: tmpfs, proc, devtmpfs, bind, 디스크(MyFS), remount ro/rw. root만.
         nr::MOUNT => lfs::sys_mount(a, b, c, d, e),
@@ -727,9 +737,7 @@ fn call(regs: &mut Registers) -> SysResult {
             scheduler::with_current(|t| t.clear_child_tid = a);
             Ok(scheduler::current_id())
         }
-        nr::SET_ROBUST_LIST => Ok(0),
         nr::RSEQ => Err(SysError::NoSys),
-        nr::PRCTL => Ok(0),
         nr::FUTEX => sys_futex(a, b, c, d, e, f),
         nr::GETRANDOM => sys_getrandom(a, b),
         nr::PAUSE => {
@@ -769,10 +777,14 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::CLOCK_NANOSLEEP => sys_nanosleep(c, b, a, d),
         // (34단계) timerfd, signalfd, inotify, memfd, waitid, preadv, SysV IPC 등
         n if crate::linuxext::handles(n) => crate::linuxext::call(n, a, b, c, d, e, f),
-        _ => {
-            report_unknown(number);
-            Err(SysError::NoSys)
-        }
+        // (48단계) ptrace, seccomp, 이름 공간, pidfd, clone3, POSIX 타이머, 확장 속성 등
+        _ => match crate::compat::call(number, regs) {
+            Some(r) => r,
+            None => {
+                report_unknown(number);
+                Err(SysError::NoSys)
+            }
+        },
     }
 }
 
@@ -2015,17 +2027,12 @@ fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64) -> SysResult {
                 return None;
             }
             let sig = ready.trailing_zeros() as u64 + 1;
-            t.pending &= !scheduler::sig_bit(sig);
             t.sigwait = 0;
-            Some((sig, t.siginfo[sig as usize]))
+            Some((sig, crate::signal::pop_pending(t, sig)))
         });
         if let Some((sig, si)) = got {
             if info != 0 {
-                let mut b = [0u8; 128];
-                b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
-                b[8..12].copy_from_slice(&si.code.to_le_bytes());
-                b[16..20].copy_from_slice(&si.pid.to_le_bytes());
-                write_user(info, &b)?;
+                write_user(info, &crate::signal::siginfo_bytes(sig, &si))?;
             }
             return Ok(sig);
         }
@@ -2142,7 +2149,7 @@ fn sys_setitimer(which: u64, new: u64, old: u64) -> SysResult {
 }
 
 /// kill(pid, sig): pid > 0 그 프로세스, 0 내 그룹, -n 그룹 n.
-fn sys_kill(pid: i64, sig: u64) -> SysResult {
+pub(crate) fn sys_kill(pid: i64, sig: u64) -> SysResult {
     if sig > 64 {
         return Err(SysError::Invalid);
     }
