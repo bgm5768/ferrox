@@ -3051,6 +3051,9 @@ def core_main(mode):
         out = m.run("free -m | head -n 2") or ""
         print("        (core, %s: %s)" % (mode, " ".join(out.split())))
 
+        import stage50_tests  # (50단계) 명령 단위 되돌리기
+        stage50_tests.core50(m, check)
+
         # ---- 패키지로 받기 ----
         m.run("pkg repo 10.0.2.2 %d" % ports["ports"])
         out = m.run("pkg update") or ""
@@ -3423,6 +3426,8 @@ def main():
         stage37_main(m, check)
         stage38_main(m, check, ports.get("repo"))
         stage41_main(m, check)
+        import stage50_tests  # (50단계) 명령 단위 되돌리기는 tools/stage50_tests.py에 있어요
+        stage50_tests.stage50_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
@@ -3494,6 +3499,7 @@ def main():
     stage32_tests(check)
     stage39_images(check)
     stage40_memory(check, ("core", "full"))
+    stage50_tests.stage50_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)
