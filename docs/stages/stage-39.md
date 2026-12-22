@@ -2,7 +2,7 @@
 
 # 39단계: 핵심판·전체판 두 가지 이미지
 
-Ferrox를 Tiny Core보다 작고 빠르게 만드는 계획(39~47단계)의 첫 단계예요. 이미지를 두 가지로 나눴어요. **핵심판**은 BusyBox, Ferrox 도구, musl 로더만 담아서 램디스크가 {core_raw} MB예요. **전체판**은 38단계까지의 것을 모두 담아요. 핵심판에서는 Python, git, OpenSSL 같은 큰 프로그램을 서명된 `pkg` 패키지로 받아 `/disk`에 깔아요. 시험에만 쓰는 프로그램 {ntests}개(`chello`, `cthread`, `csched`, `forktest` ...)는 두 배포 이미지에서 빼고 시험판에만 넣어요.
+Ferrox를 Tiny Core보다 작고 빠르게 만드는 계획(39~47단계)의 첫 단계예요. 이미지를 두 가지로 나눴어요. **핵심판**은 BusyBox, Ferrox 도구, musl 로더만 담아서 램디스크가 2.53 MB예요. **전체판**은 38단계까지의 것을 모두 담아요. 핵심판에서는 Python, git, OpenSSL 같은 큰 프로그램을 서명된 `pkg` 패키지로 받아 `/disk`에 깔아요. 시험에만 쓰는 프로그램 32개(`chello`, `cthread`, `csched`, `forktest` ...)는 두 배포 이미지에서 빼고 시험판에만 넣어요.
 
 ```
 $ MYOS_PROFILE=core cargo run -- bios
@@ -26,38 +26,54 @@ root@ferrox:~# python3 -c 'import sys, ssl; print(sys.prefix, ssl.OPENSSL_VERSIO
 
 | | Ferrox 핵심판 | Ferrox 전체판 | Tiny Core 17.0 |
 |---|---|---|---|
-| 램디스크(루트 파일) | {core_raw} MB, xz {core_xz} MB | {full_raw} MB, xz {full_xz} MB | rootfs64.gz 3.5 MiB(+ 드라이버 modules64.gz 13.7 MiB) |
-| 커널 | strip {k_strip} MB, xz {k_xz} MB(둘이 같아요) | | vmlinuz64 7.1 MiB |
-| 커널 + 램디스크, 압축 | **{core_dl} MB** | **{full_dl} MB** | Core ISO(x86) 19.5 MiB, CorePure64 ISO 24.7 MiB |
-| 디스크 이미지(BIOS, 압축 안 함) | {core_bios} MB | {full_bios} MB | |
+| 램디스크(루트 파일) | 2.53 MB, xz 1.07 MB | 47.96 MB, xz 17.32 MB | rootfs64.gz 3.5 MiB(+ 드라이버 modules64.gz 13.7 MiB) |
+| 커널 | strip 3.65 MB, xz 1.05 MB(둘이 같아요) | | vmlinuz64 7.1 MiB |
+| 커널 + 램디스크, 압축 | **2.12 MB** | **18.37 MB** | Core ISO(x86) 19.5 MiB, CorePure64 ISO 24.7 MiB |
+| 디스크 이미지(BIOS, 압축 안 함) | 8.88 MB | 53.97 MB | |
 
-- 핵심판의 압축 크기 {core_dl} MB는 Core ISO의 {core_ratio}분의 1이에요. Tiny Core도 드라이버 모듈을 빼고 커널+rootfs64만 세면 약 10.6 MiB라, 공평하게 견줘도 {core_ratio2}배 작아요.
-- 전체판(Python, git, OpenSSL, bash, GNU coreutils, ssh, sudo, man 포함)도 압축하면 {full_dl} MB로 CorePure64 ISO보다 작아요.
+- 핵심판의 압축 크기 2.12 MB는 Core ISO의 9.7분의 1이에요. Tiny Core도 드라이버 모듈을 빼고 커널+rootfs64만 세면 약 10.6 MiB라, 공평하게 견줘도 5.2배 작아요.
+- 전체판(Python, git, OpenSSL, bash, GNU coreutils, ssh, sudo, man 포함)도 압축하면 18.37 MB로 CorePure64 ISO보다 작아요.
 - 지금 배포하는 파일은 압축하지 않은 디스크 이미지예요. 커널과 압축 램디스크 두 파일로 내보내는 일(microVM용)과 PC용 ISO는 41단계에서 해요. 위 "커널 + 램디스크, 압축"은 그때 받을 크기예요.
 
-핵심판 램디스크 안({core_entries} 항목):
+핵심판 램디스크 안(458 항목):
 
 | 묶음 | 크기 |
 |---|---|
-{core_groups}
+| busybox | 1.22 MB |
+| musl loader | 0.73 MB |
+| ferrox tools | 0.52 MB |
+| config and docs | 0.03 MB |
 
-전체판 램디스크에서 큰 것({full_entries} 항목):
+전체판 램디스크에서 큰 것(550 항목):
 
 | 묶음 | 크기 |
 |---|---|
-{full_groups}
+| python | 23.60 MB |
+| git | 6.07 MB |
+| openssl | 5.89 MB |
+| man | 1.53 MB |
+| curl | 1.45 MB |
+| coreutils | 1.45 MB |
+| sudo | 1.32 MB |
+| busybox | 1.22 MB |
+| bash | 1.16 MB |
+| ssh | 0.77 MB |
+| musl loader | 0.73 MB |
+| tlsd | 0.72 MB |
+| nano | 0.70 MB |
+| ferrox tools | 0.52 MB |
 
 ## 부팅 시간과 메모리
 
-`tools/boot_time.py microvm`(QEMU microvm, KVM 없음, 5번 중앙값)으로 쟀어요. 커널은 디버그 빌드예요(`cargo run`의 기본값).
+`tools/boot_time.py microvm`(QEMU microvm, KVM 없음, 5번 중앙값, 두 차례)으로 쟀어요. 커널은 디버그 빌드예요(`cargo run`의 기본값).
 
 | | 핵심판 | 전체판 |
 |---|---|---|
-| 로그인 화면까지 | {boot_core_login}초 | {boot_full_login}초 |
-| 커널 시간(커널에 들어와서 첫 프로그램까지) | {boot_core_kernel} ms | {boot_full_kernel} ms |
-| 켤 때 쓰는 메모리 | {boot_core_mem} MiB | {boot_full_mem} MiB |
+| 로그인 화면까지 | 0.43, 0.40초 | 0.72, 0.76초 |
+| 커널 시간(커널에 들어와서 첫 프로그램까지) | 373, 355 ms | 650, 718 ms |
+| 켤 때 쓰는 메모리 | 193.7 MiB | 193.7 MiB |
 
-- 핵심판은 램디스크가 작아서 커널이 램디스크를 힙으로 복사하고 파일을 펴는 시간이 거의 사라져요. 그래서 로그인이 {boot_saving}초 빨라요.
+- 핵심판은 램디스크가 작아서 커널이 램디스크를 힙으로 복사하고 파일을 펴는 시간이 거의 사라져요. 그래서 로그인이 약 0.3초 빨라요.
 - 메모리는 둘이 같아요. 커널이 켤 때 힙 192 MiB를 한꺼번에 잡기 때문이에요. 이건 40단계(힙을 필요할 때 늘리기, 램디스크를 복사하지 않기)에서 고쳐요. 목표는 핵심판 48 MB, 전체판 128 MB에서 켜지기예요.
 
 ## 39단계에서 한 것
@@ -89,7 +105,15 @@ root@ferrox:~# python3 -c 'import sys, ssl; print(sys.prefix, ssl.OPENSSL_VERSIO
 
 | 패키지 | 버전 | 크기 | 들어 있는 것 |
 |---|---|---|---|
-{ports_table}
+| bash | 5.3 | 1.16 MB | GNU Bash shell |
+| ca-certs | 2026.11.30 | 0.17 MB | Mozilla root certificates for curl, git and Python (TLS) |
+| curl | 8.23.0 | 1.45 MB | curl, transfers files with http, https, ftp |
+| git | 2.43.0 | 6.07 MB | git version control, with https (git-remote-http) |
+| lua | 5.4.6 | 0.35 MB | Lua 5.4 interpreter |
+| nano | 9.3 | 0.70 MB | GNU nano text editor |
+| openssl | 3.5.5 | 5.89 MB | openssl command (keys, certificates, s_client) |
+| pigz | 2.8 | 0.26 MB | parallel gzip (uses every CPU) |
+| python | 3.12.3 | 23.60 MB | Python 3.12 with its standard library and pip |
 
 - 패키지는 `/disk` 아래에만 깔 수 있고(9단계부터의 규칙), 링크를 담을 수 없어요. 그래서 `python`, `python3.12`, `git-remote-https`, `git-upload-pack` 같은 둘째 이름은 `exec`만 하는 작은 셸 스크립트예요.
 - `python3`는 자기 자리(`/disk/bin`)의 한 단계 위에서 `lib/python312.zip`을 찾아서 `sys.prefix`가 `/disk`가 돼요. 따로 설정할 것이 없어요. pip도 `/disk/lib/python3.12/site-packages`에서 돌아요.
@@ -127,7 +151,7 @@ python3 tools/size_report.py --files core # 핵심판 램디스크의 파일, �
 
 ## 시험
 
-시험 {new_tests}개를 더해서 {tests_total}개가 됐어요. 전체 시험(`python3 tools/run_tests.py`)은 이제 시험판으로 켜요(`MYOS_TEST_IMAGE=1`).
+시험 36개를 더해서 431개가 됐어요. 전체 시험(`python3 tools/run_tests.py`)은 이제 시험판으로 켜요(`MYOS_TEST_IMAGE=1`).
 
 - 이미지 시험 8개(전체 시험과 핵심판 시험 둘 다에서 돌아요): 핵심판 램디스크가 2.6 MB 이하, 핵심판에 BusyBox·Ferrox 도구·musl 로더가 있고 큰 프로그램은 없음, 전체판에는 큰 프로그램이 다 있음, 두 배포 램디스크에 시험 프로그램이 없음, 시험판은 전체판에 시험 프로그램만 더한 것, 핵심판의 링크가 모두 있는 곳(또는 `/disk`)을 가리킴, 핵심판의 `ls`·`sort`·`date`가 BusyBox.
 - 핵심판 시험 `python3 tools/run_tests.py core [bios|uefi|pvh]`(28개 더): 핵심판으로 켜서
@@ -140,12 +164,17 @@ python3 tools/size_report.py --files core # 핵심판 램디스크의 파일, �
 
 | 실행 | 결과 |
 |---|---|
-{results_table}
+| 핵심판 BIOS, UEFI, PVH | 36/36 셋 다(BIOS는 마무리하며 다시 돌려 36/36) |
+| 전체판 UEFI, 4 CPU | 362/362 |
+| 전체판 UEFI, 1 CPU | 362/362 |
+| 전체판 PVH, 4 CPU | 353/353(화면 확인 9개는 PVH에서 건너뜀) |
+| 전체판 BIOS, 1 CPU | 360/362(시계 맞추기 2개: 알려진 흔들림) |
+| 전체판 BIOS, 4 CPU | 351/362 → 다시 돌려 361/362. 첫 실행은 `clinux`의 30 ms 타이머가 27 ms에 울려 같은 프로그램 묶음 10개가 함께 실패했고, 다시 돌리니 `clinux`는 모두 통과하고 `csched` CPU 나눠 쓰기 하나만 실패했어요(이 컴퓨터에서 30단계부터 흔들리던 시험) |
 
 ## 아직 안 되는 것
 
 - 메모리는 줄지 않았어요. 핵심판도 켤 때 193.7 MiB를 써요(40단계).
-- 배포 파일은 아직 압축하지 않은 디스크 이미지예요(핵심판 BIOS 이미지 {core_bios} MB 중 대부분은 디버그 커널과 빈 자리예요). 커널+압축 램디스크 두 파일과 ISO는 41단계예요.
+- 배포 파일은 아직 압축하지 않은 디스크 이미지예요(핵심판 BIOS 이미지 8.88 MB 중 대부분은 디버그 커널과 빈 자리예요). 커널+압축 램디스크 두 파일과 ISO는 41단계예요.
 - sudo, ssh(dropbear, sftp-server), tlsd, man(mandoc), GNU coreutils는 핵심판 패키지가 없어요. sudo는 setuid가, ssh·tlsd는 서비스 줄과 시작 스크립트가, man과 coreutils는 이름마다 링크가 필요한데, 패키지는 `/disk` 밖에 쓰지 못하고 링크와 setuid를 담지 못해요. 핵심판에서는 BusyBox의 `su`, `ls`, `man`(설명서 없음)을 써요.
 - 패키지로 깐 bash를 로그인 셸로 쓰려면 `/etc/passwd`가 램디스크라 매번 `exec /disk/bin/bash -l`을 해야 해요.
 - 패키지는 `/disk`에 깔려서, 디스크 없이 켠 핵심판(`MYOS_DISK=""`)에는 깔 수 없어요.

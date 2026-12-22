@@ -14,12 +14,12 @@
   <img alt="Rust で記述" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI と BIOS で起動" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="自動テスト 395 件" src="https://img.shields.io/badge/tests-395%20automated-2ea44f">
+  <img alt="自動テスト 431 件" src="https://img.shields.io/badge/tests-431%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状態: 実験的" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。段階 21 からは、手元のコンピューターから `ssh` でログインし、`scp` と `sftp` でファイルを転送し、HTTPS で Web ページを配信できます。`curl` は mbedTLS で証明書を検証します。段階 22 からは、Firecracker のように仮想マシンマネージャーがファームウェアやブートローダーなしでカーネルを直接起動でき (PVH)、カーネルが自分の起動時間を測って表示します。段階 23 からは、Firecracker のような microVM の少ないデバイスでも動きます。virtio-mmio のネットワーク、ログインできるシリアルコンソール、カーネルコマンドラインから受け取る IP アドレス・時刻・デバイスです。段階 24 からは、Firecracker が提供する唯一のディスクである virtio-blk にも `/disk` を置けます。段階 25 からは、Cloud Hypervisor のように古い PC のタイマーチップ (PIT) と割り込みコントローラー (PIC) がないマシンでも起動します。I/O APIC とローカル APIC タイマーで動き、縮小ハードウェア ACPI で電源を切ります。段階 26 からは動的リンクしたプログラムも動きます。カーネルが musl のローダー `/lib/ld-musl-x86_64.so.1` を一緒に読み込み、ローダーが `/lib` の共有ライブラリをつなぎます (`dlopen` も使えます)。段階 27 からは、エージェントが bash の次によく呼ぶ git 2.43 と Python 3.12 (sqlite3、ctypes、asyncio、multiprocessing) も動きます。その下には本物の共有メモリ (`mmap` の `MAP_SHARED`) があります。段階 28 からは `ls`、`cp`、`sort`、`date`、`df` など約 90 のコマンドが GNU coreutils 9.7 になり、オプションが Linux と同じです。イベントループを使うプログラムのための `eventfd` もあります。段階 29 からは時計がホストに合わせて動きます。カーネルのコマンドラインに `ferrox.ntp=` を渡すと、起動時に NTP で 1 秒よりずっと小さな差まで合わせ、その後は `ntpd` が保ちます。KVM ではカーネルが kvmclock からホストの時刻を読みます。段階 30 からは、VM の中の誰も止められないカーネルの監査記録が残ります。起動したプログラム、変更したファイル、ネットワーク接続を、誰が行い結果がどうだったかとともに 1 行ずつ JSON で書き、`/proc/audit` で読めるほか、2 つ目のシリアルポートからその場で VM の外へ送ります。段階 31 からは curl 以外でも TLS が使えます。Python に OpenSSL 3.5 の `ssl` が入り、git が https で clone し、`pip` が https のパッケージ一覧から純 Python パッケージを入れ、`openssl` コマンドで鍵と証明書を作れます。段階 32 からはルートファイルシステムをディスクイメージで起動でき、エージェントが `/` に入れたものや変えたものが再起動後も残ります。root は tmpfs、bind マウント、読み取り専用の再マウント、ほかのディスク（Linux と同じ `vda`、`vdb`、…）を `mount`・`umount` できます。段階 33 からは、メモリより多くを求めるプログラムがあっても落ちません。Linux と同じくカーネルが最もメモリを使っているプロセスを終わらせて記録し（`oom_score_adj` で順番を変えられます）、アドレス空間・開いたファイル・ファイルサイズ・CPU 時間・プロセス数の `ulimit` 制限を守ります。段階 34 からは、イベントループやファイル監視、複数プロセスのプログラムが期待する Linux のシステムコールもあります。`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`・`pwritev`、`copy_file_range`、`close_range`、System V の共有メモリ・セマフォ・メッセージキュー（`ipcs`・`ipcrm` も動きます）です。段階 35 からは IPv6 も使えます。eth0 はリンクローカルアドレスと、ルーター広告からのグローバルアドレス（SLAAC）を持ち、近隣探索で相手を見つけます。`ping6` が動き、TCP と UDP が `AF_INET6` ソケットで動きます。`::` に bind したソケットは `IPV6_V6ONLY` でなければ IPv4 の相手も受け付けます（`ip -6 addr` や `/proc/net/tcp6` で見えます）。段階 36 からは `/sys` と `/dev/rtc0` もあります。CPU・ネットワークカード・ディスク・時計チップを Linux と同じく `/sys` から読め（`/sys/class/net/eth0/address`、`/sys/devices/system/cpu/online`）、`hwclock` で時計チップを読み書きします。段階 37 からは画面にハングルや漢字、かなも表示されます。コンソールが UTF-8 を読んで GNU Unifont で描き、全角文字は musl の `wcwidth` と同じ数え方で 2 桁を使うので、bash のカーソルがずれません（`cat /usr/share/ferrox/hello-unicode.txt`）。段階 38 からは、作業をポリシーファイルの中に閉じ込められます。読み書きできるパス、実行できるプログラム、接続できるホストとポートを決めるとカーネルが守り、root でも外せません（`*.github.com` のような名前は、その作業が受け取った DNS の答えからアドレスを学びます）。`sandbox -f agent -- bash` でそのようなエージェントのセッションを開き、その中では `sudo` でも root になれず、拒否はすべて監査ログに残ります。Web サーバーはそれぞれ自分のポリシーの中で `www-data` として動きます。カーネル全体は約 3 万行で、一人で読み切れる大きさです。
+**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。段階 21 からは、手元のコンピューターから `ssh` でログインし、`scp` と `sftp` でファイルを転送し、HTTPS で Web ページを配信できます。`curl` は mbedTLS で証明書を検証します。段階 22 からは、Firecracker のように仮想マシンマネージャーがファームウェアやブートローダーなしでカーネルを直接起動でき (PVH)、カーネルが自分の起動時間を測って表示します。段階 23 からは、Firecracker のような microVM の少ないデバイスでも動きます。virtio-mmio のネットワーク、ログインできるシリアルコンソール、カーネルコマンドラインから受け取る IP アドレス・時刻・デバイスです。段階 24 からは、Firecracker が提供する唯一のディスクである virtio-blk にも `/disk` を置けます。段階 25 からは、Cloud Hypervisor のように古い PC のタイマーチップ (PIT) と割り込みコントローラー (PIC) がないマシンでも起動します。I/O APIC とローカル APIC タイマーで動き、縮小ハードウェア ACPI で電源を切ります。段階 26 からは動的リンクしたプログラムも動きます。カーネルが musl のローダー `/lib/ld-musl-x86_64.so.1` を一緒に読み込み、ローダーが `/lib` の共有ライブラリをつなぎます (`dlopen` も使えます)。段階 27 からは、エージェントが bash の次によく呼ぶ git 2.43 と Python 3.12 (sqlite3、ctypes、asyncio、multiprocessing) も動きます。その下には本物の共有メモリ (`mmap` の `MAP_SHARED`) があります。段階 28 からは `ls`、`cp`、`sort`、`date`、`df` など約 90 のコマンドが GNU coreutils 9.7 になり、オプションが Linux と同じです。イベントループを使うプログラムのための `eventfd` もあります。段階 29 からは時計がホストに合わせて動きます。カーネルのコマンドラインに `ferrox.ntp=` を渡すと、起動時に NTP で 1 秒よりずっと小さな差まで合わせ、その後は `ntpd` が保ちます。KVM ではカーネルが kvmclock からホストの時刻を読みます。段階 30 からは、VM の中の誰も止められないカーネルの監査記録が残ります。起動したプログラム、変更したファイル、ネットワーク接続を、誰が行い結果がどうだったかとともに 1 行ずつ JSON で書き、`/proc/audit` で読めるほか、2 つ目のシリアルポートからその場で VM の外へ送ります。段階 31 からは curl 以外でも TLS が使えます。Python に OpenSSL 3.5 の `ssl` が入り、git が https で clone し、`pip` が https のパッケージ一覧から純 Python パッケージを入れ、`openssl` コマンドで鍵と証明書を作れます。段階 32 からはルートファイルシステムをディスクイメージで起動でき、エージェントが `/` に入れたものや変えたものが再起動後も残ります。root は tmpfs、bind マウント、読み取り専用の再マウント、ほかのディスク（Linux と同じ `vda`、`vdb`、…）を `mount`・`umount` できます。段階 33 からは、メモリより多くを求めるプログラムがあっても落ちません。Linux と同じくカーネルが最もメモリを使っているプロセスを終わらせて記録し（`oom_score_adj` で順番を変えられます）、アドレス空間・開いたファイル・ファイルサイズ・CPU 時間・プロセス数の `ulimit` 制限を守ります。段階 34 からは、イベントループやファイル監視、複数プロセスのプログラムが期待する Linux のシステムコールもあります。`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`・`pwritev`、`copy_file_range`、`close_range`、System V の共有メモリ・セマフォ・メッセージキュー（`ipcs`・`ipcrm` も動きます）です。段階 35 からは IPv6 も使えます。eth0 はリンクローカルアドレスと、ルーター広告からのグローバルアドレス（SLAAC）を持ち、近隣探索で相手を見つけます。`ping6` が動き、TCP と UDP が `AF_INET6` ソケットで動きます。`::` に bind したソケットは `IPV6_V6ONLY` でなければ IPv4 の相手も受け付けます（`ip -6 addr` や `/proc/net/tcp6` で見えます）。段階 36 からは `/sys` と `/dev/rtc0` もあります。CPU・ネットワークカード・ディスク・時計チップを Linux と同じく `/sys` から読め（`/sys/class/net/eth0/address`、`/sys/devices/system/cpu/online`）、`hwclock` で時計チップを読み書きします。段階 37 からは画面にハングルや漢字、かなも表示されます。コンソールが UTF-8 を読んで GNU Unifont で描き、全角文字は musl の `wcwidth` と同じ数え方で 2 桁を使うので、bash のカーソルがずれません（`cat /usr/share/ferrox/hello-unicode.txt`）。段階 38 からは、作業をポリシーファイルの中に閉じ込められます。読み書きできるパス、実行できるプログラム、接続できるホストとポートを決めるとカーネルが守り、root でも外せません（`*.github.com` のような名前は、その作業が受け取った DNS の答えからアドレスを学びます）。`sandbox -f agent -- bash` でそのようなエージェントのセッションを開き、その中では `sudo` でも root になれず、拒否はすべて監査ログに残ります。Web サーバーはそれぞれ自分のポリシーの中で `www-data` として動きます。段階 39 からはイメージが 2 種類あります。コア版は BusyBox、Ferrox のツール、musl ローダーだけを収め、ルートファイルシステムは 2.53 MB、カーネルと合わせて圧縮すると 2.12 MB で、Tiny Core の Core ISO (19.5 MiB) の約 9 分の 1 です。フル版はこれまでのものをすべて収め、圧縮して 18.37 MB で CorePure64 (24.7 MiB) より小さくなります。コア版では大きなプログラム (Python と pip、git、curl、OpenSSL、bash、nano、Lua、pigz) を `pkg install python` のように署名付きパッケージで入れます。カーネル全体は約 3 万行で、一人で読み切れる大きさです。
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -44,14 +44,14 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 | 💾 **ファイルが残る** | `/disk` は本物のディスク上のファイルシステムです。書いたファイルは再起動後もそのまま残り、バックアップ対象のリストを管理する必要はありません。 |
 | 🔁 **落ちても戻るサービス** | サービスマネージャー `svd` が起動時にサーバーを立ち上げ、落ちたら 1、2、4 … 30 秒の間隔で再起動し、ログを `/var/log` に残します。操作は `svc` で行います。 |
 | ⚡ **マルチコア向け設計** | CPU ごとの実行キューとワークスティーリング、TCP 接続ごとのロック、CPU ごとに受信キューと MSI-X 割り込みを割り当てる virtio-net。組み込みのロック順序チェッカーは負荷の下でも違反 0 件です。 |
-| ✅ **段階ごとに自動テスト** | 395 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
+| ✅ **段階ごとに自動テスト** | 431 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
 
 ## ひと目で
 
 | | |
 |---|---|
 | カーネル | Rust で約 3 万行 |
-| ブートイメージ | 約 11.6 MB (UEFI)、12 MB (BIOS) |
+| 2 つのエディション | コア版: ルートファイルシステム 2.53 MB、カーネルと合わせて圧縮 2.12 MB。フル版: 47.96 MB、圧縮 18.37 MB ([Tiny Core との比較](docs/stages/stage-39.md)) |
 | メモリ | 256 MB で動作 |
 | 同梱プログラム | bash、sudo、nano、man (mandoc)、OpenSSL、git、Python 3.12 と pip、GNU coreutils、BusyBox (約 400 コマンド)、Rust 製ツール 25 個、C プログラム 30 個、Lua、pigz |
 | ネットワーク | 自作の TCP/IP スタック、virtio-net (マルチキュー) と e1000 ドライバー |
@@ -109,6 +109,18 @@ cargo run
 cargo run -- bios            # 従来の BIOS で起動 (UEFI ファームウェア不要)
 MYOS_SMP=1 cargo run         # 4 CPU ではなく 1 CPU で起動
 cargo run -- images          # ディスクイメージのパスを表示 (USB に書き込むとき)
+MYOS_PROFILE=core cargo run  # 小さなコア版で起動 (Windows: set MYOS_PROFILE=core)
+python3 tools/size_report.py # 各エディションの中身と大きさ
+```
+
+コア版では大きなプログラムを署名付きパッケージで受け取ります。署名鍵を一度作ってビルドし、パッケージを配信します。
+
+```sh
+python3 tools/pkgtool.py keygen me     # 次のビルドで keys/me.pub がイメージに入ります
+cargo build
+python3 tools/pkgtool.py ports         # Python, git, curl, OpenSSL, bash, nano, Lua, pigz -> repo-ports/
+python3 tools/pkgtool.py serve repo-ports
+MYOS_PROFILE=core cargo run           # 別のターミナルで。中で: pkg update; pkg install python git
 ```
 
 ### まずはこれを試してみてください
@@ -209,7 +221,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 
 [ロードマップ](docs/ROADMAP.md) の次の予定: KVM 上の本物の Firecracker・Cloud Hypervisor・Kata での起動、ルートファイルシステムをディスクイメージから、その後 エージェントのための取り消し・署名されたプログラムだけの実行。
 
-## 38 段階で作った OS
+## 39 段階で作った OS
 
 1 コミットが 1 段階なので、何もないところから OS が育つ様子をそのまま追えます。コミットをクリックするとその時点のソース全体が見られます (`git checkout <コミット>` でも可)。各段階の詳しい解説は [docs/stages](docs/stages/README.md) にあります (韓国語)。
 
@@ -253,6 +265,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 36 | [`b963c93`](https://github.com/bgm5768/ferrox/tree/b963c93856ae92bfd8165abd4bca0a62aa06f4b9) | `/sys`（CPU、ネットワークカードと統計、ディスク、時計チップ）、`/dev/rtc0` と `hwclock` | [段階 36](docs/stages/stage-36.md) |
 | 37 | [`83741c3`](https://github.com/bgm5768/ferrox/tree/83741c320a47a412172ccaecf31dd31f5a675afb) | 画面にハングル: UTF-8 コンソール、GNU Unifont（約 6 万字）、musl の `wcwidth` と同じ数え方の 2 桁の全角文字、`/proc/console`、`iutf8` | [段階 37](docs/stages/stage-37.md) |
 | 38 | [`4dd65a9`](https://github.com/bgm5768/ferrox/tree/4dd65a916140f488dc901e20b36a45589a8c79ae) | プロセスごとの権限: セッションごとに 1 つのポリシーファイルで読み書きできるパス、実行できるプログラム、接続先とポートを決め、カーネルが守る（root でも外せない）、`sandbox`、Web サーバーは `www-data` で | [段階 38](docs/stages/stage-38.md) |
+| 39 | — | 2 つのエディション: コア版 (BusyBox と Ferrox のツール、ルートファイルシステム 2.53 MB) とフル版、コア版向けの大きなプログラムの署名付き `pkg` パッケージ、テスト用プログラムはテスト用イメージだけに、`tools/size_report.py` | [段階 39](docs/stages/stage-39.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 
