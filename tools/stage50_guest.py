@@ -1650,7 +1650,8 @@ def space_back(base):
     answered("forget all", *K.request("forget all"))
     # 루트가 디스크면 그 사이 syslogd가 /var/log/messages에 몇 블록을 더 써요(잃어버린 블록은 myfs_inspect --check가 따로 봐요).
     slack = 16 if os.stat(d).st_dev == os.stat("/").st_dev else 0
-    ok = lambda now: start[0] - slack <= now[0] <= start[0] and now[1] == start[1]
+    # 더 많은 것은 괜찮아요(시작할 때 끝나 가던 프로세스가 쥔 것이 풀렸어요). 모자라면 새는 거예요.
+    ok = lambda now: now[0] >= start[0] - slack and now[1] >= start[1]
     need(wait_until(lambda: ok(space(d)), 3), "free blocks and inodes were", start, "and are now", space(d))
 
 

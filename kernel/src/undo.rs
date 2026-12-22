@@ -2187,7 +2187,8 @@ fn step_out(st: &mut State, a: &Asker) {
 
 /// 지금 명령이 무언가 바꿨는데 아직 그 안에 있어요(스크립트나 파이썬 안에서 부른 undo).
 fn inside_own(st: &State, a: &Asker) -> Option<Fail> {
-    let c = st.cmds.get(&a.own_cmd()).filter(|c| c.changed() && !c.undone)?;
+    // 남(root)의 명령 안에 있는 사용자에게 그 명령의 이름을 알려 주면 안 돼요.
+    let c = st.cmds.get(&a.own_cmd()).filter(|c| c.changed() && !c.undone && visible(c, &a.who, &a.h))?;
     Some(Fail::Inside(c.id, c.what().into_owned()))
 }
 
