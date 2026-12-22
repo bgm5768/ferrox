@@ -89,6 +89,7 @@ class AuditLog:
         self.delay = 0.01
         self.done = None            # 마지막으로 마저 받기(finish)가 끝나면 부를 함수
         self.closed = False
+        self.refused = False        # 기록 읽기 자리가 차서 거절당했어요(다시 해 봐요)
 
     def want(self, on):
         self.wanted = on
@@ -135,6 +136,10 @@ class AuditLog:
         if not data:
             ok = self.head is None
             self._drop()
+            if self.refused:
+                self.refused = False
+                self.loop.call_later(0.02, self._connect)
+                return
             if self.done:
                 return self.done(ok)
             return self._retry()
@@ -166,6 +171,9 @@ class AuditLog:
     def _line(self, raw, d, out):
         seq = proto.as_int(d.get("seq"), 0)
         if seq is None:
+            if d.get("ev") == "error":
+                self.refused = True
+                return
             if d.get("ev") == "lost":
                 a, b = proto.as_int(d.get("from"), 0), proto.as_int(d.get("to"), 0)
                 if a is not None and b is not None and b > self.next:

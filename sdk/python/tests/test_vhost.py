@@ -494,7 +494,7 @@ class Hostile(Base):
         for i in range(self.q.num):
             self.q.rx.set_desc(i, self.q.HIGH, 20, 2)
         self.client(1000)
-        self.broken("smaller")
+        self.broken("receive buffer")
 
     def test_rx_no_room(self):
         self.up()

@@ -312,6 +312,19 @@ class Commands(WithDirs):
         first = next(self.vm.audit())
         self.assertEqual((first["ev"], first["from"]), ("lost", 0))
 
+    def test_audit_busy(self):
+        """기록 읽기 자리(4개)가 차 있으면 날 때까지 기다려요."""
+        socks = [proto.connect_uds(self.vm.uds, 1001) for _ in range(4)]
+        for s in socks:
+            s.sendall(proto.audit_request(0, 0, True))
+        wait_for(lambda: self.g.kernel.readers == 4, "readers")
+        t = threading.Timer(0.2, lambda: [s.close() for s in socks])
+        t.start()
+        t0 = time.monotonic()
+        self.assertEqual(len(self.vm.run(["true"]).audit), 2)
+        self.assertGreater(time.monotonic() - t0, 0.15)
+        t.join()
+
     def test_hostile_guest(self):
         for name in ("x-huge-frame", "x-bad-type", "x-bad-json", "x-deep-json", "x-bad-exit", "x-output-first"):
             with self.assertRaises(ferrox.ProtocolError, msg=name):

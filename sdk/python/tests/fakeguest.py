@@ -40,6 +40,7 @@ class FakeKernel:
         self.lines = []             # (seq, job, bytes)
         self.seq = 0
         self.jobs = 0
+        self.readers = 0
         self.last = None            # 마지막 EXEC 요청(시험이 봐요)
         self.log("boot", release="fake")
 
@@ -67,6 +68,18 @@ class FakeKernel:
     # ---- 기록
 
     def audit(self, s):
+        with self.lock:
+            self.readers += 1
+        try:
+            if self.readers > 4:
+                s.sendall(b'{"ev":"error","error":"busy","message":"too many audit readers (at most 4)"}\n')
+                return s.shutdown(socket.SHUT_WR)
+            self.stream(s)
+        finally:
+            with self.lock:
+                self.readers -= 1
+
+    def stream(self, s):
         magic, flags, at, job = struct.unpack("<4sIQQ", recv_exact(s, 24))
         assert magic == b"FXA1"
         end = self.seq

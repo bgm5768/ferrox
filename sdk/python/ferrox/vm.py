@@ -21,6 +21,10 @@ MAX_AUDIT = 16 << 20
 GRACE = 15.0                # timeout을 넘긴 명령의 EXIT를 더 기다려 주는 시간
 
 
+class _Busy(Exception):
+    pass
+
+
 class Result:
     """명령 하나의 결과.
 
@@ -322,6 +326,7 @@ class VM:
         self._active = False
         self._disk = False
         self._lock = threading.Lock()
+        self._readers = threading.Semaphore(2)
 
     # ---------------------------------------------------------------- 켜기와 끄기
 
@@ -650,6 +655,24 @@ class VM:
             yield d
 
     def _audit_raw(self, since, job, follow):
+        """기록 읽기 자리는 VM에 4개뿐이에요(하나는 supervisor가 써요). 차 있으면 잠깐 기다렸다 다시 해요."""
+        end = proto.Deadline(20.0)
+        delay = 0.005
+        while True:
+            try:
+                if follow:
+                    yield from self._audit_once(since, job, True)
+                else:
+                    with self._readers:             # 여러 스레드가 한꺼번에 끝나도 자리를 다투지 않게
+                        yield from self._audit_once(since, job, False)
+                return
+            except _Busy:
+                if end.over():
+                    raise FerroxError("too many programs are reading the audit log of this VM") from None
+                time.sleep(delay)
+                delay = min(delay * 2, 0.1)
+
+    def _audit_once(self, since, job, follow):
         try:
             s = self._open(proto.PORT_AUDIT)
         except proto.NotReady as e:
@@ -657,7 +680,10 @@ class VM:
             raise self._dead(str(e)) from None
         with s:
             s.settimeout(None if follow else 30.0)
-            s.sendall(proto.audit_request(since, job, follow))
+            try:
+                s.sendall(proto.audit_request(since, job, follow))
+            except OSError:
+                pass                                # 묻기도 전에 거절하고 끊었어요. 까닭은 아래에서 읽혀요.
             lines = proto.LineReader()
             while True:
                 try:
@@ -669,6 +695,10 @@ class VM:
                 if not data:
                     return
                 for raw, d in lines.feed(data):
+                    if d.get("ev") == "error" and "seq" not in d:
+                        if d.get("error") == "busy":
+                            raise _Busy
+                        raise FerroxError("the guest refused to send the audit log: %s" % proto.as_text(d.get("message")))
                     if d.get("ev") == "lost" and "seq" not in d and self.audit_path:
                         a, b = proto.as_int(d.get("from"), 0), proto.as_int(d.get("to"), 0)
                         if a is not None and b is not None:

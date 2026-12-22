@@ -133,7 +133,7 @@ def streams(vm):
         it = iter(p)
         next(it)
         p.signal(signal.SIGUSR1)
-        out = b"".join(d for _, d in it)
+        out = b"".join(d for name, d in it if name == "stdout")
     check("popen: signal reaches the command", (out, p.result.exit_code) == (b"got it\n", 3), (out, p.result))
 
 
