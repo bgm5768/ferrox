@@ -438,8 +438,10 @@ fn clone3(regs: &Registers, ptr: u64, size: u64) -> SysResult {
         return Err(SysError::Invalid);
     }
     let top = stack.checked_add(stack_size).ok_or(SysError::Fault)?;
-    if stack != 0 {
-        syscall::check_user(stack, stack_size, true)?;
+    // (46단계) 사용자 주소인지만 봐요. glibc는 맨 아래의 보호 페이지(PROT_NONE)까지 넣어 부르고, 나머지도 아직 안 건드린 메모리예요.
+    // 못 쓰는 스택이면 새 스레드가 처음 쓸 때 스스로 SIGSEGV를 받아요(리눅스와 같아요).
+    if stack != 0 && (stack < crate::memory::USER_START || top > crate::memory::USER_END) {
+        return Err(SysError::Fault);
     }
     do_clone(regs, &CloneArgs { flags, exit_signal, stack: top, pidfd, parent_tid, child_tid, tls })
 }

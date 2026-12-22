@@ -41,6 +41,7 @@
 //!   MYOS_ROOT=이미지파일   그 이미지를 루트로(다시 만들지 않아요). 없으면 램디스크에서 만들어요.
 //!   MYOS_ROOT_RO=1      루트를 읽기 전용으로(readonly=on, `ro`). 쓰기는 /tmp, /run(tmpfs)과 /disk에만.
 //!   MYOS_ROOT_SIZE=MiB  새로 만들 이미지 크기(기본 256)
+//!   MYOS_ROOT_FROM=파일 루트 이미지를 우리 initrd 대신 이 묶음(MYOSINI2)으로 만들기(tools/compat_programs.py)
 //!   MYOS_ROOT_FRESH=1   initrd 내용이 같아도 target/rootfs.img를 새로 만들어요(보통은 내용이 바뀔 때만).
 
 use std::env;
@@ -309,7 +310,9 @@ fn root_image(project: &Path, mode: &str) -> Option<(PathBuf, bool)> {
     if stale {
         let mib: u64 = env::var("MYOS_ROOT_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         let t = std::time::Instant::now();
-        match mkmyfs::build(Path::new(pick(INITRD_CORE, INITRD_FULL_BOOT)), &img, mib * 1024 * 1024) {
+        let from = env::var("MYOS_ROOT_FROM").ok().filter(|v| !v.is_empty());
+        let from = from.as_deref().unwrap_or(pick(INITRD_CORE, INITRD_FULL_BOOT));
+        match mkmyfs::build(Path::new(from), &img, mib * 1024 * 1024) {
             Ok((files, blocks)) => {
                 if let Ok(st) = &stamp {
                     let _ = fs::write(&stamp_path, st);
