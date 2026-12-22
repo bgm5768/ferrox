@@ -164,7 +164,7 @@ pub fn enable_sse() {
     unsafe {
         let mut cr0: u64;
         core::arch::asm!("mov {}, cr0", out(reg) cr0);
-        cr0 = (cr0 & !(1 << 2)) | (1 << 1);
+        cr0 = (cr0 & !(1 << 2)) | (1 << 1) | (1 << 5); // (48단계) NE: x87 예외를 옛 IRQ 13이 아니라 16번으로
         core::arch::asm!("mov cr0, {}", in(reg) cr0);
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4);
