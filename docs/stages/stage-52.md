@@ -219,10 +219,11 @@ QEMU TCG(KVM 없음), CPU 2개.
 |---|---|
 | `test_secret_proxy.py`(Python 3.11, 3.12, 3.13) | 77/77 셋 다 |
 | `stage52_tests.py` | 27/27 |
-| 핵심판 PVH(`run_tests.py core pvh`), 처음 만든 판 | 40/40 |
+| 핵심판 PVH(`run_tests.py core pvh`), 51단계와 합친 뒤 | 40/40 |
+| 전체판 PVH(`run_tests.py pvh`), 51단계와 합친 뒤 | 451/451 |
 | 전체판 microvm에서 29, 30, 32, 38, 39, 40, 41단계 시험만 골라서, 처음 만든 판 | 57/57 |
 
-`run_tests.py` 전체(bios, uefi, pvh)는 이 가지에서 돌리지 않았어요. Python 3.8은 이 컴퓨터에 없어서 문법만 확인했어요. 위 설정의 push 줄은 가짜 서버에 진짜 `git push`(3 MB)를 해 봤어요: 있으면 올라가고, 없으면 403이에요.
+`bios`와 `uefi` 전체 시험은 이 가지에서 돌리지 않았어요. Python 3.8은 이 컴퓨터에 없어서 문법만 확인했어요. 위 설정의 push 줄은 가짜 서버에 진짜 `git push`(3 MB)를 해 봤어요: 있으면 올라가고, 없으면 403이에요.
 
 ## 아직 안 되는 것
 

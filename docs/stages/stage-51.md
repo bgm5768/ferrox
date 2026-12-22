@@ -260,7 +260,10 @@ QEMU TCG(KVM 없음).
 |---|---|
 | `python3 tools/test_signed_list.py` | 24/24 |
 | `python3 tools/stage51_tests.py` | 43/43 |
-| 전체 시험(`tools/run_tests.py`) | TODO |
+| 전체 시험(`tools/run_tests.py pvh`, 52단계와 함께) | 451/451 |
+| 핵심판(`tools/run_tests.py core pvh`) | 40/40 |
+
+`bios`와 `uefi` 전체 시험은 이 가지에서 돌리지 않았어요. KVM도 없어서 못 해 봤고, 알파인 패키지는 같은 모양으로 지어낸 `.apk`로만 해 봤어요.
 
 ## 아직 안 되는 것
 
