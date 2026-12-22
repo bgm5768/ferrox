@@ -130,6 +130,8 @@ pub struct Socket {
     inner: IrqLock<Inner>,
     /// (20단계) AF_UNIX 소켓이면 그 몸통(unix.rs). 다른 소켓은 None.
     pub(crate) ux: Option<Arc<crate::unix::Unix>>,
+    /// (53단계) AF_VSOCK 소켓이면 그 몸통(vsock.rs). AF_UNIX와 달리 큰 커널 잠금 없이 돌아요.
+    vs: Option<Arc<crate::vsock::Sock>>,
 }
 
 impl Socket {
@@ -163,7 +165,15 @@ impl Socket {
                 audit_dest: None,
             }),
             ux: None,
+            vs: None,
         }
+    }
+
+    /// (53단계) AF_VSOCK 소켓
+    fn new_vsock(v: Arc<crate::vsock::Sock>) -> Socket {
+        let mut s = Socket::new(Kind::Unix);
+        s.vs = Some(v);
+        s
     }
 
     /// (20단계) AF_UNIX 소켓
@@ -188,6 +198,10 @@ impl Drop for Socket {
     fn drop(&mut self) {
         if let Some(u) = self.ux.take() {
             crate::unix::close(&u);
+            return;
+        }
+        if let Some(v) = self.vs.take() {
+            crate::vsock::close(&v);
             return;
         }
         let (udp, tcp, listener, raw, v6) = {
@@ -345,7 +359,8 @@ fn ticks_from_timeval(ptr: u64, len: u64) -> Result<u64, SysError> {
     let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
     let usec = u64::from_le_bytes(b[8..16].try_into().unwrap());
     let tick_us = 1_000_000 / crate::pic::TIMER_HZ as u64;
-    Ok(sec.saturating_mul(crate::pic::TIMER_HZ as u64) + usec.div_ceil(tick_us))
+    // (53단계) tv_sec가 -1처럼 아주 크면 더하다 넘쳐서 커널이 멈췄어요. 1000년쯤에서 잘라요(뒤에서 지금 시각을 또 더해요).
+    Ok(sec.saturating_mul(crate::pic::TIMER_HZ as u64).saturating_add(usec.div_ceil(tick_us)).min(1 << 42))
 }
 
 fn timeval_from_ticks(ticks: u64) -> [u8; 16] {
@@ -407,6 +422,9 @@ pub fn sys_socket(domain: u64, ty: u64, protocol: u64) -> SysResult {
             return Err(if protocol != 0 { SysError::ProtoNoSupport } else { SysError::Invalid });
         }
         return new_fd(Socket::new_unix(crate::unix::Unix::new(t)), ty);
+    }
+    if domain == crate::vsock::AF_VSOCK as u64 {
+        return new_fd(Socket::new_vsock(crate::vsock::socket(ty, protocol)?), ty);
     }
     if domain != AF_INET as u64 && domain != AF_INET6 as u64 {
         return Err(SysError::AfNoSupport);
@@ -476,6 +494,11 @@ fn ux(sock: &Socket) -> Option<Arc<crate::unix::Unix>> {
     sock.ux.clone()
 }
 
+/// (53단계) AF_VSOCK 소켓이면 그 몸통
+fn vs(sock: &Socket) -> Option<Arc<crate::vsock::Sock>> {
+    sock.vs.clone()
+}
+
 fn new_fd(sock: Socket, flags: u64) -> SysResult {
     let open = OpenFile::new(Handle::Socket(Arc::new(sock)));
     if flags & SOCK_NONBLOCK != 0 {
@@ -492,6 +515,9 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
     let sock = socket_of(fd)?;
     if let Some(u) = ux(&sock) {
         return crate::unix::bind(&u, addr, len);
+    }
+    if let Some(v) = vs(&sock) {
+        return crate::vsock::bind(&v, addr, len);
     }
     match sock.kind() {
         Kind::Unix => return Err(SysError::OpNotSupp),
@@ -556,6 +582,9 @@ pub fn sys_listen(fd: u64, backlog: u64) -> SysResult {
     if let Some(u) = ux(&sock) {
         return crate::unix::listen(&u, backlog);
     }
+    if let Some(v) = vs(&sock) {
+        return crate::vsock::listen(&v, backlog);
+    }
     let mut i = sock.inner.lock();
     if i.kind != Kind::Stream {
         return Err(SysError::OpNotSupp);
@@ -593,6 +622,9 @@ pub fn sys_accept(fd: u64, addr: u64, lenp: u64, flags: u64) -> SysResult {
         crate::unix::write_addr_pub(addr, lenp, &name)?;
         return Ok(new_fd);
     }
+    if let Some(v) = vs(&sock) {
+        return new_fd(Socket::new_vsock(crate::vsock::accept(&v, nonblock, addr, lenp)?), flags);
+    }
     let (listener, timeout, v6, fam) = {
         let i = sock.inner.lock();
         (i.listener.clone().ok_or(SysError::Invalid)?, i.rcvtimeo, i.v6, i.fam)
@@ -619,6 +651,9 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
     let nonblock = syscall::nonblocking(fd);
     if let Some(u) = ux(&sock) {
         return crate::unix::connect(&u, addr, len, nonblock);
+    }
+    if let Some(v) = vs(&sock) {
+        return crate::vsock::connect(&v, addr, len, nonblock);
     }
     match sock.kind() {
         Kind::Netlink => return Ok(0),
@@ -714,6 +749,9 @@ pub fn send(sock: &Socket, bytes: &[u8], flags: u64, nonblock: bool, to: Option<
     if let Some(u) = ux(sock) {
         return crate::unix::send(&u, bytes, Vec::new(), flags, nonblock, None);
     }
+    if let Some(v) = vs(sock) {
+        return crate::vsock::send(&v, bytes, flags, nonblock);
+    }
     match sock.kind() {
         Kind::Unix => Err(SysError::NotConnected),
         Kind::Raw => {
@@ -800,6 +838,9 @@ pub fn recv(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
 fn recv_hop(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result<(u64, Option<(Addr, u16)>, Option<u8>), SysError> {
     let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
     let peek = flags & MSG_PEEK != 0;
+    if let Some(v) = vs(sock) {
+        return crate::vsock::recv(&v, crate::vsock::Buf::of(buf), flags, nonblock).map(|n| (n, None, None));
+    }
     if flags & MSG_OOB != 0 {
         return Err(SysError::Invalid);
     }
@@ -924,6 +965,9 @@ pub fn sys_sendto(fd: u64, ptr: u64, len: u64, flags: u64, addr: u64, alen: u64)
         let to = if addr != 0 { Some((addr, alen)) } else { None };
         return crate::unix::send(&u, bytes, Vec::new(), flags, syscall::nonblocking(fd), to);
     }
+    if let Some(v) = vs(&sock).filter(|_| addr != 0 && alen as u32 != 0) {
+        return Err(crate::vsock::no_dest(&v));
+    }
     let to = if addr != 0 && matches!(sock.kind(), Kind::Dgram | Kind::Raw) {
         let (family, ip, port) = read_addr(addr, alen, sock.is_v6())?;
         if family == AF_UNSPEC {
@@ -952,6 +996,13 @@ pub fn sys_recvfrom(fd: u64, ptr: u64, len: u64, flags: u64, addr: u64, lenp: u6
             }
         }
         return Ok(if flags & MSG_TRUNC != 0 { r.full } else { r.n } as u64);
+    }
+    if let Some(v) = vs(&sock) {
+        let n = crate::vsock::recv(&v, crate::vsock::Buf::User(ptr, len), flags, syscall::nonblocking(fd))?;
+        if addr != 0 && lenp != 0 {
+            crate::linux::write_user(lenp, &0u32.to_le_bytes())?; // 리눅스 vsock 스트림은 보낸 곳을 적지 않아요.
+        }
+        return Ok(n);
     }
     if flags & MSG_WAITALL != 0 && flags & MSG_PEEK == 0 && sock.kind() == Kind::Stream && len > syscall::MAX_IO {
         // MSG_WAITALL로 아주 큰 버퍼를 주면 64 KiB씩 나눠 채워요(한 번에 빌려 올 수 있는 사용자 메모리 한도).
@@ -1026,6 +1077,9 @@ pub fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
         let to = if name != 0 && namelen > 0 { Some((name, namelen)) } else { None };
         return crate::unix::send(&u, &data, fds, flags, syscall::nonblocking(fd), to);
     }
+    if let Some(v) = vs(&sock).filter(|_| name != 0 && namelen != 0) {
+        return Err(crate::vsock::no_dest(&v));
+    }
     let to = if name != 0 && matches!(sock.kind(), Kind::Dgram | Kind::Raw) {
         let (_, ip, port) = read_addr(name, namelen, sock.is_v6())?;
         Some((ip, port))
@@ -1040,7 +1094,8 @@ pub fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
     let sock = socket_of(fd)?;
     let (name, _namelen, iov, iovlen) = read_msghdr(msg)?;
     let parts = iov_parts(iov, iovlen)?;
-    let total: u64 = parts.iter().map(|p| p.1).sum::<u64>().min(syscall::MAX_IO);
+    // (53단계) 길이들은 사용자가 준 수라서 더하다 넘칠 수 있어요(넘치면 커널이 멈췄어요).
+    let total: u64 = parts.iter().fold(0u64, |n, p| n.saturating_add(p.1)).min(syscall::MAX_IO);
     let mut buf = alloc::vec![0u8; total as usize];
     if let Some(u) = ux(&sock) {
         let r = crate::unix::recv(&u, &mut buf, flags, syscall::nonblocking(fd))?;
@@ -1079,7 +1134,7 @@ pub fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
     }
     if name != 0 && sock.kind() == Kind::Netlink {
         write_nl_addr(name, msg + 8, 0)?;
-    } else if name != 0 {
+    } else if name != 0 && sock.vs.is_none() {
         let v6 = sock.is_v6();
         let none = if v6 { V6_ANY } else { wire::mapped(ZERO_IP) };
         let (ip, port) = from.or_else(|| peer_of(&sock).map(|p| (p.2, p.3))).unwrap_or((none, 0));
@@ -1116,6 +1171,9 @@ pub fn sys_shutdown(fd: u64, how: u64) -> SysResult {
     }
     if let Some(u) = ux(&sock) {
         return crate::unix::shutdown(&u, how);
+    }
+    if let Some(v) = vs(&sock) {
+        return crate::vsock::shutdown(&v, how);
     }
     let mut i = sock.inner.lock();
     if i.kind == Kind::Stream && i.tcp.is_none() {
@@ -1182,6 +1240,9 @@ pub fn sys_getsockname(fd: u64, addr: u64, lenp: u64) -> SysResult {
     if let Some(u) = ux(&sock) {
         return crate::unix::getsockname(&u, addr, lenp);
     }
+    if let Some(v) = vs(&sock) {
+        return crate::vsock::getsockname(&v, addr, lenp);
+    }
     if sock.kind() == Kind::Netlink {
         let pid = netlink_pid(&sock);
         write_nl_addr(addr, lenp, pid)?;
@@ -1202,6 +1263,9 @@ pub fn sys_getpeername(fd: u64, addr: u64, lenp: u64) -> SysResult {
     let sock = socket_of(fd)?;
     if let Some(u) = ux(&sock) {
         return crate::unix::getpeername(&u, addr, lenp);
+    }
+    if let Some(v) = vs(&sock) {
+        return crate::vsock::getpeername(&v, addr, lenp);
     }
     let (_, _, ip, port) = peer_of(&sock).ok_or(SysError::NotConnected)?;
     write_addr(addr, lenp, ip, port, sock.is_v6())?;
@@ -1250,6 +1314,9 @@ pub fn sys_setsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64) -> Sys
             crate::unix::set_passcred(&u, read_int(val, len)? != 0);
         }
         return if level == SOL_SOCKET { Ok(0) } else { Err(SysError::NoProtoOpt) };
+    }
+    if let Some(v) = vs(&sock) {
+        return crate::vsock::setsockopt(&v, level, name, val, len);
     }
     let mut i = sock.inner.lock();
     match (level, name) {
@@ -1304,6 +1371,9 @@ pub fn sys_setsockopt(fd: u64, level: u64, name: u64, val: u64, len: u64) -> Sys
 
 pub fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, lenp: u64) -> SysResult {
     let sock = socket_of(fd)?;
+    if let Some(v) = vs(&sock) {
+        return crate::vsock::getsockopt(&v, level, name, val, lenp);
+    }
     let len = u32::from_le_bytes(syscall::user_bytes(lenp, 4)?.try_into().unwrap()) as usize;
     if let Some(u) = ux(&sock) {
         if level == SOL_SOCKET {
@@ -1369,8 +1439,8 @@ pub fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, lenp: u64) -> Sy
 /// poll/select가 묻는 "지금 무엇을 할 수 있나"(POLLIN 등 비트)
 /// (17단계) 이 소켓을 기다리며 잘 때 어떤 네트워크 일에 깨면 되는지(net::key_bit).
 pub fn net_mask(sock: &Socket) -> u64 {
-    if sock.ux.is_some() {
-        return 0; // AF_UNIX는 파이프처럼 깨워요(네트워크 일과 상관없어요).
+    if sock.ux.is_some() || sock.vs.is_some() {
+        return 0; // AF_UNIX와 AF_VSOCK은 파이프처럼 깨워요(네트워크 일과 상관없어요).
     }
     let i = sock.inner.lock();
     if i.kind != Kind::Stream {
@@ -1388,6 +1458,9 @@ pub fn net_mask(sock: &Socket) -> u64 {
 pub fn poll_bits(sock: &Socket) -> u16 {
     if let Some(u) = &sock.ux {
         return crate::unix::poll_bits(u);
+    }
+    if let Some(v) = &sock.vs {
+        return crate::vsock::poll_bits(v);
     }
     let (kind, udp, tcp, listener, connecting, shut_rd, shut_wr) = {
         let i = sock.inner.lock();
@@ -1454,6 +1527,9 @@ pub fn pending(sock: &Socket) -> usize {
     if let Some(u) = &sock.ux {
         return crate::unix::pending(u);
     }
+    if let Some(v) = &sock.vs {
+        return crate::vsock::pending(v);
+    }
     let (udp, tcp, raw, v6) = {
         let i = sock.inner.lock();
         if i.kind == Kind::Netlink {
@@ -1491,6 +1567,9 @@ pub fn audit_proto(fd: u64) -> Option<&'static str> {
     if sock.ux.is_some() {
         return Some("unix");
     }
+    if sock.vs.is_some() {
+        return Some("vsock");
+    }
     match sock.kind() {
         Kind::Stream => Some("tcp"),
         Kind::Dgram => Some("udp"),
@@ -1511,6 +1590,7 @@ pub fn audit_addr(ptr: u64, len: u64) -> Option<alloc::string::String> {
     match family {
         AF_INET if b.len() >= 8 => Some(ip_text(wire::mapped([b[4], b[5], b[6], b[7]]), u16::from_be_bytes([b[2], b[3]]))),
         AF_INET6 if b.len() >= 24 => Some(ip_text(wire::ip6_at(&b, 8), u16::from_be_bytes([b[2], b[3]]))),
+        crate::vsock::AF_VSOCK => crate::vsock::audit_addr(b),
         1 => {
             let path = &b[2..];
             if path.is_empty() {
@@ -1527,19 +1607,25 @@ pub fn audit_addr(ptr: u64, len: u64) -> Option<alloc::string::String> {
     }
 }
 
-/// listen 뒤: 이 소켓이 기다리는 TCP 포트
-pub fn audit_local_port(fd: u64) -> Option<u16> {
+/// listen 뒤: 이 소켓이 기다리는 TCP(또는 vsock) 포트
+pub fn audit_local_port(fd: u64) -> Option<u32> {
     let sock = socket_of(fd).ok()?;
+    if let Some(v) = &sock.vs {
+        return crate::vsock::audit_local_port(v);
+    }
     if sock.ux.is_some() {
         return None;
     }
     let i = sock.inner.lock();
-    (i.port != 0).then_some(i.port)
+    (i.port != 0).then_some(i.port as u32)
 }
 
-/// accept 뒤: 새 연결의 상대 주소(TCP만)
+/// accept 뒤: 새 연결의 상대 주소(TCP, vsock만)
 pub fn audit_peer(fd: u64) -> Option<alloc::string::String> {
     let sock = socket_of(fd).ok()?;
+    if let Some(v) = &sock.vs {
+        return crate::vsock::audit_peer(v);
+    }
     if sock.ux.is_some() {
         return None;
     }

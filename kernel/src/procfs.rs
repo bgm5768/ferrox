@@ -78,6 +78,8 @@ const K_NET_TCP6: u16 = 36;
 const K_NET_UDP6: u16 = 37;
 const K_NET_RAW: u16 = 38;
 const K_NET_RAW6: u16 = 39;
+/// (53단계)
+const K_NET_VSOCK: u16 = 40;
 /// (35단계)
 const K_NET_IF_INET6: u16 = 54;
 const K_NET_IPV6_ROUTE: u16 = 55;
@@ -156,6 +158,7 @@ const NET: &[(u16, &str, u32)] = &[
     (K_NET_UDP6, "udp6", S_IFREG | 0o444),
     (K_NET_RAW, "raw", S_IFREG | 0o444),
     (K_NET_RAW6, "raw6", S_IFREG | 0o444),
+    (K_NET_VSOCK, "vsock", S_IFREG | 0o444),
     (K_NET_IF_INET6, "if_inet6", S_IFREG | 0o444),
     (K_NET_IPV6_ROUTE, "ipv6_route", S_IFREG | 0o444),
 ];
@@ -861,6 +864,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         K_SYSVIPC_SHM => s = crate::sysvipc::proc_text("shm"),
         K_SYSVIPC_SEM => s = crate::sysvipc::proc_text("sem"),
         K_SYSVIPC_MSG => s = crate::sysvipc::proc_text("msg"),
+        K_NET_VSOCK => crate::vsock::proc_text(&mut s),
         K_NET_DEV | K_NET_ROUTE | K_NET_TCP | K_NET_UDP | K_NET_ARP | K_NET_UNIX | K_NET_TCP6 | K_NET_UDP6 | K_NET_RAW | K_NET_RAW6 => crate::net::proc_text(id.kind - K_NET_DEV, &mut s),
         K_NET_IF_INET6 => crate::net::proc_text(10, &mut s),
         K_NET_IPV6_ROUTE => crate::net::proc_text(11, &mut s),

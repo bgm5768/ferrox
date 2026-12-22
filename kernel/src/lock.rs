@@ -111,6 +111,11 @@ pub mod rank {
     pub const NDP: u8 = 37;
     /// (17단계) 루프백(나에게 보낸 패킷) 줄
     pub const LOOPBACK: u8 = 38;
+    /// (53단계) vsock: 소켓 하나 → 연결 표 → 연결 하나(와 accept 줄), 그리고 장치 줄(VSOCK_DEV)
+    pub const VSOCK: u8 = 39;
+    pub const VSOCK_TABLE: u8 = 40;
+    pub const VSOCK_CONN: u8 = 41;
+    pub const VSOCK_DEV: u8 = 72;
     pub const SCHED: u8 = 50;
     /// (16단계) CPU별 실행 대기열. 스케줄러 락 안에서 잡을 수 있어요. 둘을 함께 쥘 때는 try_lock만 써요(일 훔치기).
     pub const RUNQUEUE: u8 = 51;
@@ -134,7 +139,7 @@ pub mod rank {
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 31] {
+pub fn classes() -> [&'static LockClass; 35] {
     [
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
@@ -166,6 +171,10 @@ pub fn classes() -> [&'static LockClass; 31] {
         &crate::fs::FS_CLASS,
         &crate::shm::CACHE_CLASS,
         &crate::eventfd::EVENTFD_CLASS,
+        &crate::vsock::SOCK_CLASS,
+        &crate::vsock::TABLE_CLASS,
+        &crate::vsock::CONN_CLASS,
+        &crate::virtio_vsock::DEV_CLASS,
         &OTHER,
     ]
 }

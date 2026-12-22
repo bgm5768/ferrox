@@ -154,6 +154,9 @@ pub enum SysError {
     ProtoType = 91,
     // 32단계: mount
     NotBlock = 15,
+    // 53단계: vsock
+    SockTypeNoSupport = 94,
+    Domain = 33,
     // 34단계: System V IPC
     IdRemoved = 43,
     NoMsg = 42,
