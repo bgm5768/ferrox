@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""my_os 패키지 도구 (9단계, 10단계에서 서명 추가). 내 컴퓨터에서 돌아요(파이썬 3, 표준 라이브러리만).
+"""my_os 패키지 도구 (9단계, 10단계에서 서명, 51단계에서 서명된 파일 목록 추가). 내 컴퓨터에서 돌아요(파이썬 3, 표준 라이브러리만).
 
     python3 tools/pkgtool.py keygen NAME          서명 키 한 쌍 만들기 (10단계)
     python3 tools/pkgtool.py all                  packages/의 모든 조리법으로 패키지를 만들고 서명하고 repo/INDEX까지 만들기
@@ -10,6 +10,9 @@
     python3 tools/pkgtool.py sign FILE...         파일 하나하나에 서명(FILE.sig)만 다시 하기
     python3 tools/pkgtool.py verify repo          INDEX, 패키지, 서명을 모두 검사 (FILE...을 줘도 돼요)
     python3 tools/pkgtool.py inspect repo/calc-1.0.0.mpk   패키지 안 보기 + CRC + 서명 검사
+    python3 tools/pkgtool.py signed-list -o OUT.signed FILE_OR_DIR_OR_APK...
+                                                  (51단계) 우리가 만들지 않은 것(알파인 .apk, 폴더, 파일, 램디스크)의 서명된 파일 목록 만들기
+                                                  (--name, --version, --serial, --key. .apk 하나면 이름과 버전은 .PKGINFO에서)
     python3 tools/pkgtool.py keys                 내 공개 키와 비밀 키 목록
     python3 tools/pkgtool.py selftest             Ed25519 구현을 RFC 8032 시험 값으로 검사
     python3 tools/pkgtool.py serve repo           패키지 서버 띄우기 (127.0.0.1:8080, QEMU 안에서는 10.0.2.2:8080)
@@ -29,6 +32,18 @@
     몸통 = 항목들: 경로 길이 u8 | 경로 | 내용 길이 u32 | 내용   (첫 항목은 언제나 MANIFEST)
 서명 파일(FILE.sig) 형식은 OS 쪽 user/src/bin/pkg/sign.rs와 똑같아야 해요.
 
+서명된 파일 목록 (51단계, 커널 쪽은 kernel/src/signed.rs)
+    커널은 "이 내용의 프로그램을 실행해도 되나"를 이 목록의 SHA-256으로 정해요. 서명해서 만든 패키지에 실행할 수 있는
+    파일(bin/ 아래, 또는 내용이 ELF나 #! 로 시작)이 있으면 share/signed/NAME.signed 로 저절로 들어가요.
+        my_os signed files 1
+        package: python
+        version: 3.12.3
+        serial: 1797059950                       만든 시각(초) 또는 --serial. 커널은 더 작은 번호를 거절해요.
+        file: <sha256> <크기> bin/python3        경로는 사람이 보라고 적어요. 커널은 내용만 봐요.
+        end: 1                                   file 줄 수. 여기까지가 서명하는 부분이에요.
+        key: 687b08e1b97c71e4
+        sig: <16진수 128글자>                    key/sig 쌍은 서명한 키마다 하나
+
 조리법(packages/<이름>/package.txt) 모양:
     name: fortune
     version: 1.0.0
@@ -38,12 +53,16 @@
     file: share/doc/fortune.txt <- doc.txt   그 밖 = 조리법 폴더 기준 파일
 """
 
+import gzip
 import hashlib
 import http.server
+import io
 import os
 import re
+import stat
 import struct
 import sys
+import tarfile
 import time
 import zlib
 
@@ -65,6 +84,24 @@ SECRET_DIR = os.environ.get("MYOS_SECRET_DIR") or os.path.join(os.path.expanduse
 CONTEXT_INDEX = b"my_os signed INDEX v1\0"
 CONTEXT_PACKAGE = b"my_os signed package v1\0"
 KEY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
+
+# --- 서명된 파일 목록 (51단계) ---
+# 커널의 signed.rs와 한 글자도 다르면 안 돼요.
+CONTEXT_FILES = b"my_os signed files v1\0"
+LIST_DIR = "share/signed/"
+MAX_LIST = 1024 * 1024
+MAX_LIST_LINES = 65536
+# 이름은 우리 패키지 이름(NAME_RE)보다 넓어요. 알파인에는 libstdc++, py3-foo 같은 이름이 있어서요.
+LIST_NAME_RE = re.compile(r"package: ([A-Za-z0-9][A-Za-z0-9+._-]{0,63})")
+LIST_VERSION_RE = re.compile(r"version: ([A-Za-z0-9+._~-]{1,64})")
+LIST_SERIAL_RE = re.compile(r"serial: (0|[1-9][0-9]{0,19})")
+LIST_FILE_RE = re.compile(r"file: ([0-9a-f]{64}) (0|[1-9][0-9]{0,19}) (.+)")
+LIST_END_RE = re.compile(r"end: ([1-9][0-9]{0,4})")
+LIST_KEY_RE = re.compile(r"key: ([0-9a-f]{16})")
+LIST_SIG_RE = re.compile(r"sig: ([0-9a-f]{128})")
+# signed-list가 읽는 것은 남이 만든 파일이라, 압축을 풀면 끝없이 커지는 파일에 메모리를 다 쓰지 않게 한도를 둬요.
+MAX_INPUT = 512 * 1024 * 1024
+MAX_MEMBERS = 200000
 
 OPTS = {}  # main()이 채워요: 명령줄 선택 사항
 
@@ -228,13 +265,17 @@ def check_sig(path, context):
         entries = read_sig(sig_path)
     except ValueError as e:
         return False, "%s: %s" % (os.path.basename(sig_path), e)
+    return judge_sigs(entries, context + open(path, "rb").read())
+
+
+def judge_sigs(entries, message):
+    """[(key id, 서명)] 가운데 keys/의 공개 키로 맞는 것이 있나요? (좋은지, 설명)"""
     known = public_keys()
-    data = open(path, "rb").read()
     good, notes = [], []
     for kid, sig in entries:
         if kid not in known:
             notes.append("%s (unknown key)" % kid)
-        elif ed25519.verify(known[kid][1], context + data, sig):
+        elif ed25519.verify(known[kid][1], message, sig):
             good.append("%s %s" % (known[kid][0], kid))
         else:
             notes.append("%s %s: BAD SIGNATURE" % (known[kid][0], kid))
@@ -253,6 +294,265 @@ def list_keys():
             if n.endswith(".secret"):
                 name, _, public = load_secret(os.path.join(SECRET_DIR, n))
                 print("  %-20s %s" % (name, key_id(public)))
+
+
+# ---------------------------------------------------------------------------
+# 서명된 파일 목록 (51단계)
+# ---------------------------------------------------------------------------
+
+def can_run(path, data):
+    """실행될 수 있는 파일인가요? bin/ 아래이거나 ELF(프로그램, .so)나 #! 스크립트예요. data는 앞 4바이트만 있어도 돼요."""
+    return path.startswith("bin/") or data[:4] == b"\x7fELF" or data[:2] == b"#!"
+
+
+def run_entry(path, data):
+    """실행될 수 있는 파일이면 [(경로, 크기, sha256)], 아니면 []. 글이나 그림까지 담으면 목록만 커져요."""
+    return [(path, len(data), hashlib.sha256(data).hexdigest())] if can_run(path, data) else []
+
+
+def parse_signed_list(data):
+    """목록 바이트 -> dict(package, version, serial, files, signed=서명한 부분, sigs). 규칙에서 벗어나면 ValueError.
+    커널만큼 깐깐하게 봐요: 줄 순서, 빈칸 하나, 소문자 16진수까지 정한 모양 그대로여야 해요."""
+    if len(data) > MAX_LIST:
+        raise ValueError("the list is larger than %d bytes" % MAX_LIST)
+    if not data.endswith(b"\n"):
+        raise ValueError("the last line does not end with a newline")
+    # splitlines()는 \r, \x85, U+2028에서도 줄을 나눠서 커널과 다르게 읽어요. 꼭 \n으로만 나눠요.
+    lines = data[:-1].decode("utf-8").split("\n")
+    if len(lines) > MAX_LIST_LINES:
+        raise ValueError("the list has more than %d lines" % MAX_LIST_LINES)
+    at = 0
+
+    def take(regex):
+        nonlocal at
+        m = regex.fullmatch(lines[at]) if at < len(lines) else None
+        if not m:
+            raise ValueError("line %d should look like '%s'" % (at + 1, regex.pattern))
+        at += 1
+        return m
+
+    take(re.compile("my_os signed files 1"))
+    out = {"package": take(LIST_NAME_RE)[1], "version": take(LIST_VERSION_RE)[1], "serial": int(take(LIST_SERIAL_RE)[1])}
+    files = []
+    while at < len(lines) and lines[at].startswith("file:"):
+        m = take(LIST_FILE_RE)
+        # 안 보이는 글자(제어 문자, 글자 방향 바꾸기)는 화면을 속일 수 있어서 경로에 못 써요.
+        if m[3].startswith("/") or not m[3].isprintable() or ".." in m[3].split("/"):
+            raise ValueError("line %d: bad path %a" % (at, m[3]))
+        files.append((m[3], int(m[2]), m[1]))
+    if int(take(LIST_END_RE)[1]) != len(files):
+        raise ValueError("'end:' does not match the %d 'file:' lines" % len(files))
+    if max([out["serial"]] + [f[1] for f in files]) >= 1 << 64:
+        raise ValueError("a number does not fit in 64 bits")
+    out["files"] = files
+    out["signed"] = ("\n".join(lines[:at]) + "\n").encode()
+    out["sigs"] = []
+    while at < len(lines):
+        kid = take(LIST_KEY_RE)[1]
+        out["sigs"].append((kid, bytes.fromhex(take(LIST_SIG_RE)[1])))
+    if not out["sigs"]:
+        raise ValueError("the list is not signed")
+    return out
+
+
+def make_signed_list(name, version, serial, entries, keys):
+    """[(경로, 크기, sha256)]에 서명해서 목록 바이트를 만들어요. 규칙에 안 맞는 이름이나 경로면 ValueError."""
+    text = "my_os signed files 1\npackage: %s\nversion: %s\nserial: %d\n" % (name, version, serial)
+    text += "".join("file: %s %d %s\n" % (sha, size, path) for path, size, sha in entries)
+    text += "end: %d\n" % len(entries)
+    signed = text.encode("utf-8", "surrogateescape")
+    for _, seed, public in keys:
+        text += "key: %s\nsig: %s\n" % (key_id(public), ed25519.sign(seed, CONTEXT_FILES + signed).hex())
+    data = text.encode("utf-8", "surrogateescape")
+    # 다시 읽어서 넣은 것과 같은지 봐요. 파일 이름에 줄바꿈을 숨겨 "file:" 줄을 끼워 넣는 장난도 여기서 걸려요.
+    back = parse_signed_list(data)
+    if (back["package"], back["version"], back["serial"], back["files"]) != (name, version, serial, entries):
+        raise ValueError("a name or path does not fit the list format")
+    return data
+
+
+def check_signed_list(data, packaged=None):
+    """목록의 모양과 서명을 검사해요. packaged([(경로, 내용)])를 주면 그 파일들과 맞는지도 봐요.
+    돌려주는 값: (목록 dict, "signed by ..."). 하나라도 틀리면 ValueError."""
+    info = parse_signed_list(data)
+    ok, who = judge_sigs(info["sigs"], CONTEXT_FILES + info["signed"])
+    if not ok:
+        raise ValueError(who)
+    if packaged is not None:
+        real = {p: (p, len(d), hashlib.sha256(d).hexdigest()) for p, d in packaged}
+        for f in info["files"]:
+            if real.get(f[0]) != f:
+                raise ValueError("%s in the list is not the file in the package" % f[0])
+        listed = {f[0] for f in info["files"]}
+        for path, d in packaged:
+            if can_run(path, d) and path not in listed:
+                raise ValueError("%s can be executed but is not in the list" % path)
+    return info, who
+
+
+def check_package_list(data):
+    """패키지(.mpk) 안의 목록 검사. (좋은지, 설명). 실행할 파일도 목록도 없는 패키지면 None."""
+    try:
+        m, files = unpack(data)
+        lists = [(p, d) for p, d in files if p.startswith(LIST_DIR)]
+        if not lists:
+            if not any(can_run(p, d) for p, d in files):
+                return None
+            return False, "no signed file list, so its programs will not run with ferrox.signed=enforce"
+        if [p for p, _ in lists] != [LIST_DIR + m["name"] + ".signed"]:
+            raise ValueError("unexpected files in %s" % LIST_DIR)
+        info, who = check_signed_list(lists[0][1], [f for f in files if f not in lists])
+        if (info["package"], info["version"]) != (m["name"], m["version"]):
+            raise ValueError("the list is for %s %s" % (info["package"], info["version"]))
+    except (ValueError, KeyError, IndexError, struct.error) as e:
+        return False, "signed file list: %s" % e
+    return True, describe_list(info, who)
+
+
+def describe_list(info, who):
+    return "signed file list: %s %s, serial %d, %d files, %s" % (info["package"], info["version"], info["serial"],
+                                                                 len(info["files"]), who)
+
+
+def list_serial():
+    """목록의 일련번호: --serial 또는 지금 시각(초). 커널이 u64로 읽어요."""
+    text = OPTS.get("--serial", str(int(time.time())))
+    if not re.fullmatch(r"[0-9]{1,20}", text) or int(text) >= 1 << 64:
+        fail("bad --serial '%s' (a number like 1797059950)" % text)
+    return int(text)
+
+
+def read_limited(path):
+    with open(path, "rb") as f:
+        data = f.read(MAX_INPUT + 1)
+    if len(data) > MAX_INPUT:
+        raise ValueError("larger than %d MiB" % (MAX_INPUT >> 20))
+    return data
+
+
+def read_apk(data):
+    """알파인 .apk -> (이름, 버전, 항목들). 디스크에는 풀지 않고 메모리에서만 읽어요.
+
+    .apk(v2)는 gzip 세 덩어리(서명, 설명 .PKGINFO, 파일들)를 이어 붙인 것이고, 풀면 tar도 이어 붙인 모양이에요.
+    앞 덩어리의 tar는 끝 표시(0 블록)가 있을 수도 없을 수도 있어서 ignore_zeros로 끝까지 읽어요.
+    알파인의 서명은 여기서 확인하지 않아요. 믿을 수 있게 받은 .apk에만 쓰세요."""
+    if data[:2] != b"\x1f\x8b":
+        raise ValueError("not an apk v2 package (gzip)")
+    fields, entries = {}, []
+    try:
+        raw = gzip.GzipFile(fileobj=io.BytesIO(data)).read(MAX_INPUT + 1)
+        if len(raw) > MAX_INPUT:
+            raise ValueError("larger than %d MiB when unpacked" % (MAX_INPUT >> 20))
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:", ignore_zeros=True) as tar:
+            for n, m in enumerate(tar):
+                if n >= MAX_MEMBERS:
+                    raise ValueError("more than %d files" % MAX_MEMBERS)
+                # 듬성한(sparse) 파일은 몇 바이트로 몇 TB인 척할 수 있어요. 진짜 .apk에는 없으니 거절해요.
+                if m.issparse():
+                    raise ValueError("%a is a sparse file" % m.name)
+                # 하드 링크는 건너뛰어요. 가리키는 파일이 같은 .apk에 있고, 커널은 내용만 보니까요.
+                if not m.isreg():
+                    continue
+                if m.name == ".PKGINFO" and not fields:
+                    for line in tar.extractfile(m).read().decode("utf-8", "replace").split("\n"):
+                        k, eq, v = line.partition("=")
+                        if eq and not k.startswith("#"):
+                            fields.setdefault(k.strip(), v.strip())
+                elif not m.name.startswith("."):
+                    entries += run_entry(m.name, tar.extractfile(m).read())
+    except (OSError, EOFError, zlib.error, tarfile.TarError, RecursionError) as e:
+        raise ValueError("broken apk: %s" % e)
+    if not fields.get("pkgname") or not fields.get("pkgver"):
+        raise ValueError("no .PKGINFO with pkgname and pkgver")
+    return fields["pkgname"], fields["pkgver"], entries
+
+
+def read_initrd(data):
+    """우리 램디스크 이미지("MYOSINI2", 형식은 build.rs 맨 위) -> 항목들"""
+    entries, at = [], 12
+    try:
+        (count,) = struct.unpack_from("<I", data, 8)
+        for _ in range(count):
+            (n,) = struct.unpack_from("<H", data, at)
+            path = data[at + 2:at + 2 + n].decode("utf-8")
+            mode, _uid, _gid, size = struct.unpack_from("<IIII", data, at + 2 + n)
+            at += 2 + n + 16
+            if at + size > len(data):
+                raise ValueError("%a runs past the end of the initrd" % path)
+            if stat.S_ISREG(mode):
+                entries += run_entry(path.lstrip("/"), data[at:at + size])
+            at += size
+    except struct.error:
+        raise ValueError("the initrd is cut short")
+    return entries
+
+
+def read_dir(top):
+    """폴더 안의 보통 파일들 -> 항목들. 심볼릭 링크는 따라가지 않아요(폴더 밖의 파일에 서명하지 않게)."""
+    def stop(e):
+        raise e  # os.walk는 못 읽는 폴더를 말없이 건너뛰어요. 빠진 채로 서명하느니 멈춰요.
+
+    entries = []
+    for folder, subdirs, names in os.walk(top, onerror=stop):
+        subdirs.sort()
+        for name in sorted(names):
+            path = os.path.join(folder, name)
+            inside = os.path.relpath(path, top).replace(os.sep, "/")
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
+            with open(path, "rb") as f:
+                head = f.read(4)  # 큰 자료 파일을 통째로 읽지 않게 앞부분부터 봐요.
+            if can_run(inside, head):
+                entries += run_entry(inside, read_limited(path))
+    return entries
+
+
+def read_input(path):
+    """signed-list에 준 것 하나 -> (이름, 버전, 항목들). 이름과 버전은 .apk만 스스로 알아요."""
+    if os.path.isdir(path):
+        return None, None, read_dir(path)
+    data = read_limited(path)
+    if path.endswith(".apk"):
+        return read_apk(data)
+    if data[:8] == b"MYOSINI2":
+        return None, None, read_initrd(data)
+    return None, None, run_entry(os.path.basename(path), data)
+
+
+def signed_list(inputs):
+    out = OPTS.get("-o")
+    if not out or not inputs:
+        fail("usage: pkgtool.py signed-list [--name NAME] [--version V] [--serial N] [--key K] -o OUT.signed FILE_OR_DIR_OR_APK...")
+    keys = signing_keys()
+    if not keys:
+        fail("signed-list needs a key")
+    if not out.endswith(".signed"):
+        print("pkgtool: warning: %s does not end in .signed, so the OS will not load it by itself at boot" % out, file=sys.stderr)
+    name = version = None
+    entries = []
+    for path in inputs:
+        try:
+            its_name, its_version, found = read_input(path)
+        except (OSError, ValueError) as e:
+            fail("%s: %s" % (path, e))
+        if len(inputs) == 1:
+            name, version = its_name, its_version
+        if not found:
+            print("pkgtool: warning: nothing in %s can be executed" % path, file=sys.stderr)
+        entries += found
+    name, version = OPTS.get("--name", name), OPTS.get("--version", version)
+    if not name or not version:
+        fail("give --name and --version (only a single .apk knows its own)")
+    entries = list(dict.fromkeys(entries))  # 여러 .apk에 똑같은 파일이 있으면 한 줄만
+    if not entries:
+        fail("nothing to sign: no file that can be executed")
+    try:
+        data = make_signed_list(name, version, list_serial(), entries, keys)
+    except ValueError as e:
+        fail(str(e))
+    with open(out, "wb") as f:
+        f.write(data)
+    print("wrote %s: %s %s, %d files, signed by %s" % (out, name, version, len(entries), ", ".join(k[0] for k in keys)))
 
 
 def valid_path(path):
@@ -325,6 +625,8 @@ def build(folder, out_dir, version=None, keys=None):
     for dest, src in info["files"]:
         if not valid_path(dest):
             fail("%s: unsafe or invalid install path '%s'" % (folder, dest))
+        if (dest + "/").startswith(LIST_DIR):
+            fail("%s: '%s' is reserved. the signed file list goes there by itself" % (folder, dest))
         if src.startswith("@c/"):
             # (39단계) @c/이름 = cargo build가 musl로 만든 C 프로그램(c-build 폴더). 없으면 c/prebuilt/이름.
             src_path = os.path.join(c_build_dir(), src[3:])
@@ -339,6 +641,16 @@ def build(folder, out_dir, version=None, keys=None):
         else:
             src_path = os.path.join(folder, src)
         entries.append((dest, open(src_path, "rb").read()))
+    count = len(entries) - 1
+    keys = signing_keys() if keys is None else keys
+    # (51단계) 실행할 수 있는 파일의 목록에 서명해서 패키지의 보통 파일로 넣어요. pkg가 깐 뒤 커널에게 알려 줘요.
+    programs = [e for path, data in entries[1:] for e in run_entry(path, data)]
+    if keys and programs:
+        try:
+            listed = make_signed_list(info["name"], info["version"], list_serial(), programs, keys)
+        except ValueError as e:
+            fail("%s: %s" % (folder, e))
+        entries.append((LIST_DIR + info["name"] + ".signed", listed))
     body = b""
     for path, data in entries:
         p = path.encode()
@@ -348,9 +660,8 @@ def build(folder, out_dir, version=None, keys=None):
     out = os.path.join(out_dir, "%s-%s.mpk" % (info["name"], info["version"]))
     with open(out, "wb") as f:
         f.write(header + body)
-    keys = signing_keys() if keys is None else keys
     sign_file(out, CONTEXT_PACKAGE, keys)
-    print("built %-24s %6d bytes, %d files, %s" % (os.path.basename(out), len(header) + len(body), len(entries) - 1,
+    print("built %-24s %6d bytes, %d files, %s" % (os.path.basename(out), len(header) + len(body), count,
                                                    "signed" if keys else "UNSIGNED"))
     return out
 
@@ -437,12 +748,24 @@ def index(repo, keys=None):
 
 def inspect(path):
     data = open(path, "rb").read()
+    if path.endswith(".signed"):
+        try:
+            info, who = check_signed_list(data)
+        except ValueError as e:
+            fail("%s: %s" % (path, e))
+        print("%s: %s" % (path, describe_list(info, who)))
+        for p, size, sha in info["files"]:
+            print("  %s %9d %s" % (sha, size, p))
+        return
     try:
         m, files = unpack(data)
     except ValueError as e:
         fail("%s: %s" % (path, e))
     print("%s: %d bytes, CRC-32 ok, sha256 %s" % (path, len(data), hashlib.sha256(data).hexdigest()))
     print("  signature   %s" % check_sig(path, CONTEXT_PACKAGE)[1])
+    listed = check_package_list(data)
+    if listed:
+        print("  %s%s" % ("" if listed[0] else "BAD ", listed[1]))
     for k, v in m.items():
         print("  %-12s %s" % (k + ":", v))
     for p, d in files:
@@ -450,13 +773,20 @@ def inspect(path):
 
 
 def verify(targets):
-    """저장소 폴더면 INDEX 서명 + 색인의 크기/SHA-256 + 패키지 서명을, 파일이면 그 파일의 서명을 검사해요."""
+    """저장소 폴더면 INDEX 서명 + 색인의 크기/SHA-256 + 패키지 서명을, 파일이면 그 파일의 서명을 검사해요.
+    (51단계) 패키지는 안의 서명된 파일 목록까지 봐요."""
     bad = 0
 
     def report(what, ok, text):
         nonlocal bad
         bad += 0 if ok else 1
         print("  [%s] %s: %s" % ("ok" if ok else "BAD", what, text))
+
+    def report_package(what, path):
+        report(what, *check_sig(path, CONTEXT_PACKAGE))
+        listed = check_package_list(open(path, "rb").read()) if path.endswith(".mpk") and os.path.exists(path) else None
+        if listed:
+            report(what, *listed)
 
     for t in targets:
         if os.path.isdir(t):
@@ -474,10 +804,16 @@ def verify(targets):
                 if len(data) != int(f[3]) or hashlib.sha256(data).hexdigest() != f[4]:
                     report(f[2], False, "size or SHA-256 does not match INDEX")
                     continue
-                report(f[2], *check_sig(ppath, CONTEXT_PACKAGE))
+                report_package(f[2], ppath)
+        elif os.path.basename(t) == "INDEX":
+            report(t, *check_sig(t, CONTEXT_INDEX))
+        elif t.endswith(".signed"):
+            try:
+                report(t, True, describe_list(*check_signed_list(open(t, "rb").read())))
+            except ValueError as e:
+                report(t, False, str(e))
         else:
-            ctx = CONTEXT_INDEX if os.path.basename(t) == "INDEX" else CONTEXT_PACKAGE
-            report(t, *check_sig(t, ctx))
+            report_package(t, t)
     if bad:
         fail("%d problem(s)" % bad)
     print("all good")
@@ -512,7 +848,7 @@ def serve(repo, host, port):
 
 def main():
     args = sys.argv[1:]
-    for flag in ("--out", "--version", "--port", "--host", "--serial", "--key"):
+    for flag in ("--out", "--version", "--port", "--host", "--serial", "--key", "--name", "-o"):
         while flag in args:
             i = args.index(flag)
             if i + 1 >= len(args):
@@ -564,6 +900,8 @@ def main():
     elif cmd == "inspect":
         for p in rest:
             inspect(p)
+    elif cmd == "signed-list":
+        signed_list(rest)
     elif cmd == "keygen":
         if len(rest) != 1:
             fail("usage: pkgtool.py keygen NAME")
