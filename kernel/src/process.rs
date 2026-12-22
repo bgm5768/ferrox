@@ -305,8 +305,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
     let mut args = args;
     // (38단계) 정책: exec 규칙 안의 파일인가요? argv[0]의 이름도 파일 이름과 같아야 해요.
     crate::policy::check_exec(&resolved, args.argv.first().map(|a| a.as_slice()))?;
-    // (19단계) 실행 권한(x 비트)과 setuid/setgid. 스크립트는 스크립트 파일의 비트를 봐요.
-    let cred = crate::linuxfs::exec_cred(&resolved)?;
+    // (19단계) 실행 권한(x 비트)과 setuid/setgid.
+    let mut cred = crate::linuxfs::exec_cred(&resolved)?;
     let exe = vfs::canonical(&resolved).unwrap_or(resolved.clone());
     let mut file = vfs::read_all(&resolved)?;
     // (11단계) "#!"로 시작하는 스크립트: 첫 줄에 적힌 해석기를 대신 실행하고 스크립트 경로를 인자로 줘요.
@@ -332,7 +332,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         resolved = fs::resolve(cwd, interp);
         // (38단계) 스크립트의 해석기(#!/bin/sh)도 exec 규칙 안이어야 해요.
         crate::policy::check_exec(&resolved, None)?;
-        crate::linuxfs::exec_cred(&resolved)?;
+        // (48단계) 스크립트의 setuid 비트는 안 봐요. 리눅스처럼 실제로 도는 해석기의 비트만 봐요.
+        cred = crate::linuxfs::exec_cred(&resolved)?;
         file = vfs::read_all(&resolved)?;
         if file.starts_with(b"#!") {
             return Err(SysError::BadExec);
