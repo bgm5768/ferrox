@@ -599,10 +599,10 @@ cd /tmp; wget -q %sevil.signed; w evil 'load /tmp/evil.signed'
     # 3. 키를 주지 않으면 아무것도 믿을 수 없으니 켜지지 않아요(열린 채로 켜지는 것보다 나아요).
     m = machine("root-rw", "ferrox.signed=enforce", **env)
     try:
-        m.wait_for(r"cannot start /bin/login|login: ", 0, 60)
+        m.wait_for(r"cannot start /bin/login|ferrox login: ", 0, 60)
         out = m.output()
         check("%s: without ferrox.signkey= nothing on it is trusted, so not even login starts (closed, not open)" % name,
-              "cannot start /bin/login" in out and "login: " not in out, out[-2000:])
+              "cannot start /bin/login" in out and "ferrox login: " not in out, out[-2000:])
     finally:
         m.quit()
         www.close()
@@ -612,9 +612,9 @@ PARTS = {"packages": packages_vm, "enforce": enforce_vm, "log": log_vm, "root-rw
 
 
 def stage51_tests(check, parts=tuple(PARTS)):
-    """서로 상관없는 VM들을 나란히 돌려요. 한 대가 CPU 두 개를 써서, 동시에 켜는 수는 CPU의 절반(많아야 4대)이에요.
+    """서로 상관없는 VM들을 나란히 돌려요. 동시에 켜는 수는 CPU 수보다 하나 적게(많아야 4대), MYOS_TEST_JOBS로 바꿔요.
     결과는 섞이지 않게 모아 두었다가 순서대로 찍어요."""
-    jobs = int(os.environ.get("MYOS_TEST_JOBS") or max(1, min(4, (os.cpu_count() or 2) // 2)))
+    jobs = int(os.environ.get("MYOS_TEST_JOBS") or max(1, min(4, (os.cpu_count() or 2) - 1)))
 
     def run(part):
         results = []
