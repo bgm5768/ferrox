@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 40!
+Welcome to Ferrox stage 41!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -355,6 +355,17 @@ to half the RAM; after that writes fail with "No space left on device".
 Try:
   free -k                              memory in KiB
   dd if=/dev/zero of=/tmp/big bs=1M count=400; rm /tmp/big; free -k
+
+New in stage 41: syslog, cron and time zones. At boot svd starts syslogd
+(writes /var/log/messages), klogd (copies new kernel log lines into it) and
+crond (runs the crontabs in /var/spool/cron/crontabs). The full edition has
+the IANA time zone database in /usr/share/zoneinfo; /etc/localtime is UTC,
+and ferrox.tz=Asia/Seoul on the kernel command line picks another zone at
+boot. Try:
+  logger hello; tail -n 3 /var/log/messages
+  crontab -e                           edit root's crontab (crontab -l shows it)
+  TZ=Asia/Seoul date; TZ=America/New_York date
+  python3 -c 'import zoneinfo; print(zoneinfo.ZoneInfo("Europe/Paris"))'
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

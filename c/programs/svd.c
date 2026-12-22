@@ -11,6 +11,8 @@
  *   조종: 127.0.0.1의 UDP 7999번으로 명령을 받아요(svc 프로그램이 보내요).
  *          status | start 이름 | stop 이름 | restart 이름 | reload
  *   epoll 하나로 조종 소켓을 지켜보고, 0.5초마다 끝난 자식이 있는지 봐요.
+ *   (41단계) 커널 명령줄에 ferrox.tz=Asia/Seoul 같은 시간대가 있으면 서비스를 띄우기 전에
+ *          /etc/localtime이 /usr/share/zoneinfo/그이름을 가리키게 하고 /etc/timezone에 적어요.
  *
  * 리눅스(내 컴퓨터)에서도 돌아가요: svd -c 설정파일 -l 로그폴더 */
 #define _GNU_SOURCE
@@ -308,6 +310,48 @@ static void control(int sock) {
     tick();
 }
 
+/* (41단계) 명령줄의 ferrox.tz=이름으로 시간대를 정해요. 이름은 zoneinfo 안의 파일이어야 해요. */
+static void apply_timezone(void) {
+    char cmd[1024];
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) return;
+    ssize_t n = read(fd, cmd, sizeof cmd - 1);
+    close(fd);
+    if (n <= 0) return;
+    cmd[n] = 0;
+    char tz[128] = "";
+    for (char *w = strtok(cmd, " \n"); w; w = strtok(NULL, " \n")) {
+        if (strncmp(w, "ferrox.tz=", 10) == 0 && strlen(w + 10) < sizeof tz) strcpy(tz, w + 10);
+    }
+    if (!tz[0]) return;
+    for (const char *c = tz; *c; c++) {
+        int ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
+                 *c == '/' || *c == '_' || *c == '-' || *c == '+';
+        if (!ok || (c[0] == '/' && c[1] == '/')) {
+            logf_("ferrox.tz=%s: not a time zone name", tz);
+            return;
+        }
+    }
+    char path[256];
+    snprintf(path, sizeof path, "/usr/share/zoneinfo/%s", tz);
+    struct stat st;
+    if (tz[0] == '/' || strstr(tz, "..") || stat(path, &st) < 0 || !S_ISREG(st.st_mode)) {
+        logf_("ferrox.tz=%s: no such time zone in /usr/share/zoneinfo", tz);
+        return;
+    }
+    unlink("/etc/localtime");
+    if (symlink(path, "/etc/localtime") < 0) {
+        logf_("ferrox.tz=%s: cannot link /etc/localtime: %s", tz, strerror(errno));
+        return;
+    }
+    int t = open("/etc/timezone", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (t >= 0) {
+        dprintf(t, "%s\n", tz);
+        close(t);
+    }
+    logf_("time zone %s (from ferrox.tz=)", tz);
+}
+
 int main(int argc, char **argv) {
     int opt;
     while ((opt = getopt(argc, argv, "c:l:")) != -1) {
@@ -339,6 +383,7 @@ int main(int argc, char **argv) {
     setvbuf(stderr, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, SIG_IGN);
+    if (getuid() == 0) apply_timezone();
 
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in a;

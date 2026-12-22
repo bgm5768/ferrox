@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-22 "Ferrox 40" "Ferrox Manual"
+.TH FERROX 7 2026-12-22 "Ferrox 41" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -473,6 +473,33 @@ boots in 48 MB, the full image in 128 MB (MYOS_MEM=48M on the host).
 free -k; grep -E 'MemTotal|Cached|VmallocTotal' /proc/meminfo
 df -k /
 .EE
+.SH SYSLOG, CRON AND TIME ZONES
+At boot the service manager starts three busybox daemons:
+.B syslogd
+writes what programs send to /dev/log (logger, crond, sshd) to
+/var/log/messages and moves it to messages.0 at 1 MiB;
+.B klogd
+copies each new kernel log line (what dmesg shows) into it as kern.*;
+.B crond
+runs the crontabs in /var/spool/cron/crontabs once a minute. Edit root's
+with
+.BR "crontab -e" .
+.PP
+The full edition has the IANA time zone database in /usr/share/zoneinfo
+(the core edition only UTC). /etc/localtime points to UTC unless
+.B ferrox.tz=NAME
+is on the kernel command line, and TZ=NAME works for one command. POSIX
+forms such as TZ=KST-9 work without the database.
+.PP
+.EX
+logger hello; tail -n 3 /var/log/messages
+crontab -l; crontab -e
+TZ=Asia/Seoul date; date +%Z
+.EE
+.PP
+No logread (syslogd writes the file, not a shared memory buffer). Crontabs
+and logs on the RAM disk are gone after a reboot unless the root file
+system is a disk.
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -497,6 +524,9 @@ a fixed network address instead of DHCP.
 .TP
 .B ipv6=ADDR/LEN[,GATEWAY]
 a fixed IPv6 address instead of SLAAC (see IPV6).
+.TP
+.B ferrox.tz=NAME
+a time zone from /usr/share/zoneinfo, such as Asia/Seoul (see SYSLOG, CRON AND TIME ZONES).
 .TP
 .B ferrox.time=SECONDS
 the time (seconds since 1970) when the machine has no RTC.

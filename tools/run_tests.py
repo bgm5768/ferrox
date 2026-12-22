@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (40.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 40.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (41.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 41.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 40.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 41.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1001,7 +1001,9 @@ def stage20_tests(m, check):
     ok("pty: busybox script runs a command in /dev/pts/N", "script -q -c 'tty; echo inside' /tmp/ts.log >/dev/null; cat /tmp/ts.log",
        ["re:/dev/pts/\\d+", "inside"])
     ok("AF_UNIX: busybox logger sends to syslogd over /dev/log",
-       "syslogd -n -O /tmp/sys.log & sleep 1; logger -t stage20 hello-unix; sleep 1; kill $!; wait; ls -l /dev/log; grep -c hello-unix /tmp/sys.log",
+       # (41단계) 부팅 때 뜬 syslog 서비스가 /dev/log를 쥐고 있어서, 잠깐 멈추고 시험한 뒤 다시 켜요.
+       "svc stop syslog >/dev/null; sleep 1; syslogd -n -O /tmp/sys.log & sleep 1; logger -t stage20 hello-unix; sleep 1; kill $!; wait; "
+       "svc start syslog >/dev/null; ls -l /dev/log; grep -c hello-unix /tmp/sys.log",
        ["/dev/log -> /run/log", "re:(^|\\n)1\\n"])
 
     # bash
@@ -1279,7 +1281,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n40.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n41.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1776,7 +1778,7 @@ def stage29_tests(check):
     """(29단계) 시계 맞추기: 명령줄의 ferrox.ntp=로 부팅 때 sntp -s, 그 뒤 ntpd. adjtimex와 clock_adjtime."""
     port = start_sntp_server()
     server = "10.0.2.2:%d" % port
-    m = SerialMachine(["-smp", "2", "-append", "ferrox.ntp=" + server], {})
+    m = SerialMachine(["-smp", "2", "-append", "ferrox.ntp=%s ferrox.tz=Asia/Seoul" % server], {})
     try:
         m.boot(120)
         log = ""
@@ -1788,6 +1790,9 @@ def stage29_tests(check):
         out = m.run("svc status | grep '^time'; pidof ntpd") or ""
         check("time service: ferrox.ntp= on the command line makes sntp -s step the clock at boot, then ntpd keeps running",
               "clock stepped by" in log and "running" in out and re.search(r"^\d+\s*$", out, re.M) is not None, log + out)
+        out = m.run("echo tz41 $(date +%Z) $(cat /etc/timezone) $(readlink /etc/localtime)") or ""
+        check("ferrox.tz=Asia/Seoul on the kernel command line: svd points /etc/localtime there before the services start (41)",
+              "tz41 KST Asia/Seoul /usr/share/zoneinfo/Asia/Seoul" in out, out)
         out = m.run("sntp %s" % server) or ""
         off = sntp_offset(out)
         check("after the boot-time sync the guest clock is within 0.2 s of the host (TCG)",
@@ -2285,9 +2290,9 @@ print('allowed38', ask('www.allowed.test'), conn())
 def stage38_main(m, check, host_port=None):
     """(38단계) 프로세스별 권한: 정책 파일(읽기·쓰기·실행·접속), 커널이 지키고 뗄 수 없어요. 서비스는 www-data로."""
     out = m.run("ps -o pid,user,args | grep -E '[c]epoll|[h]ttpd|[t]lsd' | while read p u a; do echo $u $a; grep ^name /proc/$p/policy; done; head -2 /etc/motd") or ""
-    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 40",
+    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 41",
           len(re.findall(r"^www-data\s", out, re.M)) >= 3 and not re.search(r"^root ", out, re.M)
-          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 40" in out, out)
+          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 41" in out, out)
     out = m.run("wget -q -O - http://127.0.0.1:8080/ | head -c 20; echo; wget -q -O - http://127.0.0.1:8081/ | grep -c Hello") or ""
     check("policy: the sandboxed web and www services still answer", "hello from my_os" in out and out.strip().endswith("1"), out)
     m.run("echo top > /root/s38; chmod 600 /root/s38; ln -sf /root/s38 /tmp/l38; rm -f /tmp/h38 /tmp/w38")
@@ -2870,13 +2875,61 @@ echo pipe40 $(dd if=/dev/zero bs=1M count=50 2>/dev/null | gzip -c | wc -c) $(se
             out = (m.run("sh /tmp/t40m.sh; rm -f /tmp/t40m.sh", 180) or "") if put_file(m, "/tmp/t40m.sh", script) else "put_file failed"
             size = re.search(r"size40 (\d+) half40 (\d+)", out)
             back = re.search(r"back40 (-?\d+)", out)
-            check("memory (40, %s): /tmp stops with ENOSPC before half the RAM, and the memory comes back after rm (within 2 MiB)" % profile,
+            # (41단계) 4 MiB: 그 사이에 syslogd가 /var/log/messages(램디스크)에 커널 기록을 계속 적어요.
+            check("memory (40, %s): /tmp stops with ENOSPC before half the RAM, and the memory comes back after rm (within 4 MiB)" % profile,
                   bool(re.search(r"^1$", out, re.M)) and bool(size) and 1024 <= int(size.group(1)) <= int(size.group(2))
-                  and bool(back) and int(back.group(1)) <= 2, out)
+                  and bool(back) and int(back.group(1)) <= 4, out)
             check("memory (40, %s): after that, a 50 MiB pipe through gzip and a 100000-line sort still run" % profile,
                   "pipe40 51138 100000" in out, out)
         finally:
             m.quit()
+
+
+def stage41_main(m, check):
+    """(41단계) 부팅 때 syslogd·klogd·crond, /var/log/messages, crontab, 시간대 자료(zoneinfo)."""
+    # crond는 1분마다 보므로 crontab을 먼저 넣고 다른 것을 확인한 뒤 결과를 봐요.
+    m.run("rm -f /tmp/cron41; (crontab -l; echo '* * * * * echo cron41-ran >> /tmp/cron41') | crontab -")
+    script = b"""svc | grep -E '^(syslog|klog|cron) '
+grep -c 'syslogd started' /var/log/messages
+logger -t probe41 hello-from-logger
+echo kmsg41-line > /dev/kmsg
+for i in 1 2 3 4 5 6 7 8 9 10; do grep -q kmsg41-line /var/log/messages && grep -q hello-from-logger /var/log/messages && break; sleep 1; done
+grep -n kmsg41 /var/log/messages | head -3
+grep 'user.notice probe41: hello-from-logger' /var/log/messages | head -1 | sed 's/^.* ferrox //'
+grep 'kmsg41-line' /var/log/messages | head -1 | sed 's/^.* ferrox \\([a-z.]*\\) kernel: .*\\(kmsg41-line\\)/\\1 \\2/'
+echo dmesg41 $(dmesg | grep -c kmsg41-line)
+su user -c "python3 -c 'import ctypes, os; b = ctypes.create_string_buffer(64); r = ctypes.CDLL(None, use_errno=True).klogctl(2, b, 64); print(\\"klogread41\\", r, os.strerror(ctypes.get_errno()))'"
+echo tz41 $(readlink /etc/localtime) $(cat /etc/timezone) $(date +%Z)
+echo seoul41 $(TZ=Asia/Seoul date -d @1800000000 '+%Z %z %H:%M')
+echo ny41 $(TZ=America/New_York date -d @1782864000 '+%Z %z') $(TZ=America/New_York date -d @1800000000 '+%Z %z')
+python3 -c "import zoneinfo, datetime; print('py41', datetime.datetime(2026, 7, 1, tzinfo=zoneinfo.ZoneInfo('Europe/Paris')).utcoffset(), len(zoneinfo.available_timezones()) >= 590)"
+"""
+    out = (m.run("sh /tmp/t41.sh; rm -f /tmp/t41.sh", 120) or "") if put_file(m, "/tmp/t41.sh", script) else "put_file failed"
+    check("syslog, klog and cron are svd services started at boot; syslogd writes /var/log/messages",
+          all(re.search(r"^%s\s+running" % n, out, re.M) for n in ("syslog", "klog", "cron"))
+          and bool(re.search(r"^[1-9]\d*$", out, re.M)), out)
+    check("logger's message lands in /var/log/messages as user.notice",
+          "user.notice probe41: hello-from-logger" in out, out)
+    check("klogd: a new kernel log line (/dev/kmsg) reaches /var/log/messages as kern.*, and dmesg still shows it",
+          bool(re.search(r"^kern\.\w+ kmsg41-line$", out, re.M)) and "dmesg41 1" in out, out)
+    check("syslog(2) reading new lines (klogctl 2) is root only: a user gets EPERM",
+          bool(re.search(r"^klogread41 -1 Operation not permitted", out, re.M)), out)
+    check("time zones: /etc/localtime is UTC; TZ=Asia/Seoul is KST +0900, New York has EDT in summer and EST in winter",
+          "tz41 /usr/share/zoneinfo/UTC UTC UTC" in out and "seoul41 KST +0900 17:00" in out
+          and "ny41 EDT -0400 EST -0500" in out, out)
+    check("Python zoneinfo finds the tz database (Europe/Paris +2 h in July, about 600 zones)",
+          "py41 2:00:00 True" in out, out)
+    got = ""
+    for _ in range(14):
+        got = m.run("cat /tmp/cron41 2>/dev/null; grep -c 'cmd echo cron41-ran' /var/log/messages") or ""
+        if "cron41-ran" in got:
+            break
+        time.sleep(5)
+    m.run("crontab -l | grep -v cron41 | crontab -; rm -f /tmp/cron41")
+    check("crond runs a crontab line within a minute and logs it to syslog",
+          "cron41-ran" in got and bool(re.search(r"^[1-9]\d*$", got, re.M)), got)
+
+
 
 
 def stage39_images(check):
@@ -2977,8 +3030,8 @@ def core_main(mode):
             sys.exit(1)
         print("booted the core image (%s). running commands:" % mode)
         out = m.run("cat /etc/ferrox/edition; uname -r; grep -E '^(root|user):' /etc/passwd | cut -d: -f7") or ""
-        check("core: /etc/ferrox/edition says core, uname 40.0-ferrox, root and user log in to ash (/bin/sh)",
-              out.split() == ["core", "40.0-ferrox", "/bin/sh", "/bin/sh"], out)
+        check("core: /etc/ferrox/edition says core, uname 41.0-ferrox, root and user log in to ash (/bin/sh)",
+              out.split() == ["core", "41.0-ferrox", "/bin/sh", "/bin/sh"], out)
         out = m.run("readlink /bin/ls; readlink /usr/bin/sort; ls --help 2>&1 | head -n 1") or ""
         check("core: ls and sort are busybox", out.split()[:2] == ["/bin/busybox", "/bin/busybox"] and "BusyBox" in out, out)
         out = m.run("for p in python3 git bash curl openssl sudo nano mandoc; do command -v $p || echo no-$p; done") or ""
@@ -2989,8 +3042,8 @@ def core_main(mode):
         out = m.run("ping -c 2 10.0.2.2", timeout=20) or ""
         check("core: ping -c 2 10.0.2.2", bool(re.search(r"[1-9]\d* packets received", out)), out)
         out = m.run("svc") or ""
-        check("core: svd runs web, www and time; ssh and https are not in the core service list",
-              all(re.search(r"\b%s\b" % n, out) for n in ("web", "www", "time")) and not re.search(r"\b(ssh|https)\b", out), out)
+        check("core: svd runs syslog, klog, cron, web, www and time; ssh and https are not in the core service list",
+              all(re.search(r"^%s\s+running" % n, out, re.M) for n in ("syslog", "klog", "cron", "web", "www", "time")) and not re.search(r"\b(ssh|https)\b", out), out)
         got = retry(lambda: http_get_host(FWD_WEB)) or ""
         got2 = retry(lambda: http_get_host(FWD_WWW)) or ""
         check("core: the host reaches the web (cepoll) and www (busybox httpd) services",
@@ -3369,6 +3422,7 @@ def main():
         stage36_main(m, check)
         stage37_main(m, check)
         stage38_main(m, check, ports.get("repo"))
+        stage41_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

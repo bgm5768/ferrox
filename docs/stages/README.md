@@ -4,10 +4,11 @@
 
 Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨는지, 잰 숫자, 그때의 한계와 다음 계획이 들어 있어요. 앞 단계의 설명은 그 단계 때 쓴 그대로라서, 파일 경로나 명령이 지금과 조금 다를 수 있어요.
 
-> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-40-stages) show the full source at that point.
+> These are the original per-stage notes, written in Korean while building Ferrox. Each stage is also one commit; the commit links in the [main README](../../README.md#built-in-41-stages) show the full source at that point.
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 41 | [syslogd·crond 부팅 때, 시간대 자료(zoneinfo)](stage-41.md) | (커밋) |
 | 40 | [메모리: 필요할 때 느는 힙, 제자리 램디스크](stage-40.md) | [`cba54eb`](https://github.com/bgm5768/ferrox/tree/cba54eb593b0d0e395efc271d9e45b9eea365bac) |
 | 39 | [핵심판·전체판 두 가지 이미지](stage-39.md) | [`69d7496`](https://github.com/bgm5768/ferrox/tree/69d749688b0fb99a848c42859df137b00fce841c) |
 | 38 | [프로세스별 권한(정책 파일과 www-data 서비스)](stage-38.md) | [`4dd65a9`](https://github.com/bgm5768/ferrox/tree/4dd65a916140f488dc901e20b36a45589a8c79ae) |

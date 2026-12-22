@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **40단계**까지 왔어요. 커널은 약 39,800줄, 리눅스 시스템 호출은 약 229개이고, 자동 테스트 439개가 BIOS·UEFI·PVH·microvm에서 돌아요. 이미지는 39단계부터 두 가지예요. 핵심판(BusyBox와 Ferrox 도구, 램디스크 2.53 MB)과 전체판(Python, git, OpenSSL ...)이에요. 40단계부터 커널 힙이 필요할 때만 늘어서 핵심판은 48 MB, 전체판은 128 MB 메모리에서 켜져요(켤 때 약 5.5 MB를 써요).
+지금은 **41단계**까지 왔어요. 커널은 약 39,900줄, 리눅스 시스템 호출은 약 229개이고, 자동 테스트 447개가 BIOS·UEFI·PVH·microvm에서 돌아요. 이미지는 39단계부터 두 가지예요. 핵심판(BusyBox와 Ferrox 도구, 램디스크 2.53 MB)과 전체판(Python, git, OpenSSL ...)이에요. 40단계부터 커널 힙이 필요할 때만 늘어서 핵심판은 48 MB, 전체판은 128 MB 메모리에서 켜져요(켤 때 약 5.5 MB를 써요). 41단계부터 부팅 때 syslogd·klogd·crond가 뜨고, 전체판에 IANA 시간대 자료가 있어요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -134,11 +134,13 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 
 **40단계에서 2번을 했어요.** 커널 힙은 4 MiB로 시작해서 필요할 때만 늘고, 64 KiB가 넘는 조각은 돌려받으면 프레임을 프레임 할당기에 돌려줘요. 램디스크 파일은 복사하지 않고 부트로더가 올린 initrd를 그 자리에서 읽어요. `/tmp`는 RAM의 절반까지 쓰고 넘으면 `ENOSPC`예요. 메모리를 다 써도 커널이 멈추지 않게 커널 몫 4 MiB를 남겨 둬요. 그래서 핵심판은 48 MB, 전체판은 128 MB에서 켜지고, 첫 프로그램을 띄울 때 쓰는 메모리가 193.7 MiB에서 약 5.5 MiB로 줄었어요([40단계 기록](stages/stage-40.md)).
 
+**41단계에서 3번을 했어요.** 부팅 때 서비스 관리자 `svd`가 busybox `syslogd`(`/var/log/messages`에 적어요), `klogd`, `crond`를 띄워요. `klogd`는 `syslog(2)`의 읽기(2번)로 커널 기록의 새 줄만 가져가고, `crond`는 `/var/spool/cron/crontabs`의 crontab대로 명령을 돌려요(`crontab -e`). 전체판에는 IANA tzdata 2026f의 시간대 자료(파일 451개와 링크 152개)가 `/usr/share/zoneinfo`에 있고, 핵심판은 UTC만 담아요. `/etc/localtime`은 UTC이고, 커널 명령줄 `ferrox.tz=Asia/Seoul`로 바꿔요. 덤으로 연결 안 된 AF_UNIX 데이터그램 소켓의 보내기가 리눅스처럼 `ENOTCONN`을 돌려줘요. 전에는 `EDESTADDRREQ`라서 musl의 `syslog()`가 다시 잇지 않았고, `syslogd`보다 먼저 뜬 `klogd`가 기록을 모두 버렸어요([41단계 기록](stages/stage-41.md)).
+
 | 단계 | 할 일 | 끝났다고 보는 숫자 |
 |---|---|---|
 | **39** | 크기 재는 도구, 핵심판·전체판, 큰 프로그램은 서명된 패키지로, 시험 프로그램은 시험판에만, 핵심판 로그인 셸은 ash | **했어요**: 핵심판 램디스크 2.53 MB(목표 2.6 MB 이하), 두 이미지 모두 자동 시험 |
 | **40** | 메모리: 힙을 필요할 때 늘리기, 램디스크를 복사하지 않고 제자리에서 쓰기 | **했어요**: 핵심판 48 MB·전체판 128 MB에서 켜짐, 켤 때 쓰는 메모리 193.7 MiB → 약 5.5 MiB, 부팅 시간은 microvm(KVM 없음) 로그인 전체판 0.72~0.78초 → 0.32~0.33초, 핵심판 0.43~0.57초 → 0.34초 |
-| 41 | 리눅스 기본: 부팅 때 syslogd·klogd·crond, `/var/log/messages`, crontab, 시간대 자료(zoneinfo), 명령줄 `ferrox.tz=` | 셋이 서비스로 돎, `TZ=Asia/Seoul`이 KST |
+| **41** | 리눅스 기본: 부팅 때 syslogd·klogd·crond, `/var/log/messages`, crontab, 시간대 자료(zoneinfo), 명령줄 `ferrox.tz=` | **했어요**: 셋이 서비스로 돎, `TZ=Asia/Seoul`이 KST, 명령줄 `ferrox.tz=`, 부팅 시간은 40단계와 같음(microvm 로그인 0.34~0.39초) |
 | 42 | 압축한 램디스크(zstd 또는 xz), release 커널 기본, 커널 크기 줄이기, 한글·라틴만 남긴 글꼴, microVM용 두 파일(커널, 램디스크)과 PC용 ISO | 핵심판 받는 크기 3 MB 이하 |
 | 43 | 빠른 부팅: 부팅 때 자가 시험 끄기, DHCP를 뒤에서, 타이머 재기 줄이기, 시리얼 메시지 줄이기 | KVM 없는 microvm 로그인 0.4초 이하 |
 | 44 | 중복 없애기: OpenSSL 하나로, git 파일 합치기, Python 표준 라이브러리와 pip를 따로, 파일 페이지 캐시 나눠 쓰기 | 전체판 램디스크 30 MB 이하, 압축 16 MB 이하 |
@@ -212,14 +214,14 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | TCP 강화 | 느린 회선과 많은 접속 | 앞으로 |
 | IPv6 | 요즘 클라우드 | **[35][일부]** 링크 로컬·SLAAC 주소(명령줄 `ipv6=`로 고정도), 이웃 찾기, ICMPv6(`ping6`), TCP·UDP `AF_INET6`, `::`에 묶으면 IPv4도(매핑 주소), `IPV6_V6ONLY`, `/proc/net/if_inet6`·`tcp6`, `ip -6`. DAD·MLD·조각·DHCPv6는 앞으로 |
 | OOM, 스왑 | 오래 돌아도 멈추지 않게 | **[33][일부]** 메모리가 모자라면 가장 많이 쓰는 프로세스를 끝내요(`oom_score_adj`, `dmesg`·감사 기록). `setrlimit`·`prlimit64`로 주소 공간·파일 수·파일 크기·CPU 시간·프로세스 수 한도, `/proc/<pid>/limits`. **[40]** 커널 몫 4 MiB를 남겨 두고, 램디스크(`/tmp`)는 RAM 절반까지. 스왑과 메모리 cgroup은 앞으로 |
-| 시계 + NTP | 로그 시각, TLS 인증서 확인 | **[11][23][29][36]** RTC, 23단계부터 RTC가 없으면 명령줄 `ferrox.time=`. 21단계부터 curl이 인증서 날짜를 이 시계로 확인해요. 29단계부터 `ferrox.ntp=`로 부팅 때 `sntp -s`와 `ntpd`, `adjtimex`·`clock_adjtime`, KVM이면 kvmclock 벽시계(시험 못 함). 36단계부터 `/dev/rtc0`으로 `hwclock`이 시계 칩을 읽고 써요. 천천히 밀기(slew)는 없어요 |
+| 시계 + NTP | 로그 시각, TLS 인증서 확인 | **[11][23][29][36][41]** RTC, 23단계부터 RTC가 없으면 명령줄 `ferrox.time=`. 21단계부터 curl이 인증서 날짜를 이 시계로 확인해요. 29단계부터 `ferrox.ntp=`로 부팅 때 `sntp -s`와 `ntpd`, `adjtimex`·`clock_adjtime`, KVM이면 kvmclock 벽시계(시험 못 함). 36단계부터 `/dev/rtc0`으로 `hwclock`이 시계 칩을 읽고 써요. 41단계부터 시간대 자료(`/usr/share/zoneinfo`, 전체판)와 `/etc/localtime`, 명령줄 `ferrox.tz=`. 천천히 밀기(slew)는 없어요 |
 
 ### 사용자 공간과 운영
 | 항목 | 왜 필요한가 | 상태 |
 |---|---|---|
 | 셸과 기본 명령어 | 리눅스처럼 쓰기 | **[19]** busybox ash(기록, 화살표, Tab, 작업 제어, 따옴표, `2>`, `&&`)와 약 400개 명령 **[20]** 진짜 bash 5.3, nano, man, sudo **[28]** GNU coreutils 9.7(98개 명령). GNU grep·sed·findutils·tar는 앞으로 |
-| init와 서비스 관리 | 서비스를 켜고, 죽으면 다시 살리기 | **[14]** `svd`와 `svc` |
-| 로그 | 문제를 나중에 찾기 | **[14][19]** `/var/log/이름.log`(크면 돌려 쓰기), 커널 기록 `dmesg`. 램디스크라 재부팅하면 사라져요 |
+| init와 서비스 관리 | 서비스를 켜고, 죽으면 다시 살리기 | **[14]** `svd`와 `svc` **[41]** 부팅 때 `syslogd`·`klogd`·`crond`, crontab(`/var/spool/cron/crontabs`) |
+| 로그 | 문제를 나중에 찾기 | **[14][19][41]** `/var/log/이름.log`(크면 돌려 쓰기), 커널 기록 `dmesg`. **[41]** `syslogd`가 `logger`·`crond`·커널 기록(`klogd`)을 `/var/log/messages`에(1 MiB에서 돌려 써요). 램디스크라 재부팅하면 사라져요 |
 | 패키지와 업데이트 | 보안 수정 받기 | **[9][10][일부]** 서명된 패키지. 커널 업데이트는 앞으로 |
 | 이미지 크기 | VM을 많이 켤 때의 비용 | **[39]** 핵심판(램디스크 2.53 MB, 커널과 압축 2.12 MB)과 전체판(압축 18.37 MB), 핵심판용 큰 프로그램 패키지 9개, `tools/size_report.py`. **[40]** 켤 때 쓰는 메모리 약 5.5 MiB, 핵심판 48 MB·전체판 128 MB에서 켜짐. 압축 배포 파일(42)은 앞으로 |
 | 원격 접속(SSH) | 서버 관리의 기본 | **[21]** dropbear 2026.95 서버(22번 포트, 호스트에서는 5522)와 `ssh`/`dbclient`, `scp`, SFTP(OpenSSH sftp-server), 비밀번호와 공개 키 로그인, 호스트 키는 처음 켤 때 `/disk/etc/dropbear`에 |

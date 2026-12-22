@@ -19,9 +19,11 @@ struct Ring {
     total: usize,
     /// 줄 처음인가요? (시각을 붙일 차례)
     at_line_start: bool,
+    /// (41단계) syslog(2)의 읽기(2번)가 여기까지 가져갔어요(total과 같은 번호). klogd가 새 줄만 읽어요.
+    read_pos: usize,
 }
 
-static RING: IrqLock<Ring> = IrqLock::new(Ring { buf: Vec::new(), head: 0, total: 0, at_line_start: true });
+static RING: IrqLock<Ring> = IrqLock::new(Ring { buf: Vec::new(), head: 0, total: 0, at_line_start: true, read_pos: 0 });
 
 impl Ring {
     fn put(&mut self, b: u8) {
@@ -100,13 +102,36 @@ pub fn read_all() -> Vec<u8> {
     out
 }
 
-/// dmesg -c: 읽고 비우기
+/// dmesg -c: 읽고 비우기. 비운 것은 klogd도 다시 읽지 않아요.
 pub fn clear() {
     let mut r = RING.lock();
     r.buf.clear();
     r.head = 0;
+    r.read_pos = r.total;
 }
 
 pub fn len() -> usize {
     RING.lock().buf.len()
+}
+
+/// (41단계) 아직 읽어 가지 않은 바이트 수(syslog 9번)
+pub fn unread() -> usize {
+    let r = RING.lock();
+    let oldest = r.total - r.buf.len();
+    r.total - r.read_pos.max(oldest)
+}
+
+/// (41단계) syslog 2번(klogd): 지난번에 읽은 뒤의 글자를 max 바이트까지 가져가요. 밀려난 것은 건너뛰어요.
+pub fn read_new(max: usize) -> Vec<u8> {
+    let mut r = RING.lock();
+    let oldest = r.total - r.buf.len();
+    let start = r.read_pos.max(oldest);
+    let end = r.total.min(start + max);
+    let mut out = Vec::with_capacity(end - start);
+    for p in start..end {
+        let k = p - oldest;
+        out.push(if r.buf.len() < SIZE { r.buf[k] } else { r.buf[(r.head + k) % SIZE] });
+    }
+    r.read_pos = end;
+    out
 }

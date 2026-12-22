@@ -1,0 +1,3 @@
+# (41단계) root의 crontab. busybox crond가 1분마다 봐요. 고치기: crontab -e, 보기: crontab -l
+# 분 시 일 월 요일  명령
+# */5 * * * *  date >> /tmp/every-5-minutes

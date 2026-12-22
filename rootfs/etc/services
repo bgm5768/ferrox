@@ -5,6 +5,13 @@
 # 출력은 /var/log/이름.log에 쌓여요. 상태는 svc, 로그는 svc log 이름.
 # 재부팅해도 남을 서비스는 /disk/etc/services에 적어요(같은 이름이면 그쪽이 이겨요).
 #
+# (41단계) syslog: busybox syslogd가 /dev/log로 오는 기록(logger, crond, sshd ...)을 /var/log/messages에 적어요.
+# 1 MiB를 넘으면 messages.0으로 옮겨요. 보기: tail /var/log/messages
+syslog  /bin/busybox syslogd -n -O /var/log/messages -s 1024 -b 1
+# (41단계) klog: busybox klogd가 커널 기록(dmesg에 보이는 것)의 새 줄을 syslog로 보내요.
+klog    /bin/busybox klogd -n
+# (41단계) cron: busybox crond가 /var/spool/cron/crontabs의 crontab대로 명령을 돌려요. 고치기: crontab -e
+cron    /bin/busybox crond -f
 # web: epoll로 여러 연결을 받는 작은 HTTP 서버. (18단계) 일꾼은 CPU 수만큼(-1). 호스트에서 http://127.0.0.1:5581/
 # (38단계) root가 아닌 www-data로, 8080번에서 기다리기만 하는 정책(web.policy) 안에서 돌아요.
 web     user=www-data policy=web /bin/cepoll serve 8080 -1

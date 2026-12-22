@@ -276,6 +276,17 @@ fn main() {
         }
         Err(_) => println!("cargo:warning=c/ports/bin/ca-certificates.crt is missing (run sh c/ports/build.sh certs)"),
     }
+    // (41단계) 시간대 자료(IANA tzdata): c/zoneinfo/zoneinfo.bin(tools/mkzoneinfo.py로 만들어요)을 풀어
+    // /usr/share/zoneinfo에 넣어요. /etc/localtime은 UTC를 가리키고, 명령줄 ferrox.tz=가 있으면 svd가 바꿔요.
+    match fs::read(root.join("c/zoneinfo/zoneinfo.bin")) {
+        Ok(data) => {
+            for (path, entry) in zoneinfo_entries(&data) {
+                entries.insert(format!("/usr/share/zoneinfo/{}", path), entry);
+            }
+        }
+        Err(_) => println!("cargo:warning=c/zoneinfo/zoneinfo.bin is missing (run python3 tools/mkzoneinfo.py)"),
+    }
+    entries.insert("/etc/localtime".to_string(), link("/usr/share/zoneinfo/UTC"));
     if entries.contains_key("/bin/bash") {
         entries.insert("/usr/bin/bash".to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/bin/bash".to_vec() });
     }
@@ -475,6 +486,27 @@ fn initrd_image(entries: &BTreeMap<String, Entry>) -> Vec<u8> {
     image
 }
 
+/// (41단계) tools/mkzoneinfo.py가 만든 묶음을 (경로, 항목)으로 풀어요.
+fn zoneinfo_entries(data: &[u8]) -> Vec<(String, Entry)> {
+    assert!(data.starts_with(b"FXZONE1\n"), "c/zoneinfo/zoneinfo.bin: wrong format");
+    let u16_at = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]) as usize;
+    let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    let count = u32_at(8);
+    let mut at = 12;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let plen = u16_at(at);
+        let path = String::from_utf8(data[at + 2..at + 2 + plen].to_vec()).unwrap();
+        at += 2 + plen;
+        let kind = data[at];
+        let len = u32_at(at + 1);
+        let body = data[at + 5..at + 5 + len].to_vec();
+        at += 5 + len;
+        out.push((path, if kind == 1 { Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: body } } else { file(0o644, body) }));
+    }
+    out
+}
+
 fn clone_entry(e: &Entry) -> Entry {
     Entry { mode: e.mode, uid: e.uid, gid: e.gid, data: e.data.clone() }
 }
@@ -572,12 +604,14 @@ fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<Strin
     for dir in ["/usr/share/git-core", "/usr/share/git-core/templates"] {
         core.insert(dir.to_string(), Entry { mode: S_IFDIR | 0o755, uid: 0, gid: 0, data: Vec::new() });
     }
+    // (41단계) 시간대 자료는 UTC만 남겨요(전체판에는 다 있어요). TZ="KST-9" 같은 POSIX 모양은 자료 없이도 돼요.
+    core.retain(|p, _| !p.starts_with("/usr/share/zoneinfo/") || p == "/usr/share/zoneinfo/UTC" || p == "/usr/share/zoneinfo/Etc/UTC");
     core.insert("/etc/ferrox/edition".to_string(), file(0o644, b"core\n".to_vec()));
     core
 }
 
 const CORE_MOTD: &str = "
-  Ferrox 40 core - a hobby OS written in Rust, made to host AI agents. (small edition)
+  Ferrox 41 core - a hobby OS written in Rust, made to host AI agents. (small edition)
   Linux commands: busybox (ash, ls -al, vi, less, top, tar, wget, ...). More: pkg search
   Big programs come as signed packages: pkg install python git curl bash nano lua
   Sandbox a job: sandbox -f agent -- sh   Ferrox notes: cat /README.txt

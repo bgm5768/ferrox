@@ -452,7 +452,9 @@ pub fn send(u: &Arc<Unix>, data: &[u8], fds: Vec<Fd>, flags: u64, nonblock: bool
         }
         match &s.peer {
             Some(p) => p.clone(),
-            None if u.ty == SOCK_DGRAM => return Err(SysError::DestAddrRequired),
+            // (41단계) 리눅스처럼 ENOTCONN이에요. musl의 syslog()는 이 값을 보고 /dev/log에 다시 이어요
+            // (EDESTADDRREQ였을 때는 syslogd보다 먼저 뜬 klogd가 기록을 계속 버렸어요).
+            None if u.ty == SOCK_DGRAM => return Err(SysError::NotConnected),
             // 이어져 있다가 상대가 닫았어요.
             None if s.connected => {
                 drop(s);

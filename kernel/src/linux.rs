@@ -2334,7 +2334,28 @@ fn getsid(pid: u64) -> SysResult {
 fn sys_syslog(kind: u64, buf: u64, len: u64) -> SysResult {
     match kind {
         0 | 1 => Ok(0), // 닫기/열기
-        2 | 3 | 4 => {
+        2 => {
+            // (41단계) 리눅스처럼 새 글자만 주고, 없으면 기다려요(klogd). 시그널이 오면 EINTR.
+            // 커널 메시지는 스케줄러 안에서도 찍혀서 깨우기를 걸지 않고, 0.1초마다 다시 봐요.
+            if vfs::cred().euid != 0 {
+                return Err(SysError::Perm);
+            }
+            if len == 0 {
+                return Ok(0);
+            }
+            loop {
+                let got = crate::klog::read_new(len as usize);
+                if !got.is_empty() {
+                    write_user(buf, &got)?;
+                    return Ok(got.len() as u64);
+                }
+                if scheduler::signal_pending() {
+                    return Err(SysError::Interrupted);
+                }
+                scheduler::sleep((pic::TIMER_HZ as u64 / 10).max(1));
+            }
+        }
+        3 | 4 => {
             let all = crate::klog::read_all();
             let n = all.len().min(len as usize);
             let from = all.len() - n; // 버퍼가 작으면 마지막 부분을 줘요.
@@ -2353,7 +2374,8 @@ fn sys_syslog(kind: u64, buf: u64, len: u64) -> SysResult {
             Ok(0)
         }
         6 | 7 | 8 => Ok(0), // 콘솔로 찍는 수준
-        9 | 10 => Ok(crate::klog::len() as u64),
+        9 => Ok(crate::klog::unread() as u64),
+        10 => Ok(crate::klog::len() as u64),
         _ => Err(SysError::Invalid),
     }
 }
