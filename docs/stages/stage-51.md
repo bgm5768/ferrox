@@ -12,9 +12,9 @@
 $ MYOS_APPEND=ferrox.signed=enforce cargo run -- microvm
 
 root@ferrox:~# cp /bin/busybox /tmp/ls; /tmp/ls
-TODO: 진짜 화면
+/bin/sh: /tmp/ls: Permission denied
 root@ferrox:~# grep '"ev":"unsigned"' /proc/audit | tail -n 1
-TODO: 진짜 화면
+{"seq":689,"t":1797962439.743028,"pid":656,"ppid":7,"uid":0,"comm":"sh","ev":"unsigned","how":"exec","path":"/tmp/ls","sha256":"52e3c065fd6f5562076970acf4769c54623d12363b4cdb56e4ca1199244b9743","mode":"enforce","ret":-13}
 ```
 
 ## 무엇을 믿나요
@@ -192,7 +192,7 @@ $ MYOS_ROOT=disk MYOS_PROFILE=core MYOS_APPEND="ferrox.signed=enforce ferrox.sig
 막은 일(`log`에서는 막았을 일)은 모두 커널 기록(30단계)에 남아요. 목록을 읽은 일은 `signed-list` 줄이에요.
 
 ```
-TODO: 진짜 기록 줄. {"seq":..,"ev":"unsigned","how":"exec","path":"/tmp/ls","sha256":"..","mode":"enforce","ret":-13}
+{"seq":689,...,"comm":"sh","ev":"unsigned","how":"exec","path":"/tmp/ls","sha256":"52e3c065...","mode":"enforce","ret":-13}
 ```
 
 ## 덤으로 고친 것
@@ -222,18 +222,25 @@ TODO: 진짜 기록 줄. {"seq":..,"ev":"unsigned","how":"exec","path":"/tmp/ls"
 
 QEMU TCG(KVM 없음).
 
-| | 50단계 | 51단계 |
-|---|---|---|
-| 커널 줄 수(`kernel/src`) | TODO | TODO |
-| 커널 파일(`ferrox-vmlinux`) | TODO | TODO |
-| microvm 로그인까지(`boot_time.py`, 끈 채로 / `enforce`) | TODO | TODO |
-| 메모리 | TODO | TODO |
+| | 41단계(이 가지의 바탕) | 51·52단계, `off` | `enforce` |
+|---|---|---|---|
+| 커널 줄 수(`kernel/src`) | 39,869 | 40,785 | |
+| 커널 파일(`ferrox-vmlinux`, 디버그) | 11,178,248바이트 | 11,686,376바이트 | |
+| 그 가운데 메모리에 올라가는 코드와 자료 | 3,804,859바이트 | 3,915,659바이트(+108 KiB) | |
+| microvm 로그인까지(전체판, 번갈아 9번씩, 중앙값) | 0.368초 | 0.362초 | 0.370초 |
+| 커널 시간 | 277 ms | 252 ms | 276 ms |
+| 첫 프로그램을 띄울 때 쓰는 메모리 | 5,724 KiB | 5,724 KiB | 5,724 KiB |
+
+핵심판에 `python` 패키지를 깔고 다시 켠 다음(두 번씩 번갈아):
 
 | 하는 일 | `off` | `enforce` |
 |---|---|---|
-| 이미지 프로그램 200번 실행(`/bin/true`) | TODO | TODO |
-| 디스크의 `python3 -c pass`, 처음 한 번(파일 16 MB의 지문을 계산해요) | TODO | TODO |
-| 같은 것, 두 번째부터 | TODO | TODO |
+| 이미지 프로그램 200번 실행(`/bin/true`) | 2.43~2.94초 | 2.17~3.25초 |
+| 디스크의 `python3 -c pass`, 켠 뒤 처음 | 0.62, 0.82초 | 0.49, 0.82초 |
+| 같은 것, 두 번째부터 | 0.45~0.69초 | 0.54~0.87초 |
+
+- 켜 두어도 부팅과 실행 시간의 차이는 흔들림 안이에요. 이미지에서 온 파일은 표시만 보고, 나머지는 한 번 계산한 지문을 기억해요.
+- 지문(SHA-256)은 1초에 50~58 MB를 계산해요. 아주 큰 실행 파일은 처음 한 번 그만큼 느려요. 서명 하나 확인은 0.7~0.9 ms예요.
 
 ## 시험
 
@@ -252,7 +259,7 @@ QEMU TCG(KVM 없음).
 | 실행 | 결과 |
 |---|---|
 | `python3 tools/test_signed_list.py` | 24/24 |
-| `python3 tools/stage51_tests.py` | TODO |
+| `python3 tools/stage51_tests.py` | 43/43 |
 | 전체 시험(`tools/run_tests.py`) | TODO |
 
 ## 아직 안 되는 것
