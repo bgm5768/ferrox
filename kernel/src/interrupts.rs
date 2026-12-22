@@ -113,6 +113,14 @@ pub fn init() {
         idt[DOUBLE_FAULT] = IdtEntry::new(double_fault_handler as *const () as u64, DOUBLE_FAULT_IST);
         idt[GENERAL_PROTECTION] = IdtEntry::new(general_protection_handler as *const () as u64, 0);
         idt[PAGE_FAULT] = IdtEntry::new(page_fault_handler as *const () as u64, 0);
+        // (48단계) 전에는 칸이 비어 있던 예외들
+        idt[1] = IdtEntry::new(debug_handler as *const () as u64, 0);
+        idt[10] = IdtEntry::new(invalid_tss_handler as *const () as u64, 0);
+        idt[11] = IdtEntry::new(segment_not_present_handler as *const () as u64, 0);
+        idt[12] = IdtEntry::new(stack_segment_handler as *const () as u64, 0);
+        idt[16] = IdtEntry::new(x87_handler as *const () as u64, 0);
+        idt[17] = IdtEntry::new(alignment_handler as *const () as u64, 0);
+        idt[19] = IdtEntry::new(simd_handler as *const () as u64, 0);
         // (12단계) 타이머와 키보드는 어셈블리 입구(아래)를 거쳐요. 사용자 모드로 돌아가기 직전에
         // 시그널 처리 함수를 부를 수 있게 레지스터를 전부 쌓아 두려고요.
         idt[TIMER_VECTOR as usize] = IdtEntry::new(timer_entry as *const () as u64, 0);
@@ -260,6 +268,46 @@ extern "x86-interrupt" fn general_protection_handler(frame: InterruptStackFrame,
         kill_user(what, &frame);
     }
     panic!("GENERAL PROTECTION FAULT code={:#x}\n{:?}", code, frame);
+}
+
+/// (48단계) 드문 예외들도 제 칸에서 받아서 그 프로그램만 끝내요. 커널 안에서 났으면 #GP와 같아요.
+fn rare_fault(what: &str, frame: &InterruptStackFrame, code: u64) {
+    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_EXCEPTION);
+    if from_user(frame) {
+        kill_user(what, frame);
+    }
+    panic!("{} code={:#x}\n{:?}", what, code, frame);
+}
+
+/// 1번: 한 명령씩 가기(TF). syscall 입구는 TF를 꺼서 커널 안에서는 오지 않아요. 와도 그냥 돌아가요.
+extern "x86-interrupt" fn debug_handler(frame: InterruptStackFrame) {
+    if from_user(&frame) {
+        rare_fault("debug trap", &frame, 0);
+    }
+}
+
+extern "x86-interrupt" fn invalid_tss_handler(frame: InterruptStackFrame, code: u64) {
+    rare_fault("invalid task state", &frame, code);
+}
+
+extern "x86-interrupt" fn segment_not_present_handler(frame: InterruptStackFrame, code: u64) {
+    rare_fault("segment not present", &frame, code);
+}
+
+extern "x86-interrupt" fn stack_segment_handler(frame: InterruptStackFrame, code: u64) {
+    rare_fault("stack segment fault", &frame, code);
+}
+
+extern "x86-interrupt" fn x87_handler(frame: InterruptStackFrame) {
+    rare_fault("floating point exception (x87)", &frame, 0);
+}
+
+extern "x86-interrupt" fn alignment_handler(frame: InterruptStackFrame, code: u64) {
+    rare_fault("alignment check", &frame, code);
+}
+
+extern "x86-interrupt" fn simd_handler(frame: InterruptStackFrame) {
+    rare_fault("floating point exception (SSE)", &frame, 0);
 }
 
 fn read_cr2() -> u64 {
