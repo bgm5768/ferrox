@@ -332,6 +332,21 @@ services now run as the user www-data, each inside its own policy
   sandbox -t /etc/ferrox/policy/agent.policy   check a policy file
   ps -o user,args                      web, www and https run as www-data
 
+New in stage 39: two editions. `cat /etc/ferrox/edition` says which one
+you booted. The full edition has everything in this file. The core edition
+keeps only BusyBox, the Ferrox tools (pkg, svd, svc, sandbox, sntp, cepoll,
+fsh, http) and the musl loader: its initrd is about 2.5 MB instead of 48 MB,
+the login shell is ash, and ls, sort and date are BusyBox again. On the core
+edition the big programs are signed packages that install to /disk. On the
+host: python3 tools/pkgtool.py ports && python3 tools/pkgtool.py serve repo-ports
+  pkg update                           the 9 packages of the ports repository
+  pkg install python                   Python 3.12 and pip (pulls in ca-certs)
+  pkg install git curl openssl bash nano lua pigz
+  python3 -c 'import sys; print(sys.prefix)'   /disk
+The test programs (chello, cinfo, cthread, csched, forktest, hello, ...) are
+no longer in either edition. They are only in the test image that
+tools/run_tests.py builds (MYOS_TEST_IMAGE=1).
+
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)
   ping -c 3 10.0.2.2         ping the QEMU gateway (= the host)
@@ -345,6 +360,6 @@ Disk things to try:
   df -h                      sizes of the RAM disk and of /disk
   poweroff                   sync the disk and power off
   (boot again)  cat /disk/note.txt   it is still there
-  cp /bin/hello /disk/hello  then run it: /disk/hello
+  cp /bin/svc /disk/svc      then run it: /disk/svc
   cat /docs/fs.txt           how both file systems work
   cat /docs/syscalls.txt     the system call list
