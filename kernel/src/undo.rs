@@ -850,11 +850,13 @@ pub struct Naming {
     path: String,
     victim: Option<Node>,
     victim_meta: Option<Meta>,
+    /// 0이 아니면 이 세션의 셸 기록 파일이에요. 새로 만든 파일도 빼 둘 번호에 넣어야 해요.
+    ignored: u64,
 }
 
 /// 이름을 바꾸기 전에 불러요. strict인데 남길 자리가 없으면 ENOSPC.
 pub fn naming(dir: FileId, name: &str, path: &str) -> Result<Naming, SysError> {
-    let mut u = Naming { active: false, who: OUTSIDE, dir: 0, name: String::new(), path: String::new(), victim: None, victim_meta: None };
+    let mut u = Naming { active: false, who: OUTSIDE, dir: 0, name: String::new(), path: String::new(), victim: None, victim_meta: None, ignored: 0 };
     let h = current();
     if h.is_none() && KEPT.load(Relaxed) == 0 {
         return Ok(u);
@@ -871,6 +873,7 @@ pub fn naming(dir: FileId, name: &str, path: &str) -> Result<Naming, SysError> {
     if let Some(h) = h {
         with(|st| -> Result<(), SysError> {
             if st.ignore.get(&h.session.id).is_some_and(|ig| ignored_path(&ig.paths, path)) {
+                u.ignored = h.session.id;
                 return Ok(()); // 셸이 스스로 적는 기록 파일: 기록 밖이 한 일로 쳐요.
             }
             let id = bind(st, &h);
@@ -932,7 +935,15 @@ impl Naming {
         }
         let now = if ok { fs_lookup(self.dir, &self.name) } else { self.victim };
         if ok && now != self.victim {
-            with(|st| self.record(st, now, created));
+            with(|st| {
+                if let (Some(n), Some(ig)) = (now, st.ignore.get_mut(&self.ignored)) {
+                    ig.nodes.retain(|&m| Some(m) != self.victim);
+                    if !ig.nodes.contains(&n) && ig.nodes.len() < 8 {
+                        ig.nodes.push(n);
+                    }
+                }
+                self.record(st, now, created)
+            });
             if let (true, Some(n)) = (created, now) {
                 made(n);
             }
@@ -1981,6 +1992,10 @@ fn pick(st: &mut State, a: &Asker, word: &str, redo: bool) -> Result<u64, Fail> 
 pub fn request(bytes: &[u8]) -> Result<usize, SysError> {
     let text = core::str::from_utf8(bytes).unwrap_or("").trim();
     let words: Vec<&str> = text.split_whitespace().collect();
+    // bash의 echo는 줄과 줄바꿈을 writev 하나에 두 조각으로 보내요. 뒤 조각("\n")은 부탁이 아니에요(앞 답을 덮지 않게).
+    if words.is_empty() && !bytes.is_empty() && core::str::from_utf8(bytes).is_ok() {
+        return Ok(bytes.len());
+    }
     let a = Asker { who: vfs::cred(), h: current(), pid: scheduler::current_tgid() };
     let r = match words.first().copied() {
         Some("kill") if words.len() == 2 => kill(&a, words[1]),
