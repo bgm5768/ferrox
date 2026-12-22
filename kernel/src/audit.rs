@@ -156,8 +156,8 @@ pub fn field(out: &mut String, key: &str, value: &str) {
 
 /// 지금 프로세스 정보로 몸통을 시작해요.
 fn head(ev: &str) -> String {
-    let (pid, ppid, uid, euid, name, pol) = crate::scheduler::with_current(|t| {
-        (t.tgid, t.parent, t.cred.uid, t.cred.euid, t.name.clone(), crate::policy::audit_tag(&t.cred.policy))
+    let (pid, ppid, uid, euid, name, pol, undo) = crate::scheduler::with_current(|t| {
+        (t.tgid, t.parent, t.cred.uid, t.cred.euid, t.name.clone(), crate::policy::audit_tag(&t.cred.policy), t.cred.undo.clone())
     });
     let mut s = String::with_capacity(160);
     s.push_str("\"t\":");
@@ -172,8 +172,24 @@ fn head(ev: &str) -> String {
         field(&mut s, "policy", &pname);
         let _ = write!(s, ",\"sbx\":{}", id);
     }
+    // (50단계) 되돌리기 기록을 하는 프로세스: 명령 번호(`undo list`의 번호와 같아요)
+    if let Some(cmd) = crate::undo::tag(&undo) {
+        let _ = write!(s, ",\"cmd\":{}", cmd);
+    }
     let _ = write!(s, ",\"ev\":\"{}\"", ev);
     s
+}
+
+/// (50단계) 되돌리기: op는 undo, redo, start, kill, forget, drop, lost, full, limit, refused. fields는 쉼표로 시작하는 JSON 조각
+pub fn undo(op: &str, fields: &str, ret: i64) {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut s = head("undo");
+    field(&mut s, "op", op);
+    s.push_str(fields);
+    let _ = write!(s, ",\"ret\":{}", ret);
+    push(s);
 }
 
 /// 이 결과를 적을까요? 성공과 "허락 안 됨"만 적어요(없는 파일 찾기 같은 실패는 너무 많아요).
@@ -211,6 +227,8 @@ pub fn finish(p: Pending, result: &Result<u64, SysError>) {
     if !READY.load(Ordering::Acquire) || !worth(result) {
         return;
     }
+    // (50단계) 네트워크로 보낸 것처럼 되돌릴 수 없는 일은 명령 기록에도 적어요.
+    crate::undo::audited(p.ev, &p.fields);
     let mut s = head(p.ev);
     s.push_str(&p.fields);
     match p.post {
@@ -237,6 +255,9 @@ pub fn finish(p: Pending, result: &Result<u64, SysError>) {
 pub fn exec(path: &str, argv: &[Vec<u8>], child: Option<u64>, result: &Result<u64, SysError>) {
     if !READY.load(Ordering::Acquire) || !worth(result) {
         return;
+    }
+    if child.is_none() && result.is_ok() {
+        crate::undo::on_exec(argv);
     }
     let mut s = head(if child.is_some() { "spawn" } else { "exec" });
     if let Some(pid) = child {

@@ -1750,6 +1750,9 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
     } else {
         match syscall::handle(fd)? {
             Handle::File { file, writable } => {
+                if shared && writable && matches!(file, vfs::FileId::Ram(_)) {
+                    crate::undo::before_map(file)?; // (50단계)
+                }
                 if shared && prot & 2 != 0 {
                     if !matches!(file, vfs::FileId::Ram(_)) {
                         // 공유 쓰기 매핑: 쓴 내용이 디스크 파일로 돌아가야 하는데, 그걸 아직 못 해요.
@@ -2155,7 +2158,11 @@ fn sys_kill(pid: i64, sig: u64) -> SysResult {
         return signal_init(sig);
     }
     // (38단계) 보낼 수 있는 상대만: 같은 사용자(또는 root), 정책 안이면 같은 세션
+    let note = crate::undo::signal_note(target, sig); // (50단계)
     let r = scheduler::signal_user(target, sig)?;
+    if let Some(n) = note {
+        crate::undo::outside(&n);
+    }
     if r.current_terminated {
         // 자기 자신에게 보냈고 기본 동작이 끝내기예요(abort()의 SIGABRT 등). 지금 끝내요.
         scheduler::exit_current(-(sig as i64));
@@ -2170,6 +2177,7 @@ fn signal_init(sig: u64) -> SysResult {
         return Err(SysError::Perm);
     }
     crate::policy::deny_admin("signal init")?;
+    crate::undo::deny_sealed("reboot")?; // (50단계)
     match sig {
         0 => Ok(0),
         10 | 12 => syscall::power_off(false),
@@ -2389,6 +2397,7 @@ fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
         return Err(SysError::Perm);
     }
     crate::policy::deny_admin("reboot")?;
+    crate::undo::deny_sealed("reboot")?; // (50단계) 끄면 기록이 사라져요.
     match cmd as u32 {
         0x4321_fedc | 0xcdef_0123 => syscall::power_off(false),
         0x0123_4567 => syscall::power_off(true),

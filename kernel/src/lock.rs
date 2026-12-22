@@ -95,6 +95,8 @@ pub mod rank {
     pub const UNIX: u8 = 21;
     pub const UNIX_NAMES: u8 = 22;
     pub const PIPE: u8 = 25;
+    /// (50단계) 되돌리기 기록. 이걸 쥔 채로 파일 시스템 락을 잡아요.
+    pub const UNDO: u8 = 27;
     pub const DISK: u8 = 28;
     pub const NET: u8 = 30;
     /// (17단계) TCP listen 표와 쓰는 포트 장부

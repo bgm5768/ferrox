@@ -130,11 +130,13 @@ pub struct Cred {
     pub umask: u32,
     /// (38단계) 정책(프로세스별 권한). 붙이면 fork·스레드·exec가 그대로 물려받고 뗄 수 없어요.
     pub policy: Option<alloc::sync::Arc<crate::policy::Layers>>,
+    /// (50단계) 되돌리기 기록의 손잡이. 정책처럼 물려받고 뗄 수 없어요.
+    pub undo: Option<alloc::sync::Arc<crate::undo::Handle>>,
 }
 
 impl Cred {
     pub const fn root() -> Cred {
-        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022, policy: None }
+        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022, policy: None, undo: None }
     }
     pub fn in_group(&self, gid: u32) -> bool {
         self.egid == gid || self.groups.contains(&gid)
@@ -227,11 +229,11 @@ pub struct Mount {
 static MOUNTS: IrqLock<Vec<Mount>> = IrqLock::new(Vec::new());
 static NEXT_MOUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(21);
 
-fn ram<R>(f: impl FnOnce(&mut fs::FileSystem) -> Result<R, SysError>) -> Result<R, SysError> {
+pub(crate) fn ram<R>(f: impl FnOnce(&mut fs::FileSystem) -> Result<R, SysError>) -> Result<R, SysError> {
     f(FS.lock().as_mut().unwrap())
 }
 
-fn disk<R>(slot: u8, f: impl FnOnce(&mut DiskFs) -> Result<R, SysError>) -> Result<R, SysError> {
+pub(crate) fn disk<R>(slot: u8, f: impl FnOnce(&mut DiskFs) -> Result<R, SysError>) -> Result<R, SysError> {
     let mut g = DISK.lock();
     let s = g.get_mut(slot as usize).ok_or(SysError::NotFound)?;
     f(s.fs.as_mut().ok_or(SysError::NotFound)?)
@@ -492,6 +494,9 @@ pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags:
             return if ro { Err(SysError::Invalid) } else { Ok(()) };
         };
         drop(t);
+        if ro {
+            crate::undo::leave_disk(slot, "remount")?; // (50단계)
+        }
         {
             let mut g = DISK.lock();
             let d = g.get_mut(slot as usize).ok_or(SysError::NoDevice)?;
@@ -588,6 +593,7 @@ pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags:
 
 /// umount2(2)
 pub fn do_umount(target: &str, flags: u64) -> Result<(), SysError> {
+    crate::undo::deny_sealed("umount")?; // (50단계)
     let canon = canonical(target)?;
     let m = MOUNTS.lock().iter().rev().find(|m| m.path == canon).cloned().ok_or(SysError::Invalid)?;
     if m.at.is_none() {
@@ -604,6 +610,7 @@ pub fn do_umount(target: &str, flags: u64) -> Result<(), SysError> {
     }
     if let FileId::Disk(slot, _) = m.root {
         // 같은 디스크의 다른 마운트(bind)가 남아 있으면 칸은 그대로 두고 수만 줄여요(unmount_slot).
+        crate::undo::leave_disk(slot, "umount")?; // (50단계) 남겨 둔 옛 파일을 놓아야 내릴 수 있어요.
         unmount_slot(slot, detach)?;
     }
     MOUNTS.lock().retain(|x| x.id != m.id);
@@ -680,7 +687,11 @@ fn split(path: &str) -> VecDeque<String> {
 /// 절대 경로 path를 끝까지 풀어요. follow_last면 마지막 칸이 링크일 때도 따라가요(stat 대 lstat).
 pub fn walk(path: &str, follow_last: bool) -> Result<Walked, SysError> {
     let c = cred();
-    walk_as(path, follow_last, &c)
+    let r = walk_as(path, follow_last, &c);
+    if let (Some(h), Ok(w)) = (&c.undo, &r) {
+        crate::undo::walked(h, path, w.id); // (50단계)
+    }
+    r
 }
 
 pub fn walk_as(path: &str, follow_last: bool, c: &Cred) -> Result<Walked, SysError> {
@@ -828,7 +839,11 @@ fn may_create(dir: FileId, c: &Cred) -> Result<(), SysError> {
         _ => {}
     }
     writable(dir)?;
-    check(dir, c, W_OK | X_OK).map(|_| ())
+    // (50단계) 지워진 디렉터리(다른 프로세스의 cwd로만 남은 것)에는 새로 만들 수 없어요(리눅스도 ENOENT).
+    if check(dir, c, W_OK | X_OK)?.nlink == 0 {
+        return Err(SysError::NotFound);
+    }
+    Ok(())
 }
 
 /// 새 아이노드의 그룹: 부모 디렉터리에 setgid가 있으면 그 그룹(BSD 규칙), 아니면 내 그룹
@@ -853,11 +868,13 @@ pub fn create(path: &str, perm: u32) -> Result<FileId, SysError> {
     may_create(dir, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
+    let u = crate::undo::naming(dir, &name, path)?; // (50단계)
     let r = match dir {
         FileId::Ram(d) => Ok(FileId::Ram(ram(|r| r.create(d, &name, perm, c.euid, gid))?)),
         FileId::Disk(s, d) => Ok(FileId::Disk(s, disk(s, |x| x.create(d, &name, perm, c.euid, gid))?)),
         _ => Err(SysError::Access),
     };
+    u.done(r.is_ok(), true);
     if r.is_ok() {
         crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, false);
     }
@@ -880,11 +897,13 @@ pub fn mkdir(path: &str, perm: u32) -> Result<(), SysError> {
     if meta(dir)?.mode & S_ISGID != 0 {
         perm |= S_ISGID; // setgid 디렉터리 안의 새 디렉터리도 setgid를 물려받아요.
     }
+    let u = crate::undo::naming(dir, &name, path)?; // (50단계)
     let r = match dir {
         FileId::Ram(d) => ram(|r| r.mkdir(d, &name, perm, c.euid, gid)).map(|_| ()),
         FileId::Disk(s, d) => disk(s, |x| x.mkdir(d, &name, perm, c.euid, gid)).map(|_| ()),
         _ => Err(SysError::Access),
     };
+    u.done(r.is_ok(), true);
     if r.is_ok() {
         crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, true);
     }
@@ -905,11 +924,13 @@ pub fn mkfifo(path: &str, perm: u32) -> Result<(), SysError> {
     may_create(dir, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
+    let u = crate::undo::naming(dir, &name, path)?; // (50단계)
     let r = match dir {
         FileId::Ram(d) => ram(|r| r.mkfifo(d, &name, perm, c.euid, gid)).map(|_| ()),
         FileId::Disk(s, d) => disk(s, |x| x.mknod(d, &name, S_IFIFO | perm, c.euid, gid)).map(|_| ()),
         _ => Err(SysError::Access),
     };
+    u.done(r.is_ok(), true);
     if r.is_ok() {
         crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, false);
     }
@@ -930,11 +951,13 @@ pub fn mksock(path: &str, perm: u32) -> Result<FileId, SysError> {
     may_create(dir, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
+    let u = crate::undo::naming(dir, &name, path)?; // (50단계)
     let r = match dir {
         FileId::Ram(d) => ram(|r| r.mksock(d, &name, perm, c.euid, gid)).map(FileId::Ram),
         FileId::Disk(s, d) => disk(s, |x| x.mknod(d, &name, S_IFSOCK | perm, c.euid, gid)).map(|i| FileId::Disk(s, i)),
         _ => Err(SysError::Access),
     };
+    u.done(r.is_ok(), true);
     match r {
         Err(SysError::Exists) => Err(SysError::AddrInUse),
         r => r,
@@ -959,11 +982,13 @@ pub fn symlink(target: &str, path: &str) -> Result<(), SysError> {
     }
     may_create(dir, &c)?;
     let gid = new_gid(dir, &c);
+    let u = crate::undo::naming(dir, &name, path)?; // (50단계)
     let r = match dir {
         FileId::Ram(d) => ram(|r| r.symlink(d, &name, target, c.euid, gid)).map(|_| ()),
         FileId::Disk(s, d) => disk(s, |x| x.symlink(d, &name, target, c.euid, gid)).map(|_| ()),
         _ => Err(SysError::Access),
     };
+    u.done(r.is_ok(), true);
     if r.is_ok() {
         crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, false);
     }
@@ -983,12 +1008,14 @@ pub fn link(old: &str, new: &str, follow: bool) -> Result<(), SysError> {
     crate::policy::check_path(new, false, crate::policy::Access::Write)?;
     crate::policy::check_path(old, follow, crate::policy::Access::Write)?;
     may_create(dir, &c)?;
+    let u = crate::undo::naming(dir, &name, new)?; // (50단계)
     let r = match (dir, src) {
         (FileId::Ram(d), FileId::Ram(s)) => ram(|r| r.link(d, &name, s)),
         (FileId::Disk(a, d), FileId::Disk(b, s)) if a == b => disk(a, |x| x.link(d, &name, s)),
         (FileId::Proc(_) | FileId::Dev(_), _) | (_, FileId::Proc(_) | FileId::Dev(_)) => Err(SysError::Perm),
         _ => Err(SysError::CrossDevice),
     };
+    u.done(r.is_ok(), false);
     if r.is_ok() {
         crate::inotify::target(src, crate::inotify::IN_ATTRIB);
         crate::inotify::child(dir, &name, crate::inotify::IN_CREATE, false);
@@ -1040,11 +1067,13 @@ pub fn unlink(path: &str) -> Result<(), SysError> {
     if vm.is_dir() {
         return Err(SysError::IsDir);
     }
+    let u = crate::undo::naming(dir, &name, path)?; // (50단계)
     let r = match dir {
         FileId::Ram(d) => ram(|r| r.unlink(d, &name)),
         FileId::Disk(s, d) => disk(s, |x| x.unlink(d, &name)),
         _ => Err(SysError::Access),
     };
+    u.done(r.is_ok(), false);
     if r.is_ok() && crate::inotify::active() {
         // (34단계) 링크 수가 바뀌었어요(ATTRIB). 마지막 이름이었으면 대상이 지워진 것(DELETE_SELF)도.
         crate::inotify::target(victim, crate::inotify::IN_ATTRIB);
@@ -1072,11 +1101,13 @@ pub fn rmdir(path: &str) -> Result<(), SysError> {
     may_create(dir, &c)?;
     let victim = lookup_in(dir, &name)?;
     sticky_ok(dir, victim, &c)?;
+    let u = crate::undo::naming(dir, &name, path)?; // (50단계)
     let r = match dir {
         FileId::Ram(d) => ram(|r| r.rmdir(d, &name)),
         FileId::Disk(s, d) => disk(s, |x| x.rmdir(d, &name)),
         _ => Err(SysError::Access),
     };
+    u.done(r.is_ok(), false);
     if r.is_ok() && crate::inotify::active() {
         crate::inotify::target(victim, crate::inotify::IN_DELETE_SELF);
         crate::inotify::child(dir, &name, crate::inotify::IN_DELETE, true);
@@ -1122,11 +1153,17 @@ pub fn rename(old: &str, new: &str) -> Result<(), SysError> {
         }
     }
     let replaced = if crate::inotify::active() { lookup_in(ndir, &nname).ok() } else { None };
+    let (u, v) = (crate::undo::naming(odir, &oname, old)?, crate::undo::naming(ndir, &nname, new)?); // (50단계)
     let r = match (odir, ndir) {
         (FileId::Ram(a), FileId::Ram(b)) => ram(|r| r.rename(a, &oname, b, &nname)),
         (FileId::Disk(s, a), FileId::Disk(t, b)) if s == t => disk(s, |x| x.rename(a, &oname, b, &nname)),
         _ => Err(SysError::CrossDevice),
     };
+    if r.is_ok() && odir != ndir && crate::undo::is_dir_node(src) {
+        crate::undo::dir_moved(&u);
+    }
+    u.done(r.is_ok(), false);
+    v.done(r.is_ok(), false);
     if r.is_ok() && crate::inotify::active() {
         if let Some(old) = replaced {
             crate::inotify::target(old, crate::inotify::IN_DELETE_SELF);
@@ -1252,9 +1289,13 @@ fn raw_child(dir: FileId, name: &str) -> FileId {
 
 pub fn setattr(id: FileId, attr: &SetAttr) -> Result<(), SysError> {
     match id {
-        FileId::Ram(i) => ram(|r| r.setattr(i, attr)),
+        FileId::Ram(i) => {
+            crate::undo::before_attr(id)?; // (50단계)
+            ram(|r| r.setattr(i, attr))
+        }
         FileId::Disk(s, i) => {
             writable(id)?;
+            crate::undo::before_attr(id)?;
             disk(s, |d| d.setattr(i, attr))
         }
         // (20단계) /dev/pts/N은 주인과 권한을 기억해요(login, grantpt). 다른 장치는 조용히 받아 줘요.
@@ -1397,7 +1438,19 @@ pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError>
 fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
     match id {
         FileId::Ram(i) => {
-            let n = ram(|r| r.write(i, offset, bytes))?;
+            crate::undo::before_write(id, offset, bytes.len())?; // (50단계)
+            let n = match ram(|r| r.write(i, offset, bytes)) {
+                // (50단계) 자리가 없으면 되돌리기 기록을 오래된 것부터 버리며 다시 해 봐요.
+                Err(SysError::NoSpace) => loop {
+                    if !crate::undo::reclaim(Some(id)) {
+                        return Err(SysError::NoSpace);
+                    }
+                    if let Ok(n) = ram(|r| r.write(i, offset, bytes)) {
+                        break n;
+                    }
+                },
+                r => r?,
+            };
             crate::shm::write_through(i, offset, &bytes[..n]);
             Ok(n)
         }
@@ -1406,13 +1459,21 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
             let mut done = 0;
             while done < bytes.len() {
                 let end = (done + DISK_CHUNK).min(bytes.len());
+                if let Err(e) = crate::undo::before_write(id, offset + done, end - done) {
+                    // (50단계) strict: 옛 내용을 남길 자리가 없으면 쓰지 않아요.
+                    return if done == 0 { Err(e) } else { Ok(done) };
+                }
                 let n = match disk(s, |d| d.write(i, (offset + done) as u64, &bytes[done..end])) {
                     Ok(n) => n,
+                    Err(SysError::NoSpace) if crate::undo::reclaim(Some(id)) => continue, // (50단계)
                     Err(e) if done == 0 => return Err(e),
                     Err(_) => break,
                 };
                 done += n;
                 if done < end {
+                    if crate::undo::reclaim(Some(id)) {
+                        continue; // (50단계) 옛 기록을 버려서 자리가 생겼어요.
+                    }
                     break;
                 }
                 let_interrupts_in();
@@ -1443,12 +1504,14 @@ pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
 fn set_size_inner(id: FileId, len: u64) -> Result<(), SysError> {
     match id {
         FileId::Ram(i) => {
+            crate::undo::before_resize(id, len)?; // (50단계)
             ram(|r| r.set_size(i, len as usize))?;
             crate::shm::truncate(i, len as usize);
             Ok(())
         }
         FileId::Disk(s, i) => {
             writable(id)?;
+            crate::undo::before_resize(id, len)?; // (50단계)
             disk(s, |d| d.set_size(i, len))
         }
         FileId::Dev(_) => Ok(()),
@@ -1601,6 +1664,7 @@ pub fn format_disk() -> Result<(), SysError> {
     if matches!(root_id(), FileId::Disk(r, _) if r == slot) {
         return Err(SysError::Busy);
     }
+    crate::undo::leave_disk(slot, "format")?; // (50단계)
     let mut guard = DISK.lock();
     let d = &mut guard[slot as usize];
     if d.ro {
@@ -1617,6 +1681,7 @@ pub fn format_disk() -> Result<(), SysError> {
 }
 
 pub fn unmount_all() -> Result<(), SysError> {
+    crate::undo::shutdown(); // (50단계)
     let mut r = Ok(());
     for d in DISK.lock().iter_mut() {
         if d.ro {

@@ -91,6 +91,10 @@ pub fn out_of_memory(tries: u32) {
         scheduler::sleep(1);
         return;
     }
+    // (50단계) 프로세스를 끝내기 전에 되돌리기 기록부터 놓아요.
+    if crate::undo::reclaim(None) {
+        return;
+    }
     let total = (crate::memory::frame_stats().1 / 4096).max(1) as i64;
     let victim = list.iter().filter(|c| c.adj > -1000 && !c.dying).max_by_key(|c| (points(c, total), c.tgid)).map(|c| c.tgid);
     let victim = victim.unwrap_or(me);

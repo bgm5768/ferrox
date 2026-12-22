@@ -678,6 +678,11 @@ pub fn current_policy() -> Option<alloc::sync::Arc<crate::policy::Layers>> {
     with_current_unlocked(|t| t.cred.policy.clone())
 }
 
+/// (50단계) 지금 프로세스의 되돌리기 손잡이
+pub fn current_undo() -> Option<alloc::sync::Arc<crate::undo::Handle>> {
+    with_current_unlocked(|t| t.cred.undo.clone())
+}
+
 pub fn current_has_policy() -> bool {
     with_current_unlocked(|t| t.cred.policy.is_some())
 }
@@ -1692,6 +1697,7 @@ pub fn waitpid_ex(pid: i64, options: u64, exited: bool, nowait: bool) -> Result<
                 if nowait {
                     return Ok(Some((s.exited[i].pid, WaitStatus::Exited(s.exited[i].code))));
                 }
+                crate::undo::reaped(); // (50단계)
                 let z = s.exited.remove(i);
                 return Ok(Some((z.pid, WaitStatus::Exited(z.code))));
             }

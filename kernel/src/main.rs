@@ -75,6 +75,7 @@ mod pci;
 mod pic;
 mod pipe;
 mod policy;
+mod undo;
 mod eventfd;
 mod anonfd;
 mod inotify;

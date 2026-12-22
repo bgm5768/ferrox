@@ -372,6 +372,10 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
     if m.is_link() {
         return Err(SysError::Loop); // O_NOFOLLOW인데 링크
     }
+    // (50단계) O_PATH여도 O_DIRECTORY는 지켜요. GNU mv는 이걸로 옮길 곳이 폴더인지 봐요(파일 위로 mv가 안 됐어요).
+    if flags & O_DIRECTORY != 0 && !m.is_dir() {
+        return Err(SysError::NotDir);
+    }
     if flags & O_PATH != 0 {
         let h = if m.is_dir() { Handle::Dir { file, path: vfs::canonical(&path)? } } else { Handle::File { file, writable: false } };
         let fd = syscall::alloc_fd(OpenFile::with_path(h, 0, path))?;

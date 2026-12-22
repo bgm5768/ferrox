@@ -514,11 +514,13 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
         Handle::Keyboard | Handle::Console => {
             let nonblock = open.nonblocking();
             drop(open);
+            crate::undo::tty_read(); // (50단계)
             crate::tty::read(buf, nonblock)
         }
         Handle::PtySlave(t) => {
             let nonblock = open.nonblocking();
             drop(open);
+            crate::undo::tty_read(); // (50단계)
             t.read(buf, nonblock)
         }
         Handle::PtyMaster(t) => {
@@ -795,6 +797,7 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         child.sigmask = parent.sigmask;
         // (19단계) 사용자, 세션, 실행 정보도 물려받아요.
         child.cred = parent.cred.clone();
+        child.cred.undo = crate::undo::forked(&parent.cred.undo); // (50단계)
         child.sid = parent.sid;
         child.ctty = parent.ctty.clone();
         child.cmdline = parent.cmdline.clone();

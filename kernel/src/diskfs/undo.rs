@@ -495,7 +495,7 @@ impl DiskFs {
         // 4. 그림자에 새 표를 이어요.
         if grown > 0 {
             let end = blocks(saved.size);
-            self.free_from(&mut shadow, end)?;
+            self.free_from(&mut shadow, end, &mut trash)?;
             let within = (saved.size % BLOCK_SIZE as u64) as usize;
             if within != 0 {
                 if let Some((b, _)) = self.block_of(&mut shadow, end - 1, false)? {
@@ -688,7 +688,7 @@ impl DiskFs {
     }
 
     /// 블록들을 돌려줘요. 비트맵 블록은 한 번씩만 써요.
-    fn undo_free(&mut self, list: &[u32]) -> Result<(), SysError> {
+    pub(super) fn undo_free(&mut self, list: &[u32]) -> Result<(), SysError> {
         let ours = |fs: &DiskFs, b: u32| b >= fs.sb.data_start && b < fs.sb.total_blocks && fs.bit(b);
         let good: Vec<u32> = list.iter().copied().filter(|&b| ours(self, b)).collect();
         for &b in &good {
@@ -697,7 +697,7 @@ impl DiskFs {
         }
         self.free_blocks += good.len() as u32;
         self.undo_bits(&good, false)?;
-        // 이미 빈 블록이 섞여 있었으면 파일 시스템이 망가진 거예요(free_block과 같은 오류).
+        // 이미 빈 블록이 섞여 있었으면 파일 시스템이 망가진 거예요.
         if good.len() == list.len() { Ok(()) } else { Err(SysError::Io) }
     }
 

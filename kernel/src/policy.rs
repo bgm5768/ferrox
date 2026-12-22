@@ -238,8 +238,12 @@ fn implicit(layers: &Arc<Layers>, path: &str, acc: Access) -> bool {
         return true;
     }
     // 자기 정책 파일에 쓰기(정책을 하나 더 쌓아 더 좁히는 것)는 언제나 돼요.
-    if acc == Access::Write && path == alloc::format!("/proc/{}/policy", crate::scheduler::current_tgid()) {
-        return true;
+    // (50단계) 자기 되돌리기 부탁도요(무엇을 되돌려도 되는지는 undo.rs가 정책까지 봐요).
+    if acc == Access::Write {
+        let me = crate::scheduler::current_tgid();
+        if path == alloc::format!("/proc/{}/policy", me) || path == alloc::format!("/proc/{}/undo", me) {
+            return true;
+        }
     }
     if acc != Access::Read {
         return false;

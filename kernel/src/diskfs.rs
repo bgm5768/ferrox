@@ -517,19 +517,6 @@ impl DiskFs {
         Ok(block)
     }
 
-    fn free_block(&mut self, block: u32) -> Result<(), SysError> {
-        if block < self.sb.data_start || block >= self.sb.total_blocks || !self.bit(block) {
-            return Err(SysError::Io);
-        }
-        self.set_bit(block, false)?;
-        self.free_blocks += 1;
-        self.cache.remove(&block);
-        if block < self.block_hint {
-            self.block_hint = block;
-        }
-        Ok(())
-    }
-
     // -----------------------------------------------------------------------
     // 아이노드
     // -----------------------------------------------------------------------
@@ -582,13 +569,16 @@ impl DiskFs {
     /// 아이노드와 그 블록을 모두 돌려줘요.
     fn destroy(&mut self, ino: u32) -> Result<(), SysError> {
         let mut inode = self.read_inode(ino)?;
-        self.free_from(&mut inode, 0)?;
+        // (50단계) 가리키는 것을 먼저 지우고 비트맵을 나중에 고쳐요. 거꾸로 하다 꺼지면 이미 빈 블록을 가리키는 고아가 남아서
+        // 다음 마운트가 실패했어요(EIO).
+        let mut gone = Vec::new();
+        self.free_from(&mut inode, 0, &mut gone)?;
         self.write_inode(ino, &Inode { mode: 0, ..Inode::new(0, 0, 0) })?;
         self.free_inodes += 1;
         if ino < self.inode_hint {
             self.inode_hint = ino;
         }
-        Ok(())
+        self.undo_free(&gone)
     }
 
     // -----------------------------------------------------------------------
@@ -649,18 +639,18 @@ impl DiskFs {
         self.table_slot(mid, index % PTRS, allocate, false)
     }
 
-    /// 파일의 from번째 블록부터 끝까지 돌려줘요(줄이기, 지우기).
-    fn free_from(&mut self, inode: &mut Inode, from: usize) -> Result<(), SysError> {
+    /// 파일의 from번째 블록부터 끝까지 표에서 빼서 gone에 모아요(줄이기, 지우기). 부른 쪽이 아이노드를 적은 다음 돌려줘요.
+    fn free_from(&mut self, inode: &mut Inode, from: usize, gone: &mut Vec<u32>) -> Result<(), SysError> {
         for i in from.min(DIRECT)..DIRECT {
             if inode.direct[i] != 0 {
-                self.free_block(inode.direct[i])?;
+                gone.push(inode.direct[i]);
                 inode.direct[i] = 0;
             }
         }
         if inode.indirect != 0 {
             let start = from.saturating_sub(DIRECT);
-            if self.free_table(inode.indirect, start)? {
-                self.free_block(inode.indirect)?;
+            if self.free_table(inode.indirect, start, gone)? {
+                gone.push(inode.indirect);
                 inode.indirect = 0;
             }
         }
@@ -680,8 +670,8 @@ impl DiskFs {
                     all_empty = false;
                     continue;
                 }
-                if self.free_table(mid, sub_start)? {
-                    self.free_block(mid)?;
+                if self.free_table(mid, sub_start, gone)? {
+                    gone.push(mid);
                     put_u32(&mut t2[..], j * 4, 0);
                     changed = true;
                 } else {
@@ -689,7 +679,7 @@ impl DiskFs {
                 }
             }
             if all_empty {
-                self.free_block(inode.dindirect)?;
+                gone.push(inode.dindirect);
                 inode.dindirect = 0;
             } else if changed {
                 self.put_block(inode.dindirect, &t2)?;
@@ -699,13 +689,13 @@ impl DiskFs {
     }
 
     /// 간접 블록 table의 start번째 칸부터 비워요. 표가 통째로 비었으면 true.
-    fn free_table(&mut self, table: u32, start: usize) -> Result<bool, SysError> {
+    fn free_table(&mut self, table: u32, start: usize, gone: &mut Vec<u32>) -> Result<bool, SysError> {
         let mut t = self.get_block(table)?;
         let mut changed = false;
         for i in start..PTRS {
             let b = get_u32(&t[..], i * 4);
             if b != 0 {
-                self.free_block(b)?;
+                gone.push(b);
                 put_u32(&mut t[..], i * 4, 0);
                 changed = true;
             }
@@ -809,7 +799,7 @@ impl DiskFs {
             // 큰 쓰기 중에도 키보드와 다른 프로세스가 멈추지 않게, 블록 몇 개마다 잠깐 인터럽트를 받아요.
             // (락을 쥔 채라서 여기서는 못 해요. vfs가 조각내서 불러요.)
         }
-        if offset + done as u64 > inode.size {
+        if done > 0 && offset + done as u64 > inode.size {
             inode.size = offset + done as u64;
         }
         let now = Time::now();
@@ -1125,9 +1115,10 @@ impl DiskFs {
         if len > MAX_FILE_SIZE {
             return Err(SysError::FileTooBig);
         }
+        let mut gone = Vec::new();
         if len < n.size {
             let keep_blocks = (len as usize).div_ceil(BLOCK_SIZE);
-            self.free_from(&mut n, keep_blocks)?;
+            self.free_from(&mut n, keep_blocks, &mut gone)?;
             // 남는 마지막 블록의 뒷부분을 0으로(나중에 늘리면 0이 보여야 해요).
             let within = len as usize % BLOCK_SIZE;
             if within != 0 {
@@ -1142,7 +1133,8 @@ impl DiskFs {
         let now = Time::now();
         n.mtime = now;
         n.ctime = now;
-        self.write_inode(ino, &n)
+        self.write_inode(ino, &n)?;
+        self.undo_free(&gone)
     }
 
     pub fn readdir(&mut self, dir: u32) -> Result<Vec<DirEnt>, SysError> {
