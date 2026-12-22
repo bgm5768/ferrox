@@ -292,6 +292,8 @@ extern "C" fn linux_dispatch(regs: &mut Registers) {
     if let Some(p) = pending {
         crate::audit::finish(p, &result);
     }
+    // (53단계) 기록을 받아 가는 호스트가 많이 밀려 있으면, 방금 기록을 쓴 프로그램이 조금 기다려요.
+    crate::audit::throttle();
     let interrupted = (result == Err(SysError::Interrupted)).then_some(number);
     set_result(regs, result);
     // (12단계) 사용자 모드로 돌아가기 전에, 처리할 시그널이 있으면 처리 함수로 보내요.
@@ -1207,6 +1209,8 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
     let request = request & 0xffff_ffff;
     let h = syscall::handle(fd)?;
     let term = match &h {
+        // (53단계) 호스트가 시킨 명령에게 콘솔은 터미널이 아니에요(tty::host_job).
+        Handle::Keyboard | Handle::Console if crate::tty::host_job() => None,
         Handle::Keyboard | Handle::Console => Some(TermRef::Console),
         Handle::PtySlave(t) | Handle::PtyMaster(t) => Some(TermRef::Pty(t.clone())),
         _ => None,

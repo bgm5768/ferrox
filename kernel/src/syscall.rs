@@ -254,6 +254,8 @@ extern "C" fn dispatch(regs: &mut Registers) {
         nr::DUP2 => sys_dup2(a, b),
         nr::PIPE => sys_pipe(a),
         nr::SETPGID => sys_setpgid(a, b),
+        // (53단계) 호스트가 시킨 명령은 콘솔의 앞쪽 그룹을 바꿀 수 없어요.
+        nr::SET_FOREGROUND if crate::tty::host_job() => Err(SysError::Perm),
         nr::SET_FOREGROUND => {
             scheduler::set_foreground(a);
             Ok(0)
@@ -270,6 +272,7 @@ extern "C" fn dispatch(regs: &mut Registers) {
     if let Some(p) = pending {
         crate::audit::finish(p, &result);
     }
+    crate::audit::throttle(); // (53단계)
     regs.rax = match result {
         Ok(value) => value,
         Err(e) => (-(e as i64)) as u64,
@@ -1199,6 +1202,7 @@ fn sys_ps(out: u64, max: u64) -> SysResult {
             crate::task::State::WaitingForPipe { .. } => 9,
             crate::task::State::WaitingForPoll { .. } => 7,
             crate::task::State::WaitingForFutex { .. } => 2,
+            crate::task::State::WaitingForAudit { .. } => 2,
             crate::task::State::Stopped => 11,
         };
         // (8단계) 8 = 좀비

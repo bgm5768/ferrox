@@ -47,6 +47,9 @@ pub enum State {
     /// (13단계) futex WAIT: 주소 공간 l4의 addr 주소를 누가 FUTEX_WAKE할 때까지(또는 until까지) 자는 중.
     /// until이 u64::MAX면 시간 제한 없음
     WaitingForFutex { l4: u64, addr: u64, until: u64 },
+    /// (53단계) 커널 기록을 받아 가는 호스트가 따라잡기를 until까지 기다리는 중(audit::throttle).
+    /// 시그널로는 깨지 않아요(시그널을 자꾸 보내서 기다림을 건너뛰지 못하게). 끝내라는 부탁에는 깨요.
+    WaitingForAudit { until: u64 },
     /// (19단계) 멈춤(SIGSTOP, SIGTSTP = Ctrl+Z). SIGCONT가 올 때까지 차례를 받지 않아요.
     Stopped,
     /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
@@ -461,6 +464,11 @@ pub struct Task {
     pub oom_score_adj: i32,
     /// (33단계) RLIMIT_CPU: SIGXCPU를 마지막으로 보낸 CPU 시간(초)
     pub cpu_warned: u64,
+    /// (53단계) 깨어나면 줄 맨 앞에 서는 태스크(hostctl의 커널 태스크). 프로그램 수백 개가 CPU를 다투는 중에도
+    /// 호스트의 "그만"과 시간 제한이 제때 들어요.
+    pub urgent: bool,
+    /// (53단계) 지난번 audit::throttle 뒤로 커널 기록을 썼나요?
+    pub audit_wrote: core::sync::atomic::AtomicBool,
 }
 
 impl Task {
@@ -515,6 +523,8 @@ impl Task {
             rlimits: crate::rlimit::defaults(),
             oom_score_adj: 0,
             cpu_warned: 0,
+            urgent: false,
+            audit_wrote: core::sync::atomic::AtomicBool::new(false),
         }
     }
 

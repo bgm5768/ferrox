@@ -146,9 +146,15 @@ pub fn default_env() -> Vec<Vec<u8>> {
 /// 프로그램 파일을 실행해요. 새 프로세스의 pid를 돌려줘요.
 /// cwd는 상대 경로를 풀 기준 디렉터리, args는 프로그램에게 넘길 인자 문자열이에요.
 pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
+    spawn_with(cwd, path, Args::from_line(path, args), |_| {})
+}
+
+/// (53단계) spawn의 몸통. 자격(cred)은 지금 태스크의 것에서 나오고(exec과 같은 검사를 지나요), setup은 새 프로세스가
+/// 실행 대기열에 서기 **전에** 그 태스크를 꾸며요(열린 파일, 세션). 그래서 덜 꾸며진 채로 도는 순간이 없어요.
+/// setup은 스케줄러 락 안에서 불리니, 그 안에서 다른 스케줄러 함수를 부르거나 파이프를 닫으면 안 돼요.
+pub fn spawn_with(cwd: &str, path: &str, args: Args, setup: impl FnOnce(&mut crate::task::Task)) -> Result<u64, SysError> {
     let resolved = fs::resolve(cwd, path);
     let name = resolved.rsplit('/').next().unwrap_or("?");
-    let args = Args::from_line(path, args);
     let argv = args.argv.clone();
     let (l4, built) = match build(cwd, path, args) {
         Ok(b) => b,
@@ -158,17 +164,22 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
         }
     };
     let user = built.user_info(l4);
-    match scheduler::add_user(name, user) {
-        Some(pid) => {
+    // (53단계) 새 프로세스를 만들고 기록을 적을 때까지 인터럽트를 꺼요: 새 프로세스의 첫 줄보다 "spawn" 줄이 먼저예요.
+    let pid = crate::interrupts::without_interrupts(|| {
+        let pid = scheduler::add_user(name, user, |t| {
+            t.cred = built.cred.clone();
+            t.cmdline = built.cmdline.clone();
+            t.exe = built.exe.clone();
+            setup(t);
+        });
+        if let Some(pid) = pid {
             // (30단계) 커널 기록: 새 프로세스 pid가 이 프로그램을 시작했어요.
             crate::audit::exec(&resolved, &argv, Some(pid), &Ok(0));
-            scheduler::with_each(|t| {
-                if t.id == pid {
-                    t.cred = built.cred.clone();
-                    t.cmdline = built.cmdline.clone();
-                    t.exe = built.exe.clone();
-                }
-            });
+        }
+        pid
+    });
+    match pid {
+        Some(pid) => {
             crate::serial_println_limited!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, resolved, built.entry, built.pages, l4);
             Ok(pid)
         }

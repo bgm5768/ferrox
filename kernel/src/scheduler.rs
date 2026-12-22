@@ -326,6 +326,11 @@ fn push(rq: &mut RunQueue, cpu: usize, t: TaskRef) {
     QLEN[cpu].store(rq.queue.len(), Ordering::Relaxed);
 }
 
+fn push_front(rq: &mut RunQueue, cpu: usize, t: TaskRef) {
+    rq.queue.push_front(t);
+    QLEN[cpu].store(rq.queue.len(), Ordering::Relaxed);
+}
+
 /// (16단계) 깨우기: 잠든 이유를 지운 태스크를 실행할 수 있게 해요(스케줄러 락을 쥔 채로 불러요).
 fn wake(t: &mut Task) {
     t.state = State::Ready;
@@ -354,6 +359,8 @@ fn activate(t: &mut Task) {
         }
         let target = select_cpu(c, me);
         let me_ref = TaskRef::of(t);
+        // (53단계) 호스트 명령을 돌보는 태스크는 줄 맨 앞에 서요.
+        let push = if t.urgent { push_front } else { push };
         if target == c {
             push(&mut rq, c, me_ref);
             STATS.wake_same.fetch_add(1, Ordering::Relaxed);
@@ -620,11 +627,15 @@ pub fn spawn_kernel(name: &str, entry: Entry, arg: usize) -> Option<u64> {
 
 /// 사용자 프로세스를 목록에 넣어요. 주소 공간은 process.rs가 이미 만들어 왔어요.
 /// 커널 스택이 모자라 실패하면 None (주소 공간 정리는 부른 쪽이 해요).
-pub fn add_user(name: &str, user: UserInfo) -> Option<u64> {
+/// (53단계) setup은 실행 대기열에 서기 전에 새 태스크를 꾸며요(자격, 열린 파일, 세션). 스케줄러 락 안에서 불러요.
+pub fn add_user(name: &str, user: UserInfo, setup: impl FnOnce(&mut Task)) -> Option<u64> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
     let id = s.next_id;
     let me = s.cur();
+    if me_mut(s).is_user() && !crate::kstack::room_for_user() {
+        return None;
+    }
     // (13단계) 부모는 "프로세스"(스레드 그룹) 번호예요. 스레드가 띄워도 부모는 그 프로세스예요.
     let parent = s.tasks.iter().find(|t| t.id == me).map_or(me, |t| t.tgid);
     // 새 프로세스는 부모의 지금 디렉터리를 물려받아요.
@@ -632,6 +643,7 @@ pub fn add_user(name: &str, user: UserInfo) -> Option<u64> {
     let mut task = Box::new(Task::new_user(id, name, parent, cwd, user)?);
     // (8단계) 커널이 띄운 프로세스(셸)는 자기만의 그룹, 프로세스가 띄운 것은 부모의 그룹에 들어가요.
     task.pgid = s.tasks.iter().find(|t| t.id == me && t.is_user()).map_or(id, |t| t.pgid);
+    setup(&mut task);
     s.next_id += 1;
     s.tasks.push(task);
     enqueue_new(s.tasks.last_mut().unwrap());
@@ -646,6 +658,10 @@ pub fn add_child(make: impl FnOnce(u64, &Task) -> Option<Task>) -> Option<u64> {
     let s = guard.as_mut().unwrap();
     let id = s.next_id;
     let cur = s.cur();
+    // (53단계) 몇 칸은 호스트 명령 몫으로 남겨요.
+    if !crate::kstack::room_for_user() {
+        return None;
+    }
     let parent = s.tasks.iter().find(|t| t.id == cur)?;
     let task = Box::new(make(id, parent)?);
     // 부모의 숫자를 물려받으면 안 되는 칸은 새로 정해요.
@@ -680,6 +696,27 @@ pub fn current_policy() -> Option<alloc::sync::Arc<crate::policy::Layers>> {
 
 pub fn current_has_policy() -> bool {
     with_current_unlocked(|t| t.cred.policy.is_some())
+}
+
+/// (53단계) 지금 프로세스가 속한 호스트 명령의 번호(0이면 아니에요)
+pub fn current_job() -> u64 {
+    with_current_unlocked(|t| t.cred.job)
+}
+
+/// (53단계) 커널 기록을 한 줄 적었어요: (호스트 명령 번호, 사용자 프로그램인가요). 사용자 프로그램이면 표시해 둬요
+/// (시스템 호출에서 돌아갈 때 audit::throttle이 봐요).
+pub fn mark_audit_write() -> (u64, bool) {
+    with_current_unlocked(|t| {
+        if t.is_user() {
+            t.audit_wrote.store(true, Ordering::Relaxed);
+        }
+        (t.cred.job, t.is_user())
+    })
+}
+
+/// (53단계) 지난번에 물은 뒤로 이 태스크가 커널 기록을 썼나요? 물으면 표시가 지워져요.
+pub fn take_audit_write() -> bool {
+    with_current_unlocked(|t| t.audit_wrote.swap(false, Ordering::Relaxed))
 }
 
 /// (13단계) 지금 태스크의 프로세스 번호(스레드 그룹 번호). getpid가 돌려주는 값이에요.
@@ -870,6 +907,8 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
     let tgid = task.tgid;
     let parent = task.parent;
     let name = task.name.clone();
+    // (53단계) 커널 태스크가 띄운 커널 태스크(hostctl의 연결 하나)는 아무도 기다리지 않으니 기록을 남기지 않아요.
+    let unwaited = !task.is_user() && parent != KERNEL;
     if live_members(s, tgid) > 0 {
         crate::serial_println_limited!("[sched] #{} {} 스레드 끝남(프로세스 #{}은 계속), 코드 {}", id, name, tgid, code);
         return;
@@ -883,7 +922,11 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
     }
     s.exited.retain(|z| z.parent != id);
     if s.exited.len() >= KEEP_EXIT_CODES {
-        s.exited.remove(0);
+        // (53단계) 호스트 명령의 종료 코드(부모가 커널 태스크 hostctl)는 밀어내지 않아요. VM 안의 프로그램이 좀비를
+        // 잔뜩 만들어 그 기록을 없앨 수 있으면 안 되니까요. 가져갈 부모가 없는 것(커널 몫)부터 지워요.
+        let user_parent = |z: &Zombie| s.tasks.iter().any(|t| t.tgid == z.parent && t.is_user());
+        let old = s.exited.iter().position(|z| z.parent == KERNEL).or_else(|| s.exited.iter().position(user_parent)).unwrap_or(0);
+        s.exited.remove(old);
     }
     // (12단계) 부모가 SIGCHLD를 무시(SIG_IGN)하거나 SA_NOCLDWAIT로 정해 두었으면 좀비를 남기지 않아요(리눅스와 같아요).
     let (no_zombie, parent_is_user) = s
@@ -894,12 +937,17 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
             let a = p.sigactions[SIGCHLD as usize];
             (p.is_user() && (a.handler == 1 || a.flags & SA_NOCLDWAIT != 0), p.is_user())
         });
-    if !no_zombie {
+    if !no_zombie && !unwaited {
         s.exited.push(Zombie { pid: id, parent, code, name });
     }
+    // (53단계) 부모가 poll로 자는 커널 태스크(hostctl)면 그것도 깨워요. 확인과 잠들기 사이였으면 이 번호로 알아채요.
+    POLL_SEQ.fetch_add(1, Ordering::SeqCst);
     for t in s.tasks.iter_mut() {
         // 이 번호를 콕 집어 기다리던 태스크, 그리고 "자식 아무나"를 기다리던 부모(의 스레드)를 깨워요.
-        if t.state == (State::WaitingForExit { pid: id }) || (t.state == State::WaitingForChild && t.tgid == parent) {
+        if t.state == (State::WaitingForExit { pid: id })
+            || (t.state == State::WaitingForChild && t.tgid == parent)
+            || (t.id == parent && !t.is_user() && matches!(t.state, State::WaitingForPoll { .. }))
+        {
             wake(t);
         }
     }
@@ -928,7 +976,7 @@ fn kill_group(s: &mut Scheduler, tgid: u64, code: i64) {
             t.exiting_since = now;
             note_deadline(now + STUCK_TICKS + 1);
         }
-        if interruptible(t.state) || t.state == State::Stopped {
+        if interruptible(t.state) || matches!(t.state, State::Stopped | State::WaitingForAudit { .. }) {
             wake(t);
         }
     }
@@ -939,6 +987,47 @@ fn kill_group(s: &mut Scheduler, tgid: u64, code: i64) {
             nudge(t.id);
         }
     }
+}
+
+// ---- (53단계) 호스트 명령(job) 하나의 프로세스 모두 -----------------------------------------
+
+/// 번호가 job인 호스트 명령의 프로세스를 모두 SIGKILL로 끝내요. 아직 살아 있던 스레드 수를 돌려줘요.
+/// fork는 이 락 안에서 자식을 목록에 넣고 번호를 물려줘요. 그래서 0이 나올 때까지 부르면 하나도 빠지지 않아요
+/// (이미 끝내 달라고 한 프로세스는 사용자 모드로 돌아가지 못하니 새로 만드는 것도 곧 멈춰요).
+pub fn kill_job(job: u64) -> usize {
+    let mut guard = SCHED.lock();
+    let Some(s) = guard.as_mut() else { return 0 };
+    let (groups, alive) = job_groups(s, job);
+    for g in groups {
+        kill_group(s, g, EXIT_KILLED);
+    }
+    alive
+}
+
+/// 그 명령의 프로세스 모두에게 시그널을 보내요. 받은 프로세스 수를 돌려줘요.
+pub fn signal_job(job: u64, sig: u64) -> usize {
+    let mut guard = SCHED.lock();
+    let Some(s) = guard.as_mut() else { return 0 };
+    let (groups, _) = job_groups(s, job);
+    for &g in &groups {
+        post_process(s, g, sig, crate::task::SigInfo::default());
+    }
+    groups.len()
+}
+
+/// (프로세스 번호들, 살아 있는 스레드 수)
+fn job_groups(s: &Scheduler, job: u64) -> (Vec<u64>, usize) {
+    let mut groups = Vec::new();
+    let mut alive = 0;
+    if job != 0 {
+        for t in s.tasks.iter().filter(|t| t.cred.job == job && t.is_user() && t.state != State::Finished) {
+            alive += 1;
+            if !groups.contains(&t.tgid) {
+                groups.push(t.tgid);
+            }
+        }
+    }
+    (groups, alive)
 }
 
 /// (12단계) 시그널 하나를 받았을 때 할 일.
@@ -1589,6 +1678,30 @@ pub fn wait_for_poll_mask(until: u64, seq: u64, mask: u64) {
     block_current_seq(State::WaitingForPoll { until }, Some(seq), mask);
 }
 
+/// (53단계) 커널 기록을 받아 가는 호스트가 따라잡기를 기다리며 잠들어요(audit::throttle).
+/// 끝내라는 부탁을 받은 태스크는 자지 않아요. 돌려주는 값: 계속 기다려도 되나요?
+pub fn wait_for_audit(until: u64, seq: u64) -> bool {
+    if with_current(|t| t.exiting.is_some() || t.state == State::Finished) {
+        return false;
+    }
+    block_current_seq(State::WaitingForAudit { until }, Some(seq), !0);
+    true
+}
+
+/// (53단계) 호스트가 커널 기록을 받아 갔어요: 기다리던 프로그램을 깨워요.
+pub fn wake_audit_waiters() {
+    POLL_SEQ.fetch_add(1, Ordering::SeqCst);
+    if WAITERS.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let mut guard = SCHED.lock();
+    if let Some(s) = guard.as_mut() {
+        for t in s.tasks.iter_mut().filter(|t| matches!(t.state, State::WaitingForAudit { .. })) {
+            wake(t);
+        }
+    }
+}
+
 /// 이 번호의 태스크가 아직 살아 있나요? (주인 없는 소켓을 치울 때 봐요)
 pub fn task_alive(id: u64) -> bool {
     let guard = SCHED.lock();
@@ -1917,7 +2030,8 @@ fn block_current_seq(state: State, seq: Option<u64>, net_mask: u64) {
                 }
             }
             let t = me_mut(s);
-            if interruptible(state) && t.is_user() && has_signal(t) {
+            let dying = matches!(state, State::WaitingForAudit { .. }) && t.exiting.is_some();
+            if dying || interruptible(state) && t.is_user() && has_signal(t) {
                 if counted {
                     WAITERS.fetch_sub(1, Ordering::SeqCst);
                 }
@@ -1950,7 +2064,7 @@ pub fn note_deadline(tick: u64) {
 
 fn state_deadline(state: State) -> Option<u64> {
     match state {
-        State::Sleeping { until } | State::WaitingForNic { until } | State::WaitingForPoll { until } => Some(until),
+        State::Sleeping { until } | State::WaitingForNic { until } | State::WaitingForPoll { until } | State::WaitingForAudit { until } => Some(until),
         State::WaitingForNet { until } if until != 0 => Some(until),
         State::WaitingForFutex { until, .. } => Some(until),
         _ => None,

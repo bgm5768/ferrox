@@ -408,6 +408,8 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
                     Handle::PtySlave(t)
                 }
                 Some(_) => return Err(SysError::Io),
+                // (53단계) 호스트가 시킨 명령은 제어 터미널이 없어요(리눅스처럼 ENXIO).
+                None if crate::tty::host_job() => return Err(SysError::NxIo),
                 None => Handle::Console,
             },
             FileId::Dev(d) if vfs::dev_is_tty(d) => Handle::Console,

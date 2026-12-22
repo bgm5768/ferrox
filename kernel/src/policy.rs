@@ -881,9 +881,9 @@ pub fn apply(bytes: &[u8]) -> Result<usize, SysError> {
     if old.as_ref().is_some_and(|l| l.list.len() >= MAX_LAYERS) {
         return Err(fail(alloc::format!("at most {} policies can be stacked", MAX_LAYERS)));
     }
-    let id = NEXT_ID.load(Ordering::Relaxed);
-    let mut p = parse(text, id).map_err(fail)?;
-    NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut p = parse(text, 0).map_err(fail)?;
+    // (53단계) 번호는 한 번에 받아요: 디스크에서 읽는 사이 다른 태스크도 정책을 붙이면 같은 번호가 둘 생길 수 있었어요.
+    p.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     p.by_pid = pid;
     p.by_uid = crate::vfs::cred().uid;
     learn_hosts(&p);

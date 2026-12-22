@@ -130,11 +130,14 @@ pub struct Cred {
     pub umask: u32,
     /// (38단계) 정책(프로세스별 권한). 붙이면 fork·스레드·exec가 그대로 물려받고 뗄 수 없어요.
     pub policy: Option<alloc::sync::Arc<crate::policy::Layers>>,
+    /// (53단계) 호스트가 vsock으로 시킨 명령의 번호(0이면 호스트가 시킨 게 아니에요). 커널(hostctl.rs)만 정하고,
+    /// fork·exec·setuid가 그대로 물려받아요. 바꾸는 시스템 호출은 없어요. 시간이 다 되면 이 번호로 모두 끝내요.
+    pub job: u64,
 }
 
 impl Cred {
     pub const fn root() -> Cred {
-        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022, policy: None }
+        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022, policy: None, job: 0 }
     }
     pub fn in_group(&self, gid: u32) -> bool {
         self.egid == gid || self.groups.contains(&gid)
