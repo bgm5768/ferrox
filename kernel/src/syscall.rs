@@ -421,7 +421,7 @@ fn user_path(ptr: u64, len: u64) -> Result<alloc::string::String, SysError> {
     if path.is_empty() {
         return Err(SysError::Invalid);
     }
-    let cwd = scheduler::with_current(|t| t.cwd.clone());
+    let cwd = crate::vfs::cwd();
     Ok(fs::resolve(&cwd, path))
 }
 
@@ -476,7 +476,7 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
             let room = crate::rlimit::file_room(offset as u64, bytes.len() as u64)? as usize;
             let n = vfs::write(file, offset, &bytes[..room])?;
             if let Some(p) = ipath {
-                crate::inotify::in_parent(&p, crate::inotify::IN_MODIFY); // (34단계)
+                crate::inotify::in_parent_real(&p, crate::inotify::IN_MODIFY); // (34단계, 43단계: 진짜 경로)
             }
             if let Ok(open) = self::file(fd) {
                 open.offset.store(offset + n, Ordering::Relaxed);
@@ -706,7 +706,7 @@ fn sys_chdir(ptr: u64, len: u64) -> SysResult {
 
 fn sys_getcwd(ptr: u64, len: u64) -> SysResult {
     let buf = user_bytes_mut(ptr, len)?;
-    let cwd = scheduler::with_current(|t| t.cwd.clone());
+    let cwd = crate::vfs::cwd();
     if cwd.len() > buf.len() {
         return Err(SysError::Invalid);
     }
@@ -721,7 +721,7 @@ fn sys_getcwd(ptr: u64, len: u64) -> SysResult {
 fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
     let path = user_str(path_ptr, path_len)?;
     let args = user_str(args_ptr, args_len)?;
-    let cwd = scheduler::with_current(|t| t.cwd.clone());
+    let cwd = crate::vfs::cwd();
     process::spawn(&cwd, path, args)
 }
 
@@ -940,7 +940,7 @@ fn sys_exec(regs: &mut Registers, path_ptr: u64, path_len: u64, args_ptr: u64, a
     // 인자는 옛 주소 공간에 있어요. 주소 공간을 바꾸기 전에 커널로 복사해 둬요.
     let path = alloc::string::String::from(user_str(path_ptr, path_len)?);
     let args = alloc::string::String::from(user_str(args_ptr, args_len)?);
-    let cwd = scheduler::with_current(|t| t.cwd.clone());
+    let cwd = crate::vfs::cwd();
     let image = process::exec(&cwd, &path, process::Args::from_line(&path, &args))?;
     set_new_image(regs, &image);
     Ok(0)

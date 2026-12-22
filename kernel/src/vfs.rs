@@ -130,11 +130,20 @@ pub struct Cred {
     pub umask: u32,
     /// (38단계) 정책(프로세스별 권한). 붙이면 fork·스레드·exec가 그대로 물려받고 뗄 수 없어요.
     pub policy: Option<alloc::sync::Arc<crate::policy::Layers>>,
+    /// (43단계) chroot로 바꾼 루트. None이면 진짜 루트예요. fork·스레드·exec가 그대로 물려받아요.
+    pub root: Option<alloc::sync::Arc<Chroot>>,
+}
+
+#[derive(Debug)]
+/// (43단계) chroot로 바꾼 루트: 그 디렉터리와 진짜 루트에서 본 경로(/proc/PID/root, 기록용)
+pub struct Chroot {
+    pub id: FileId,
+    pub path: String,
 }
 
 impl Cred {
     pub const fn root() -> Cred {
-        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022, policy: None }
+        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022, policy: None, root: None }
     }
     pub fn in_group(&self, gid: u32) -> bool {
         self.egid == gid || self.groups.contains(&gid)
@@ -144,6 +153,61 @@ impl Cred {
 /// 지금 프로세스의 사용자 정보
 pub fn cred() -> Cred {
     crate::scheduler::with_current(|t| t.cred.clone())
+}
+
+/// (43단계) 커널이 기억하는 경로(지금 디렉터리, 열린 디렉터리·파일의 경로, 실행 파일)는 모두 진짜 루트에서 본
+/// "진짜 경로"예요. chroot한 프로세스가 준 경로(그 루트 안 기준)는 이것으로 진짜 경로로 바꿔요.
+/// path는 "/"로 시작하는 경로예요(보통 canonical을 거친 것).
+pub fn real_path_as(path: &str, c: &Cred) -> String {
+    match &c.root {
+        Some(r) if r.path != "/" => {
+            if path == "/" || path.is_empty() {
+                r.path.clone()
+            } else {
+                alloc::format!("{}{}", r.path, path)
+            }
+        }
+        _ => String::from(path),
+    }
+}
+
+pub fn real_path(path: &str) -> String {
+    real_path_as(path, &cred())
+}
+
+/// (43단계) 진짜 경로를 c의 루트 안에서 본 경로로 바꿔요. 루트 밖이면 None이에요.
+pub fn view_path_as(real: &str, c: &Cred) -> Option<String> {
+    match &c.root {
+        Some(r) if r.path != "/" => {
+            if real == r.path {
+                Some(String::from("/"))
+            } else if real.starts_with(r.path.as_str()) && real.as_bytes().get(r.path.len()) == Some(&b'/') {
+                Some(String::from(&real[r.path.len()..]))
+            } else {
+                None
+            }
+        }
+        _ => Some(String::from(real)),
+    }
+}
+
+pub fn view_path(real: &str) -> Option<String> {
+    view_path_as(real, &cred())
+}
+
+/// (43단계) 지금 디렉터리를 이 프로세스의 루트 안에서 본 경로. 경로 풀기(path_at 등)는 이걸 바탕으로 해요.
+/// chroot가 지금 디렉터리를 새 루트로 옮기고, 밖의 디렉터리로는 fchdir할 수 없어서 늘 루트 안이에요.
+pub fn cwd() -> String {
+    let (cwd, c) = crate::scheduler::with_current(|t| (t.cwd.clone(), t.cred.clone()));
+    view_path_as(&cwd, &c).unwrap_or_else(|| String::from("/"))
+}
+
+/// (43단계) 진짜 경로를 진짜 루트에서 풀어요(권한은 지금 사용자 그대로). 닫을 때 inotify 알림,
+/// 남이 연 디렉터리의 ".." 찾기처럼 기억해 둔 진짜 경로를 풀 때 써요.
+pub fn walk_real(real: &str, follow_last: bool) -> Result<Walked, SysError> {
+    let mut c = cred();
+    c.root = None;
+    walk_as(real, follow_last, &c)
 }
 
 pub const R_OK: u32 = 4;
@@ -692,7 +756,14 @@ pub fn walk_as(path: &str, follow_last: bool, c: &Cred) -> Result<Walked, SysErr
     }
     let must_be_dir = path.ends_with('/') && path.len() > 1;
     let mut comps = split(path);
-    let mut stack: Vec<FileId> = vec![root_id()];
+    // (43단계) chroot한 프로세스는 그 디렉터리에서 시작해요. ".."도, 절대 경로 심볼릭 링크도 여기 밑으로는 못 나가요
+    // (스택 맨 아래 칸이 그 루트라서요). 커널은 열린 디렉터리와 지금 디렉터리를 진짜 경로로 기억하고, 풀 때만
+    // 루트 안 경로로 바꿔요(view_path). 루트 밖을 가리키는 번호로는 풀지 않아요(EACCES, linuxfs::base_dir).
+    let top = match &c.root {
+        Some(r) => r.id,
+        None => root_id(),
+    };
+    let mut stack: Vec<FileId> = vec![top];
     let mut links = 0;
     while let Some(name) = comps.pop_front() {
         let cur = *stack.last().unwrap();
