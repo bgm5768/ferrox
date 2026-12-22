@@ -58,6 +58,7 @@ mod epoll;
 mod font;
 mod unifont;
 mod wcwidth;
+mod xz;
 mod fs;
 mod gdt;
 mod interrupts;
@@ -286,10 +287,19 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let root_ro = cmd.split_whitespace().any(|w| w == "ro");
     match boot_info.ramdisk_addr.into_option() {
         Some(addr) => {
-            let ramdisk = unsafe { core::slice::from_raw_parts(addr as *const u8, boot_info.ramdisk_len as usize) };
+            let mut ramdisk: &'static [u8] = unsafe { core::slice::from_raw_parts(addr as *const u8, boot_info.ramdisk_len as usize) };
+            // (42단계) xz로 압축한 램디스크면 먼저 힙에 풀어요. 풀린 것은 끝까지 두고(fs의 파일이 그 자리를 가리켜요),
+            // 압축본이 있던 메모리는 부트로더가 잡아 둔 곳이라 그대로 남아요.
+            if xz::is_xz(ramdisk) {
+                ramdisk = unpack_xz_initrd(ramdisk);
+            }
             let (files, bytes) = fs::init(ramdisk).expect("initrd is broken");
-            ok_fmt(format_args!("RAM disk: {} files ({} KiB) unpacked from the initrd the bootloader loaded at {:#x}",
+            ok_fmt(format_args!("RAM disk: {} files ({} KiB) unpacked from the initrd at {:#x}",
                 files, bytes / 1024, ramdisk.as_ptr() as u64));
+            // (42단계) 커널 안 글꼴은 한글·라틴만이에요. 전체판 램디스크에 있는 전체 글꼴로 바꿔요.
+            if let Some(n) = unifont::load_from_initrd() {
+                ok_fmt(format_args!("Console font: {} glyphs from {}", n, unifont::FULL_PATH));
+            }
         }
         None if root_dev.is_some() => fs::init_empty(),
         None => panic!("the bootloader did not load a ramdisk (initrd). build the image with `cargo run` in the project folder"),
@@ -390,6 +400,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let apic_result = apic::init_bsp();
     if apic_result.is_ok() && !ioapic::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
         apic::calibrate();
+    }
+    let xz_tsc = XZ_TSC.load(core::sync::atomic::Ordering::Relaxed);
+    if xz_tsc != 0 && net::tsc_per_us() > 1 {
+        serial_println!("[boot] xz initrd unpack: {} ms", net::tsc_to_us(xz_tsc) / 1000);
     }
 
     // --- 6-2. 네트워크 스택 (6단계) ------------------------------------------
@@ -514,6 +528,29 @@ fn stack_overflow(depth: u64) -> u64 {
     core::hint::black_box(&local);
     stack_overflow(depth + 1) + local[0]
 }
+
+/// (42단계) xz 램디스크를 풀어 'static 슬라이스로 돌려줘요. 못 풀면 멈춰요(파일 시스템이 없으면 켤 수 없어요).
+fn unpack_xz_initrd(packed: &'static [u8]) -> &'static [u8] {
+    let start = unsafe { core::arch::x86_64::_rdtsc() };
+    let size = xz::uncompressed_size(packed).unwrap_or_else(|e| panic!("the initrd is xz but cannot be read: {}", e));
+    let mut buf: Vec<u8> = Vec::new();
+    // (42단계 점검) 풀린 크기 말고도 부팅을 마칠 여유(8 MiB)가 남는지 먼저 봐요. 안 그러면 다 풀고 나서
+    // 엉뚱한 곳(첫 프로그램 띄우기 등)에서 메모리가 모자라 멈춰요.
+    if (size as u64).saturating_add(8 << 20) > allocator::available() || buf.try_reserve_exact(size).is_err() {
+        panic!("not enough memory to unpack the xz initrd ({} KiB packed, {} KiB unpacked)", packed.len() / 1024, size / 1024);
+    }
+    buf.resize(size, 0);
+    if let Err(e) = xz::decompress(packed, &mut buf) {
+        panic!("the xz initrd is broken: {}", e);
+    }
+    // 이때는 아직 TSC 빠르기를 재기 전이라 걸린 시간은 TSC 값으로 적어 두고, 잰 뒤에 시리얼에 찍어요.
+    XZ_TSC.store(unsafe { core::arch::x86_64::_rdtsc() } - start, core::sync::atomic::Ordering::Relaxed);
+    ok_fmt(format_args!("initrd: unpacked xz {} KiB -> {} KiB", packed.len() / 1024, size / 1024));
+    buf.leak()
+}
+
+/// (42단계) xz 램디스크를 푸는 데 걸린 TSC 값(풀지 않았으면 0)
+static XZ_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn ok(message: &str) {
     ok_fmt(format_args!("{}", message));

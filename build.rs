@@ -12,6 +12,9 @@
 //!        my_os-bios.img: MBR 디스크. 옛 BIOS용 부트로더 단계들과 같은 커널, 램디스크.
 //!      커널 파일은 하나예요. 어느 부트로더로 왔든 커널은 같은 BootInfo를 받아요.
 //!
+//!   5. (42단계) 배포용 파일: xz로 압축한 램디스크(initrd-*.img.xz)와 심볼을 뺀 PVH 커널(ferrox-vmlinux.strip).
+//!      MYOS_INITRD_XZ=1이면 4의 부팅 디스크 이미지에도 xz 램디스크를 넣어요. tools/mkdist.py가 target/dist/로 모아요.
+//!
 //! 만든 이미지의 경로는 환경 변수(UEFI_IMAGE, BIOS_IMAGE)로 src/main.rs에 넘겨요.
 //! src/main.rs는 그 이미지로 QEMU를 띄우는 작은 프로그램이에요. 데이터 디스크(disk.img)가 없으면
 //! 그 프로그램이 만들어요(6단계까지는 이 빌드 스크립트가 만들었어요).
@@ -287,6 +290,15 @@ fn main() {
         Err(_) => println!("cargo:warning=c/zoneinfo/zoneinfo.bin is missing (run python3 tools/mkzoneinfo.py)"),
     }
     entries.insert("/etc/localtime".to_string(), link("/usr/share/zoneinfo/UTC"));
+    // (42단계) 커널 안에는 한글·라틴 글꼴만 있어요. 전체 Unifont(c/fonts/unifont.bin)는 여기 두고 커널이 켤 때 읽어요.
+    println!("cargo:rerun-if-changed={}", root.join("c/fonts/unifont.bin").display());
+    match fs::read(root.join("c/fonts/unifont.bin")) {
+        Ok(data) => {
+            entries.insert("/usr/share/consolefonts".to_string(), Entry { mode: S_IFDIR | 0o755, uid: 0, gid: 0, data: Vec::new() });
+            entries.insert("/usr/share/consolefonts/unifont.bin".to_string(), file(0o644, data));
+        }
+        Err(_) => println!("cargo:warning=c/fonts/unifont.bin is missing: the console shows only Korean and Latin glyphs"),
+    }
     if entries.contains_key("/bin/bash") {
         entries.insert("/usr/bin/bash".to_string(), Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: b"/bin/bash".to_vec() });
     }
@@ -390,6 +402,35 @@ fn main() {
         initrd_full.clone()
     };
 
+    // --- (42단계) xz로 압축한 램디스크 ---------------------------------------------
+    // 커널은 첫 바이트가 xz 표시(FD 37 7A 58 5A 00)면 램디스크를 풀어서 써요(kernel/src/xz.rs, LZMA2만).
+    // 핵심판은 언제나 만들어요(약 1.4초). 전체판(약 36초)은 release 빌드나 MYOS_INITRD_XZ=1일 때만 만들어요.
+    // 내용(FNV-1a)이 같으면 전에 만든 파일을 그대로 써요(옆의 .src 파일에 적어 둬요).
+    // MYOS_INITRD_XZ=1이면 부팅 디스크 이미지(bios, uefi)와 실행기(-initrd)도 압축한 램디스크를 써요.
+    println!("cargo:rerun-if-env-changed=MYOS_INITRD_XZ");
+    let use_xz = env::var("MYOS_INITRD_XZ").map(|v| v == "1").unwrap_or(false);
+    let release_build = env::var("PROFILE").map(|p| p == "release").unwrap_or(false);
+    let initrd_core_xz = out_dir.join("initrd-core.img.xz");
+    let initrd_full_xz = out_dir.join("initrd-full.img.xz");
+    xz_file(&initrd_core, &initrd_core_xz);
+    if release_build || use_xz {
+        xz_file(&initrd_full, &initrd_full_xz);
+    }
+    let initrd_xz = if test_image {
+        let path = out_dir.join("initrd-test.img.xz");
+        if use_xz {
+            xz_file(&initrd, &path);
+        }
+        path
+    } else {
+        initrd_full_xz.clone()
+    };
+    let (boot_initrd, boot_initrd_core) = if use_xz {
+        (initrd_xz.clone(), initrd_core_xz.clone())
+    } else {
+        (initrd.clone(), initrd_core.clone())
+    };
+
     // --- 3. 커널 -------------------------------------------------------------
     // 바깥 빌드가 release(`cargo run --release`)면 커널도 release로 빌드해요.
     let release = env::var("PROFILE").map(|p| p == "release").unwrap_or(false);
@@ -405,10 +446,19 @@ fn main() {
 
     // --- 4. 부팅 디스크 이미지 --------------------------------------------------
     // (39단계) 전체판(또는 시험판)과 핵심판, 두 벌을 만들어요. 커널은 같은 파일이에요.
-    for (suffix, ramdisk, key) in [("", &initrd, ""), ("-core", &initrd_core, "_CORE")] {
+    // (42단계) MYOS_INITRD_XZ=1이면 압축한 램디스크를 넣어요.
+    // release 빌드는 심볼을 뺀 커널을 넣어요(배포 이미지·ISO가 작아져요). debug는 지금까지처럼 그대로예요.
+    let image_kernel = if release {
+        let path = out_dir.join("kernel.strip");
+        strip_elf(&kernel, &path);
+        path
+    } else {
+        kernel.clone()
+    };
+    for (suffix, ramdisk, key) in [("", &boot_initrd, ""), ("-core", &boot_initrd_core, "_CORE")] {
         let uefi_image = out_dir.join(format!("my_os{}-uefi.img", suffix));
         let bios_image = out_dir.join(format!("my_os{}-bios.img", suffix));
-        let mut builder = bootloader::DiskImageBuilder::new(kernel.clone());
+        let mut builder = bootloader::DiskImageBuilder::new(image_kernel.clone());
         builder.set_ramdisk(ramdisk.clone());
         builder.create_uefi_image(&uefi_image).expect("could not create the UEFI disk image");
         builder.create_bios_image(&bios_image).expect("could not create the BIOS disk image");
@@ -426,6 +476,14 @@ fn main() {
     set_pvh_physical_addresses(&mut elf);
     fs::write(&vmlinux, &elf).expect("could not write ferrox-vmlinux");
     println!("cargo:rustc-env=VMLINUX={}", vmlinux.display());
+    // (42단계) 배포용 커널: 디버그 정보와 심볼을 뺀 PVH 커널(프로그램 헤더와 PVH 노트는 그대로예요).
+    let vmlinux_strip = out_dir.join("ferrox-vmlinux.strip");
+    strip_elf(&vmlinux, &vmlinux_strip);
+    println!("cargo:rustc-env=VMLINUX_STRIP={}", vmlinux_strip.display());
+    println!("cargo:rustc-env=INITRD_CORE_XZ={}", initrd_core_xz.display());
+    println!("cargo:rustc-env=INITRD_FULL_XZ={}", initrd_full_xz.display());
+    println!("cargo:rustc-env=INITRD_XZ={}", initrd_xz.display());
+    println!("cargo:rustc-env=MYOS_INITRD_XZ={}", if use_xz { "1" } else { "0" });
     println!("cargo:rustc-env=INITRD={}", initrd.display());
     println!("cargo:rustc-env=INITRD_CORE={}", initrd_core.display());
     println!("cargo:rustc-env=C_BUILD_DIR={}", out_dir.join("c-build").display());
@@ -606,12 +664,14 @@ fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<Strin
     }
     // (41단계) 시간대 자료는 UTC만 남겨요(전체판에는 다 있어요). TZ="KST-9" 같은 POSIX 모양은 자료 없이도 돼요.
     core.retain(|p, _| !p.starts_with("/usr/share/zoneinfo/") || p == "/usr/share/zoneinfo/UTC" || p == "/usr/share/zoneinfo/Etc/UTC");
+    // (42단계) 전체 글꼴(2 MB)은 빼요. 핵심판 화면은 커널 안의 한글·라틴 글꼴만 써요.
+    core.retain(|p, _| !p.starts_with("/usr/share/consolefonts"));
     core.insert("/etc/ferrox/edition".to_string(), file(0o644, b"core\n".to_vec()));
     core
 }
 
 const CORE_MOTD: &str = "
-  Ferrox 41 core - a hobby OS written in Rust, made to host AI agents. (small edition)
+  Ferrox 42 core - a hobby OS written in Rust, made to host AI agents. (small edition)
   Linux commands: busybox (ash, ls -al, vi, less, top, tar, wget, ...). More: pkg search
   Big programs come as signed packages: pkg install python git curl bash nano lua
   Sandbox a job: sandbox -f agent -- sh   Ferrox notes: cat /README.txt
@@ -645,6 +705,53 @@ fn set_pvh_physical_addresses(elf: &mut [u8]) {
         elf[ph + 0x18..ph + 0x20].copy_from_slice(&paddr.to_le_bytes());
     }
     assert!(notes > 0, "the kernel has no PT_NOTE segment, so the PVH entry note is missing");
+}
+
+/// (42단계) 램디스크를 xz로 압축해요: `xz -9e --check=crc32 -T1`(LZMA2 하나, 블록 하나).
+/// 호스트에 xz가 없으면 python3의 lzma로 같은 설정을 써요. 입력 내용(FNV-1a)이 전과 같으면 다시 만들지 않아요.
+fn xz_file(input: &Path, output: &Path) {
+    let data = fs::read(input).expect("could not read an initrd to compress");
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in &data {
+        h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    let stamp = format!("{} {:016x}\n", data.len(), h);
+    let stamp_path = output.with_extension("xz.src");
+    if output.exists() && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str()) {
+        return;
+    }
+    let _ = fs::remove_file(&stamp_path);
+    let file = fs::File::create(output).expect("could not create an .xz file");
+    let ok = Command::new("xz")
+        .args(["-9e", "--check=crc32", "-T1", "-c"])
+        .arg(input)
+        .stdout(file)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        let script = "import lzma,sys; d=open(sys.argv[1],'rb').read(); \
+            open(sys.argv[2],'wb').write(lzma.compress(d, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32, \
+            filters=[{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME}]))";
+        let ok = Command::new("python3").args(["-c", script]).arg(input).arg(output).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "could not compress {} (install xz-utils or python3)", input.display());
+    }
+    fs::write(&stamp_path, stamp).expect("could not write the .xz.src stamp");
+}
+
+/// (42단계) ELF에서 심볼과 디버그 정보를 빼요(llvm-objcopy, objcopy, strip 중 있는 것). 없으면 그대로 복사해요.
+fn strip_elf(input: &Path, output: &Path) {
+    for tool in ["llvm-objcopy", "objcopy"] {
+        let ok = Command::new(tool).arg("--strip-all").arg(input).arg(output).status().map(|s| s.success()).unwrap_or(false);
+        if ok {
+            return;
+        }
+    }
+    let ok = Command::new("strip").arg("-o").arg(output).arg(input).status().map(|s| s.success()).unwrap_or(false);
+    if !ok {
+        println!("cargo:warning=no objcopy/strip: the distributed kernel keeps its symbols");
+        fs::copy(input, output).expect("could not copy the kernel");
+    }
 }
 
 /// 폴더 `dir`에서 cargo를 한 번 더 실행해요.

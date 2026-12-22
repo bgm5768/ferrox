@@ -7,6 +7,9 @@
     python3 tools/size_report.py --no-build   빌드하지 않고 지금 있는 파일을 재요
     python3 tools/size_report.py --files core 핵심판 램디스크의 파일 목록(크기순)
 
+(42단계) 실제 배포 파일 크기도 적어요: 빌드가 만든 xz 램디스크(build.rs, xz -9e --check=crc32), 심볼을 뺀 PVH 커널,
+target/dist/(tools/mkdist.py)가 있으면 그 파일들(ISO 포함). JSON에서는 "dist" 아래, 판마다 "initrd_xz_file"이에요.
+
 숫자는 바이트예요. MB는 1,000,000바이트, MiB는 1,048,576바이트예요. Tiny Core 숫자는 17.0(2026년 2월 10일)의
 공식 미러 목록에 적힌 MiB 그대로예요(아래 TINY_CORE). 압축은 이 컴퓨터의 파이썬 lzma(xz -9e)와 gzip -9로 해요.
 램디스크 형식은 build.rs 맨 위 설명을 보세요("MYOSINI2").
@@ -152,7 +155,17 @@ def report(build=True, release=False):
         if strip:
             # 내려받는 크기: 커널(strip, xz) + 램디스크(xz). 41단계에서 실제 파일 두 개(microVM용)로 만들 크기예요.
             entry["download_xz"] = result["kernel"]["strip_xz"] + entry["initrd_xz"]
+        # (42단계) 빌드가 실제로 만든 xz 램디스크(있을 때)
+        xz_path = paths.get(key + "_xz")
+        if xz_path and os.path.exists(xz_path):
+            entry["initrd_xz_file"] = os.path.getsize(xz_path)
         result["profiles"][profile] = entry
+    # (42단계) 배포용 커널(심볼 뺀 PVH 커널)과 target/dist/의 파일
+    if paths.get("vmlinux_strip") and os.path.exists(paths["vmlinux_strip"]):
+        result["kernel"]["vmlinux_strip"] = os.path.getsize(paths["vmlinux_strip"])
+    dist = os.path.join(ROOT, "target", "dist")
+    if os.path.isdir(dist):
+        result["dist"] = {n: os.path.getsize(os.path.join(dist, n)) for n in sorted(os.listdir(dist))}
     return result
 
 
@@ -182,6 +195,17 @@ def show(r):
         if p["test_programs"]:
             print("  (시험 프로그램이 들어 있어요: %s)" % ", ".join(p["test_programs"][:8]))
         print()
+    if "vmlinux_strip" in k:
+        print("배포용 PVH 커널(심볼 뺌) %s" % mb(k["vmlinux_strip"]))
+    for name in ("core", "full"):
+        p = r["profiles"][name]
+        if "initrd_xz_file" in p:
+            print("%s 램디스크 xz 파일 %s" % ("핵심판" if name == "core" else "전체판", mb(p["initrd_xz_file"])))
+    if r.get("dist"):
+        print("target/dist/ (tools/mkdist.py):")
+        for n, size in r["dist"].items():
+            print("  %-32s %10s" % (n, mb(size)))
+    print()
     print("Tiny Core 17.0 (공식 미러 목록):")
     for name, mib in r["tiny_core_mib"].items():
         print("  %-44s %6.1f MiB = %s" % (name, mib, mb(mib * MIB)))

@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-22 "Ferrox 41" "Ferrox Manual"
+.TH FERROX 7 2026-12-22 "Ferrox 42" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -433,7 +433,11 @@ No device tree under /sys/devices, no /sys/bus or cgroup, no writes to
 The screen console reads UTF-8. ASCII and box-drawing lines use the
 Spleen font as before; every other character (Hangul, kanji, kana,
 Greek, Cyrillic, symbols, and the emoji block U+1F000\-1FAFF) is drawn
-from GNU Unifont 15.1.01, about 60,000 glyphs in the kernel.
+from GNU Unifont 15.1.01. The kernel itself carries only Hangul, Latin,
+Greek, Cyrillic, symbols and box drawing (15,249 glyphs); the full edition
+loads the complete font (59,902 glyphs) from
+/usr/share/consolefonts/unifont.bin at boot. The core edition and a boot
+with the root file system on a disk show kanji, kana and emoji as U+FFFD.
 Wide characters (Hangul, CJK) take two columns, counted with the same
 table as musl's
 .BR wcwidth (3),
@@ -500,6 +504,27 @@ TZ=Asia/Seoul date; date +%Z
 No logread (syslogd writes the file, not a shared memory buffer). Crontabs
 and logs on the RAM disk are gone after a reboot unless the root file
 system is a disk.
+.SH RELEASE FILES AND ISO
+The kernel unpacks an xz-compressed initrd by itself (LZMA2 with a CRC32 or
+CRC64 check; other filters and files without a check are refused). The
+unpacked initrd stays in the kernel heap. On the host,
+.B python3 tools/mkdist.py
+builds the release kernel and writes target/dist/: ferrox-VERSION-vmlinux
+(a stripped PVH kernel for Firecracker, Cloud Hypervisor or QEMU microvm),
+the core and full initrd as .xz, a core and a full ISO that boot from CD with
+BIOS or UEFI, and SHA256SUMS. A microVM needs two files: the kernel and an
+initrd.
+.PP
+.EX
+dmesg | grep -E 'unpacked xz|Console font'
+MYOS_INITRD_XZ=1 cargo run \-\- microvm     (on the host)
+MYOS_PROFILE=core cargo run \-\- iso         (on the host; iso\-uefi for UEFI)
+.EE
+.PP
+Under QEMU without KVM, unpacking the full initrd takes about 3 seconds,
+so cargo run and the tests use an uncompressed initrd unless
+MYOS_INITRD_XZ=1. The ISO is not a hybrid image: written to a USB stick
+with dd it does not boot.
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
