@@ -1352,6 +1352,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
                 }
             }
             t.set_foreground(pgid as u64);
+            crate::undo::tty_owner(pgid as u64); // (50단계)
             Ok(0)
         }
         // (12단계) 지금 바로 읽을 수 있는 바이트 수

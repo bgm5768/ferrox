@@ -840,17 +840,26 @@ impl DiskFs {
         if !inode.is_dir() {
             return Err(SysError::NotDir);
         }
-        let slots = inode.size as usize / DIRENT_SIZE;
-        let mut raw = [0u8; DIRENT_SIZE];
-        for slot in 0..slots {
-            self.read_data(&mut inode, (slot * DIRENT_SIZE) as u64, &mut raw)?;
-            let ino = get_u32(&raw, 0);
+        let found = self.dir_scan(&mut inode, |raw| {
             let len = (raw[4] as usize).min(MAX_NAME);
-            if ino != 0 && &raw[6..6 + len] == name.as_bytes() {
-                return Ok((slot, ino));
+            get_u32(raw, 0) != 0 && &raw[6..6 + len] == name.as_bytes()
+        })?;
+        found.ok_or(SysError::NotFound)
+    }
+
+    /// 디렉터리의 칸을 앞에서부터 보며 want가 고른 첫 칸을 찾아요: (칸 번호, 아이노드 번호).
+    /// (50단계) 한 칸씩 읽던 것을 블록째 읽어요. 파일 천 개가 든 폴더에 하나 더 만드는 데 20 ms씩 걸렸어요.
+    fn dir_scan(&mut self, inode: &mut Inode, want: impl Fn(&[u8]) -> bool) -> Result<Option<(usize, u32)>, SysError> {
+        let size = inode.size as usize / DIRENT_SIZE * DIRENT_SIZE;
+        let mut buf = alloc::vec![0u8; BLOCK_SIZE.min(size)];
+        for at in (0..size).step_by(BLOCK_SIZE) {
+            let n = BLOCK_SIZE.min(size - at);
+            self.read_data(inode, at as u64, &mut buf[..n])?;
+            if let Some(i) = buf[..n].chunks_exact(DIRENT_SIZE).position(&want) {
+                return Ok(Some((at / DIRENT_SIZE + i, get_u32(&buf, i * DIRENT_SIZE))));
             }
         }
-        Err(SysError::NotFound)
+        Ok(None)
     }
 
     fn write_dir_slot(&mut self, dir: u32, slot: usize, entry: &[u8; DIRENT_SIZE]) -> Result<(), SysError> {
@@ -862,9 +871,9 @@ impl DiskFs {
     }
 
     fn dir_add(&mut self, dir: u32, name: &str, ino: u32, mode: u32) -> Result<(), SysError> {
-        let size = self.live(dir)?.size as usize;
-        let used: Vec<usize> = self.dir_entries(dir)?.iter().map(|e| e.0).collect();
-        let slot = (0..size / DIRENT_SIZE).find(|s| !used.contains(s)).unwrap_or(size / DIRENT_SIZE);
+        let mut inode = self.live(dir)?;
+        let end = inode.size as usize / DIRENT_SIZE;
+        let slot = self.dir_scan(&mut inode, |raw| get_u32(raw, 0) == 0)?.map_or(end, |(slot, _)| slot);
         let mut entry = [0u8; DIRENT_SIZE];
         put_u32(&mut entry, 0, ino);
         entry[4] = name.len() as u8;

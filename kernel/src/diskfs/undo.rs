@@ -609,6 +609,12 @@ impl DiskFs {
         Ok((finish(f, &tf)?, finish(k, &tk)?))
     }
 
+    /// 파일이 정말 쓰는 바이트(구멍은 빼고, 표 블록은 넣고). 지운 파일을 붙잡아 두는 값이에요.
+    pub fn undo_used(&mut self, ino: u32) -> Result<u64, SysError> {
+        let inode = self.live(ino)?;
+        Ok(self.undo_count(&inode)? * BLOCK_SIZE as u64)
+    }
+
     /// 아이노드가 가리키는 블록 수(표 포함)
     fn undo_count(&mut self, inode: &Inode) -> Result<u64, SysError> {
         let direct = inode.direct.iter().filter(|&&b| b != 0).count() as u64;

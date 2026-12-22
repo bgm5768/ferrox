@@ -1040,7 +1040,7 @@ fn sticky_ok(dir: FileId, victim: FileId, c: &Cred) -> Result<(), SysError> {
 }
 
 /// 이 디렉터리 칸이 마운트 자리인가요? (지우거나 옮기지 못해요)
-fn is_mountpoint(dir: FileId, name: &str) -> bool {
+pub(crate) fn is_mountpoint(dir: FileId, name: &str) -> bool {
     let raw = match dir {
         FileId::Ram(d) => ram(|r| r.lookup(d, name)).map(FileId::Ram),
         FileId::Disk(s, d) => disk(s, |x| x.lookup(d, name)).map(|i| FileId::Disk(s, i)),

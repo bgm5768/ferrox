@@ -893,13 +893,90 @@ def conflict(base):
         reply = refused(verb, K.request("%s %d" % (verb, a.id)), "EEXIST")
         need(conflict_lines(reply).get("two") == ["command %d" % b.id, "content"], verb, "reply:", reply[:6])
         same(d, now, "after the refused %s:" % verb)
-    need(b.id in K.entry(a.id)["later"], "/proc/undo later:", K.entry(a.id))
+    was = K.entry(a.id)
+    need(b.id in was["later"], "/proc/undo later:", was)
     rc, out = prog(a.id)
+    need(K.entry(a.id) == was, "the refused undo changed the record:", was, K.entry(a.id))
     need(rc == 1 and "two" in out and "command %d" % b.id in out, "undo program:", rc, out[-400:])
     same(d, now, "after the refused undo program:")
     undo_ok(b.id)
     undo_ok(a.id)
     same(d, before, "after undoing the later command first:")
+
+
+@scenario("inherited", "a file the command got already open (its log) is undone too; a refused undo does not lose it, a later writer only leaves it out", "main disk")
+def inherited(base):
+    d = fresh(base, "inherited")
+    must("echo keep > log; echo 0 > f", d)
+    before = snap(d)
+    fd = os.open(d + "/log", os.O_WRONLY | os.O_APPEND)
+    try:
+        os.set_inheritable(fd, True)
+        a = K.run("echo A >&%d; echo A > f" % fd, cwd=d)
+        b = K.run("echo B > f", cwd=d)
+        for skip in (False, False):    # 두 번 거절해도 기록이 그대로예요.
+            was = K.entry(a.id)
+            refused("undo", K.undo(a.id, skip), "EEXIST")
+            need(K.entry(a.id) == was and was["files"] == 2, "the refused undo changed the record:", was, K.entry(a.id))
+        undo_ok(b.id)
+        undo_ok(a.id)
+        same(d, before, "after undo:")
+        c = K.run("echo C >&%d; echo C > f" % fd, cwd=d)
+        os.write(fd, b"later\n")
+        reply = undo_ok(c.id)
+        need(any(l[0] == "skipped" for l in reply) and read(d + "/log") == "keep\nC\nlater\n" and read(d + "/f") == "0\n", reply[:6], read(d + "/log"))
+    finally:
+        os.close(fd)
+
+
+@scenario("mounted", "undo does not take away a directory while a file system is mounted on it", "main")
+def mounted(base):
+    d = fresh(base, "mounted")
+    before = snap(d)
+    a = K.run("mkdir mp", cwd=d)
+    must("mount -t tmpfs none %s/mp" % d)
+    try:
+        reply = refused("undo", K.undo(a.id), "EEXIST")
+        need(any(l[0] == "conflict" and l[3] == "mounted" for l in reply), reply[:6])
+        rc, out = prog(a.id)
+        need(rc == 1 and "umount" in out, "undo program:", rc, out[-300:])
+    finally:
+        must("umount %s/mp" % d)
+    undo_ok(a.id)
+    same(d, before, "after umount and undo:")
+
+
+@scenario("inside", "undo called by a program inside the command that changed files is refused, not guessed (undo from a script, from python)")
+def inside_own(base):
+    d = fresh(base, "inside")
+    write(d + "/first", "1\n")
+
+    def go():
+        sh("rm first", d)
+        rc, out = sh("echo 2 > second; undo; echo rc=$?", d)
+        need("rc=1" in out and "inside command" in out, "undo in a script:", out)
+        need(os.path.exists(d + "/second") and not os.path.exists(d + "/first"), "the refused undo changed something:", os.listdir(d))
+        rc, out = sh("undo", d)          # 스크립트가 끝난 뒤에는 그 스크립트가 마지막 명령이에요.
+        need(rc == 0 and os.listdir(d) == [], "undo after it:", rc, out, os.listdir(d))
+        rc, out = sh("undo; echo rc=$?", d)
+        need("rc=0" in out and os.listdir(d) == ["first"], "undo by a script that changed nothing itself:", out, os.listdir(d))
+    inside(go, "on")
+    rc, out = inside(lambda: list(prog()), "on")
+    need(rc == 1 and "nothing to undo in this shell" in out and "undo list" in out, "a new shell does not hear of the others:", rc, out)
+
+
+@scenario("names", "undo list names what the shell itself did by the file it changed")
+def names(base):
+    d = fresh(base, "names")
+    ids = [K.run("echo 1 > %s" % n, cwd=d).id for n in ("a", "b")]
+
+    def go():
+        with open(d + "/mine", "w"):
+            pass
+        return int(K.status()["command"]) or max(h["cmd"] for h in K.history())
+    inside(go, "on")
+    whats = [h["what"] for h in K.history() if h["cmd"] > ids[1]]
+    need(any(w.startswith("(") and w.endswith(" created " + d + "/mine") for w in whats), whats)
 
 
 @scenario("conflict-skip", "undo -s leaves the conflicting file alone and undoes the rest", "main disk")
@@ -1225,6 +1302,39 @@ def lost_directory(base):
     same(d, now, "after undo -s:")
 
 
+@scenario("read-only-directory", "undo does not put a file into the user's own directory that is read-only now")
+def read_only_directory(base):
+    d = fresh(base, "read-only-directory")
+    must("mkdir sub; echo x > sub/f; chown -R %d sub" % USER, d)
+    a = K.run("rm sub/f", cwd=d, uid=USER)
+    must("chmod 500 sub", d)
+    refused("undo", inside(lambda: K.undo(a.id), uid=USER), "EPERM")
+    need(os.listdir(d + "/sub") == [], os.listdir(d + "/sub"))
+    must("chmod 700 sub", d)
+    answered("undo", *inside(lambda: K.undo(a.id), uid=USER))
+    need(os.listdir(d + "/sub") == ["f"], os.listdir(d + "/sub"))
+
+
+@scenario("sparse", "a deleted sparse file costs only the blocks it has: it is kept, and older history too", "full ondisk")
+def sparse(base):
+    d = fresh(base, "sparse")
+    must("mkdir old; echo 1 > old/f; truncate -s 3G sparse; echo tail >> sparse", d)
+    before = snap_small(d)
+    a = K.run("rm -r old", cwd=d)
+    b = K.run("rm sparse", cwd=d)
+    need(K.entry(b.id)["held"] < 100000, K.entry(b.id))
+    undo_ok(b.id)
+    undo_ok(a.id)
+    need(snap_small(d) == before, "after undo:", snap_small(d), before)
+
+
+def snap_small(d):
+    """3 GiB를 다 읽지 않고 크기와 끝만 봐요."""
+    with open(d + "/sparse", "rb") as f:
+        f.seek(-5, 2)
+        return [os.path.getsize(d + "/sparse"), f.read().decode(), read(d + "/old/f"), os.stat(d + "/sparse").st_mtime_ns]
+
+
 @scenario("lost-file", "a user cannot use undo to write old text into a file that root owns now")
 def lost_file(base):
     d = fresh(base, "lost-file")
@@ -1410,6 +1520,9 @@ def budget(base):
             undo_ok(ids[i])
             same(d, snaps[i], "after undoing command %d of 8:" % (i + 1))
         # 혼자서도 자리를 넘는 명령: 그대로 되지만 통째로 못 되돌려요(반만 되돌리면 안 돼요).
+        # 그래도 옛 기록은 밀어내지 않아요.
+        want = snap(d)
+        small = K.run("rm f7", cwd=d)
         c = K.run("echo 2 > note; rm huge; echo 3 > note2", cwd=d)
         need(c.rc == 0 and not os.path.exists(d + "/huge"), c)
         now = snap(d)
@@ -1417,6 +1530,8 @@ def budget(base):
         same(d, now, "after the refused undo:")
         e = K.entry(c.id)
         need(e and e["state"] == "lost" and e["lost"], "history:", e)
+        undo_ok(small.id)
+        need(snap(d).get("f7") == want["f7"], "the older command after a huge one:", snap(d).get("f7"), want["f7"])
     with_ram_limit(1, go)
 
 

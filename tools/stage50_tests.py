@@ -184,6 +184,21 @@ def typed_more(m, check):
     check("undo (typed): what a background job writes later belongs to the line that started it", outs == ["a b c late", "a b c"], outs)
 
 
+def typed_nested(m, check):
+    """기록하는 셸 안에서 그냥 `bash`: 그 안에서도 친 줄 하나가 명령 하나여야 해요(통째로 "bash" 하나면 undo 한 번에 다 날아가요)."""
+    for line in ("mkdir /tmp/n5; cd /tmp/n5", "echo 1 > a", "bash", "echo 2 > b", "rm a b"):
+        m.run(line, 30)
+    outs = [words(m.run("undo > /dev/null; ls")), words(m.run("undo > /dev/null; ls"))]
+    m.run("exit")
+    outs += [words(m.run("undo > /dev/null; ls | wc -l"))]
+    check("undo (typed): in a plain bash started inside, one line is still one command; after exit undo goes on with the outer shell's",
+          outs[0].endswith("a b") and outs[1].endswith("a") and outs[2].endswith("0"), outs)
+    m.run("echo 1 > a")
+    out = words(m.run("rm a; undo | head -n 1; ls"))
+    check("undo (typed): rm x; undo | head on one line brings x back", "undid command" in out and out.endswith("a"), out)
+    m.run("cd /; rm -rf /tmp/n5")
+
+
 def typed_bash(m, check):
     """로그인 셸로 쓰는 bash(줄 편집기가 글자를 하나씩 읽어요)"""
     m.run("bash -l", 30)
@@ -418,6 +433,7 @@ def machine_tests(kind, check, seconds=12, seed=None, only=None, fake=False):
         if not fake and not only:
             typed_ash(m, check)
             typed_bash(m, check)
+            typed_nested(m, check)
         m.run("mkdir -p /disk/u50 /disk/etc /var/u50; rm -rf /disk/u50 /var/u50")
         if not fake:
             m.run("undo forget all")

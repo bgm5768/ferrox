@@ -539,6 +539,7 @@ static void conflict_line(const struct line *l) {
         {"gone", "it was removed later by "},
         {"inside", "it has newer files inside, from "},
         {"moved", "it was moved later by "},
+        {"mounted", "a file system is mounted on it; umount it first"},
     };
     p("  ");
     safe(l->s[1], l->n[1], 0);
@@ -547,7 +548,7 @@ static void conflict_line(const struct line *l) {
     for (i = 0; i < sizeof why / sizeof why[0]; i++)
         if (is(l, 3, why[i][0])) break;
     p(i < sizeof why / sizeof why[0] ? why[i][1] : "it was changed later by ");
-    who(l, 2);
+    if (!is(l, 3, "mounted")) who(l, 2);
     p("\n");
 }
 
@@ -633,6 +634,7 @@ static int refused(const char *verb, unsigned long long id) {
     } codes[] = {
         {ENOENT, "none", "nothing to undo"},
         {EBUSY, "running", "that command is still running"},
+        {EBUSY, "inside", "this undo runs inside the command it would undo; leave that first"},
         {EPERM, "denied", "not allowed"},
         {EEXIST, "conflict", "something changed the same files later"},
         {ERANGE, "lost", "the old data of that command was not kept"},
@@ -695,6 +697,8 @@ static int refused(const char *verb, unsigned long long id) {
         p("  wait for it, or stop it and undo it with \"undo -k");
         if (id) p(" "), num(id);
         p("\"\n");
+    } else if (strcmp(code, "lost") == 0 && !all && !redo) {
+        p("  older commands can still be undone by number: see \"undo list\"\n");
     } else if (strcmp(code, "none") == 0 && !id && !redo) {
         /* 기록이 꺼져 있어서 없는 걸 수도 있어요. */
         size_t n = 0;
