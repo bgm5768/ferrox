@@ -1887,13 +1887,14 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
         let mut added = 0;
         while page < start + len {
             let file_at = offset + (page - start);
-            if page_flags != 0 && file_at < size {
-                let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
-                let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
-                vfs::read(file, file_at as usize, buf)?;
-                memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
-                added += 1;
+            if page_flags == 0 || file_at >= size {
+                break; // (48단계) 여기부터는 붙일 것이 없어요.
             }
+            let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
+            let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
+            vfs::read(file, file_at as usize, buf)?;
+            memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
+            added += 1;
             page += PAGE_SIZE;
         }
         scheduler::with_current(|t| t.user.as_ref().unwrap().mm().pages += added);
@@ -1951,6 +1952,11 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
     let mut page = addr;
     while page < end {
+        let next = memory::skip_hole(l4, page); // (48단계)
+        if next != page {
+            page = next;
+            continue;
+        }
         memory::protect_user(l4, page, flags);
         page += PAGE_SIZE;
     }

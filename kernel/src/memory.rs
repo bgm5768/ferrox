@@ -479,6 +479,21 @@ fn l1_entry(l4: u64, page: u64) -> Option<&'static mut u64> {
     Some(&mut table.entries[table_index(page, 1)])
 }
 
+/// (48단계) page를 덮는 중간 테이블이 없으면 그 테이블이 맡는 범위의 끝(다음에 볼 주소), 있으면 page 그대로.
+/// 아주 큰 범위(수십 TiB까지 부를 수 있어요)를 훑는 동안 커널이 붙잡혀 있지 않게, 빈 곳을 통째로 건너뛰어요.
+pub fn skip_hole(l4: u64, page: u64) -> u64 {
+    let mut table = table_at(l4);
+    for level in (2..=4).rev() {
+        let entry = table.entries[table_index(page, level)];
+        if entry & PRESENT == 0 || entry & HUGE_PAGE != 0 {
+            let span = PAGE_SIZE << (9 * (level as u32 - 1));
+            return (page & !(span - 1)).saturating_add(span);
+        }
+        table = table_at(entry & ADDRESS_MASK);
+    }
+    page
+}
+
 /// fork: 부모 주소 공간(parent_l4)을 copy-on-write로 복제한 새 주소 공간을 만들어요.
 /// 반드시 부모의 주소 공간이 지금 CR3에 있을 때 불러요(부모 쪽 TLB를 비워야 하니까요).
 /// (새 L4 테이블 주소, 나눠 쓰게 된 사용자 페이지 수)를 돌려줘요.
