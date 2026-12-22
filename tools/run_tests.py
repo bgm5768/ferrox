@@ -2958,6 +2958,24 @@ def stage42_tests(check, profiles):
             os.environ["MYOS_INITRD_XZ"] = saved
 
 
+def secfix_main(m, check):
+    """(41단계 뒤) 권한 확인과 큰 값 검사 보강: c/programs/csecfix.c의 묶음마다 하나."""
+    for group, name in (
+            ("fd", "write-only and O_PATH descriptors are not readable; /proc/<pid>/fd asks for the same user ids"),
+            ("map", "a shared mapping of a read-only descriptor stays read-only"),
+            ("native", "the native system call gate asks the same permissions as the Linux one"),
+            ("range", "munmap, mprotect and mmap of very long ranges return quickly"),
+            ("value", "very large lengths, offsets and times give an error or are clamped"),
+            ("signal", "odd signal stacks and handler addresses end only that process"),
+            ("elf", "damaged ELF headers are refused"),
+            ("script", "set-user-ID bits on #! scripts are ignored"),
+            ("trap", "rare CPU exceptions end only that process"),
+            ("thread", "SIGKILL while threads are being created leaves nothing behind")):
+        t = time.time()
+        out = m.run("csecfix " + group, 60) or "no answer"
+        check(name, bool(re.search(r"^csecfix: [1-9]\d* ok, 0 fail", out, re.M)) and (group != "range" or time.time() - t < 8), out)
+
+
 def stage41_main(m, check):
     """(41단계) 부팅 때 syslogd·klogd·crond, /var/log/messages, crontab, 시간대 자료(zoneinfo)."""
     # crond는 1분마다 보므로 crontab을 먼저 넣고 다른 것을 확인한 뒤 결과를 봐요.
@@ -3499,6 +3517,7 @@ def main():
         stage38_main(m, check, ports.get("repo"))
         stage41_main(m, check)
         stage42_main(m, check)
+        secfix_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

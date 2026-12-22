@@ -500,6 +500,7 @@ pub const TEST_PROGRAMS: &[&str] = &[
     "cconn", "ccrash", "cdlopen", "cdynamic", "cdynlib", "ceventfd", "cfile", "chello", "chttpget", "cinfo", "clinux",
     "cmem", "cnettest", "cproc", "cpty", "csched", "csecure", "cshm", "csignal", "csmp", "cstress", "ctcpserve",
     "cthread", "ctime", "cudpecho", "cunix",
+    "csecfix",
 ];
 const TEST_FILES: &[&str] = &["/lib/libgreet.so"];
 
