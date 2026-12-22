@@ -265,7 +265,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 36 | [`b963c93`](https://github.com/bgm5768/ferrox/tree/b963c93856ae92bfd8165abd4bca0a62aa06f4b9) | `/sys`（CPU、ネットワークカードと統計、ディスク、時計チップ）、`/dev/rtc0` と `hwclock` | [段階 36](docs/stages/stage-36.md) |
 | 37 | [`83741c3`](https://github.com/bgm5768/ferrox/tree/83741c320a47a412172ccaecf31dd31f5a675afb) | 画面にハングル: UTF-8 コンソール、GNU Unifont（約 6 万字）、musl の `wcwidth` と同じ数え方の 2 桁の全角文字、`/proc/console`、`iutf8` | [段階 37](docs/stages/stage-37.md) |
 | 38 | [`4dd65a9`](https://github.com/bgm5768/ferrox/tree/4dd65a916140f488dc901e20b36a45589a8c79ae) | プロセスごとの権限: セッションごとに 1 つのポリシーファイルで読み書きできるパス、実行できるプログラム、接続先とポートを決め、カーネルが守る（root でも外せない）、`sandbox`、Web サーバーは `www-data` で | [段階 38](docs/stages/stage-38.md) |
-| 39 | — | 2 つのエディション: コア版 (BusyBox と Ferrox のツール、ルートファイルシステム 2.53 MB) とフル版、コア版向けの大きなプログラムの署名付き `pkg` パッケージ、テスト用プログラムはテスト用イメージだけに、`tools/size_report.py` | [段階 39](docs/stages/stage-39.md) |
+| 39 | [`69d7496`](https://github.com/bgm5768/ferrox/tree/69d749688b0fb99a848c42859df137b00fce841c) | 2 つのエディション: コア版 (BusyBox と Ferrox のツール、ルートファイルシステム 2.53 MB) とフル版、コア版向けの大きなプログラムの署名付き `pkg` パッケージ、テスト用プログラムはテスト用イメージだけに、`tools/size_report.py` | [段階 39](docs/stages/stage-39.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 
