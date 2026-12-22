@@ -1397,6 +1397,19 @@ def try_reboot(cmd):
     return 0 if libc.syscall(169, 0xfee1dead, 672274793, cmd, 0) == 0 else ctypes.get_errno()
 
 
+@scenario("foreign-state", "a normal user cannot read which command of root's a process belongs to")
+def foreign_state(base):
+    path = "/proc/%d/undo" % os.getpid()
+
+    def go():
+        try:
+            return read(path)
+        except OSError as e:
+            return errno.errorcode[e.errno]
+    need(inside(go, uid=USER) == "EACCES", path, "for a user:", inside(go, uid=USER))
+    need("mode" in inside(go), path, "for root")
+
+
 @scenario("sealed", "inside undo run and undo each even root cannot forget history, change limits, restart recording, reboot or unmount /disk")
 def sealed(base):
     d = fresh(base, "sealed")
@@ -1495,6 +1508,88 @@ def strict(base):
         rc, out = prog("run", "-s", "--", "rm", d + "/big")
         need(rc != 0 and os.path.getsize(d + "/big") == 3145728, "undo run -s -- rm:", rc, out[-200:])
     with_ram_limit(1, go)
+
+
+@scenario("strict-share", "a normal user's strict history cannot fill the limit: root's commands are still kept", "main ram")
+def strict_share(base):
+    d = fresh(base, "strict-share")
+    must("mkdir u r; for i in 1 2 3 4 5 6 7 8; do head -c 200000 /dev/zero > u/$i; head -c 100000 /dev/zero > r/$i; done; chown -R %d u" % USER, d)
+
+    def go():
+        c = K.run("n=0; for i in 1 2 3 4 5 6 7 8; do echo x > u/$i && n=$((n+1)); done; echo kept $n", cwd=d, uid=USER, words="run strict")
+        kept = int(re.search(r"kept (\d+)", c.out).group(1))
+        n = K.counters()
+        need(kept < 8 and n["held_ram"] <= n["limit_ram"] // 4 + 65536, "the user's strict command could change", kept, "of 8 files:", n)
+        need(os.path.getsize(d + "/u/8") == 200000, "the refused write changed the file")
+        before = snap(d + "/r")
+        a = K.run("rm r/1 r/2 r/3 r/4", cwd=d)
+        undo_ok(a.id)
+        same(d + "/r", before, "after root's undo:")
+        undo_ok(c.id)
+        need(all(os.path.getsize(d + "/u/%d" % i) == 200000 for i in range(1, 9)), "after the user's undo")
+    with_ram_limit(1, go)
+
+
+@scenario("doors", "writes through a file passed over a socket, by a vfork child and through a mapping held by a child are undone", "main ram")
+def doors(base):
+    d = fresh(base, "doors")
+    for n in ("passed", "vforked", "mapped"):
+        write(d + "/" + n, n * 1000)
+    before = snap(d)
+    mine, theirs = socket.socketpair()
+    fd = os.open(d + "/passed", os.O_WRONLY)
+    socket.send_fds(mine, [b"x"], [fd])
+    os.close(fd)
+
+    def go():
+        import mmap
+        _, fds, _, _ = socket.recv_fds(theirs, 10, 1)
+        os.write(fds[0], b"NEW")
+        subprocess.run(["sh", "-c", "echo NEW > vforked"])
+        fd = os.open("mapped", os.O_RDWR)
+        m = mmap.mmap(fd, 0)
+        os.close(fd)
+        pid = os.fork()
+        if pid == 0:
+            m[0:3] = b"NEW"
+            os._exit(0)
+        os.waitpid(pid, 0)
+    c = K.run(go, cwd=d)
+    changed = [n for n in ("passed", "vforked", "mapped") if read(d + "/" + n).startswith("NEW")]
+    need(c.rc == 0 and len(changed) == 3, c, changed)
+    undo_ok(c.id)
+    same(d, before, "after undo:")
+
+    def held():
+        import mmap
+        fd = os.open("mapped", os.O_RDWR)
+        m = mmap.mmap(fd, 0)
+        return [K.request("run"), len(m)]
+    err, reply = inside(held, cwd=d)[0]
+    need(err == errno.EINVAL and "shared memory" in str(reply), "a process with a shared mapping could seal itself:", err, reply)
+
+
+@scenario("other-programs", "undo says that it cannot take back what a service was asked to do, or a changed host name")
+def other_programs(base):
+    d = fresh(base, "other-programs")
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(d + "/door")
+    server.listen(4)
+    name = socket.gethostname()
+
+    def go():
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(d + "/door")
+        s.close()
+        write(d + "/file", "x")
+        socket.sethostname(name)
+    c = K.run(go, cwd=d)
+    need(c.rc == 0, c)
+    e = K.entry(c.id)
+    need(any(t.startswith("message to %s/door" % d) for t in e["outside"]) and "host name set" in e["outside"], e)
+    rc, out = prog(c.id)
+    need(rc == 0 and "message to" in out and not os.path.exists(d + "/file"), rc, out[-300:])
+    server.close()
 
 
 @scenario("budget", "without strict the oldest history is dropped to make room (a \"drop\" line in /proc/audit) and the newest can still be undone", "main ram")

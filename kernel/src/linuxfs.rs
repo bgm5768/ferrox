@@ -952,6 +952,7 @@ pub fn sys_sethostname(ptr: u64, len: u64, domain: bool) -> SysResult {
     }
     let b = syscall::user_bytes(ptr, len)?;
     if domain { crate::procfs::set_domainname(b)?; } else { crate::procfs::set_hostname(b)?; }
+    crate::undo::outside(if domain { "domain name set" } else { "host name set" }); // (50단계)
     Ok(0)
 }
 

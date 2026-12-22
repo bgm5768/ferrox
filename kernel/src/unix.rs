@@ -230,7 +230,16 @@ fn find(addr: &Addr) -> Result<Arc<Unix>, SysError> {
     };
     let target = NAMES.lock().get(&key).and_then(|w| w.upgrade());
     match target {
-        Some(t) if !t.st.lock().closed => Ok(t),
+        Some(t) if !t.st.lock().closed => {
+            let name = match addr {
+                Addr::Path(p) => p.clone(),
+                Addr::Abstract(n) => alloc::format!("@{}", alloc::string::String::from_utf8_lossy(n)),
+                Addr::Unnamed => alloc::string::String::new(),
+            };
+            let pid = t.st.lock().my_cred.pid;
+            crate::undo::socket_note(pid as u64, &name); // (50단계)
+            Ok(t)
+        }
         _ => Err(SysError::ConnRefused),
     }
 }

@@ -1422,6 +1422,7 @@ fn rtc_ioctl(request: u64, arg: u64) -> SysResult {
             if !crate::clock::rtc_write(&t) {
                 return Err(SysError::Invalid);
             }
+            crate::undo::outside("hardware clock set"); // (50단계)
             Ok(0)
         }
         // 인터럽트(1초마다, 알람, 주기)와 알람은 없어요. hwclock은 EINVAL이면 바쁘게 기다리며 초가 바뀌는 때를 찾아요.
@@ -2490,6 +2491,7 @@ fn sys_adjtimex(ptr: u64) -> SysResult {
     }
     if modes != 0 {
         crate::policy::deny_admin("adjtimex")?;
+        crate::undo::outside("clock adjusted"); // (50단계)
     }
     if modes & ADJ_TICK != 0 {
         return Err(SysError::Invalid); // 틱 길이는 바꿀 수 없어요
@@ -2558,6 +2560,7 @@ fn sys_settime(ptr: u64, unit: u64) -> SysResult {
     let sec = read_u64(ptr)?;
     let frac = read_u64(ptr + 8)?;
     crate::clock::set_now(sec.saturating_mul(1_000_000_000) + frac.saturating_mul(unit));
+    crate::undo::outside("clock set"); // (50단계)
     Ok(0)
 }
 

@@ -920,7 +920,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
                 }
                 K_PPOLICY => s.push_str(&crate::policy::text_of(&info.cred.policy)),
                 K_PPOLICY_ERROR => s.push_str(&crate::policy::error_text(info.tgid)),
-                K_PUNDO => s.push_str(&crate::undo::text_of(info.tgid, &info.cred.undo)),
+                K_PUNDO => s.push_str(&crate::undo::text_of(info.tgid, info.cred.uid, &info.cred.undo)?),
                 _ => {}
             }
         }

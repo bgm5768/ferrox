@@ -74,6 +74,8 @@ pub struct Session {
     sealed: bool,
     /// 남길 자리가 없으면 옛 기록을 버리는 대신 바꾸는 일을 막아요(ENOSPC).
     strict: bool,
+    /// root(정책 없음)가 시작했나요. 보통 사용자의 기록은 다른 사람의 자리를 못 차지하게 덜 지켜 줘요.
+    by_root: bool,
     single: bool,
     epoch: AtomicU64,
     /// 이번 차례에 누가 뭔가 했나요(터미널을 읽을 때마다 차례를 넘기지 않게)
@@ -84,6 +86,13 @@ pub struct Session {
     made: AtomicU64,
     /// 이 세션의 살아 있는 손잡이 수
     live: AtomicUsize,
+}
+
+impl Session {
+    /// 보통 사용자의 strict: 못 밀어내는 대신 몫이 정해져 있어요.
+    fn pinned(&self) -> bool {
+        self.strict && !self.by_root
+    }
 }
 
 /// 프로세스 자격에 들어 있는 손잡이
@@ -173,7 +182,7 @@ fn promote(h: &Arc<Handle>) {
     let mut outer = h.session.outer.clone();
     outer.push(h.session.id);
     let s = Arc::new(Session {
-        id, outer, sealed: false, strict: h.session.strict, single: false,
+        id, outer, sealed: false, strict: h.session.strict, by_root: h.session.by_root, single: false,
         epoch: AtomicU64::new(1), dirty: AtomicBool::new(false), reaped: AtomicBool::new(false), tty: AtomicBool::new(true), made: AtomicU64::new(0), live: AtomicUsize::new(0),
     });
     if let Some(paths) = st.ignore.get(&h.session.id).map(|ig| ig.paths.clone()) {
@@ -344,6 +353,8 @@ struct State {
     ignore: BTreeMap<u64, Ignored>,
     replies: BTreeMap<u64, String>,
     held: [u64; STORES],
+    /// 그 가운데 보통 사용자의 strict 기록이 쥔 것
+    pinned: [u64; STORES],
     limit_ram: u64,
     limit_disk: u64,
     /// 자리가 없어서 버린 명령들(번호, 이름)
@@ -363,7 +374,7 @@ impl State {
     const fn new() -> State {
         State {
             cmds: BTreeMap::new(), next: 1, next_session: 1, next_undo: 1, groups: BTreeMap::new(), names: BTreeMap::new(), nodes: BTreeMap::new(),
-            ignore: BTreeMap::new(), replies: BTreeMap::new(), held: [0; STORES], limit_ram: 0, limit_disk: 25, gone: VecDeque::new(),
+            ignore: BTreeMap::new(), replies: BTreeMap::new(), held: [0; STORES], pinned: [0; STORES], limit_ram: 0, limit_disk: 25, gone: VecDeque::new(),
             notes: Vec::new(), tell: Vec::new(), fds: VecDeque::new(), dropped: 0, undos: 0, redos: 0, refused: 0,
         }
     }
@@ -610,7 +621,7 @@ fn sweep(st: &mut State) {
         c.opens = BTreeMap::new();
     }
     while st.cmds.len() > MAX_CMDS {
-        let Some(old) = st.cmds.values().find(|c| !live.contains(&c.id) && (!c.session.strict || c.lost.is_some())).map(|c| c.id) else { break };
+        let Some(old) = st.cmds.values().find(|c| !live.contains(&c.id) && (!c.session.strict || !c.session.by_root || c.lost.is_some())).map(|c| c.id) else { break };
         drop_old(st, old);
     }
     let cmds = &st.cmds;
@@ -647,6 +658,9 @@ fn release(st: &mut State, c: &mut Cmd) {
     }
     for s in 0..STORES {
         st.held[s] -= c.held[s];
+        if c.session.pinned() {
+            st.pinned[s] -= c.held[s];
+        }
         c.held[s] = 0;
     }
     c.rec_bytes = 0;
@@ -750,10 +764,10 @@ fn limit(st: &mut State, store: usize) -> u64 {
 }
 
 /// 자리가 모자랄 때 버려도 되는 명령인가요: 끝났고, 내 세션이거나 끝난 세션이거나 봉하지 않은 세션.
-/// strict 세션의 기록은 아무도 못 밀어내요.
+/// strict 세션의 기록은 아무도 못 밀어내요. 보통 사용자가 봉한 기록은 돌고 있어도 자리가 없으면 밀려나요(root의 기록이 먼저예요).
 fn evictable(c: &Cmd, me: u64, session: Option<u64>, live: &BTreeSet<u64>, store: usize) -> bool {
     c.id != me && c.held[store] > 0 && !c.session.strict && !live.contains(&c.id)
-        && (Some(c.session.id) == session || c.session.live.load(Relaxed) == 0 || !c.session.sealed)
+        && (Some(c.session.id) == session || c.session.live.load(Relaxed) == 0 || !c.session.sealed || !c.session.by_root)
 }
 
 /// 버릴 것 하나: 내 세션 → 끝난 세션 → 봉하지 않은 세션 순서로 가장 오래된 것
@@ -769,8 +783,13 @@ fn victim(st: &State, me: u64, session: Option<u64>, live: &BTreeSet<u64>, store
 }
 
 /// store에 need바이트를 더 둘 자리를 만들어요(옛 기록을 버려서라도). 다 버려도 모자라면 아무것도 안 버리고 false.
-fn make_room(st: &mut State, me: u64, store: usize, need: u64) -> bool {
+fn make_room(st: &mut State, me: u64, store: usize, need: u64, pinned: bool) -> bool {
     let max = limit(st, store);
+    // 보통 사용자의 strict 기록은 못 밀어내니까, 모두 합쳐 한도의 4분의 1까지만 줘요. 안 그러면 한 사람이 자리를 다 차지해서
+    // 아무도(root도) 기록을 못 남겨요.
+    if pinned && st.pinned[store] + need > max / 4 {
+        return false;
+    }
     if st.held[store] + need <= max {
         return true;
     }
@@ -791,8 +810,13 @@ fn make_room(st: &mut State, me: u64, store: usize, need: u64) -> bool {
 
 /// 명령이 쥔 양이 바뀌었어요.
 fn charge(st: &mut State, c: &mut Cmd, store: usize, old: u64, new: u64) {
-    c.held[store] = c.held[store] + new - old.min(c.held[store] + new);
-    st.held[store] = st.held[store] + new - old.min(st.held[store] + new);
+    let now = (c.held[store] + new).saturating_sub(old);
+    let (up, down) = (now.saturating_sub(c.held[store]), c.held[store].saturating_sub(now));
+    c.held[store] = now;
+    st.held[store] = st.held[store] + up - down;
+    if c.session.pinned() {
+        st.pinned[store] = st.pinned[store] + up - down;
+    }
 }
 
 /// 한도를 넘었으면 옛 기록을 버리고, 이 명령 혼자서도 너무 크면 이 명령을 포기해요.
@@ -801,7 +825,7 @@ fn settle(st: &mut State, id: u64) {
         let Some(held) = st.cmds.get(&id).filter(|c| c.held[store] > 0 && !c.session.strict).map(|c| c.held[store]) else { continue };
         // 명령 하나가 한도의 8분의 7을 넘으면 그 명령만 포기해요. 안 그러면 큰 것 하나가 옛 기록을 다 밀어내고 자기도 못 남아요.
         let max = limit(st, store);
-        if held > max - max / 8 || !make_room(st, id, store, 0) {
+        if held > max - max / 8 || !make_room(st, id, store, 0, false) {
             lose(st, id, "it is bigger than the history limit");
             return;
         }
@@ -1005,10 +1029,11 @@ pub fn naming(dir: FileId, name: &str, path: &str) -> Result<Naming, SysError> {
                 return Ok(());
             }
             if h.session.strict {
+                let pinned = h.session.pinned();
                 let gone = victim.zip(meta).filter(|(_, m)| m.nlink == 1).map(|(v, m)| kept_bytes(v, &m)).unwrap_or(0);
                 let mine = victim.is_some_and(|v| st.cmds[&id].nodes.get(&v).is_some_and(|r| r.created));
                 let store = store_of(d);
-                if !make_room(st, id, 0, 2 * REC_COST + 512) || (gone > 0 && !mine && !make_room(st, id, store, gone)) {
+                if !make_room(st, id, 0, 2 * REC_COST + 512, pinned) || (gone > 0 && !mine && !make_room(st, id, store, gone, pinned)) {
                     st.refused += 1;
                     let mut f = format!(",\"cmds\":[{}]", id);
                     crate::audit::field(&mut f, "what", path);
@@ -1304,7 +1329,7 @@ fn keep_data(st: &mut State, c: &mut Cmd, n: Node, what: Touch) -> Result<(), Sy
             Touch::Cut(len) => m.size.saturating_sub(len).next_multiple_of(4096),
         };
         // 이 명령은 지금 목록에서 빠져 있어서 버려질 걱정이 없어요.
-        if need > 0 && !make_room(st, id, store, need) {
+        if need > 0 && !make_room(st, id, store, need, c.session.pinned()) {
             c.nodes.get_mut(&n).unwrap().data = Some(saved);
             return Err(SysError::NoSpace);
         }
@@ -1365,7 +1390,7 @@ pub fn before_attr(id: FileId) -> Result<(), SysError> {
             return Ok(());
         }
         let mut c = st.cmds.remove(&who).unwrap();
-        let ok = !c.session.strict || make_room(st, who, 0, REC_COST + 512);
+        let ok = !c.session.strict || make_room(st, who, 0, REC_COST + 512, c.session.pinned());
         if ok {
             if !c.nodes.contains_key(&n) {
                 let path = hint(&st.fds, &c, n);
@@ -1528,6 +1553,26 @@ pub fn audited(ev: &str, fields: &str) {
         }
     }
     outside(&s);
+}
+
+/// 유닉스 소켓으로 기록 밖의 프로그램(crond, svd, sshd ...)과 이야기해요: 그쪽이 대신 바꾼 것은 이 명령의 기록에 없어요.
+/// 시스템 기록(/dev/log)에 남기는 말은 빼요(남아 있어야 하는 것이고, su만 써도 나와요).
+pub fn socket_note(pid: u64, name: &str) {
+    let Some(me) = current() else { return };
+    if name == "/dev/log" {
+        return;
+    }
+    let mine = bind(&mut STATE.lock(), &me);
+    let mut other = Some(String::from("gone"));
+    scheduler::with_each(|t| {
+        if t.id == pid {
+            let same = t.cred.undo.as_ref().is_some_and(|h| h.cmd.load(Relaxed) == mine);
+            other = if same { None } else { Some(t.name.clone()) };
+        }
+    });
+    if let Some(who) = other {
+        outside(&format!("message to {} ({})", name, who));
+    }
 }
 
 /// 시그널을 보내기 전에: 상대가 이 명령 밖이면 적을 글을 만들어 둬요(보낸 뒤에는 상대가 없을 수 있어요).
@@ -2002,6 +2047,8 @@ struct Asker {
     who: Cred,
     h: Option<Arc<Handle>>,
     pid: u64,
+    /// 공유 메모리(MAP_SHARED)를 붙여 뒀나요
+    maps: bool,
 }
 
 impl Asker {
@@ -2239,7 +2286,9 @@ pub fn request(bytes: &[u8]) -> Result<usize, SysError> {
     if bytes == b"\n" {
         return Ok(1);
     }
-    let a = Asker { who: vfs::cred(), h: current(), pid: scheduler::current_tgid() };
+    let maps = matches!(words.first(), Some(&"each") | Some(&"run"))
+        && scheduler::with_current(|t| t.user.as_ref().is_some_and(|u| u.mm().regions.iter().any(|r| matches!(r.kind, crate::vm::Kind::Shared) && r.flags & 2 != 0)));
+    let a = Asker { who: vfs::cred(), h: current(), pid: scheduler::current_tgid(), maps };
     let r = match words.first().copied() {
         Some("kill") if words.len() == 2 => kill(&a, words[1]),
         Some(_) => with(|st| serve(st, &a, &words)),
@@ -2340,6 +2389,10 @@ fn serve(st: &mut State, a: &Asker, words: &[&str]) -> Result<String, Fail> {
             if scheduler::current_is_multithreaded() {
                 return Err(Fail::Bad(String::from("a process with several threads cannot start recording")));
             }
+            if *mode != "on" && a.maps {
+                // 봉하기 전에 붙여 둔 공유 메모리로 쓰는 것은 커널이 못 봐요. exec하면 떨어지니 `undo run -- 명령`은 괜찮아요.
+                return Err(Fail::Bad(String::from("a process with shared memory maps cannot start a sealed recording")));
+            }
             let id = st.next_session;
             st.next_session += 1;
             let outer = a.h.as_ref().map(|h| {
@@ -2348,7 +2401,8 @@ fn serve(st: &mut State, a: &Asker, words: &[&str]) -> Result<String, Fail> {
                 v
             });
             let s = Arc::new(Session {
-                id, outer: outer.unwrap_or_default(), sealed: *mode != "on", strict: strict || a.h.as_ref().is_some_and(|h| h.session.strict), single: *mode == "run",
+                id, outer: outer.unwrap_or_default(), sealed: *mode != "on", strict: strict || a.h.as_ref().is_some_and(|h| h.session.strict),
+                by_root: a.who.euid == 0 && a.who.policy.is_none() || !strict && a.h.as_ref().is_some_and(|h| h.session.strict && h.session.by_root), single: *mode == "run",
                 epoch: AtomicU64::new(1), dirty: AtomicBool::new(false), reaped: AtomicBool::new(false), tty: AtomicBool::new(false), made: AtomicU64::new(0), live: AtomicUsize::new(0),
             });
             let h = Handle::new(s, *mode != "run", 2);
@@ -2514,7 +2568,7 @@ fn serve(st: &mut State, a: &Asker, words: &[&str]) -> Result<String, Fail> {
             st.limit_ram = ram.unwrap_or_else(|| limit(st, 0));
             st.limit_disk = disk.unwrap_or(st.limit_disk);
             for s in 0..STORES {
-                make_room(st, u64::MAX, s, 0);
+                make_room(st, u64::MAX, s, 0, false);
             }
             let f = format!(",\"ram\":{},\"disk\":{}", st.limit_ram, st.limit_disk);
             st.notes.push(("limit", f, 0));
@@ -2578,11 +2632,17 @@ fn state(c: &Cmd, live: &BTreeSet<u64>) -> &'static str {
 }
 
 /// /proc/<pid>/undo 읽기: 자기 것이고 답장이 있으면 그 답장, 아니면 지금 기록 상태
-pub fn text_of(pid: u64, h: &Option<Arc<Handle>>) -> String {
+pub fn text_of(pid: u64, uid: u32, h: &Option<Arc<Handle>>) -> Result<String, SysError> {
+    // 남의 기록 상태(세션, 명령 번호)는 root만 봐요.
+    let me = vfs::cred();
+    let mine = pid == scheduler::current_tgid();
+    if !mine && me.euid != 0 && uid != me.uid {
+        return Err(SysError::Access);
+    }
     let st = STATE.lock();
-    if pid == scheduler::current_tgid() {
+    if mine {
         if let Some(r) = st.replies.get(&pid) {
-            return r.clone();
+            return Ok(r.clone());
         }
     }
     let mut s = String::new();
@@ -2594,7 +2654,7 @@ pub fn text_of(pid: u64, h: &Option<Arc<Handle>>) -> String {
             let _ = write!(s, "mode\t{}\nsealed\t{}\nstrict\t{}\nsession\t{}\ncommand\t{}\nrecorder\t{}\n", mode, x.sealed as u8, x.strict as u8, x.id, h.cmd.load(Relaxed), h.recorder as u8);
         }
     }
-    s
+    Ok(s)
 }
 
 /// /proc/undo: 보이는 명령을 JSON 한 줄씩(오래된 것부터)
