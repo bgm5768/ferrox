@@ -57,6 +57,7 @@ t preload env LD_PRELOAD=/tmp/c51/g.so python3 -c "$P"
 t preload-image env LD_PRELOAD=/lib/libgreet.so python3 -c "$P"
 t dlopen python3 -c 'import ctypes; ctypes.CDLL("/tmp/c51/g.so").greet; print("ran51")'
 t dlopen-image python3 -c 'import ctypes; ctypes.CDLL("/lib/libgreet.so").greet; print("ran51")'
+t callback python3 -c 'import ctypes; print("ran51" if ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 51)() == 51 else "wrong")'
 mkdir b; mount --bind /bin b; t bind b/busybox echo ran51; umount b
 ln /bin/chello h; t hardlink ./h
 ln /bin/busybox /root/busybox51; t hardlink-busybox /root/busybox51 echo ran51
@@ -163,7 +164,7 @@ class Results:
 
     def turned_down(self, *names, why="ermission denied"):
         """w로 /proc/signed에 쓴 줄을 커널이 거절했나요? (파일이 없어서 못 쓴 것과 헷갈리지 않게 "write error"와 last_error까지 봐요)"""
-        return all(self[n][0] > 0 and "write error: " in self[n][1] and why in self[n][1] and re.search(r"last_error: \S", self[n][1]) for n in names)
+        return all(self[n][0] > 0 and "write error: " in self[n][1] and why in self[n][1] and re.search(r"last_error: [^-\s]", self[n][1]) for n in names)
 
     def ran(self, *names, text="ran51"):
         return all(self[n][0] == 0 and text in self[n][1] for n in names)
@@ -318,6 +319,8 @@ cat /proc/signed
         check("%s: LD_PRELOAD and Python's dlopen cannot bring in a copied library; the image's library loads" % name,
               r.ran("preload", text="not there") and r["dlopen"][0] == 1 and "ran51" not in r["dlopen"][1] and "ermission denied" in r["dlopen"][1]
               and r.ran("preload-image", "dlopen-image"), out)
+        check("%s: Python's ctypes callbacks fail with MemoryError: libffi writes new code (into a memfd, a temporary file or fresh memory) and none of these may run" % name,
+              r["callback"][0] == 1 and "MemoryError" in r["callback"][1], out)
         check("%s: a tmpfs mounted over /bin does not make its files trusted" % name, r.refused("over-bin"), out)
         check("%s: a bind mount and hard links of image programs, and the image's own scripts (pip), still run" % name,
               r.ran("bind", "hardlink-busybox") and r.ran("hardlink", text="Hello from C!") and r.ran("image-script", text="pip 24.0"), out)
@@ -351,8 +354,8 @@ def log_vm(check):
         out = www.run(m, "a51.sh", ATTACK + "grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 60\ncat /proc/signed\n", 180)
         r, st = Results(out), status(out)
         # 여기서 모두 돌아야, enforce에서 막힌 까닭이 서명이라고 말할 수 있어요.
-        check("%s: everything that enforce refuses does run here (copies, script, loader, LD_PRELOAD, dlopen, tmpfs over /bin, changed programs)" % name,
-              r.ran("copy", "script", "preload", "dlopen", "over-bin") and r.ran("dynamic", text="dynamic linking works") and "dynamic linking works" in r["loader"][1]
+        check("%s: everything that enforce refuses does run here (copies, script, loader, LD_PRELOAD, dlopen, ctypes callbacks, tmpfs over /bin, changed programs)" % name,
+              r.ran("copy", "script", "preload", "dlopen", "callback", "over-bin") and r.ran("dynamic", text="dynamic linking works") and "dynamic linking works" in r["loader"][1]
               and r.ran("appended", "appended-hardlink", text="Hello from C!") and r["mapped"][0] == 0 and r.ran("interpreter", text="pip 24.0"), out)
         lost = [w for w in (("exec", "/tmp/c51/echo"), ("script", "/tmp/c51/s.sh"), ("mmap", "/tmp/c51/g.so")) if not unsigned_lines(out, how=w[0], path=w[1], mode="log", ret=0)]
         check("%s: each of them is an \"unsigned\" audit line with mode log and ret 0; would_deny counts, denied stays 0" % name,
@@ -547,14 +550,12 @@ mount -o remount,rw /; touch /x51 2>/dev/null; ls /x51
 
 
 def root_rw_vm(check):
-    from run_tests import tool
+    from run_tests import KEYS_DIR, tool
     name = "signed (51, writable root disk)"
     www = Folder("root-rw")
     key = test_key("test-main")
     tool("signed-list", "--name", "base", "--version", "1", "--serial", "51000", "--key", "test-main", "-o", www.path("base.signed"), initrd("initrd_core"))
-    shutil.copy(www.path("base.signed"), www.path("evil.signed"))
     tool("signed-list", "--name", "evil51", "--version", "1", "--serial", "51000", "--key", "test-evil", "-o", www.path("evil.signed"), www.path("evil51", b"#!/bin/sh\necho evil51\n"))
-    from run_tests import KEYS_DIR
     shutil.copy(os.path.join(KEYS_DIR, "every-public", "test-evil.pub"), www.dir)
     env = {"MYOS_PROFILE": "core", "MYOS_ROOT": root_image("root-rw")}
 
@@ -569,6 +570,7 @@ def root_rw_vm(check):
     finally:
         m.quit()
     if not ready:
+        www.close()
         return
 
     # 2. 믿는 키를 명령줄로 주고 켜요.
