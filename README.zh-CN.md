@@ -266,7 +266,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 37 | [`83741c3`](https://github.com/bgm5768/ferrox/tree/83741c320a47a412172ccaecf31dd31f5a675afb) | 屏幕显示韩文：UTF-8 控制台、GNU Unifont（约 6 万字）、按 musl `wcwidth` 计算的双列宽字符、`/proc/console`、`iutf8` | [阶段 37](docs/stages/stage-37.md) |
 | 38 | [`4dd65a9`](https://github.com/bgm5768/ferrox/tree/4dd65a916140f488dc901e20b36a45589a8c79ae) | 按进程的权限：每个会话一个策略文件，规定可读写的路径、可运行的程序、可连接的地址和端口，由内核强制执行（root 也无法移除），`sandbox`，Web 服务器以 `www-data` 运行 | [阶段 38](docs/stages/stage-38.md) |
 | 39 | [`69d7496`](https://github.com/bgm5768/ferrox/tree/69d749688b0fb99a848c42859df137b00fce841c) | 两种版本：核心版（BusyBox 和 Ferrox 工具，根文件系统 2.53 MB）和完整版；为核心版提供大型程序的签名 `pkg` 软件包；测试程序只放在测试镜像里；`tools/size_report.py` | [第 39 阶段](docs/stages/stage-39.md) |
-| 40 | — | 内存：内核堆按需增长，大块内存释放后归还，initrd 文件原地读取，`/tmp` 最多占一半内存；核心版 48 MB、完整版 128 MB 即可启动 | [阶段 40](docs/stages/stage-40.md) |
+| 40 | [`cba54eb`](https://github.com/bgm5768/ferrox/tree/cba54eb593b0d0e395efc271d9e45b9eea365bac) | 内存：内核堆按需增长，大块内存释放后归还，initrd 文件原地读取，`/tmp` 最多占一半内存；核心版 48 MB、完整版 128 MB 即可启动 | [阶段 40](docs/stages/stage-40.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 
