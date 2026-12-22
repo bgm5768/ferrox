@@ -99,6 +99,9 @@ mod task;
 mod vfs;
 mod vm;
 mod pvh;
+mod vsock;
+mod virtio_vsock;
+mod hostctl;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -357,6 +360,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     ok_fmt(format_args!("PCI: {} devices found", devices.len()));
     // (18단계) virtio-net이 있으면 그것을, 없으면 e1000을 써요(nic.rs).
     let nic_result = nic::init(&devices);
+    // (53단계) vsock 장치가 있으면 호스트가 이 통로로 명령을 보내고 기록을 받아요(vsock.rs, hostctl.rs).
+    vsock::probe(&devices);
     *pci::DEVICES.lock() = devices;
     match nic_result {
         Ok(line) => {
@@ -451,6 +456,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
     ok_fmt(format_args!("hardening: {}", security::summary()));
+    // (53단계) 호스트 통로는 서비스와 로그인보다 먼저 열어요. 장치가 없으면 아무 일도 안 해요.
+    vsock::start();
+    hostctl::start();
 
     serial_println!("[my_os] 21단계 초기화 완료. 로그인 화면을 띄워요.");
     // (22단계) 부팅 시간과 메모리. 자동 테스트(tools/boot_time.py)가 이 줄을 읽어요.
