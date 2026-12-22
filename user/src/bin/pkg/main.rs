@@ -54,7 +54,8 @@ const INDEX_SIG: &str = "/disk/var/pkg/index.sig";
 const REPO: &str = "/disk/var/pkg/repo";
 const DEFAULT_REPO: (Ipv4, u16) = (Ipv4([10, 0, 2, 2]), 8080);
 /// 패키지 하나의 최대 크기(내려받기 기준)
-const MAX_PACKAGE: usize = 1024 * 1024;
+/// (39단계) 1 MiB -> 64 MiB: 핵심판은 Python(약 23 MB), git, OpenSSL 같은 큰 프로그램도 패키지로 받아요.
+const MAX_PACKAGE: usize = 64 * 1024 * 1024;
 
 type Res<T> = Result<T, String>;
 
@@ -145,11 +146,18 @@ fn repo(args: &str) -> Res<()> {
 /// 저장소에서 파일 하나를 받아요.
 fn download(path: &str, show_progress: bool) -> Res<Vec<u8>> {
     let (ip, port) = repo_address();
+    // (39단계) 큰 파일은 16 KiB마다 찍으면 줄이 수천 개라, 퍼센트가 바뀔 때만(작은 파일은 10% 단위로) 찍어요.
+    let mut shown = usize::MAX;
     let response = ulib::httpget::get(ip, port, path, MAX_PACKAGE, |got, total| {
         // 다 받기 전에만 찍어요(작은 파일은 아무것도 안 찍혀요).
         if show_progress && total > 0 && got < total {
-            print!("{}%..", got * 100 / total);
-            ulib::flush();
+            let pct = got * 100 / total;
+            let step = if total > 4 * 1024 * 1024 { pct / 10 * 10 } else { pct };
+            if step != shown {
+                shown = step;
+                print!("{}%..", step);
+                ulib::flush();
+            }
         }
     })
     .map_err(|e| format!("http://{}:{}{}: {}", ip, port, path, e))?;

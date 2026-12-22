@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 38!
+Welcome to Ferrox stage 39!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next

@@ -1,0 +1,5 @@
+#!/disk/bin/python3
+# pip from /disk/lib/python3.12/site-packages/pip.zip
+import sys
+from pip._internal.cli.main import main
+sys.exit(main())

@@ -44,8 +44,9 @@ pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - USER_STACK_SIZE - PAGE_SIZE;
 ///   ...             (비어 있음)
 ///   0xFF_FFFF_F000  <- 사용자 스택 (아래로 자라요, 최대 8 MiB)
 pub const HEAP_START: u64 = 0x0000_0090_0000_0000;
-/// 프로세스 하나의 힙 최대 크기: 16 MiB. 넘치게 달라고 하면 NoMemory로 거절해요.
-pub const HEAP_MAX: u64 = 16 * 1024 * 1024;
+/// 프로세스 하나의 힙 최대 크기: 256 MiB(리눅스식 brk와 같아요). 넘치게 달라고 하면 NoMemory로 거절해요.
+/// (39단계) 16 MiB -> 256 MiB: 핵심판의 pkg가 23 MB짜리 Python 패키지를 메모리에 받아서 확인한 뒤 풀어요.
+pub const HEAP_MAX: u64 = 256 * 1024 * 1024;
 /// (11단계) 위치 독립 실행 파일(ELF 종류 ET_DYN)을 올리는 곳. 2 MiB 경계예요.
 /// 리눅스도 이런 파일을 0x5555_5555_4000 근처에 올려요. 그 흉내예요.
 pub const PIE_BASE: u64 = 0x0000_0055_5560_0000;

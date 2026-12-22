@@ -1,0 +1,5 @@
+# GNU nano 9.3 (ncurses를 안에 넣어서 terminfo 없이 화면을 그려요)
+name: nano
+version: 9.3
+description: GNU nano text editor
+file: bin/nano <- ../../c/ports/bin/nano

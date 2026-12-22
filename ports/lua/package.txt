@@ -1,0 +1,5 @@
+# Lua 5.4.6 (c/lua). @c/lua = cargo build가 musl로 만든 파일(없으면 c/prebuilt/lua)
+name: lua
+version: 5.4.6
+description: Lua 5.4 interpreter
+file: bin/lua <- @c/lua

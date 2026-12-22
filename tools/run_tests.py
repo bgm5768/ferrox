@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (38.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 38.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (39.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 39.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 38.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 39.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n38.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n39.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -2285,9 +2285,9 @@ print('allowed38', ask('www.allowed.test'), conn())
 def stage38_main(m, check, host_port=None):
     """(38단계) 프로세스별 권한: 정책 파일(읽기·쓰기·실행·접속), 커널이 지키고 뗄 수 없어요. 서비스는 www-data로."""
     out = m.run("ps -o pid,user,args | grep -E '[c]epoll|[h]ttpd|[t]lsd' | while read p u a; do echo $u $a; grep ^name /proc/$p/policy; done; head -2 /etc/motd") or ""
-    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 38",
+    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 39",
           len(re.findall(r"^www-data\s", out, re.M)) >= 3 and not re.search(r"^root ", out, re.M)
-          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 38" in out, out)
+          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 39" in out, out)
     out = m.run("wget -q -O - http://127.0.0.1:8080/ | head -c 20; echo; wget -q -O - http://127.0.0.1:8081/ | grep -c Hello") or ""
     check("policy: the sandboxed web and www services still answer", "hello from my_os" in out and out.strip().endswith("1"), out)
     m.run("echo top > /root/s38; chmod 600 /root/s38; ln -sf /root/s38 /tmp/l38; rm -f /tmp/h38 /tmp/w38")
@@ -2820,8 +2820,228 @@ def stage18_other_nics(mode, check, cpus):
         tapnet.down()
 
 
+# ---------------------------------------------------------------------------------------------
+# (39단계) 핵심판·전체판
+# ---------------------------------------------------------------------------------------------
+
+CORE_INITRD_BUDGET = 2_600_000   # 계획 문서의 39단계 목표: 핵심판 램디스크 2.6 MB 이하
+CORE_TOOLS = ("/bin/busybox", "/bin/pkg", "/bin/svd", "/bin/svc", "/bin/sandbox", "/bin/sntp", "/bin/cepoll",
+              "/bin/fsh", "/bin/http", "/bin/login", "/lib/ld-musl-x86_64.so.1")
+BIG_PROGRAMS = ("/usr/bin/python3", "/usr/bin/git", "/usr/bin/openssl", "/usr/bin/curl", "/bin/bash", "/usr/bin/sudo",
+                "/usr/bin/nano", "/usr/bin/coreutils", "/usr/sbin/dropbearmulti", "/usr/bin/mandoc")
+
+
+def image_paths():
+    out = subprocess.run(["cargo", "run", "-q", "--", "images", "list"], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    return dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+
+
+def stage39_images(check):
+    """(39단계) 빌드한 램디스크 세 개(핵심판, 전체판, 시험판)를 이 컴퓨터에서 열어 봐요."""
+    import size_report
+    paths = image_paths()
+    tests = size_report.test_programs()
+    core = {n: (m, z) for n, m, z in size_report.parse_initrd(paths["initrd_core"])}
+    full = {n: (m, z) for n, m, z in size_report.parse_initrd(paths["initrd_full"])}
+    boot = {n: (m, z) for n, m, z in size_report.parse_initrd(paths["initrd"])}
+    size = os.path.getsize(paths["initrd_core"])
+    check("profiles: the core initrd is at most 2.6 MB (%d bytes)" % size, size <= CORE_INITRD_BUDGET, str(size))
+    check("profiles: the core initrd has busybox, the Ferrox tools and the musl loader",
+          all(p in core for p in CORE_TOOLS), str([p for p in CORE_TOOLS if p not in core]))
+    check("profiles: the core initrd has none of the big programs (they come as packages)",
+          not any(p in core for p in BIG_PROGRAMS), str([p for p in BIG_PROGRAMS if p in core]))
+    check("profiles: the full initrd has all the big programs", all(p in full for p in BIG_PROGRAMS),
+          str([p for p in BIG_PROGRAMS if p not in full]))
+    in_core = sorted(n for n in core if size_report.group_of(n, tests) == "test programs")
+    in_full = sorted(n for n in full if size_report.group_of(n, tests) == "test programs")
+    check("profiles: no test programs in the two release initrds (%d test programs)" % len(tests),
+          not in_core and not in_full and len(tests) >= 30, str(in_core + in_full))
+    check("profiles: the test image (MYOS_TEST_IMAGE=1) is the full initrd plus the test programs",
+          paths.get("test_image") == "1" and all("/bin/" + t in boot for t in tests)
+          and set(boot) - set(full) == {"/bin/" + t for t in tests} | {"/lib/libgreet.so"}, str(sorted(set(boot) ^ set(full))[:20]))
+    # 빠진 프로그램을 가리키는 링크가 남으면 안 돼요(일부러 /disk를 가리키는 다섯 개만 빼고).
+    def dangling(entries, blob):
+        bad = []
+        for n, (mode, _) in entries.items():
+            if mode & 0o170000 == 0o120000:
+                t = blob[n]
+                t = t if t.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(n), t))
+                if not t.startswith("/disk/") and t not in entries:
+                    bad.append("%s -> %s" % (n, t))
+        return bad
+    targets = link_targets(paths["initrd_core"])
+    bad = dangling(core, targets)
+    check("profiles: every link in the core initrd points at something that is there (or at /disk)", not bad, str(bad[:10]))
+    ls = targets.get("/bin/ls", "")
+    check("profiles: core commands like ls, sort and date are busybox again (not GNU coreutils)",
+          all(targets.get(p) == "/bin/busybox" for p in ("/bin/ls", "/usr/bin/sort", "/bin/date")), ls)
+
+
+def link_targets(path):
+    """램디스크의 심볼릭 링크 -> 가리키는 곳"""
+    import struct
+    data = open(path, "rb").read()
+    (count,) = struct.unpack_from("<I", data, 8)
+    at, out = 12, {}
+    for _ in range(count):
+        (plen,) = struct.unpack_from("<H", data, at)
+        name = data[at + 2:at + 2 + plen].decode()
+        at += 2 + plen
+        mode, _u, _g, size = struct.unpack_from("<IIII", data, at)
+        at += 16
+        if mode & 0o170000 == 0o120000:
+            out[name] = data[at:at + size].decode()
+        at += size
+    return out
+
+
+def make_ports_repo():
+    """(39단계) 핵심판이 받을 큰 프로그램 패키지(ports/). 시험용 키 test-main으로 서명해요."""
+    repo = os.path.join(ROOT, "target", "test-repoports")
+    shutil.rmtree(repo, ignore_errors=True)
+    tool("ports", "--out", repo, "--serial", "39000", "--key", "test-main")
+    return repo
+
+
+def core_main(mode):
+    """(39단계) 핵심판 시험: python3 tools/run_tests.py core [bios|uefi|pvh]"""
+    os.environ["MYOS_PKG_KEYS"] = os.path.join(KEYS_DIR, "public")
+    os.environ["MYOS_SECRET_DIR"] = os.path.join(KEYS_DIR, "secret")
+    os.environ["MYOS_TEST_IMAGE"] = "1"
+    os.environ.pop("MYOS_PKG_KEY", None)
+    make_test_keys()
+    print("building...")
+    subprocess.run(["cargo", "build", "-q"], cwd=ROOT, check=True)
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append(ok)
+        print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + str(detail).replace("\n", "\n        ")))
+
+    stage39_images(check)
+    repo = make_ports_repo()
+    ports, servers = start_servers({"ports": repo})
+    www_port, www_body = start_http_server()
+    os.environ["MYOS_PROFILE"] = "core"
+    disk = os.path.join(ROOT, "target", "test-disk-core.img")
+    if os.path.exists(disk):
+        os.remove(disk)
+    m = Machine(mode, disk)
+    try:
+        if not m.boot() or not m.wait_for(r"TCP 포트 8081", 0, 30):
+            print("the shell prompt never appeared. serial output:\n" + m.output()[-2000:])
+            sys.exit(1)
+        print("booted the core image (%s). running commands:" % mode)
+        out = m.run("cat /etc/ferrox/edition; uname -r; grep -E '^(root|user):' /etc/passwd | cut -d: -f7") or ""
+        check("core: /etc/ferrox/edition says core, uname 39.0-ferrox, root and user log in to ash (/bin/sh)",
+              out.split() == ["core", "39.0-ferrox", "/bin/sh", "/bin/sh"], out)
+        out = m.run("readlink /bin/ls; readlink /usr/bin/sort; ls --help 2>&1 | head -n 1") or ""
+        check("core: ls and sort are busybox", out.split()[:2] == ["/bin/busybox", "/bin/busybox"] and "BusyBox" in out, out)
+        out = m.run("for p in python3 git bash curl openssl sudo nano mandoc; do command -v $p || echo no-$p; done") or ""
+        check("core: no big programs before installing packages",
+              out.split() == ["no-" + p for p in ("python3", "git", "bash", "curl", "openssl", "sudo", "nano", "mandoc")], out)
+        out = m.run("seq 20 | sort -rn | head -n 3; echo hi > /disk/core.txt; cat /disk/core.txt") or ""
+        check("core: pipes and the disk work", out.split() == ["20", "19", "18", "hi"], out)
+        out = m.run("ping -c 2 10.0.2.2", timeout=20) or ""
+        check("core: ping -c 2 10.0.2.2", bool(re.search(r"[1-9]\d* packets received", out)), out)
+        out = m.run("svc") or ""
+        check("core: svd runs web, www and time; ssh and https are not in the core service list",
+              all(re.search(r"\b%s\b" % n, out) for n in ("web", "www", "time")) and not re.search(r"\b(ssh|https)\b", out), out)
+        got = retry(lambda: http_get_host(FWD_WEB)) or ""
+        got2 = retry(lambda: http_get_host(FWD_WWW)) or ""
+        check("core: the host reaches the web (cepoll) and www (busybox httpd) services",
+              "hello from my_os" in got and "Hello from my_os!" in got2, got[:200] + "\n" + got2[:200])
+        out = m.run("free -m | head -n 2") or ""
+        print("        (core, %s: %s)" % (mode, " ".join(out.split())))
+
+        # ---- 패키지로 받기 ----
+        m.run("pkg repo 10.0.2.2 %d" % ports["ports"])
+        out = m.run("pkg update") or ""
+        check("core pkg: the ports repository has 9 signed packages", "9 packages available" in out and "signature ok" in out, out)
+        out = m.run("pkg search") or ""
+        check("core pkg: pkg search lists python, git, curl, openssl, bash, nano, lua, pigz, ca-certs",
+              all(n in out for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs")), out)
+        out = m.run("pkg install python", timeout=600) or ""
+        check("core pkg: pkg install python pulls in ca-certs first, checks SHA-256 and signatures",
+              bool(re.search(r"will install 2 package\(s\)[^:]*: ca-certs \S+ python 3\.12\.3", out)) and "done." in out
+              and out.count("sha256 ok") == 2, out)
+        out = m.run("python3 -c \"import sys, json, sqlite3, ssl, hashlib, ctypes; print(sys.prefix, json.dumps(sum(range(10))), "
+                    "ssl.OPENSSL_VERSION.split()[1], hashlib.sha256(b'ferrox').hexdigest()[:8])\"", timeout=120) or ""
+        want = "/disk 45 3.5.5 " + __import__("hashlib").sha256(b"ferrox").hexdigest()[:8]
+        check("core pkg: python3 from /disk runs (prefix /disk, json, sqlite3, ssl, hashlib, ctypes)", want in out, out)
+        out = m.run("python3 -c \"import ssl; c = ssl.create_default_context(); print(c.cert_store_stats()['x509_ca'])\"", timeout=60) or ""
+        check("core pkg: Python's ssl finds the 112 root certificates of the ca-certs package", out.strip() == "112", out)
+        out = m.run("pip --version", timeout=120) or ""
+        check("core pkg: pip 24.0 runs from /disk/lib/python3.12/site-packages", "pip 24.0 from /disk/lib/python3.12/site-packages/pip.zip" in out, out)
+        out = m.run("pkg install git", timeout=600) or ""
+        check("core pkg: pkg install git", "done." in out, out)
+        out = m.run("cd /tmp && git init -q r && cd r && echo hi > a && git add a && git -c user.email=t@t -c user.name=t commit -qm one "
+                    "&& git log --oneline | wc -l && git branch --show-current; cd /", timeout=60) or ""
+        check("core pkg: git init, add, commit, log (default branch main from the package's /etc/gitconfig)", out.split() == ["1", "main"], out)
+        for name in ("curl", "openssl", "bash", "nano", "lua", "pigz"):
+            out = m.run("pkg install %s" % name, timeout=300) or ""
+            check("core pkg: pkg install %s" % name, "done." in out or "already installed" in out, out)
+        out = m.run("curl -s http://10.0.2.2:%d/hello.txt | head -n 2" % www_port, timeout=60) or ""
+        check("core pkg: curl fetches from the host", out.split("\n")[:2] == www_body.split("\n")[:2], out)
+        out = m.run("openssl version; openssl rand -hex 4 | wc -c; bash -c 'echo bash ${BASH_VERSION%%.*}'; lua -e 'print(2^10)'; "
+                    "seq 1000 | pigz | pigz -d | wc -l; nano --version | head -n 1", timeout=60) or ""
+        check("core pkg: openssl, bash, lua, pigz and nano run from /disk/bin",
+              "OpenSSL 3.5.5" in out and "\n9\n" in out and "bash 5" in out and "1024.0" in out and "\n1000\n" in out
+              and "nano, version 9.3" in out, out)
+        out = m.run("pkg list") or ""
+        check("core pkg: pkg list shows the 9 packages",
+              all(re.search(r"\b%s\s+\d" % n, out) for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs")), out)
+        m.run("sync")
+    finally:
+        m.quit()
+
+    m = Machine(mode, disk)
+    try:
+        m.boot()
+        out = m.run("python3 -c 'print(6 * 7)'; git --version; cat /disk/core.txt", timeout=120) or ""
+        check("core after a reboot: the packages are still there (python3, git) and so is the disk file",
+              out.split()[:1] == ["42"] and "git version 2.43.0" in out and out.split()[-1:] == ["hi"], out)
+        out = m.run("pkg remove python && hash -r && { command -v python3 || echo gone; }", timeout=120) or ""
+        check("core: pkg remove python takes python3 away again", "removed python 3.12.3" in out and "gone" in out, out)
+    finally:
+        m.quit()
+        for p in servers:
+            p.terminate()
+
+    # 부팅 시간: 핵심판과 전체판을 microvm으로 (숫자는 보여 주기만 해요. 시험 기준은 22단계의 예산)
+    import boot_time
+    for profile in ("core", "full"):
+        os.environ["MYOS_PROFILE"] = profile
+        login, kernel, mem, ok, out = boot_time.measure("microvm", 1)
+        check("boot: the %s image boots on microvm (PVH) to the login prompt" % profile, ok == 1, out[-800:])
+        if ok:
+            print("        (%s, microvm, %s: login %.3f s, kernel %.1f ms, memory in use %.1f MiB)"
+                  % (profile, boot_time.accel(), login, kernel, mem / 1024))
+    os.environ.pop("MYOS_PROFILE", None)
+    passed = sum(results)
+    print("%d / %d passed" % (passed, len(results)))
+    sys.exit(0 if passed == len(results) else 1)
+
+
+def http_get_host(port):
+    s = socket.create_connection(("127.0.0.1", port), 5)
+    s.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+    s.settimeout(5)
+    data = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    text = data.decode("utf-8", "replace")
+    return text if "200" in text.split("\n")[0] else None
+
+
 def main():
     argv = sys.argv[1:]
+    if argv[:1] == ["core"]:
+        return core_main(argv[1] if len(argv) > 1 else "bios")
     shots = None
     if "--shots" in argv:
         i = argv.index("--shots")
@@ -2835,6 +3055,9 @@ def main():
     os.environ.pop("MYOS_PKG_KEY", None)
     key_ids = make_test_keys()
 
+    # (39단계) 시험 프로그램(chello, cthread, forktest ...)이 든 시험판으로 켜요. 배포 이미지에는 없어요.
+    os.environ["MYOS_TEST_IMAGE"] = "1"
+    os.environ.pop("MYOS_PROFILE", None)
     print("building...")
     subprocess.run(["cargo", "build", "-q"], cwd=ROOT, check=True)
     disk = os.path.join(ROOT, "target", "test-disk.img")
@@ -3171,6 +3394,7 @@ def main():
     stage29_tests(check)
     stage30_tests(check)
     stage32_tests(check)
+    stage39_images(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

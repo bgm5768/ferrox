@@ -4,6 +4,8 @@
     python3 tools/pkgtool.py keygen NAME          서명 키 한 쌍 만들기 (10단계)
     python3 tools/pkgtool.py all                  packages/의 모든 조리법으로 패키지를 만들고 서명하고 repo/INDEX까지 만들기
     python3 tools/pkgtool.py build packages/calc  패키지 하나 만들고 서명 (--out 폴더, --version 1.2.0 으로 버전 바꾸기)
+    python3 tools/pkgtool.py ports                (39단계) ports/의 큰 프로그램(python, git, curl ...)을 패키지로, repo-ports/에
+                                                  핵심판에서 pkg install python 하려고 만들어요. 이름을 주면 그것만(ports python git)
     python3 tools/pkgtool.py index repo           repo 폴더의 .mpk들로 INDEX를 다시 만들고 서명
     python3 tools/pkgtool.py sign FILE...         파일 하나하나에 서명(FILE.sig)만 다시 하기
     python3 tools/pkgtool.py verify repo          INDEX, 패키지, 서명을 모두 검사 (FILE...을 줘도 돼요)
@@ -297,6 +299,22 @@ def read_recipe(folder):
     return info
 
 
+_C_BUILD = []
+
+
+def c_build_dir():
+    """(39단계) cargo build가 C 프로그램을 만든 폴더(`cargo run -- images list`의 c_build)."""
+    if not _C_BUILD:
+        import subprocess
+        try:
+            out = subprocess.run(["cargo", "run", "-q", "--", "images", "list"], cwd=ROOT, capture_output=True, text=True).stdout
+            paths = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+            _C_BUILD.append(paths.get("c_build", ""))
+        except OSError:
+            _C_BUILD.append("")
+    return _C_BUILD[0]
+
+
 def build(folder, out_dir, version=None, keys=None):
     info = read_recipe(folder)
     if version:
@@ -307,7 +325,14 @@ def build(folder, out_dir, version=None, keys=None):
     for dest, src in info["files"]:
         if not valid_path(dest):
             fail("%s: unsafe or invalid install path '%s'" % (folder, dest))
-        if src.startswith("@"):
+        if src.startswith("@c/"):
+            # (39단계) @c/이름 = cargo build가 musl로 만든 C 프로그램(c-build 폴더). 없으면 c/prebuilt/이름.
+            src_path = os.path.join(c_build_dir(), src[3:])
+            if not os.path.exists(src_path):
+                src_path = os.path.join(ROOT, "c", "prebuilt", src[3:])
+            if not os.path.exists(src_path):
+                fail("%s: C program '%s' is not built. run `cargo build` in %s first" % (folder, src[3:], ROOT))
+        elif src.startswith("@"):
             src_path = os.path.join(USER_BIN, src[1:])
             if not os.path.exists(src_path):
                 fail("%s: user program '%s' is not built. run `cargo build` in %s first" % (folder, src[1:], ROOT))
@@ -517,6 +542,15 @@ def main():
         for name in sorted(os.listdir(pk)):
             if os.path.isdir(os.path.join(pk, name)):
                 build(os.path.join(pk, name), out, None, keys)
+        index(out, keys)
+    elif cmd == "ports":
+        # (39단계) 핵심판용 큰 프로그램 패키지: ports/의 조리법(python, git, curl, openssl, bash, nano, lua, pigz, ca-certs)
+        keys = signing_keys()
+        pk = os.path.join(ROOT, "ports")
+        out = OPTS.get("--out", os.path.join(ROOT, "repo-ports"))
+        names = rest or sorted(n for n in os.listdir(pk) if os.path.isdir(os.path.join(pk, n)))
+        for name in names:
+            build(os.path.join(pk, name), out, None, keys)
         index(out, keys)
     elif cmd == "sign":
         keys = signing_keys()

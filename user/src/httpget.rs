@@ -65,6 +65,11 @@ pub fn get(ip: Ipv4, port: u16, path: &str, max_size: usize, mut progress: impl 
             if let Some(i) = find(&raw, b"\r\n\r\n") {
                 header_end = Some(i + 4);
                 length = content_length(&raw[..i]);
+                // (39단계) 크기를 알면 한 번에 잡아 둬요. 그러지 않으면 Vec이 두 배씩 자라며 옛 칸을 복사해서
+                // 23 MB짜리 패키지에 잠깐 50 MB 넘게 써요.
+                if let Some(len) = length.filter(|&l| l <= max_size) {
+                    raw.reserve_exact((i + 4 + len).saturating_sub(raw.len()));
+                }
             }
         }
         if let Some(h) = header_end {
@@ -82,7 +87,9 @@ pub fn get(ip: Ipv4, port: u16, path: &str, max_size: usize, mut progress: impl 
     }
     let h = header_end.ok_or(GetError::BadResponse)?;
     let status = parse_status(&raw[..h]).ok_or(GetError::BadResponse)?;
-    let body = raw.split_off(h);
+    // 머리말만 앞에서 지워요(split_off는 몸통을 새 칸에 통째로 복사해요).
+    raw.drain(..h);
+    let body = raw;
     if let Some(expected) = length {
         if body.len() < expected {
             return Err(GetError::Truncated { expected, got: body.len() });

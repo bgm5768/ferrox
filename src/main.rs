@@ -6,6 +6,10 @@
 //!   cargo run -- bios              옛 BIOS로 부팅 (QEMU에 들어 있는 SeaBIOS)
 //!   cargo run -- uefi -display none   맨 앞 낱말 뒤의 것은 QEMU에 그대로 넘겨요
 //!   cargo run -- images            QEMU를 띄우지 않고 이미지 경로만 알려 줘요(USB에 쓸 때)
+//!
+//! (39단계) 이미지는 두 가지예요. 환경 변수 MYOS_PROFILE로 골라요(bios, uefi, pvh, microvm 모두).
+//!   MYOS_PROFILE=full   전체판(기본): bash, coreutils, Python, git, OpenSSL, curl, ssh, sudo, man ...
+//!   MYOS_PROFILE=core   핵심판: busybox와 Ferrox 도구만. 큰 프로그램은 서명된 패키지로 받아요(pkg install python ...).
 //!   cargo run -- pvh               (22단계) 펌웨어·부트로더 없이 커널 파일을 바로 켜요(QEMU -kernel, PVH).
 //!                                  장치는 bios/uefi와 같아요(ATA 데이터 디스크, virtio-net, CPU 4개).
 //!   cargo run -- microvm           (22단계) Firecracker처럼 장치가 아주 적은 QEMU microvm 기계로 PVH 부팅.
@@ -46,10 +50,31 @@ use std::process::{exit, Command};
 
 mod mkmyfs;
 
-const UEFI_IMAGE: &str = env!("UEFI_IMAGE");
-const BIOS_IMAGE: &str = env!("BIOS_IMAGE");
+// (39단계) 이미지는 두 벌이에요: 전체판(기본)과 핵심판(MYOS_PROFILE=core). 커널 파일(VMLINUX)은 같아요.
+const UEFI_FULL: &str = env!("UEFI_IMAGE");
+const BIOS_FULL: &str = env!("BIOS_IMAGE");
+const UEFI_CORE: &str = env!("UEFI_IMAGE_CORE");
+const BIOS_CORE: &str = env!("BIOS_IMAGE_CORE");
+const INITRD_FULL_BOOT: &str = env!("INITRD");
+const INITRD_CORE: &str = env!("INITRD_CORE");
+const INITRD_FULL: &str = env!("INITRD_FULL");
 const VMLINUX: &str = env!("VMLINUX");
-const INITRD: &str = env!("INITRD");
+
+/// (39단계) MYOS_PROFILE=core면 핵심판, 아니면 전체판(시험할 때는 시험 프로그램이 든 시험판).
+fn core_profile() -> bool {
+    match env::var("MYOS_PROFILE").as_deref() {
+        Ok("core") => true,
+        Ok("full") | Ok("") | Err(_) => false,
+        Ok(other) => {
+            eprintln!("[run] MYOS_PROFILE은 core 또는 full이에요(지금: {}). 전체판으로 켜요.", other);
+            false
+        }
+    }
+}
+
+fn pick(core: &'static str, full: &'static str) -> &'static str {
+    if core_profile() { core } else { full }
+}
 
 /// 데이터 디스크(5단계부터) 크기: 4 MiB
 const DISK_IMAGE_SIZE: u64 = 64 * 1024 * 1024; // (19단계) 4 MiB → 64 MiB
@@ -81,11 +106,23 @@ fn main() {
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
     if mode == "images" {
-        println!("UEFI 이미지: {}", UEFI_IMAGE);
-        println!("BIOS 이미지: {}", BIOS_IMAGE);
+        // (39단계) `cargo run -- images list`: 도구(tools/size_report.py)가 읽는 이름=경로 줄
+        if args.first().map(String::as_str) == Some("list") {
+            for (k, v) in [("uefi", UEFI_FULL), ("bios", BIOS_FULL), ("uefi_core", UEFI_CORE), ("bios_core", BIOS_CORE),
+                           ("kernel", env!("KERNEL_ELF")), ("vmlinux", VMLINUX), ("initrd", INITRD_FULL_BOOT),
+                           ("initrd_full", INITRD_FULL), ("initrd_core", INITRD_CORE), ("c_build", env!("C_BUILD_DIR")), ("test_image", env!("MYOS_TEST_IMAGE"))] {
+                println!("{}={}", k, v);
+            }
+            return;
+        }
+        println!("전체판 UEFI 이미지: {}", UEFI_FULL);
+        println!("전체판 BIOS 이미지: {}", BIOS_FULL);
+        println!("핵심판 UEFI 이미지: {}", UEFI_CORE);
+        println!("핵심판 BIOS 이미지: {}", BIOS_CORE);
         println!("커널 ELF:    {}", env!("KERNEL_ELF"));
         println!("PVH 커널:    {}", VMLINUX);
-        println!("램디스크:    {}", INITRD);
+        println!("램디스크:    {} (전체판{})", INITRD_FULL_BOOT, if env!("MYOS_TEST_IMAGE") == "1" { ", 시험 프로그램 포함" } else { "" });
+        println!("핵심판 램디스크: {}", INITRD_CORE);
         return;
     }
 
@@ -112,9 +149,9 @@ fn main() {
     let qemu = env::var("QEMU").unwrap_or_else(|_| "qemu-system-x86_64".into());
     let mut cmd = Command::new(&qemu);
     let image = match mode.as_str() {
-        "bios" => BIOS_IMAGE,
+        "bios" => pick(BIOS_CORE, BIOS_FULL),
         "pvh" | "microvm" => VMLINUX,
-        _ => UEFI_IMAGE,
+        _ => pick(UEFI_CORE, UEFI_FULL),
     };
     let kvm = use_kvm();
     let root = root_image(&project, &mode);
@@ -141,7 +178,7 @@ fn main() {
         cmd.args(["-M", &format!("microvm,x-option-roms={roms},isa-serial=on,rtc=on,pit={legacy},pic={legacy},acpi={acpi},pcie=off"), "-nodefaults", "-no-user-config"]);
         cmd.args(["-kernel", VMLINUX]);
         if root.is_none() {
-            cmd.args(["-initrd", INITRD]);
+            cmd.args(["-initrd", pick(INITRD_CORE, INITRD_FULL_BOOT)]);
         }
         cmd.args(["-m", &env::var("MYOS_MEM").unwrap_or_else(|_| "512M".into())]);
         cmd.args(["-serial", "stdio"]);
@@ -168,7 +205,7 @@ fn main() {
         }
         add_cpu(&mut cmd, &args, kvm);
         cmd.args(&args);
-        eprintln!("[run] microvm으로 바로 켜기(PVH){}: {}", if kvm { ", KVM" } else { "" }, VMLINUX);
+        eprintln!("[run] microvm으로 바로 켜기(PVH){}{}: {}", if kvm { ", KVM" } else { "" }, if core_profile() { ", 핵심판" } else { "" }, VMLINUX);
         let status = cmd.status().unwrap_or_else(|e| {
             eprintln!("[run] {}를 실행할 수 없어요: {}", qemu, e);
             exit(1);
@@ -202,7 +239,7 @@ fn main() {
         match &root {
             Some((img, ro)) => add_root_drive(&mut cmd, img, *ro, "virtio-blk-pci"),
             None => {
-                cmd.args(["-initrd", INITRD]);
+                cmd.args(["-initrd", pick(INITRD_CORE, INITRD_FULL_BOOT)]);
             }
         }
     } else {
@@ -234,7 +271,7 @@ fn main() {
     // 나머지 인자는 QEMU에 그대로 넘겨요.
     cmd.args(&args);
 
-    eprintln!("[run] {} 이미지로 부팅{}: {}", mode.to_uppercase(), if kvm { ", KVM" } else { "" }, image);
+    eprintln!("[run] {} 이미지로 부팅{}{}: {}", mode.to_uppercase(), if kvm { ", KVM" } else { "" }, if core_profile() { ", 핵심판" } else { "" }, image);
     let status = cmd.status().unwrap_or_else(|e| {
         eprintln!("[run] {}를 실행할 수 없어요: {}. QEMU를 설치했는지 확인하세요(README의 \"준비물\").", qemu, e);
         exit(1);
@@ -258,7 +295,7 @@ fn root_image(project: &Path, mode: &str) -> Option<(PathBuf, bool)> {
     // initrd는 빌드할 때마다 다시 써지므로 시각이 아니라 내용(FNV-1a)으로 봐요. 내용이 같으면 이미지를 그대로 둬서
     // 디스크 루트에 쓴 파일이 다음 부팅에도 남아요. MYOS_ROOT_FRESH=1이면 새로 만들어요.
     let stamp_path = img.with_extension("img.src");
-    let stamp = fs::read(INITRD).map(|d| {
+    let stamp = fs::read(pick(INITRD_CORE, INITRD_FULL_BOOT)).map(|d| {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in &d {
             h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
@@ -271,7 +308,7 @@ fn root_image(project: &Path, mode: &str) -> Option<(PathBuf, bool)> {
     if stale {
         let mib: u64 = env::var("MYOS_ROOT_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         let t = std::time::Instant::now();
-        match mkmyfs::build(Path::new(INITRD), &img, mib * 1024 * 1024) {
+        match mkmyfs::build(Path::new(pick(INITRD_CORE, INITRD_FULL_BOOT)), &img, mib * 1024 * 1024) {
             Ok((files, blocks)) => {
                 if let Ok(st) = &stamp {
                     let _ = fs::write(&stamp_path, st);

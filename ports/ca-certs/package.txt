@@ -1,0 +1,6 @@
+# (39단계) 핵심판용 패키지. tools/pkgtool.py ports 가 이 폴더의 조리법을 모두 만들어요.
+# 모질라 루트 인증서 112개. 핵심판의 /etc/ssl/certs/ca-certificates.crt, /etc/ssl/cert.pem이 여기를 가리켜요.
+name: ca-certs
+version: 2026.11.30
+description: Mozilla root certificates for curl, git and Python (TLS)
+file: etc/ssl/certs/ca-certificates.crt <- ../../c/ports/bin/ca-certificates.crt

@@ -6,6 +6,9 @@ use crate::ata::{AtaDisk, AtaError};
 use crate::virtio_blk::VirtioBlk;
 use alloc::string::String;
 
+/// (39단계) ATA 명령 하나로 읽고 쓰는 섹터 수(한도는 255)
+const ATA_CHUNK: usize = 128;
+
 enum Kind {
     Ata(AtaDisk),
     Virtio(VirtioBlk),
@@ -41,14 +44,26 @@ impl Disk {
 
     pub fn read_sectors(&self, lba: u32, buf: &mut [u8]) -> Result<(), AtaError> {
         match &self.kind {
-            Kind::Ata(d) => d.read_sectors(lba, buf),
+            // (39단계) ATA 명령 하나는 255섹터까지예요. 32단계의 미리 읽기(블록 32개 = 256섹터)가 IDE 디스크에서
+            // OutOfRange(I/O error)로 실패해서, 큰 파일을 다시 켠 뒤 처음 읽으면 49152바이트에서 멈췄어요. 128섹터씩 나눠요.
+            Kind::Ata(d) => {
+                for (i, part) in buf.chunks_mut(ATA_CHUNK * crate::ata::SECTOR_SIZE).enumerate() {
+                    d.read_sectors(lba + (i * ATA_CHUNK) as u32, part)?;
+                }
+                Ok(())
+            }
             Kind::Virtio(d) => d.read_sectors(lba as u64, buf),
         }
     }
 
     pub fn write_sectors(&self, lba: u32, buf: &[u8]) -> Result<(), AtaError> {
         match &self.kind {
-            Kind::Ata(d) => d.write_sectors(lba, buf),
+            Kind::Ata(d) => {
+                for (i, part) in buf.chunks(ATA_CHUNK * crate::ata::SECTOR_SIZE).enumerate() {
+                    d.write_sectors(lba + (i * ATA_CHUNK) as u32, part)?;
+                }
+                Ok(())
+            }
             Kind::Virtio(d) => d.write_sectors(lba as u64, buf),
         }
     }

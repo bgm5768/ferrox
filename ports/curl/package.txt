@@ -1,0 +1,6 @@
+# curl 8.23.0 + mbedTLS 3.6.7
+name: curl
+version: 8.23.0
+description: curl, transfers files with http, https, ftp
+depends: ca-certs
+file: bin/curl <- ../../c/ports/bin/curl

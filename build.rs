@@ -356,26 +356,28 @@ fn main() {
     if keys == 0 {
         println!("cargo:warning=no package signing keys in {}: pkg will refuse every repository. make one: python3 tools/pkgtool.py keygen NAME", keys_dir.display());
     }
-    // 폴더 항목이 그 안의 파일보다 먼저 오도록 경로 순서(BTreeMap)대로 써요.
-    let mut image = Vec::new();
-    image.extend_from_slice(b"MYOSINI2");
-    image.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (path, e) in &entries {
-        image.extend_from_slice(&(path.len() as u16).to_le_bytes());
-        image.extend_from_slice(path.as_bytes());
-        for n in [e.mode, e.uid, e.gid, e.data.len() as u32] {
-            image.extend_from_slice(&n.to_le_bytes());
-        }
-        image.extend_from_slice(&e.data);
-    }
-    // (30단계) 끝에 0을 붙여 크기를 4 KiB의 배수보다 조금 크게(남는 자리 2 KiB 이상) 맞춰요. QEMU microvm(PVH, acpi=on)은
-    // initrd를 RAM 맨 위 4 KiB 경계에 붙여 올리는데, 펌웨어가 그 맨 위 몇백 바이트에 ACPI 표를 먼저 써 둬요.
-    // 크기에 따라 initrd 끝이 MADT를 덮어서 CPU를 하나만 찾았어요. 항목 수를 앞에 적으니 끝의 0은 읽지 않아요.
-    while image.len() % 4096 == 0 || image.len() % 4096 > 2048 {
-        image.push(0);
-    }
-    let initrd = out_dir.join("initrd.img");
-    fs::write(&initrd, &image).expect("could not write initrd.img");
+    // --- (39단계) 세 가지 램디스크 ------------------------------------------------
+    // 지금까지 모은 entries는 "모든 것"이에요(배포 프로그램 + 시험 프로그램).
+    //   전체판(full)  = 모든 것 - 시험 프로그램.            배포하는 큰 이미지(Python, git, OpenSSL ...)
+    //   핵심판(core)  = busybox + Ferrox 도구 + 설정만.     큰 프로그램은 서명된 pkg 패키지로 받아요(ports/).
+    //   시험판        = 모든 것.                              MYOS_TEST_IMAGE=1일 때 전체판 자리에 들어가요(tools/run_tests.py).
+    println!("cargo:rerun-if-env-changed=MYOS_TEST_IMAGE");
+    let test_image = env::var("MYOS_TEST_IMAGE").map(|v| v == "1").unwrap_or(false);
+    let applets = fs::read_to_string(root.join("c/busybox/applets.txt")).unwrap_or_default();
+    entries.insert("/etc/ferrox/edition".to_string(), file(0o644, b"full\n".to_vec()));
+    let full = without_test_programs(&entries);
+    let core = core_profile(&full, &applets);
+    let initrd_full = out_dir.join("initrd-full.img");
+    let initrd_core = out_dir.join("initrd-core.img");
+    fs::write(&initrd_full, initrd_image(&full)).expect("could not write initrd-full.img");
+    fs::write(&initrd_core, initrd_image(&core)).expect("could not write initrd-core.img");
+    let initrd = if test_image {
+        let path = out_dir.join("initrd-test.img");
+        fs::write(&path, initrd_image(&entries)).expect("could not write initrd-test.img");
+        path
+    } else {
+        initrd_full.clone()
+    };
 
     // --- 3. 커널 -------------------------------------------------------------
     // 바깥 빌드가 release(`cargo run --release`)면 커널도 release로 빌드해요.
@@ -391,14 +393,17 @@ fn main() {
         .join("kernel");
 
     // --- 4. 부팅 디스크 이미지 --------------------------------------------------
-    let uefi_image = out_dir.join("my_os-uefi.img");
-    let bios_image = out_dir.join("my_os-bios.img");
-    let mut builder = bootloader::DiskImageBuilder::new(kernel.clone());
-    builder.set_ramdisk(initrd.clone());
-    builder.create_uefi_image(&uefi_image).expect("could not create the UEFI disk image");
-    builder.create_bios_image(&bios_image).expect("could not create the BIOS disk image");
-    println!("cargo:rustc-env=UEFI_IMAGE={}", uefi_image.display());
-    println!("cargo:rustc-env=BIOS_IMAGE={}", bios_image.display());
+    // (39단계) 전체판(또는 시험판)과 핵심판, 두 벌을 만들어요. 커널은 같은 파일이에요.
+    for (suffix, ramdisk, key) in [("", &initrd, ""), ("-core", &initrd_core, "_CORE")] {
+        let uefi_image = out_dir.join(format!("my_os{}-uefi.img", suffix));
+        let bios_image = out_dir.join(format!("my_os{}-bios.img", suffix));
+        let mut builder = bootloader::DiskImageBuilder::new(kernel.clone());
+        builder.set_ramdisk(ramdisk.clone());
+        builder.create_uefi_image(&uefi_image).expect("could not create the UEFI disk image");
+        builder.create_bios_image(&bios_image).expect("could not create the BIOS disk image");
+        println!("cargo:rustc-env=UEFI_IMAGE{}={}", key, uefi_image.display());
+        println!("cargo:rustc-env=BIOS_IMAGE{}={}", key, bios_image.display());
+    }
     println!("cargo:rustc-env=KERNEL_ELF={}", kernel.display());
 
     // --- 5. (22단계) VM 관리자가 바로 켜는 커널 파일(PVH) ------------------------------------
@@ -411,7 +416,172 @@ fn main() {
     fs::write(&vmlinux, &elf).expect("could not write ferrox-vmlinux");
     println!("cargo:rustc-env=VMLINUX={}", vmlinux.display());
     println!("cargo:rustc-env=INITRD={}", initrd.display());
+    println!("cargo:rustc-env=INITRD_CORE={}", initrd_core.display());
+    println!("cargo:rustc-env=C_BUILD_DIR={}", out_dir.join("c-build").display());
+    println!("cargo:rustc-env=INITRD_FULL={}", initrd_full.display());
+    println!("cargo:rustc-env=MYOS_TEST_IMAGE={}", if test_image { "1" } else { "0" });
 }
+
+/// (39단계) 시험에만 쓰는 프로그램. 배포 이미지(전체판, 핵심판)에는 넣지 않고 시험판(MYOS_TEST_IMAGE=1)에만 넣어요.
+/// /bin/<이름>이에요. libgreet.so는 cdynlib이 쓰는 시험용 공유 라이브러리예요.
+pub const TEST_PROGRAMS: &[&str] = &[
+    // Rust 사용자 프로그램
+    "hello", "counter", "bad", "udpsend", "udpecho", "forktest",
+    // c/programs의 시험 프로그램
+    "cconn", "ccrash", "cdlopen", "cdynamic", "cdynlib", "ceventfd", "cfile", "chello", "chttpget", "cinfo", "clinux",
+    "cmem", "cnettest", "cproc", "cpty", "csched", "csecure", "cshm", "csignal", "csmp", "cstress", "ctcpserve",
+    "cthread", "ctime", "cudpecho", "cunix",
+];
+const TEST_FILES: &[&str] = &["/lib/libgreet.so"];
+
+/// (39단계) 핵심판에서 빼는 것: 큰 리눅스 프로그램(c/ports)과 그 설정·설명서. 핵심판에서는 `pkg install`로 받아요
+/// (ports/ 폴더의 조리법, tools/pkgtool.py ports). 이 이름을 가리키던 링크(/usr/bin/man, /bin/ls -> coreutils ...)는
+/// core_profile이 따라서 지우거나 busybox로 바꿔요.
+const FULL_ONLY: &[&str] = &[
+    "/bin/bash", "/bin/lua", "/bin/pigz",
+    "/usr/bin/nano", "/usr/bin/mandoc", "/usr/bin/sudo", "/usr/sbin/visudo", "/usr/sbin/dropbearmulti",
+    "/usr/bin/curl", "/usr/sbin/tlsd", "/usr/bin/openssl", "/usr/bin/git", "/usr/bin/python3", "/usr/bin/coreutils",
+    "/usr/bin/pip", "/usr/bin/pip3", "/usr/bin/pip3.12",
+    // 그 프로그램들만 쓰는 설정과 시작 스크립트
+    "/etc/sudoers", "/etc/pip.conf", "/etc/gitconfig", "/sbin/sshd-start", "/sbin/https-start",
+    "/etc/ferrox/policy/https.policy",
+];
+/// 이 폴더 아래는 통째로 빼요.
+const FULL_ONLY_DIRS: &[&str] = &[
+    "/usr/lib/python3.12", "/usr/lib/python312.zip", "/usr/libexec", "/usr/share/man", "/usr/share/git-core",
+    "/etc/ssl", "/var/db/sudo",
+];
+
+/// 램디스크 파일 하나로 묶어요(형식은 맨 위 설명).
+fn initrd_image(entries: &BTreeMap<String, Entry>) -> Vec<u8> {
+    // 폴더 항목이 그 안의 파일보다 먼저 오도록 경로 순서(BTreeMap)대로 써요.
+    let mut image = Vec::new();
+    image.extend_from_slice(b"MYOSINI2");
+    image.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (path, e) in entries {
+        image.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        image.extend_from_slice(path.as_bytes());
+        for n in [e.mode, e.uid, e.gid, e.data.len() as u32] {
+            image.extend_from_slice(&n.to_le_bytes());
+        }
+        image.extend_from_slice(&e.data);
+    }
+    // (30단계) 끝에 0을 붙여 크기를 4 KiB의 배수보다 조금 크게(남는 자리 2 KiB 이상) 맞춰요. QEMU microvm(PVH, acpi=on)은
+    // initrd를 RAM 맨 위 4 KiB 경계에 붙여 올리는데, 펌웨어가 그 맨 위 몇백 바이트에 ACPI 표를 먼저 써 둬요.
+    // 크기에 따라 initrd 끝이 MADT를 덮어서 CPU를 하나만 찾았어요. 항목 수를 앞에 적으니 끝의 0은 읽지 않아요.
+    while image.len() % 4096 == 0 || image.len() % 4096 > 2048 {
+        image.push(0);
+    }
+    image
+}
+
+fn clone_entry(e: &Entry) -> Entry {
+    Entry { mode: e.mode, uid: e.uid, gid: e.gid, data: e.data.clone() }
+}
+
+fn link(target: &str) -> Entry {
+    Entry { mode: S_IFLNK | 0o777, uid: 0, gid: 0, data: target.as_bytes().to_vec() }
+}
+
+/// (39단계) 전체판: 시험 프로그램만 뺀 것.
+fn without_test_programs(all: &BTreeMap<String, Entry>) -> BTreeMap<String, Entry> {
+    all.iter()
+        .filter(|(p, _)| !TEST_FILES.contains(&p.as_str()) && !p.strip_prefix("/bin/").map(|n| TEST_PROGRAMS.contains(&n)).unwrap_or(false))
+        .map(|(p, e)| (p.clone(), clone_entry(e)))
+        .collect()
+}
+
+/// 링크가 가리키는 경로(상대 경로면 링크가 있는 폴더 기준). 끝까지 따라가 진짜 항목이 있는지 봐요.
+fn link_target_exists(map: &BTreeMap<String, Entry>, path: &str) -> bool {
+    let mut at = path.to_string();
+    for _ in 0..16 {
+        let Some(e) = map.get(&at) else { return false };
+        if e.mode & 0o170000 != S_IFLNK {
+            return true;
+        }
+        let t = String::from_utf8_lossy(&e.data).into_owned();
+        at = if t.starts_with('/') { t } else { format!("{}/{}", &at[..at.rfind('/').unwrap_or(0)], t) };
+    }
+    false
+}
+
+/// (39단계) 핵심판: busybox, Ferrox 도구(pkg, svd, svc, sandbox, sntp, cepoll, fsh, http), musl 동적 로더, 설정.
+fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<String, Entry> {
+    let mut core: BTreeMap<String, Entry> = full.iter()
+        .filter(|(p, _)| !FULL_ONLY.contains(&p.as_str()))
+        .filter(|(p, _)| !FULL_ONLY_DIRS.iter().any(|d| p.as_str() == *d || p.starts_with(&format!("{}/", d))))
+        .map(|(p, e)| (p.clone(), clone_entry(e)))
+        .collect();
+    // 빠진 프로그램을 가리키던 링크를 지워요(/usr/bin/man, /usr/bin/bash, /bin/ls -> /usr/bin/coreutils ...).
+    let dangling: Vec<String> = core.iter()
+        .filter(|(p, e)| e.mode & 0o170000 == S_IFLNK && !link_target_exists(&core, p))
+        .map(|(p, _)| p.clone())
+        .collect();
+    for p in dangling {
+        core.remove(&p);
+    }
+    // GNU coreutils가 맡던 이름(ls, sort, date ...)은 다시 busybox가 맡아요. build.rs 위쪽 busybox 단계와 같은 규칙이에요.
+    if core.contains_key("/bin/busybox") {
+        let real: Vec<String> = core.iter()
+            .filter(|(p, e)| e.mode & 0o170000 == S_IFREG && ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"].iter().any(|d| p.starts_with(d)))
+            .map(|(p, _)| p.rsplit('/').next().unwrap().to_string())
+            .collect();
+        for line in applets.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let path = format!("/{}", line.trim_start_matches('/'));
+            let name = path.rsplit('/').next().unwrap();
+            // bash는 busybox의 ash 별명이에요. 핵심판에서는 그 이름을 bash 패키지(/disk/bin/bash)에 남겨 둬요.
+            if real.iter().any(|r| r == name) || FSH_COMMANDS.contains(&name) || core.contains_key(&path) || name == "bash" {
+                continue;
+            }
+            core.insert(path, link("/bin/busybox"));
+        }
+    }
+    // 로그인 셸은 bash 대신 busybox ash(/bin/sh)예요.
+    for name in ["/etc/passwd", "/etc/shells"] {
+        if let Some(e) = core.get_mut(name) {
+            let text = String::from_utf8_lossy(&e.data).into_owned();
+            let text = if name == "/etc/passwd" {
+                text.replace(":/bin/bash\n", ":/bin/sh\n")
+            } else {
+                text.lines().filter(|l| *l != "/bin/bash").map(|l| format!("{}\n", l)).collect()
+            };
+            e.data = text.into_bytes();
+        }
+    }
+    // 서비스 목록에서 핵심판에 없는 프로그램의 줄(ssh, https)을 빼요. 패키지로 받은 뒤 /disk/etc/services에 적으면 돼요.
+    if let Some(e) = core.get_mut("/etc/services") {
+        let text = String::from_utf8_lossy(&e.data).into_owned();
+        let kept: String = text.lines()
+            .filter(|l| !(l.starts_with("ssh ") || l.starts_with("https ")))
+            .map(|l| format!("{}\n", l))
+            .collect();
+        e.data = kept.into_bytes();
+    }
+    if let Some(e) = core.get_mut("/etc/motd") {
+        e.data = CORE_MOTD.as_bytes().to_vec();
+    }
+    // 인증서는 ca-certs 패키지가 /disk/etc/ssl에 깔아요. curl, git, Python이 찾는 자리에서 거기로 이어 둬요.
+    core.insert("/etc/ssl".to_string(), Entry { mode: S_IFDIR | 0o755, uid: 0, gid: 0, data: Vec::new() });
+    core.insert("/etc/ssl/certs".to_string(), Entry { mode: S_IFDIR | 0o755, uid: 0, gid: 0, data: Vec::new() });
+    core.insert("/etc/ssl/certs/ca-certificates.crt".to_string(), link("/disk/etc/ssl/certs/ca-certificates.crt"));
+    core.insert("/etc/ssl/cert.pem".to_string(), link("certs/ca-certificates.crt"));
+    // openssl 패키지의 설정, git 패키지의 /etc/gitconfig(기본 가지 이름 main)도 같은 방식이에요.
+    core.insert("/etc/ssl/openssl.cnf".to_string(), link("/disk/etc/ssl/openssl.cnf"));
+    core.insert("/etc/gitconfig".to_string(), link("/disk/etc/gitconfig"));
+    // git이 git init 때 보는 빈 서식 폴더(없으면 "templates not found" 경고를 찍어요)
+    for dir in ["/usr/share/git-core", "/usr/share/git-core/templates"] {
+        core.insert(dir.to_string(), Entry { mode: S_IFDIR | 0o755, uid: 0, gid: 0, data: Vec::new() });
+    }
+    core.insert("/etc/ferrox/edition".to_string(), file(0o644, b"core\n".to_vec()));
+    core
+}
+
+const CORE_MOTD: &str = "
+  Ferrox 39 core - a hobby OS written in Rust, made to host AI agents. (small edition)
+  Linux commands: busybox (ash, ls -al, vi, less, top, tar, wget, ...). More: pkg search
+  Big programs come as signed packages: pkg install python git curl bash nano lua
+  Sandbox a job: sandbox -f agent -- sh   Ferrox notes: cat /README.txt
+";
 
 /// (22단계) kernel/src/pvh.rs의 KERNEL_VIRT, KERNEL_PHYS와 같아야 해요.
 const PVH_KERNEL_VIRT: u64 = 0xffff_ffff_8000_0000;

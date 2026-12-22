@@ -1,0 +1,5 @@
+# GNU Bash 5.3 (정적 링크). 로그인 셸로 쓰려면: chsh 대신 /etc/passwd가 램디스크라, ~/.profile에 exec /disk/bin/bash -l
+name: bash
+version: 5.3
+description: GNU Bash shell
+file: bin/bash <- ../../c/ports/bin/bash
