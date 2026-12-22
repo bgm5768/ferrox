@@ -213,6 +213,11 @@ def unsigned_lines(out, **want):
     return audit_find(audit_lines(out), ev="unsigned", **want)
 
 
+def seams():
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "stage51_seams.py"), "rb") as f:
+        return f.read()
+
+
 def ptrace_ok(out):
     """cptrace가 실패 없이 끝난 횟수"""
     return 0 if re.search(r"^(FAIL|skip) ", out, re.M) else len(re.findall(r"^cptrace: [1-9]\d* ok, 0 fail", out, re.M))
@@ -331,6 +336,16 @@ cat /proc/signed
         out = m.run("cptrace @signed 0; cptrace seize strace attach; grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 20", 90) or ""
         check("%s: ptrace and process_vm_writev can look at another process but not change its memory or registers; what strace needs still works" % name,
               ptrace_ok(out) == 2 and bool(unsigned_lines(out, how="ptrace", mode="enforce", ret=-13)) and bool(unsigned_lines(out, how="process_vm_writev", ret=-13)), out)
+
+        # 48단계가 더한 길들(ATTACK보다 먼저: 그쪽은 python3까지 고쳐 버려요)
+        www.path("seams.py", seams())
+        out = m.run("wget -qO /tmp/seams.py %sseams.py; python3 /tmp/seams.py" % www.url, 90) or ""
+        r = Results(out)
+        files, memory = ("sendfile", "splice", "fallocate", "copy_file_range", "exchange", "xattr"), ("mremap-grow", "mremap-over", "madvise", "pkey_mprotect", "own-memory", "sealed-memfd", "shm")
+        check("%s: an image program changed with sendfile, splice, fallocate or copy_file_range is refused; trust follows the file when names are exchanged, and an xattr changes nothing" % name,
+              all(r[n][0] == 0 for n in files), out)
+        check("%s: no executable memory through mremap, madvise, pkey_mprotect, sealed memfds, shared memory or process_vm_writev to itself" % name,
+              all(r[n][0] == 0 for n in memory), out)
 
         out = www.run(m, "a51.sh", ATTACK + "grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 60\ncat /proc/signed\n", 180)
         r, st = Results(out), status(out)
@@ -538,6 +553,11 @@ t replaced /tmp/calc51 6*7; t renamed /tmp/c 6*7
               and r.refused("disk-poked", "tmp-poked") and "disk same size" in out and "tmp same size" in out, out)
         check("%s: the same for a write through a shared mapping, and for another file under the same name" % name,
               r.refused("mapped-poked", "replaced") and r["mapped-back"] == (0, "42") and r["renamed"] == (0, "42"), out)
+
+        www.path("seams.py", seams())
+        out = m.run("wget -qO /tmp/seams.py %sseams.py; cp /disk/bin/calc /tmp/race51; for f in /tmp/race51 /disk/bin/calc; do python3 /tmp/seams.py $f; done; calc '6*7'" % www.url, 90) or ""
+        check("%s: while another thread keeps changing a listed file and putting it back, an executable mapping holds the signed bytes or is refused, never the changed ones" % name,
+              len(re.findall(r"^race rc=0 ", out, re.M)) == 2 and re.search(r"^42$", out, re.M) is not None, out)
 
         out = www.run(m, "l51.sh", """cd /tmp
 for f in tool51 evil51 good.signed old.signed evil.signed other.signed shape.signed forged.signed test-other.pub; do wget -q %s$f; done
