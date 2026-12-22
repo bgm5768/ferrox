@@ -1795,6 +1795,9 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
 }
 
 /// (34단계) mmap의 몸통. file이 None이면 익명. SysV shmat도 이걸 불러요(숨은 램디스크 파일을 MAP_SHARED로).
+/// (45단계) 램디스크 파일의 MAP_PRIVATE를 복사 없이 나눠 붙인 페이지 수(부팅 뒤 모두)
+pub static PRIVATE_SHARED_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64) -> SysResult {
     mmap_file_as(addr, len, prot, flags, file, offset, prot & 2 == 0) // shmat(SHM_RDONLY)도 나중에 쓰기를 못 켜요.
 }
@@ -1893,6 +1896,35 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
         let size = vfs::size(file)? as u64;
         let mut page = start;
         let mut added = 0;
+        // (45단계) 램디스크 파일의 MAP_PRIVATE는 복사하지 않고 페이지 표(shm.rs의 CACHE)의 프레임을 나눠 붙여요.
+        // 동적 라이브러리(libcrypto.so 같은)를 여러 프로그램이 붙여도 프레임은 한 벌이에요. 쓰기 가능한 매핑은
+        // 읽기 전용 + copy-on-write로 붙여서, 처음 쓸 때 그 페이지만 자기 복사본으로 갈라져요(fork와 같은 방식).
+        if let vfs::FileId::Ram(ino) = file {
+            if offset % PAGE_SIZE == 0 && page_flags != 0 {
+                let ro_flags = (page_flags & !memory::WRITABLE)
+                    | if page_flags & memory::WRITABLE != 0 { memory::COPY_ON_WRITE } else { 0 };
+                while page < start + len {
+                    let file_at = offset + (page - start);
+                    if file_at >= size {
+                        break; // 파일 끝 뒤는 그대로(건드리면 0으로 찬 페이지가 생겨요).
+                    }
+                    let Some(frame) = crate::shm::file_page(ino, file_at / PAGE_SIZE) else {
+                        sys_munmap(start, len)?;
+                        return Err(SysError::NoMemory);
+                    };
+                    if memory::map(l4, page, frame, ro_flags).is_err() {
+                        memory::release_frame(frame);
+                        sys_munmap(start, len)?;
+                        return Err(SysError::NoMemory);
+                    }
+                    added += 1;
+                    PRIVATE_SHARED_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    page += PAGE_SIZE;
+                }
+                scheduler::with_current(|t| t.user.as_ref().unwrap().mm().pages += added);
+                return Ok(start);
+            }
+        }
         while page < start + len {
             let file_at = offset + (page - start);
             if page_flags == 0 || file_at >= size {

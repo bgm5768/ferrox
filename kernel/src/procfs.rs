@@ -961,6 +961,8 @@ fn meminfo(s: &mut String) {
     let _ = writeln!(s, "SwapFree:       {:8} kB", 0);
     let _ = writeln!(s, "Dirty:          {:8} kB", 0);
     let _ = writeln!(s, "Shmem:          {:8} kB", kb(ram_used as u64));
+    // (45단계) 램디스크 파일 페이지 표(shm.rs)의 프레임: MAP_SHARED와, 복사 없이 나눠 붙인 MAP_PRIVATE(동적 라이브러리)
+    let _ = writeln!(s, "Mapped:         {:8} kB", crate::shm::pages() as u64 * 4);
     let _ = writeln!(s, "Slab:           {:8} kB", kb(heap.used));
     let _ = writeln!(s, "SReclaimable:   {:8} kB", 0);
     let _ = writeln!(s, "KernelStack:    {:8} kB", 0);

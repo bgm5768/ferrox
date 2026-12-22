@@ -2,6 +2,6 @@
 name: openssl
 version: 3.5.5
 description: openssl command (keys, certificates, s_client)
-depends: ca-certs
+depends: ca-certs, libs
 file: bin/openssl <- ../../c/ports/bin/openssl
 file: etc/ssl/openssl.cnf <- ../../c/ports/bin/openssl.cnf

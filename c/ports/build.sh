@@ -346,8 +346,85 @@ build_coreutils() {
     cd "$WORK"
 }
 
+build_shared() {
+    # (45단계) OpenSSL 하나로: libcrypto, libssl, libcurl(OpenSSL로), zlib을 같이 쓰는 라이브러리(.so)로 만들고
+    # python3, openssl, curl, git을 그걸 쓰게 다시 링크해요. 전에는 저마다 OpenSSL이나 mbedTLS를 안에 넣었어요.
+    # git-remote-http(https 도우미)는 git과 합쳐요(git-multicall.c: 부른 이름을 보고 git-remote-curl.so를 불러요).
+    # 위의 openssl, python, git이 만든 빌드 폴더(.o, .a)를 그대로 다시 써요. 새로 받는 것은 없어요.
+    # 실행 파일과 라이브러리의 RUNPATH는 $ORIGIN/../lib라서 /usr/bin -> /usr/lib, /disk/bin -> /disk/lib(핵심판 libs 패키지)를 찾아요.
+    openssl; zlib; libffi; sqlite
+    [ -f Python-3.12.3/python ] || build_python
+    [ -f git-2.43.0/remote-curl.o ] || build_git
+    SH=$WORK/shared
+    rm -rf "$SH" && mkdir -p "$SH/lib" "$SH/out/lib"
+    OS=$WORK/openssl-3.5.5
+    # -Bsymbolic: 라이브러리 안의 함수 호출을 링크할 때 정해요. 그러면 프로그램을 켤 때마다 musl 로더가 찾아야 하는
+    # 이름이 libcrypto는 9,619개에서 152개로 줄어요(KVM 없는 시험 VM에서 curl·openssl 켜는 시간이 눈에 띄게 줄어요).
+    musl-gcc -shared -o "$SH/lib/libcrypto.so.3" -Wl,-soname,libcrypto.so.3 -Wl,-Bsymbolic -Wl,--whole-archive "$OS/libcrypto.a" \
+        -Wl,--no-whole-archive -Wl,-z,noexecstack -pthread
+    musl-gcc -shared -o "$SH/lib/libssl.so.3" -Wl,-soname,libssl.so.3 -Wl,-Bsymbolic -Wl,--whole-archive "$OS/libssl.a" \
+        -Wl,--no-whole-archive -L"$SH/lib" -l:libcrypto.so.3 '-Wl,-rpath,$ORIGIN'
+    ln -sf libcrypto.so.3 "$SH/lib/libcrypto.so" && ln -sf libssl.so.3 "$SH/lib/libssl.so"
+    # zlib: sysroot의 libz.a는 -fPIC가 아니라서 .so용으로 따로 만들어요.
+    rm -rf "$SH/zlib" && mkdir "$SH/zlib" && tar xzf zlib-1.3.1.tar.gz -C "$SH/zlib" --strip-components=1
+    (cd "$SH/zlib" && CC=musl-gcc CFLAGS="-Os -fPIC" ./configure --prefix=/usr > /dev/null && make -j"$(nproc)" libz.so.1.3.1 > /dev/null)
+    cp "$SH/zlib/libz.so.1.3.1" "$SH/lib/libz.so.1" && ln -sf libz.so.1 "$SH/lib/libz.so"
+    # libcurl: OpenSSL로 다시 만들어요(정적 .a를 -fPIC로 만든 뒤 .so로 묶어요. 이 컴퓨터의 libtool은 musl의 nm을
+    # 못 알아봐서 .so를 직접 못 만들어요). curl 명령은 libcurl.so를 쓰게 링크해요.
+    rm -rf "$SH/curl" && mkdir "$SH/curl" && tar xzf curl_8.23.0.orig.tar.gz -C "$SH/curl" --strip-components=1
+    (cd "$SH/curl" && ac_cv_func_eventfd=no CC=musl-gcc CFLAGS="-Os -fPIC" CPPFLAGS="-I$SYS/usr/include" \
+        LDFLAGS="-L$SH/lib -Wl,-rpath,$SH/lib -L$SYS/usr/lib" ./configure --prefix=/usr --disable-shared --enable-static \
+        --with-pic --disable-symbol-hiding --with-openssl --with-zlib="$SYS/usr" --without-libpsl --without-brotli \
+        --without-zstd --without-nghttp2 --without-libidn2 --without-librtmp --without-libssh2 --disable-ldap \
+        --disable-ldaps --disable-rtsp --disable-dict --disable-telnet --disable-tftp --disable-pop3 --disable-imap \
+        --disable-smtp --disable-gopher --disable-mqtt --disable-manual --disable-docs \
+        --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt --with-ca-path=no --disable-threaded-resolver > /dev/null \
+        && make -j"$(nproc)" > /dev/null)
+    musl-gcc -shared -o "$SH/lib/libcurl.so.4" -Wl,-soname,libcurl.so.4 -Wl,-Bsymbolic -Wl,--whole-archive "$SH/curl/lib/.libs/libcurl.a" \
+        -Wl,--no-whole-archive -L"$SH/lib" -l:libssl.so.3 -l:libcrypto.so.3 -l:libz.so.1 '-Wl,-rpath,$ORIGIN'
+    ln -sf libcurl.so.4 "$SH/lib/libcurl.so"
+    (cd "$SH/curl/src" && musl-gcc -Os -o "$SH/curl.bin" \
+        $(make -n -W curl-tool_main.o curl 2>/dev/null | grep -- '-o curl ' | head -n 1 | tr ' ' '\n' | grep '\.o$' | tr '\n' ' ') -L"$SH/lib" -lcurl \
+        '-Wl,-rpath,$ORIGIN/../lib' -Wl,-rpath-link,"$SH/lib")
+    # python3: make가 쓰는 링크 명령 그대로, -L만 앞에 더해서(.so가 .a보다 먼저 보여요) 다시 링크해요.
+    (cd Python-3.12.3 && make -n -W Programs/python.o python | grep -- '-o python ' | head -n 1 \
+        | sed -e "s#-o python #-o $SH/python3.bin #" -e "s#^\([^ ]*\) #\1 -L$SH/lib '-Wl,-rpath,\$ORIGIN/../lib' #" > "$SH/pylink.sh" \
+        && sh "$SH/pylink.sh")
+    # openssl 명령: 정적 대신 libssl.so, libcrypto.so로
+    (cd "$OS" && make -n -W apps/openssl-bin-openssl.o apps/openssl | awk '/^\$\{LDCMD/{f=1} f{print} f&&!/\\$/{exit}' \
+        | sed -e 's#\${LDCMD:-musl-gcc}#musl-gcc#' -e "s#-L\.  #-L$SH/lib '-Wl,-rpath,\$ORIGIN/../lib' #" \
+              -e "s#-o apps/openssl#-o $SH/openssl.bin#" > "$SH/osl.sh" && sh "$SH/osl.sh")
+    # git: https 도우미(remote-curl.c, http.c, http-walker.c)를 -fPIC로 다시 컴파일해 git-remote-curl.so로 묶고,
+    # git은 부른 이름을 보고 그걸 dlopen해요(git-multicall.c). 보통 git 명령은 libcurl·OpenSSL을 올리지 않아요.
+    # git-remote-curl.so가 쓰는 git 안의 함수는 git이 내보내요(-u로 끌어오고 --dynamic-list로 내보내기).
+    (cd git-2.43.0 && GM="CC=musl-gcc prefix=/usr NO_OPENSSL=1 CURLDIR=$SYS/usr NO_EXPAT=1 NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 \
+        NO_PYTHON=1 NO_ICONV=1 NO_REGEX=NeedsStartEnd NO_INSTALL_HARDLINKS=1" \
+        && for o in remote-curl http http-walker; do
+            eval "$(make -n $GM CFLAGS="-Os -fPIC -I$SYS/usr/include" -W $o.c $o.o 2>/dev/null | sed -e ':a' -e '/\\$/N; s/\\\n//; ta' \
+                | grep -- "-o $o.o " | head -n 1 | sed -e 's/^echo[^;]*;//' -e "s#-o $o.o #-o $SH/$o.pic.o #" -e 's#-MF [^ ]* -MQ [^ ]* -MMD -MP##')"
+        done \
+        && objcopy --redefine-sym cmd_main=remote_curl_cmd_main "$SH/remote-curl.pic.o" \
+        && musl-gcc -shared -o "$SH/git-remote-curl.so" "$SH/remote-curl.pic.o" "$SH/http.pic.o" "$SH/http-walker.pic.o" \
+            -L"$SH/lib" -l:libcurl.so.4 -l:libz.so.1 '-Wl,-rpath,$ORIGIN' \
+        && nm -D --undefined-only "$SH/git-remote-curl.so" | awk '{print $2}' | sort -u \
+            | grep -v -E '^(curl_|_ITM_|__gmon_start__|__cxa_finalize|_Jv_)' > "$SH/plug.txt" \
+        && { echo "{"; sed 's/$/;/' "$SH/plug.txt"; echo "};"; } > "$SH/dynlist.txt" \
+        && objcopy --redefine-sym cmd_main=git_cmd_main git.o "$SH/git.o" \
+        && musl-gcc -Os -c -o "$SH/multicall.o" "$HERE/src/git-multicall.c" \
+        && musl-gcc -Os -no-pie $(sed 's/^/-Wl,-u,/' "$SH/plug.txt" | tr '\n' ' ') -o "$SH/git.bin" "$SH/git.o" "$SH/multicall.o" \
+            $(make -n $GM -W git.o git 2>/dev/null | sed -e ':a' -e '/\\$/N; s/\\\n//; ta' | grep -- '-o git ' \
+                | tr -s ' \t' '\n' | grep '^builtin/.*\.o$' | tr '\n' ' ') \
+            common-main.o libgit.a xdiff/lib.a reftable/libreftable.a libgit.a -L"$SH/lib" -l:libz.so.1 -lpthread -lrt \
+            -Wl,--dynamic-list="$SH/dynlist.txt" '-Wl,-rpath,$ORIGIN/../lib')
+    for b in python3 openssl curl git; do strip -o "$HERE/bin/$b" "$SH/$b.bin"; done
+    mkdir -p "$HERE/bin/lib"
+    for l in libcrypto.so.3 libssl.so.3 libcurl.so.4 libz.so.1; do strip --strip-unneeded -o "$HERE/bin/lib/$l" "$SH/lib/$l"; done
+    strip --strip-unneeded -o "$HERE/bin/lib/git-remote-curl.so" "$SH/git-remote-curl.so"
+    rm -f "$HERE/bin/git-remote-http"
+}
+
 mkdir -p "$HERE/man"
-for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd git python coreutils openssl}; do
+for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd git python coreutils openssl shared}; do
     echo "== $p"
     "build_$p"
 done
