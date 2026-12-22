@@ -1,7 +1,7 @@
 /* 38단계: sandbox - 정책(프로세스별 권한)을 붙이고 명령을 실행해요.
  *
  *   sandbox [-f 정책]... [-n 이름] [-r 경로]... [-w 경로]... [-x 경로]... [-c 주소]... [-l 포트]...
- *           [-d DNS서버]... [-u 사용자] [-v] [--] [명령 [인자...]]
+ *           [-d DNS서버]... [-u 사용자] [-S] [-v] [--] [명령 [인자...]]
  *   sandbox -s [pid]       그 프로세스(없으면 이 sandbox를 부른 프로세스)의 정책 보기
  *   sandbox -t 정책...     정책 파일이 맞게 쓰였는지만 보기(아무것도 바꾸지 않아요)
  *
@@ -10,6 +10,8 @@
  *
  * -f 이름에 /가 없으면 /etc/ferrox/policy/이름.policy 예요(-f agent). 명령을 주지 않으면 $SHELL(없으면 /bin/sh).
  * 정책이 이미 붙은 프로세스에서 또 쓰면 안쪽에 하나 더 쌓여서, 둘 다 허락하는 것만 돼요.
+ * -S(51단계)는 정책에 "require signed" 줄을 더해요. 그 세션은 서명된 프로그램(이미지에 든 것, 서명된 파일 목록에
+ * 있는 것)만 실행해요. 경로 규칙은 그대로라서 -r, -x도 함께 줘야 무엇이든 돌아요.
  *
  * 리눅스에는 /proc/self/policy가 없어서 이 프로그램은 Ferrox에서만 쓸모가 있어요. */
 #define _GNU_SOURCE
@@ -147,7 +149,7 @@ static int show(const char *pid) {
 static void usage(void) {
     fprintf(stderr,
             "usage: sandbox [-f POLICY]... [-n NAME] [-r PATH]... [-w PATH]... [-x PATH]...\n"
-            "               [-c ADDR]... [-l PORT]... [-d DNS]... [-u USER] [-v] [--] [COMMAND [ARG...]]\n"
+            "               [-c ADDR]... [-l PORT]... [-d DNS]... [-u USER] [-S] [-v] [--] [COMMAND [ARG...]]\n"
             "       sandbox -s [PID]        show the policy of a process\n"
             "       sandbox -t POLICY...    check policy files without applying them\n"
             "  -f POLICY  a policy file; a bare name means /etc/ferrox/policy/NAME.policy\n"
@@ -156,7 +158,8 @@ static void usage(void) {
             "  -l PORT    allow bind/listen on PORT (or A-B, *)\n"
             "  -d DNS     trust this DNS server's answers for name rules (e.g. 10.0.2.3)\n"
             "  -u USER    run the command as USER (needs root)\n"
-            "See man ferrox (POLICY) and /etc/ferrox/policy.\n");
+            "  -S         run only signed programs (the OS image and signed packages); add it to -r and -x rules\n"
+            "See man ferrox (POLICY, SIGNED) and /etc/ferrox/policy.\n");
     exit(2);
 }
 
@@ -198,6 +201,10 @@ int main(int argc, char **argv) {
         if (a[0] != '-' || a[1] == 0) break;
         if (strcmp(a, "-v") == 0) {
             verbose = 1;
+            continue;
+        }
+        if (strcmp(a, "-S") == 0) {
+            add_rule("require", "signed");
             continue;
         }
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) usage();

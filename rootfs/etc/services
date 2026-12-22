@@ -27,3 +27,5 @@ ssh     /sbin/sshd-start
 https   /sbin/https-start
 # (29단계) time: 커널 명령줄에 ferrox.ntp=서버[:포트]가 있으면 시계를 맞추고 ntpd로 계속 지켜요. 없으면 쉬어요.
 time    /sbin/timesync-start
+# (52단계) secrets: 커널 명령줄에 ferrox.secrets=가 있으면 호스트의 비밀키 프록시에서 대역 토큰을 받아 /run/ferrox/secrets.env에 둬요. 없으면 쉬어요.
+secrets /sbin/secrets-start

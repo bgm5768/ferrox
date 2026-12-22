@@ -268,6 +268,10 @@ bind and listen on those ports (port 0 always works for bind).
 .B dns ADDR[:PORT]
 allow asking this DNS server; its answers teach the kernel the addresses
 of the name rules. Names in /etc/hosts are learned when the policy is set.
+.TP
+.B require signed
+run only signed programs in this session (see SIGNED). The same as
+.BR "sandbox -S" .
 .PP
 Paths are compared after resolving every symbolic link and \(dq..\(dq,
 so a link in /tmp cannot lead outside. Always allowed: /dev/null, zero,
@@ -295,6 +299,74 @@ Services in /etc/services can take
 and
 .BR policy=NAME ;
 web, www and https run as www-data inside their own policies.
+.SH SIGNED
+The kernel can be told to run only programs that it trusts (stage 51),
+so that nothing downloaded or made inside the VM runs. It looks at the
+contents of a file, never at its path or name, and root gets no
+exception. A file is trusted when
+.IP \(bu 3
+it came with the boot image (the initrd, or a root disk that the host
+attached read-only) and was never changed, or
+.IP \(bu 3
+the SHA-256 of its contents is in a signed file list.
+.PP
+There are three modes,
+.BR off ,
+.B log
+(allow, but write it down) and
+.BR enforce ;
+a running system can go up but not back down, and programs that already
+run then keep running. Turn it on with
+.B ferrox.signed=enforce
+on the kernel command line, with the word enforce in the image's
+/etc/ferrox/signed.conf, or for one session with
+.BR "sandbox -S" .
+Root can also write enforce to /proc/signed, but that is gone after a
+reboot.
+.PP
+.EX
+cat /proc/signed                       mode, trusted keys, lists, counters
+echo log > /proc/signed                watch first
+grep '"ev":"unsigned"' /proc/audit    what enforce would refuse
+echo enforce > /proc/signed            no way back until a reboot
+sandbox -S -f agent -- bash            only this session
+.EE
+.PP
+Checked are programs, #! scripts and their interpreters, the dynamic
+loader, and every file mapped with PROT_EXEC (shared libraries,
+LD_PRELOAD, dlopen). Executable anonymous memory, shared executable
+mappings and mprotect calls that add execute permission are refused, so
+a JIT does not work. A copy of /bin/ls in /tmp does not run; a hard link
+or a bind mount of it does. A refusal is EACCES and an
+.B ev
+\(dqunsigned\(dq line in the audit log.
+.PP
+Packages built and signed with tools/pkgtool.py carry their list in
+.BR share/signed/NAME.signed ;
+.B pkg install
+hands it to the kernel, which checks the signature itself, and at boot
+the kernel reads /etc/ferrox/signed and /disk/share/signed. Only the
+keys of the image (/etc/pkg/keys) and
+.B ferrox.signkey=
+count: a key added with
+.B pkg key add
+is good for packages, not for running programs. A list with a smaller
+serial number than the one already loaded is refused. For other
+programs, and for Alpine packages (Alpine's own signature is not
+enough), make a list on the host:
+.PP
+.EX
+python3 tools/pkgtool.py signed-list -o apk.jq.signed jq-1.7.1-r0.apk
+mkdir -p /disk/share/signed            then copy the list there
+echo "load /disk/share/signed/apk.jq.signed" > /proc/signed
+echo "unload apk.jq" > /proc/signed
+.EE
+.PP
+Not covered: scripts given to a trusted interpreter as an argument
+.RB ( "sh file" ,
+.BR "python3 file" ,
+.BR "sh \-c" ),
+and everything else root may do. Use a policy for those.
 .SH DISKS AND MOUNTS
 Block devices are named like Linux: virtio disks
 .BR vda ,
@@ -500,6 +572,30 @@ TZ=Asia/Seoul date; date +%Z
 No logread (syslogd writes the file, not a shared memory buffer). Crontabs
 and logs on the RAM disk are gone after a reboot unless the root file
 system is a disk.
+.SH SECRETS
+Real API keys stay on the host. tools/secret_proxy.py keeps them there and
+gives the VM stand-in tokens (fxs_...) that only work at the proxy; it
+checks the token, puts the real key in and sends the request to the one
+place written in its config, for the methods and paths allowed there.
+.PP
+With
+.B ferrox.secrets=HOST:PORT,SESSION
+on the kernel command line the
+.B secrets
+service fetches the variables (OPENAI_API_KEY, OPENAI_BASE_URL, git
+settings, ...) into /run/ferrox/secrets.env and login shells read them.
+Other shells (cron, ssh host command) run: eval "$(secrets env)"
+.PP
+The tokens change every time the proxy starts and end after 24 hours. Then
+run, as root, the secrets connect line that the proxy prints when it starts.
+.PP
+.EX
+secrets                              services and variable names
+secrets env                          the variables, for a shell
+secrets connect 10.0.2.2:8787 SESSION   in a VM that is already running
+secrets scan [path...]               look for real keys inside the VM
+sandbox -f keyless -- bash -l        a job that can reach only the proxy
+.EE
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -534,6 +630,16 @@ the time (seconds since 1970) when the machine has no RTC.
 .B ferrox.ntp=SERVER[:PORT]
 an NTP server for the time service (see CLOCK).
 .TP
+.B ferrox.secrets=HOST:PORT,SESSION
+the secret proxy on the host (see SECRETS).
+.TP
+.B ferrox.signed=enforce|log
+run only signed programs, or only write down the others (see SIGNED).
+.TP
+.B ferrox.signkey=HEX
+one more key (64 hex digits) whose signed file lists are trusted. A
+writable root disk needs it, because the keys on that disk are not.
+.TP
 .B root=/dev/vda [ro]
 the root file system on a disk, read-only with
 .B ro
@@ -553,7 +659,7 @@ the service manager's services (svd starts them at boot).
 the signed package manager.
 .TP
 .B sandbox
-run a command inside a policy (see POLICY).
+run a command inside a policy (see POLICY and SIGNED).
 .TP
 .B fsh
 the old Ferrox shell from earlier stages.
@@ -600,6 +706,10 @@ the kernel's audit log and its counters.
 .TP
 .B /etc/ferrox/policy, /proc/PID/policy
 example policies, and the policy of a process (see POLICY).
+.TP
+.B /proc/signed, /disk/share/signed, /etc/ferrox/signed
+the mode, keys and lists of signed programs, and the signed file lists
+(see SIGNED).
 .SH LIMITS
 No C compiler, no ext4 or other Linux file systems (only MyFS),
 and no Korean input method on the console keyboard.

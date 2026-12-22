@@ -19,6 +19,9 @@
 //! 이미 받은 것보다 작으면(옛 색인을 다시 내밀면) 거절해요. 패키지 파일에서 설치할 때는 옆에
 //! FILE.mpk.sig가 있어야 해요. 자세한 건 sign.rs와 README의 "패키지 서명"을 보세요.
 //!
+//! 51단계: 패키지 안의 서명된 파일 목록(share/signed/<이름>.signed)을 깐 뒤 /proc/signed에 알려요.
+//! 커널이 그 서명을 직접 확인하고, 서명된 프로그램만 실행하는 중이면 이 목록에 있는 것만 실행해요.
+//!
 //! 디스크 위의 자리
 //!   /disk/bin, /disk/share ...      패키지가 깐 파일 (셸이 /bin 다음에 /disk/bin에서 프로그램을 찾아요)
 //!   /disk/var/pkg/index             마지막으로 받은 색인
@@ -42,7 +45,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use format::{Index, IndexEntry, Manifest, Version};
 use ulib::files::{exists, list_names, mkdir_all, read_file, write_exec_file, write_file};
-use ulib::{color, print, println, Ipv4};
+use ulib::{color, print, println, Ipv4, O_WRITE};
 
 ulib::entry!(main);
 
@@ -52,6 +55,8 @@ const DB: &str = "/disk/var/pkg/installed";
 const INDEX: &str = "/disk/var/pkg/index";
 const INDEX_SIG: &str = "/disk/var/pkg/index.sig";
 const REPO: &str = "/disk/var/pkg/repo";
+/// (51단계) 커널의 서명 검사 창구
+const PROC_SIGNED: &str = "/proc/signed";
 const DEFAULT_REPO: (Ipv4, u16) = (Ipv4([10, 0, 2, 2]), 8080);
 /// 패키지 하나의 최대 크기(내려받기 기준)
 /// (39단계) 1 MiB -> 64 MiB: 핵심판은 Python(약 23 MB), git, OpenSSL 같은 큰 프로그램도 패키지로 받아요.
@@ -313,8 +318,11 @@ fn info(name: &str) -> Res<()> {
             if !needed_by.is_empty() {
                 println!("  needed by  : {}", needed_by.join(", "));
             }
-            for f in &m.files {
+            for f in m.files.iter().filter(|f| !is_signed_list(f)) {
                 println!("    {}/{}", ROOT, f);
+            }
+            if let Some(f) = m.files.iter().find(|f| is_signed_list(f)) {
+                println!("  signed list: {}/{}", ROOT, f);
             }
         }
         None => println!("  installed  : no"),
@@ -440,8 +448,7 @@ fn run_plan(todo: &[IndexEntry]) -> Res<()> {
         }
         print!("sha256 ok, ");
         ulib::flush();
-        let m = install_bytes(&bytes, Some(e))?;
-        println!("{}installed{} ({})", color::GREEN, color::RESET, plural(m.files.len(), "file"));
+        report_installed(install_bytes(&bytes, Some(e))?);
     }
     let _ = ulib::sync();
     println!("{}done.{}", color::GREEN, color::RESET);
@@ -471,15 +478,24 @@ fn install_file(path: &str) -> Res<()> {
         run_plan(&todo)?;
     }
     println!("{} {} from {}: signed by {} ({}), crc ok", pkg.manifest.name, pkg.manifest.version, path, signer.name, signer.id);
-    let m = install_bytes(&bytes, None)?;
+    let done = install_bytes(&bytes, None)?;
     let _ = ulib::sync();
-    println!("{}installed{} ({})", color::GREEN, color::RESET, plural(m.files.len(), "file"));
+    report_installed(done);
     Ok(())
+}
+
+/// "installed (N files)". (51단계) 커널이 이 패키지의 프로그램을 실행해 주지 않을 것 같으면 그 까닭도 알려요.
+fn report_installed((files, warning): (usize, Option<String>)) {
+    println!("{}installed{} ({})", color::GREEN, color::RESET, plural(files, "file"));
+    if let Some(w) = warning {
+        println!("{}warning: {}{}", color::YELLOW, w, color::RESET);
+    }
 }
 
 /// 검사를 다 통과한 뒤에야 디스크에 써요. 쓰는 순서: 파일들 -> (올리기면) 옛 파일 정리 -> 설치 기록.
 /// 기록을 맨 마지막에 써서, 도중에 꺼져도 "깔렸다고 적혔는데 파일이 없는" 일은 없어요.
-fn install_bytes(bytes: &[u8], expected: Option<&IndexEntry>) -> Res<Manifest> {
+/// 돌려주는 값: (깐 파일 수, 사람에게 보여 줄 경고). 서명된 파일 목록은 우리가 덧붙인 것이라 파일 수에 안 넣어요.
+fn install_bytes(bytes: &[u8], expected: Option<&IndexEntry>) -> Res<(usize, Option<String>)> {
     // 2) 패키지 안의 CRC-32, 구조, 매니페스트, 경로를 검사해요.
     let pkg = format::unpack(bytes).map_err(|e| format!("bad package: {}. refused", e))?;
     let m = pkg.manifest;
@@ -527,7 +543,51 @@ fn install_bytes(bytes: &[u8], expected: Option<&IndexEntry>) -> Res<Manifest> {
     mkdir_all(DB).map_err(|e| format!("{}: {}", DB, e))?;
     let record = format!("{}/{}", DB, m.name);
     write_file(&record, m.to_record().as_bytes()).map_err(|e| format!("{}: {}", record, e))?;
-    Ok(m)
+    // 7) (51단계) 커널에게 새 목록 알리기
+    Ok((m.files.iter().filter(|f| !is_signed_list(f)).count(), load_signed_list(&m.name, &pkg.files)))
+}
+
+fn is_signed_list(path: &str) -> bool {
+    path.starts_with(format::SIGNED_DIR)
+}
+
+/// (51단계) 방금 깐 서명된 파일 목록을 커널이 읽게 해요. 믿을지는 커널이 서명을 보고 정하니, 여기선 경로만 말해요.
+/// 파일은 이미 다 깔렸으니 거절당해도 설치 실패는 아니에요. 대신 돌려준 글을 경고로 보여 줘요.
+fn load_signed_list(name: &str, files: &[(String, Vec<u8>)]) -> Option<String> {
+    let status = read_file(PROC_SIGNED).ok()?; // 이 창구가 없는 커널이면 할 일이 없어요.
+    let mode = status_line(&status, "mode").unwrap_or_default();
+    let enforce = mode == "enforce";
+    let list = format::signed_list(name);
+    if !files.iter().any(|(p, _)| *p == list) {
+        let runs = files.iter().any(|(p, d)| format::can_run(p, d));
+        return (enforce && runs).then(|| {
+            format!("{} has no signed file list, so the kernel will not run its programs (signed programs only)", name)
+        });
+    }
+    let e = write_once(PROC_SIGNED, &format!("load {}/{}\n", ROOT, list)).err()?;
+    if mode == "off" {
+        return None; // 아무것도 막지 않는 상태라 알릴 것이 없어요. 커널 기록에는 남아요.
+    }
+    let status = read_file(PROC_SIGNED).unwrap_or_default();
+    let reason = status_line(&status, "last_error").filter(|r| !r.is_empty()).unwrap_or_default();
+    let effect = if enforce { "\n  its programs may not run: only signed programs do now" } else { "" };
+    Some(format!("the kernel refused the signed file list of {}: {}{}{}{}", name, e, if reason.is_empty() { "" } else { ": " }, reason, effect))
+}
+
+/// /proc/signed에서 "열쇠: 값" (또는 "열쇠 값") 줄의 값
+fn status_line(text: &[u8], key: &str) -> Option<String> {
+    let text = core::str::from_utf8(text).ok()?;
+    let rest = text.lines().filter_map(|l| l.strip_prefix(key)).find(|r| r.starts_with([':', ' ', '\t']))?;
+    Some(rest.trim_start_matches(':').trim().to_string())
+}
+
+/// 이미 있는 파일에 한 번에 써요. write_file은 "없으면 만들기"로 여는데, /proc 안에는 만들 수 없어서 늘 거절돼요.
+/// 나눠 쓰면 커널이 줄 하나를 두 명령으로 볼 수 있으니 write는 꼭 한 번이에요.
+fn write_once(path: &str, line: &str) -> ulib::Result<()> {
+    let fd = ulib::open(path, O_WRITE)?;
+    let result = ulib::write(fd, line.as_bytes());
+    let _ = ulib::close(fd);
+    result.map(|_| ())
 }
 
 /// 파일을 지운 뒤 비게 된 하위 디렉터리를 지워요(깊은 것부터). bin, share 같은 맨 윗단은 남겨요.
@@ -568,11 +628,15 @@ fn remove(args: &str) -> Res<()> {
         // 파일을 먼저 지우면 기록은 있는데 파일이 없는 상태가 남아요. 여기선 파일 먼저, 기록은 마지막에 지워요.
         let mut gone = 0;
         for f in &m.files {
-            if ulib::remove(&format!("{}/{}", ROOT, f)).is_ok() {
+            if ulib::remove(&format!("{}/{}", ROOT, f)).is_ok() && !is_signed_list(f) {
                 gone += 1;
             }
         }
         remove_empty_dirs(&m.files);
+        // (51단계) 커널도 이 패키지의 지문을 잊게 해요(복사해 둔 파일도 더는 안 돌게). 목록이 없던 패키지면 거절이 정상이에요.
+        if m.files.iter().any(|f| is_signed_list(f)) {
+            let _ = write_once(PROC_SIGNED, &format!("unload {}\n", name));
+        }
         ulib::remove(&format!("{}/{}", DB, name)).map_err(|e| format!("{}/{}: {}", DB, name, e))?;
         let _ = ulib::sync();
         println!("removed {} {} ({})", m.name, m.version, plural(gone, "file"));

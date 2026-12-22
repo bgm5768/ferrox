@@ -105,6 +105,7 @@ mod smp;
 mod socket;
 mod serial;
 mod shm;
+mod signed;
 mod syscall;
 mod task;
 mod vfs;
@@ -462,6 +463,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
     ok_fmt(format_args!("hardening: {}", security::summary()));
+    // (51단계) 서명된 프로그램만 실행: 믿는 공개 키와 서명된 파일 목록을 읽고, 켜라고 했으면 첫 프로그램 전에 켜요.
+    if let Some(line) = signed::init() {
+        ok_fmt(format_args!("{}", line));
+    }
 
     serial_println!("[my_os] 21단계 초기화 완료. 로그인 화면을 띄워요.");
     // (22단계) 부팅 시간과 메모리. 자동 테스트(tools/boot_time.py)가 이 줄을 읽어요.

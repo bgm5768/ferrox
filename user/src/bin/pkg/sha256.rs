@@ -23,7 +23,7 @@ const K: [u32; 64] = [
 const H0: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
 /// 64바이트 블록 하나를 상태에 섞어 넣어요.
-fn compress(state: &mut [u32; 8], block: &[u8]) {
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for i in 0..16 {
         w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
@@ -55,28 +55,67 @@ fn compress(state: &mut [u32; 8], block: &[u8]) {
     }
 }
 
+/// 내용을 나눠 넣으며 지문을 만들어요. (51단계) 커널도 이 파일을 그대로 써요(kernel/src/signed.rs).
+pub struct Sha256 {
+    state: [u32; 8],
+    /// 아직 64바이트가 안 된 끝부분
+    tail: [u8; 64],
+    tail_len: usize,
+    total: u64,
+}
+
+impl Sha256 {
+    pub fn new() -> Sha256 {
+        Sha256 { state: H0, tail: [0; 64], tail_len: 0, total: 0 }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total += data.len() as u64;
+        if self.tail_len > 0 {
+            let take = data.len().min(64 - self.tail_len);
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&data[..take]);
+            self.tail_len += take;
+            data = &data[take..];
+            if self.tail_len < 64 {
+                return;
+            }
+            compress(&mut self.state, &self.tail);
+            self.tail_len = 0;
+        }
+        let mut chunks = data.chunks_exact(64);
+        for block in &mut chunks {
+            compress(&mut self.state, block.try_into().unwrap());
+        }
+        let rest = chunks.remainder();
+        self.tail[..rest.len()].copy_from_slice(rest);
+        self.tail_len = rest.len();
+    }
+
+    pub fn finish(mut self) -> [u8; 32] {
+        // 끝 채우기: 남은 바이트 + 0x80 + 0들 + 전체 길이(비트, 8바이트 빅 엔디언). 64바이트 단위로 맞춰요.
+        let bits = self.total * 8;
+        let used = self.tail_len;
+        let mut tail = [0u8; 128];
+        tail[..used].copy_from_slice(&self.tail[..used]);
+        tail[used] = 0x80;
+        let len = if used < 56 { 64 } else { 128 };
+        tail[len - 8..len].copy_from_slice(&bits.to_be_bytes());
+        for block in tail[..len].chunks_exact(64) {
+            compress(&mut self.state, block.try_into().unwrap());
+        }
+        let mut out = [0u8; 32];
+        for (i, v) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+}
+
 /// 내용 전체의 SHA-256 지문(32바이트)
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state = H0;
-    let mut chunks = data.chunks_exact(64);
-    for block in &mut chunks {
-        compress(&mut state, block);
-    }
-    // 끝 채우기: 남은 바이트 + 0x80 + 0들 + 전체 길이(비트, 8바이트 빅 엔디언). 64바이트 단위로 맞춰요.
-    let rest = chunks.remainder();
-    let mut tail = [0u8; 128];
-    tail[..rest.len()].copy_from_slice(rest);
-    tail[rest.len()] = 0x80;
-    let tail_len = if rest.len() < 56 { 64 } else { 128 };
-    tail[tail_len - 8..tail_len].copy_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in tail[..tail_len].chunks_exact(64) {
-        compress(&mut state, block);
-    }
-    let mut out = [0u8; 32];
-    for (i, v) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
-    }
-    out
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finish()
 }
 
 /// 지문을 16진수 글자 64개로

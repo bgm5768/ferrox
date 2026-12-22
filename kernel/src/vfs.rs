@@ -1270,14 +1270,49 @@ pub fn list(path: &str) -> Result<Vec<ListEntry>, SysError> {
     Ok(out)
 }
 
+/// (51단계) 부팅 램디스크에서 온 뒤로 한 번도 안 바뀐 파일인가요?
+pub fn is_image(id: FileId) -> bool {
+    matches!(id, FileId::Ram(i) if ram(|r| Ok(r.is_image(i))).unwrap_or(false))
+}
+
+/// (51단계) 쓸 수 있는 MAP_SHARED로 붙였어요. 이제 커널을 거치지 않고 내용이 바뀔 수 있어요.
+pub fn mapped_writable(ino: usize) {
+    let _ = ram(|r| {
+        r.not_image(ino);
+        Ok(())
+    });
+    crate::signed::changed(FileId::Ram(ino));
+}
+
+/// (51단계) 루트(/)가 장치째 읽기 전용인 디스크면 그 칸 번호
+pub fn read_only_root() -> Option<u8> {
+    match root_id() {
+        FileId::Disk(s, _) if DISK.lock().get(s as usize).is_some_and(|d| d.raw_ro) => Some(s),
+        _ => None,
+    }
+}
+
 /// 파일 전체를 읽어 와요(프로그램을 실행할 때 ELF를 읽으려고).
 pub fn read_all(path: &str) -> Result<Vec<u8>, SysError> {
     let id = lookup(path)?;
     if is_dir(id)? {
         return Err(SysError::IsDir);
     }
-    let mut data = vec![0u8; size(id)?];
-    let n = read(id, 0, &mut data)?;
+    read_part(id, 0, usize::MAX)
+}
+
+/// (51단계) 파일의 [from, to)를 읽어요(파일 끝에서 잘려요). 큰 파일에 커널이 멈추지 않게, 자리가 없으면 ENOMEM이에요.
+pub fn read_part(id: FileId, from: usize, to: usize) -> Result<Vec<u8>, SysError> {
+    let to = to.min(size(id)?);
+    let want = to.saturating_sub(from);
+    let mut data = Vec::new();
+    data.try_reserve_exact(want).map_err(|_| SysError::NoMemory)?;
+    // resize(want, 0)은 디버그 커널에서 한 바이트씩 채워서 1 MB에 10 ms가 들어요. memset으로 채워요.
+    unsafe {
+        core::ptr::write_bytes(data.as_mut_ptr(), 0, want);
+        data.set_len(want);
+    }
+    let n = read(id, from, &mut data)?;
     data.truncate(n);
     Ok(data)
 }
@@ -1511,8 +1546,11 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
     match id {
         FileId::Ram(i) => {
             crate::fsmisc::seal_write(i, offset, bytes.len())?; // (48단계) memfd 봉인
+            // (51단계) 바꾸기 전에도, 바꾼 뒤에도 알려요. 사이에 누가 읽어도 옛 지문이 새 내용에 붙지 않아요.
+            crate::signed::changed(id);
             let n = ram(|r| r.write(i, offset, bytes))?;
             crate::shm::write_through(i, offset, &bytes[..n]);
+            crate::signed::changed(id);
             Ok(n)
         }
         FileId::Disk(s, i) => {
@@ -1520,6 +1558,8 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
             let mut done = 0;
             while done < bytes.len() {
                 let end = (done + DISK_CHUNK).min(bytes.len());
+                // (51단계) 조각마다 불러요. 조각 사이에 다른 프로세스가 이 파일을 읽어 지문을 기억해 뒀을 수 있어요.
+                crate::signed::changed(id);
                 let n = match disk(s, |d| d.write(i, (offset + done) as u64, &bytes[done..end])) {
                     Ok(n) => n,
                     Err(e) if done == 0 => return Err(e),
@@ -1555,6 +1595,7 @@ pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
 }
 
 fn set_size_inner(id: FileId, len: u64) -> Result<(), SysError> {
+    crate::signed::changed(id);
     match id {
         FileId::Ram(i) => {
             crate::fsmisc::seal_resize(i, len as usize)?; // (48단계) memfd 봉인

@@ -43,6 +43,7 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 71 | nic-rx | e1000 받기 링 | `e1000.rs` |
 | 70 | vnet-tx | (18단계) virtio-net 보내기 대기열 하나(대기열마다 락 하나) | `virtio_net.rs` |
 | 71 | vnet-rx | (18단계) virtio-net 받기 대기열 하나(대기열마다 락 하나) | `virtio_net.rs` |
+| 80 | signed | (51단계) 서명된 파일 목록, 공개 키, 파일 지문(락 셋, 서로 겹쳐 잡지 않아요) | `signed.rs` |
 | 90 | heap | 커널 힙(`Vec`, `Box`)의 큰 빈 조각 목록. (18단계) 2 KiB 이하는 CPU별 바구니에서 락 없이 나가요(9절) | `allocator.rs` |
 
 규칙 몇 가지:

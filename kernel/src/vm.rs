@@ -78,6 +78,7 @@ pub fn page_down(a: u64) -> u64 {
     a & !(PAGE_SIZE - 1)
 }
 
+/// (51단계) 넘치면 맨 위 페이지에서 멈춰요. 그런 크기는 부른 쪽의 범위 검사(checked_add, USER_END)에 걸려요.
 pub fn page_up(a: u64) -> u64 {
     a.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }

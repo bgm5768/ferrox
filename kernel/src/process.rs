@@ -328,7 +328,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
     // (19단계) 실행 권한(x 비트)과 setuid/setgid.
     let mut cred = crate::linuxfs::exec_cred(&resolved)?;
     let exe = vfs::canonical(&resolved).unwrap_or(resolved.clone());
-    let mut file = vfs::read_all(&resolved)?;
+    // (51단계) 읽으면서 서명된 프로그램인지도 봐요. 확인한 바이트를 그대로 올려서, 그 사이에 파일을 바꿔도 소용없어요.
+    let mut file = crate::signed::read_exec(&resolved, "exec")?;
     // (11단계) "#!"로 시작하는 스크립트: 첫 줄에 적힌 해석기를 대신 실행하고 스크립트 경로를 인자로 줘요.
     //   #!/bin/lua          ->  /bin/lua 스크립트경로 인자들...
     // 한 번만 풀어요(해석기가 또 스크립트면 거절).
@@ -354,7 +355,7 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         crate::policy::check_exec(&resolved, None)?;
         // (48단계) 스크립트의 setuid 비트는 안 봐요. 리눅스처럼 실제로 도는 해석기의 비트만 봐요.
         cred = crate::linuxfs::exec_cred(&resolved)?;
-        file = vfs::read_all(&resolved)?;
+        file = crate::signed::read_exec(&resolved, "interp")?;
         if file.starts_with(b"#!") {
             return Err(SysError::BadExec);
         }
@@ -405,14 +406,18 @@ const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1; // 실행 가능
 const PF_W: u32 = 2; // 쓰기 가능
 
+/// 파일의 [at, at + len). (51단계) 헤더에 적힌 숫자는 아무 값이나 될 수 있어서 더하기도 확인해요.
+fn bytes_at(b: &[u8], at: usize, len: usize) -> Result<&[u8], SysError> {
+    at.checked_add(len).and_then(|end| b.get(at..end)).ok_or(SysError::BadExec)
+}
 fn read_u16(b: &[u8], at: usize) -> Result<u16, SysError> {
-    b.get(at..).and_then(|s| s.get(..2)).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    bytes_at(b, at, 2).map(|s| u16::from_le_bytes(s.try_into().unwrap()))
 }
 fn read_u32(b: &[u8], at: usize) -> Result<u32, SysError> {
-    b.get(at..).and_then(|s| s.get(..4)).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    bytes_at(b, at, 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
 }
 fn read_u64(b: &[u8], at: usize) -> Result<u64, SysError> {
-    b.get(at..).and_then(|s| s.get(..8)).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    bytes_at(b, at, 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 
 /// 올린 프로그램에 대해 스택(보조 벡터)에 적어 줄 것들
@@ -466,7 +471,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
     let ph_offset = read_u64(elf, 32)? as usize;
     let ph_size = read_u16(elf, 54)? as usize;
     let ph_count = read_u16(elf, 56)? as usize;
-    if !(USER_START..USER_STACK_GUARD).contains(&entry) || ph_size < 56 || ph_count > 64 {
+    if !(USER_START..USER_STACK_GUARD).contains(&entry) || ph_size < 56 || ph_count > 64 || ph_offset > elf.len() {
         return Err(SysError::BadExec);
     }
 
@@ -487,7 +492,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
             if size < 2 || size > 256 {
                 return Err(SysError::BadExec);
             }
-            let bytes = elf.get(offset..).and_then(|s| s.get(..size)).ok_or(SysError::BadExec)?;
+            let bytes = bytes_at(elf, offset, size)?;
             let text = core::str::from_utf8(bytes.split(|&b| b == 0).next().unwrap_or(b"")).map_err(|_| SysError::BadExec)?;
             if !text.starts_with('/') {
                 return Err(SysError::BadExec);
@@ -513,7 +518,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
         if vaddr < USER_START || end > vm::MMAP_BASE || filesz > memsz {
             return Err(SysError::BadExec);
         }
-        let file_bytes = elf.get(offset..).and_then(|s| s.get(..filesz as usize)).ok_or(SysError::BadExec)?;
+        let file_bytes = bytes_at(elf, offset, filesz as usize)?;
         // 프로그램 헤더 표가 이 구역 안에 들어 있으면, 메모리에서 그 주소를 알 수 있어요(AT_PHDR).
         if phdr.is_none() && offset <= ph_offset && ph_offset < offset + filesz as usize {
             phdr = Some(vaddr + (ph_offset - offset) as u64);
@@ -588,8 +593,9 @@ fn load_interp(l4: u64, main: &mut Elf, path: &str) -> Result<(), SysError> {
     let interp = main.interp.clone().ok_or(SysError::BadExec)?;
     // (38단계) 동적 로더도 실행하는 코드예요.
     crate::policy::check_exec(&interp, None)?;
-    let data = match vfs::read_all(&interp) {
+    let data = match crate::signed::read_exec(&interp, "interp") {
         Ok(d) => d,
+        Err(SysError::Access) => return Err(SysError::Access),
         Err(e) => {
             // 화면과 시리얼 둘 다에 알려요(셸의 "not found"만으로는 무엇이 없는지 알 수 없으니까요).
             let text = alloc::format!("{}: dynamically linked, but its loader {} is missing\n", path, interp);

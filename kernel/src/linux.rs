@@ -1757,6 +1757,13 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
     if len == 0 || offset % PAGE_SIZE != 0 {
         return Err(SysError::Invalid);
     }
+    // (51단계) 아래의 덧셈이 넘치지 않게 여기서 걸러요.
+    if len > USER_END {
+        return Err(SysError::NoMemory);
+    }
+    if offset > i64::MAX as u64 - USER_END {
+        return Err(SysError::Invalid);
+    }
     let anonymous = flags & MAP_ANONYMOUS != 0;
     let shared = flags & MAP_SHARED != 0;
     // (38단계) 정책 안: 실행할 메모리는 exec 규칙 안의 파일에서만 올려요(익명 메모리는 안 돼요).
@@ -1797,16 +1804,24 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
             _ => return Err(SysError::NoDevice),
         }
     };
-    mmap_file_as(addr, len, prot, flags, file, offset, read_only)
+    // (51단계) 서명된 프로그램만 실행: 실행할 메모리는 믿는 파일에서만 올려요. 확인한 바이트를 받아서 그대로 붙여요.
+    let checked = if prot & 4 != 0 && crate::signed::watching() {
+        let path = if anonymous { alloc::string::String::new() } else { crate::procfs::describe_fd(&*syscall::file(fd)?) };
+        crate::signed::check_map(file, &path, shared, offset, vm::page_up(len))?
+    } else {
+        None
+    };
+    mmap_file_as(addr, len, prot, flags, file, offset, read_only, checked)
 }
 
 /// (34단계) mmap의 몸통. file이 None이면 익명. SysV shmat도 이걸 불러요(숨은 램디스크 파일을 MAP_SHARED로).
 pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64) -> SysResult {
-    mmap_file_as(addr, len, prot, flags, file, offset, prot & 2 == 0) // shmat(SHM_RDONLY)도 나중에 쓰기를 못 켜요.
+    mmap_file_as(addr, len, prot, flags, file, offset, prot & 2 == 0, None) // shmat(SHM_RDONLY)도 나중에 쓰기를 못 켜요.
 }
 
 /// read_only: 쓸 수 없는 번호로 붙여요. MAP_SHARED면 mprotect로도 쓰기를 못 켜요(48단계).
-fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64, read_only: bool) -> SysResult {
+/// checked: (51단계) 서명을 확인한 바이트(offset부터). 있으면 파일을 다시 읽지 않고 이걸 붙여요.
+fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64, read_only: bool, checked: Option<Vec<u8>>) -> SysResult {
     let len = vm::page_up(len);
     if len > USER_END {
         return Err(SysError::NoMemory); // (48단계) 뒤의 주소 계산이 넘치지 않게
@@ -1863,6 +1878,9 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
         })
         .ok_or(SysError::NoMemory)?
     };
+    if let (Some(ino), false) = (shm_ino, read_only) {
+        vfs::mapped_writable(ino);
+    }
     if shared_kind {
         // PROT_NONE도 프레임은 붙여 둬요(USER 비트 없이). 나중에 mprotect로 열면 같은 프레임이 보여요.
         let map_flags = if page_flags == 0 { memory::NO_EXECUTE } else { page_flags } | memory::SHARED_MAP;
@@ -1898,7 +1916,10 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
     }
     if let Some(file) = file {
         // 파일 내용을 지금 복사해 넣어요. 페이지를 붙일 땐 쓰기 가능으로 붙였다가 끝나고 원래 권한으로 바꿔요.
-        let size = vfs::size(file)? as u64;
+        let size = match &checked {
+            Some(bytes) => offset + bytes.len() as u64,
+            None => vfs::size(file)? as u64,
+        };
         let mut page = start;
         let mut added = 0;
         while page < start + len {
@@ -1908,7 +1929,16 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
             }
             let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
             let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
-            vfs::read(file, file_at as usize, buf)?;
+            match &checked {
+                Some(bytes) => {
+                    let part = &bytes[(page - start) as usize..];
+                    let n = part.len().min(buf.len());
+                    buf[..n].copy_from_slice(&part[..n]);
+                }
+                None => {
+                    vfs::read(file, file_at as usize, buf)?;
+                }
+            }
             memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
             added += 1;
             page += PAGE_SIZE;
@@ -1942,7 +1972,8 @@ pub(crate) fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     }
     crate::security::check_wx(prot, "mprotect")?;
     // (38단계) 정책 안: 실행할 수 없던 곳을 실행할 수 있게 바꾸지 못해요(쓴 내용을 코드로 만드는 길).
-    if prot & 4 != 0 && crate::policy::active() {
+    // (51단계) 서명된 프로그램만 실행할 때도 같아요.
+    if prot & 4 != 0 && (crate::policy::active() || crate::signed::watching()) {
         let ok = scheduler::with_current(|t| {
             let mm = t.user.as_ref().unwrap().mm();
             let mut covered = addr;
@@ -1957,7 +1988,10 @@ pub(crate) fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
             covered >= end
         });
         if !ok {
-            return Err(crate::policy::deny_new_exec(addr));
+            if crate::policy::active() {
+                return Err(crate::policy::deny_new_exec(addr));
+            }
+            crate::signed::check_new_exec(addr)?;
         }
     }
     // (48단계) 쓸 수 없는 번호로 붙인 MAP_SHARED는 쓰기를 못 켜요(켜면 읽기만 되는 파일이 고쳐져요).

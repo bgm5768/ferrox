@@ -91,6 +91,8 @@ pub struct Inode {
     pub atime: Time,
     pub mtime: Time,
     pub ctime: Time,
+    /// (51단계) 부팅 램디스크에서 온 뒤로 내용이 한 번도 안 바뀌었나요? 바뀌면 꺼지고 다시 켜지지 않아요.
+    image: bool,
 }
 
 pub struct FileSystem {
@@ -242,7 +244,7 @@ pub fn resolve(cwd: &str, path: &str) -> String {
 impl Inode {
     fn new(kind: Kind, perm: u32, uid: u32, gid: u32, now: Time) -> Inode {
         let nlink = if matches!(kind, Kind::Dir(_)) { 2 } else { 1 };
-        Inode { kind, perm: perm & 0o7777, uid, gid, nlink, opens: 0, atime: now, mtime: now, ctime: now }
+        Inode { kind, perm: perm & 0o7777, uid, gid, nlink, opens: 0, atime: now, mtime: now, ctime: now, image: false }
     }
 
     fn type_bits(&self) -> u32 {
@@ -663,13 +665,27 @@ impl FileSystem {
         };
         let old = data.len();
         *data = FileData::Static(bytes);
+        n.image = true;
         self.total = self.total + bytes.len() - old;
         self.static_bytes += bytes.len();
         Ok(())
     }
 
+    /// (51단계) 호스트가 준 그대로인 파일인가요?
+    pub fn is_image(&self, ino: usize) -> bool {
+        self.inode(ino).is_ok_and(|n| n.image)
+    }
+
+    /// (51단계) 이제부터 내용이 바뀔 수 있어요(쓰기, 크기 바꾸기, 쓸 수 있는 MAP_SHARED).
+    pub fn not_image(&mut self, ino: usize) {
+        if let Ok(n) = self.inode_mut(ino) {
+            n.image = false;
+        }
+    }
+
     /// offset 위치에 써요. 파일보다 뒤에 쓰면 그 사이는 0으로 채워 늘려요.
     pub fn write(&mut self, ino: usize, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
+        self.not_image(ino);
         let owned = self.total - self.static_bytes;
         let now = Time::now();
         let n = self.inode_mut(ino)?;
@@ -717,6 +733,7 @@ impl FileSystem {
 
     /// 파일 길이를 len으로(줄이거나 0으로 늘리기).
     pub fn set_size(&mut self, ino: usize, len: usize) -> Result<(), SysError> {
+        self.not_image(ino);
         let total = self.total;
         let owned = self.total - self.static_bytes;
         let now = Time::now();

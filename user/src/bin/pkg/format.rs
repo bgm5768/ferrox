@@ -172,6 +172,19 @@ pub fn valid_path(path: &str) -> bool {
     })
 }
 
+/// (51단계) 서명된 파일 목록의 자리. 커널이 켜질 때 여기의 *.signed를 읽어서, 패키지마다 자기 이름의 것 하나만 둘 수 있어요.
+pub const SIGNED_DIR: &str = "share/signed/";
+
+/// (51단계) 이 패키지의 서명된 파일 목록 경로(/disk 기준). 형식은 tools/pkgtool.py 맨 위와 커널의 signed.rs에 있어요.
+pub fn signed_list(name: &str) -> String {
+    alloc::format!("{}{}.signed", SIGNED_DIR, name)
+}
+
+/// (51단계) 실행될 수 있는 파일인가요? pkgtool.py의 can_run과 같은 규칙: bin/ 아래, ELF, #! 스크립트
+pub fn can_run(path: &str, data: &[u8]) -> bool {
+    path.starts_with("bin/") || data.starts_with(b"\x7fELF") || data.starts_with(b"#!")
+}
+
 // ---------------------------------------------------------------------------
 // 매니페스트: "열쇠: 값" 줄들
 // ---------------------------------------------------------------------------
@@ -298,6 +311,10 @@ pub fn unpack(bytes: &[u8]) -> Result<Package, String> {
     for (path, _) in &entries {
         if !valid_path(path) {
             return Err(alloc::format!("refusing unsafe file path '{}'", path));
+        }
+        // (51단계) 남의 이름으로 목록을 두면 그 패키지를 깔 때 "이미 있는 파일"이라 막혀 버려요.
+        if path.starts_with(SIGNED_DIR) && *path != signed_list(&manifest.name) {
+            return Err(alloc::format!("'{}' is not this package's signed file list", path));
         }
         if entries.iter().filter(|(p, _)| p == path).count() > 1 {
             return Err(alloc::format!("file '{}' appears twice", path));

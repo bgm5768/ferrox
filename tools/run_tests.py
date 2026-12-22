@@ -47,6 +47,9 @@ import shutil
 import glob
 import stage48
 
+from stage51_tests import stage51_main, stage51_tests
+from stage52_tests import stage52_tests
+
 # (19단계) ash의 프롬프트. root는 "root@ferrox:~# ", 다른 사용자는 "$ "예요.
 PROMPT = r"(root@ferrox:[^\n]*# |\n\$ )"
 
@@ -3188,7 +3191,7 @@ def main():
 
     def check(name, ok, detail=""):
         results.append(ok)
-        print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + detail.replace("\n", "\n        ")))
+        print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + str(detail).replace("\n", "\n        ")))
 
     def run_answer(machine, command, question, answer, timeout=30):
         """질문(y/N)하는 명령: 명령을 치고, 질문이 나오면 answer를 쳐요. 출력 전체를 돌려줘요."""
@@ -3446,6 +3449,7 @@ def main():
         stage41_main(m, check)
         stage48.run(m, check)
         secfix_main(m, check)
+        stage51_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
@@ -3517,6 +3521,8 @@ def main():
     stage32_tests(check)
     stage39_images(check)
     stage40_memory(check, ("core", "full"))
+    stage51_tests(check)
+    stage52_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)
