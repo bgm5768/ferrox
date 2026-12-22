@@ -934,6 +934,7 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
 
 pub(crate) fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     match syscall::handle(fd)? {
+        Handle::File { .. } if !syscall::file(fd)?.readable() => Err(SysError::BadFd), // (48단계) O_WRONLY, O_PATH
         Handle::File { file, .. } => chunked(ptr, len, |p, n| {
             let buf = syscall::user_bytes_mut(p, n)?;
             vfs::read(file.clone(), (offset + (p - ptr)) as usize, buf).map(|n| n as u64)
@@ -1120,11 +1121,12 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
             Ok(0)
         }
         F_GETFL => Ok(match &open.handle {
+            Handle::File { writable: true, .. } if !open.readable() => O_WRONLY,
             Handle::File { writable: true, .. } => O_RDWR,
             Handle::File { .. } | Handle::Dir { .. } | Handle::Keyboard | Handle::PipeRead(_) => 0,
             Handle::Console | Handle::PipeWrite(_) => O_WRONLY,
             _ => O_RDWR,
-        } | (open.flags.load(core::sync::atomic::Ordering::Relaxed) & (crate::task::O_NONBLOCK | 0x400)) as u64),
+        } | (open.flags.load(core::sync::atomic::Ordering::Relaxed) & (crate::task::O_NONBLOCK | 0x400 | crate::task::O_PATH)) as u64),
         // (12단계) O_NONBLOCK만 바꿀 수 있어요: 읽을 게 없으면 기다리지 않고 바로 EAGAIN.
         F_SETFL => {
             // (19단계) O_APPEND(0x400)도 바꿀 수 있어요.
@@ -1206,6 +1208,9 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
     // 0x8000_0000 이상인 번호(TIOCGPTN 같은 "읽기" 요청)는 위 32비트가 1로 채워져 와요. 그걸 잘라 내요.
     let request = request & 0xffff_ffff;
     let h = syscall::handle(fd)?;
+    if syscall::file(fd)?.path_only() {
+        return Err(SysError::BadFd); // (48단계) O_PATH
+    }
     let term = match &h {
         Handle::Keyboard | Handle::Console => Some(TermRef::Console),
         Handle::PtySlave(t) | Handle::PtyMaster(t) => Some(TermRef::Pty(t.clone())),
