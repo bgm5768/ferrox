@@ -267,7 +267,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 38 | [`4dd65a9`](https://github.com/bgm5768/ferrox/tree/4dd65a916140f488dc901e20b36a45589a8c79ae) | 프로세스별 권한: 세션마다 정책 파일 하나로 읽고 쓸 경로, 실행할 프로그램, 접속할 주소와 포트를 정하고 커널이 지킴(root도 못 뗌), `sandbox`, 웹 서버는 `www-data`로 | [38단계](docs/stages/stage-38.md) |
 | 39 | [`69d7496`](https://github.com/bgm5768/ferrox/tree/69d749688b0fb99a848c42859df137b00fce841c) | 두 가지 이미지: 핵심판(BusyBox와 Ferrox 도구, 루트 파일 2.53 MB)과 전체판, 핵심판용 큰 프로그램 서명 패키지(`pkg`), 시험 프로그램은 시험판에만, `tools/size_report.py` | [39단계](docs/stages/stage-39.md) |
 | 40 | [`cba54eb`](https://github.com/bgm5768/ferrox/tree/cba54eb593b0d0e395efc271d9e45b9eea365bac) | 메모리: 커널 힙은 필요할 때 늘고, 큰 조각은 메모리를 돌려주고, 램디스크 파일은 제자리에서 읽고, `/tmp`는 RAM 절반까지. 핵심판 48 MB, 전체판 128 MB에서 켜짐 | [40단계](docs/stages/stage-40.md) |
-| 41 | — | 리눅스 기본: 부팅 때 syslogd·klogd·crond(`/var/log/messages`, crontab), IANA 시간대 자료(`/usr/share/zoneinfo`), 커널 명령줄 `ferrox.tz=` | [41단계](docs/stages/stage-41.md) |
+| 41 | [`7b7c324`](https://github.com/bgm5768/ferrox/tree/7b7c3241c2fb3bbddd2955c37ed9f2adced2f7ed) | 리눅스 기본: 부팅 때 syslogd·klogd·crond(`/var/log/messages`, crontab), IANA 시간대 자료(`/usr/share/zoneinfo`), 커널 명령줄 `ferrox.tz=` | [41단계](docs/stages/stage-41.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

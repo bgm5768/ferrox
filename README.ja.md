@@ -267,7 +267,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 38 | [`4dd65a9`](https://github.com/bgm5768/ferrox/tree/4dd65a916140f488dc901e20b36a45589a8c79ae) | プロセスごとの権限: セッションごとに 1 つのポリシーファイルで読み書きできるパス、実行できるプログラム、接続先とポートを決め、カーネルが守る（root でも外せない）、`sandbox`、Web サーバーは `www-data` で | [段階 38](docs/stages/stage-38.md) |
 | 39 | [`69d7496`](https://github.com/bgm5768/ferrox/tree/69d749688b0fb99a848c42859df137b00fce841c) | 2 つのエディション: コア版 (BusyBox と Ferrox のツール、ルートファイルシステム 2.53 MB) とフル版、コア版向けの大きなプログラムの署名付き `pkg` パッケージ、テスト用プログラムはテスト用イメージだけに、`tools/size_report.py` | [段階 39](docs/stages/stage-39.md) |
 | 40 | [`cba54eb`](https://github.com/bgm5768/ferrox/tree/cba54eb593b0d0e395efc271d9e45b9eea365bac) | メモリ：カーネルヒープは必要なときだけ増え、大きなブロックはメモリを返し、initrd のファイルはその場で読み、`/tmp` は RAM の半分まで。コア版 48 MB、フル版 128 MB で起動 | [段階 40](docs/stages/stage-40.md) |
-| 41 | — | Linux の基本：起動時の syslogd・klogd・crond（`/var/log/messages`、crontab）、IANA タイムゾーンデータ（`/usr/share/zoneinfo`）、カーネルコマンドラインの `ferrox.tz=` | [段階 41](docs/stages/stage-41.md) |
+| 41 | [`7b7c324`](https://github.com/bgm5768/ferrox/tree/7b7c3241c2fb3bbddd2955c37ed9f2adced2f7ed) | Linux の基本：起動時の syslogd・klogd・crond（`/var/log/messages`、crontab）、IANA タイムゾーンデータ（`/usr/share/zoneinfo`）、カーネルコマンドラインの `ferrox.tz=` | [段階 41](docs/stages/stage-41.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 
