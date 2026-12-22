@@ -246,6 +246,11 @@ pub fn unmap_range(l4: u64, start: u64, end: u64) -> usize {
     let mut removed = 0;
     let mut page = page_down(start);
     while page < end {
+        let next = memory::skip_hole(l4, page); // (48단계)
+        if next != page {
+            page = next;
+            continue;
+        }
         if memory::unmap_user(l4, page) {
             removed += 1;
         }
