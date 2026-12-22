@@ -3170,7 +3170,7 @@ def main():
 
     def check(name, ok, detail=""):
         results.append(ok)
-        print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + detail.replace("\n", "\n        ")))
+        print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + str(detail).replace("\n", "\n        ")))
 
     def run_answer(machine, command, question, answer, timeout=30):
         """질문(y/N)하는 명령: 명령을 치고, 질문이 나오면 answer를 쳐요. 출력 전체를 돌려줘요."""
