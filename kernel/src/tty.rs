@@ -23,6 +23,8 @@ const IGNCR: u32 = 0o200;
 const ICRNL: u32 = 0o400;
 const IXON: u32 = 0o2000;
 const ISTRIP: u32 = 0o40;
+/// (37단계) 입력이 UTF-8이에요: 지우기(Backspace, Ctrl+W)가 여러 바이트 글자를 한 글자로 지워요.
+const IUTF8: u32 = 0o40000;
 // c_oflag
 pub const OPOST: u32 = 0o1;
 pub const ONLCR: u32 = 0o4;
@@ -91,7 +93,7 @@ impl Termios {
         cc[VWERASE] = 0x17; // Ctrl+W
         cc[VLNEXT] = 0x16; // Ctrl+V
         Termios {
-            iflag: ICRNL | IXON,
+            iflag: ICRNL | IXON | IUTF8,
             oflag: OPOST | ONLCR,
             cflag: 0o277, // B38400 | CS8 | CREAD | HUPCL
             lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
@@ -665,6 +667,44 @@ fn erase_echo(t: &Termios, c: u8, echo: &mut Vec<u8>) {
     }
 }
 
+/// (37단계) 한 줄 편집 중인 글에서 마지막 글자 하나를 지우고 메아리를 보내요.
+/// IUTF8이면 UTF-8 한 글자(여러 바이트)를 통째로 지우고, 한글처럼 넓은 글자는 두 칸을 지워요.
+fn erase_last(t: &Termios, edit: &mut Vec<u8>, echo: &mut Vec<u8>) {
+    let Some(last) = edit.pop() else { return };
+    if t.iflag & IUTF8 == 0 || last & 0xc0 != 0x80 && last < 0xc0 {
+        erase_echo(t, last, echo);
+        return;
+    }
+    // 이어지는 바이트(10xxxxxx)를 거슬러 올라가 첫 바이트까지 모아요(최대 4바이트).
+    let mut bytes = alloc::vec![last];
+    while last & 0xc0 == 0x80 && bytes.len() < 4 {
+        match edit.last() {
+            Some(&b) if b & 0xc0 == 0x80 => {
+                bytes.insert(0, edit.pop().unwrap());
+            }
+            Some(&b) if b >= 0xc0 => {
+                bytes.insert(0, edit.pop().unwrap());
+                break;
+            }
+            _ => break,
+        }
+    }
+    let width = match core::str::from_utf8(&bytes).ok().and_then(|s| s.chars().next()) {
+        Some(ch) => crate::wcwidth::wcwidth(ch as u32).max(0) as usize,
+        None => 1, // 깨진 바이트: 화면에는 U+FFFD 한 칸으로 보였어요.
+    };
+    if t.lflag & ECHO == 0 {
+        return;
+    }
+    for _ in 0..width {
+        if t.lflag & ECHOE != 0 {
+            echo.extend_from_slice(b"\x08 \x08");
+        } else {
+            echo.push(0x08);
+        }
+    }
+}
+
 fn push_ready(tty: &mut Tty, v: u16) {
     if tty.ready.len() < MAX_INPUT {
         tty.ready.push_back(v);
@@ -722,19 +762,7 @@ fn input_byte(tty: &mut Tty, mut c: u8, echo: &mut Vec<u8>, out: &mut Outcome) {
     // ---- 한 줄 편집(ICANON) ----
     if !literal {
         if t.is(VERASE, c) || c == 0x08 {
-            if let Some(last) = tty.edit.pop() {
-                erase_echo(&t, last, echo);
-                // UTF-8 한 글자는 여러 바이트예요. 이어지는 바이트까지 함께 지워요.
-                if last & 0xc0 == 0x80 {
-                    while let Some(&b) = tty.edit.last() {
-                        tty.edit.pop();
-                        if b & 0xc0 != 0x80 {
-                            erase_echo(&t, b, echo);
-                            break;
-                        }
-                    }
-                }
-            }
+            erase_last(&t, &mut tty.edit, echo);
             return;
         }
         if t.is(VKILL, c) {
@@ -750,12 +778,10 @@ fn input_byte(tty: &mut Tty, mut c: u8, echo: &mut Vec<u8>, out: &mut Outcome) {
         }
         if t.lflag & IEXTEN != 0 && t.is(VWERASE, c) {
             while tty.edit.last().is_some_and(|b| *b == b' ' || *b == b'\t') {
-                let b = tty.edit.pop().unwrap();
-                erase_echo(&t, b, echo);
+                erase_last(&t, &mut tty.edit, echo);
             }
             while tty.edit.last().is_some_and(|b| *b != b' ' && *b != b'\t') {
-                let b = tty.edit.pop().unwrap();
-                erase_echo(&t, b, echo);
+                erase_last(&t, &mut tty.edit, echo);
             }
             return;
         }

@@ -56,6 +56,8 @@ mod virtio_net;
 mod virtio_blk;
 mod epoll;
 mod font;
+mod unifont;
+mod wcwidth;
 mod fs;
 mod gdt;
 mod interrupts;

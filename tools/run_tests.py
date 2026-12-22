@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (36.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 36.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (37.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 37.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 36.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 37.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n36.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n37.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -2087,6 +2087,167 @@ su user -c 'cat /dev/rtc0 >/dev/null 2>&1 || echo user-rtc-denied; { echo 9000 >
           "user-rtc-denied" in out and "user-sys-denied" in out, out)
 
 
+def unifont_glyph(cp):
+    """(37단계) kernel/src/unifont.bin에서 글자 모양을 꺼내요: 16줄, 줄마다 (16비트 값, 넓은 글자인가)."""
+    import struct
+    data = open(os.path.join(ROOT, "kernel", "src", "unifont.bin"), "rb").read()
+    count = struct.unpack_from("<I", data, 8)[0]
+    page = struct.unpack_from("<H", data, 12 + (cp >> 8) * 2)[0]
+    slots = 12 + 0x200 * 2
+    slot = struct.unpack_from("<I", data, slots + (page * 256 + (cp & 0xff)) * 4)[0]
+    at = slots + count * 256 * 4 + (slot >> 1)
+    if slot & 1:
+        return [data[at + i * 2] << 8 | data[at + i * 2 + 1] for i in range(16)], True
+    return [data[at + i] << 8 for i in range(16)], False
+
+
+def read_ppm(path):
+    data = open(path, "rb").read()
+    parts = data.split(maxsplit=4)
+    w, h = int(parts[1]), int(parts[2])
+    return w, h, parts[4][:w * h * 3] if len(parts) > 4 else b""
+
+
+def stage37_main(m, check):
+    """(37단계) 한글 화면: UTF-8 콘솔, Unifont 글꼴, 넓은 글자 두 칸, /proc/console, IUTF8 지우기, busybox 유니코드."""
+    py = b"""import os, sys, termios, tty, select, pty, time
+fd = 0
+old = termios.tcgetattr(fd)
+cols = os.get_terminal_size(fd).columns
+def cpr(text):
+    tty.setraw(fd)
+    buf = b""
+    try:
+        os.write(1, b"\\r\\n" + text + b"\\x1b[6n")
+        while not buf.endswith(b"R"):
+            r = select.select([fd], [], [], 5)[0]
+            if not r:
+                break
+            buf += os.read(fd, 32)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return buf.decode(errors="replace").replace("\\x1b", "ESC")
+r1 = cpr(b"K37F \\xea\\xb0\\x80\\xeb\\x82\\x98")
+r2 = cpr(b"a" * (cols - 1) + b"\\xea\\xb0\\x80")
+r3 = cpr(b"K37G \\xe1\\x84\\x92\\xe1\\x85\\xa1\\xe1\\x86\\xab")
+print()
+print("cpr1", r1)
+print("cpr2", r2)
+print("cpr3", r3)
+mfd, sfd = pty.openpty()
+print("iutf8", bool(termios.tcgetattr(sfd)[0] & 0o40000))
+os.write(mfd, "\\uac00\\ub098\\x7f".encode())
+time.sleep(0.5)
+echo = os.read(mfd, 100)
+print("echo", repr(echo), "echo_ok=%s" % (echo == "\\uac00\\ub098".encode() + b"\\x08 \\x08\\x08 \\x08"))
+os.write(mfd, b"x\\n")
+time.sleep(0.5)
+line = os.read(sfd, 100).decode()
+print("line", repr(line), "line_ok=%s" % (line == "\\uac00x\\n"))
+"""
+    # 셸이 프롬프트를 찍은 그 줄에서 출력이 시작돼요. 첫 줄을 비워서 K37A가 줄 맨 앞에 오게 해요.
+    sh = b"""echo
+printf 'K37A \\352\\260\\200\\353\\202\\230\\353\\213\\244 end\\n'
+printf 'K37B \\352\\260\\200\\353\\202\\230\\353\\213\\244\\r\\033[7Cx\\n'
+printf 'K37C \\352\\260\\200\\353\\202\\230\\353\\213\\244\\r\\033[8Cx\\n'
+printf 'K37D a\\377b\\355\\240\\200c\\300\\257d\\n'
+printf 'K37E \\341\\204\\222\\341\\205\\241\\341\\206\\253\\341\\204\\200\\341\\205\\265\\n'
+n=$(( $(stty size | cut -d' ' -f2) - 5 ))
+printf "K37W%0${n}d\\352\\260\\200Z\\n" 0
+printf 'K37H \\352\\260\\200\\353\\202\\230\\353\\213\\244\\r\\033[6C\\033[2P!\\n'
+cat /proc/console > /tmp/screen37.txt
+grep -E '^K37[A-EH]' /tmp/screen37.txt | sed 's/^/S /'
+grep -A1 '^K37W' /tmp/screen37.txt | sed 's/^/W /'
+echo cols=$(stty size | cut -d' ' -f2)
+s=$(printf '\\352\\260\\200\\353\\202\\230')
+echo bashlen=$(bash -c 'echo ${#0}' "$s") bbwc=$(printf "$s" | busybox wc -m) wc=$(printf "$s" | wc -m)
+stty -a | grep -o -w iutf8 | head -1
+su user -c 'cat /proc/console >/dev/null 2>&1 || echo user-console-denied'
+grep -c . /usr/share/ferrox/hello-unicode.txt
+"""
+    out = (m.run("sh /tmp/t37.sh; rm -f /tmp/t37.sh", 60) or "") if put_file(m, "/tmp/t37.sh", sh) else "put_file failed"
+    # PVH(QEMU -kernel)에는 커널이 그리는 화면(프레임버퍼)이 없어요. 시리얼과 VGA 글자 화면만 있어서,
+    # 화면에 그린 글자를 보는 시험은 건너뛰어요(커서 위치, pty, 로케일 시험은 그대로 해요).
+    screen_ok = "pvh" not in m.proc.args
+    real_check = check
+    if not screen_ok:
+        print("  (pvh: no framebuffer, skipping the checks that read the screen)")
+        check = lambda name, ok, detail="": None
+    screen = dict(re.findall(r"^S (K37[A-H]) ?(.*)$", out, re.M))
+    check("console: UTF-8 Hangul shows as Hangul on the screen (/proc/console reads back K37A 가나다 end)",
+          screen.get("K37A") == "가나다 end", out)
+    check("console: writing over the left half of a wide character blanks its right half (가x 다)",
+          screen.get("K37B") == "가x 다", out)
+    check("console: writing over the right half of a wide character blanks its left half (가 x다)",
+          screen.get("K37C") == "가 x다", out)
+    check("console: broken UTF-8 (a stray byte, a surrogate, an overlong) shows U+FFFD",
+          screen.get("K37D") == "a\ufffdb\ufffdc\ufffd\ufffdd", out)
+    check("console: decomposed Hangul jamo (NFD, as macOS names files) are joined into 한기",
+          screen.get("K37E") == "한기", out)
+    check("console: deleting characters (ESC [ P) that cuts a wide character in half blanks the orphan half",
+          screen.get("K37H") == " !다", out)
+    wrap = re.findall(r"^W (.*)$", out, re.M)
+    cols = re.search(r"^cols=(\d+)$", out, re.M)
+    check("console: a wide character that does not fit at the end of a line moves to the next line",
+          bool(cols) and len(wrap) == 2 and len(wrap[0]) == int(cols.group(1)) - 1 and wrap[0].startswith("K37W0")
+          and wrap[1] == "가Z", out)
+    real_check("UTF-8 locale in login shells (LANG=C.UTF-8): bash, BusyBox and coreutils count 가나 as 2 characters",
+          "bashlen=2 bbwc=2 wc=2" in out, out)
+    real_check("/proc/console is for root only", "user-console-denied" in out, out)
+    nlines = re.search(r"^(\d+)$", out, re.M)
+
+    m.run("clear; cat /usr/share/ferrox/hello-unicode.txt >/dev/null")
+    out = m.run("clear; cat /usr/share/ferrox/hello-unicode.txt; grep -c -x -F -f /usr/share/ferrox/hello-unicode.txt /proc/console | sed 's/^/same=/'") or ""
+    same = re.search(r"same=(\d+)", out)
+    # 빈 줄 하나(맨 끝 줄 뒤 빈 줄들도 같다고 세요)는 빼고, 글이 있는 줄이 모두 화면에 그대로 있어야 해요.
+    check("hello-unicode.txt: every line (Korean, Japanese, Chinese, Greek, Russian, symbols, emoji, boxes) is on the screen as written",
+          bool(same) and bool(nlines) and int(same.group(1)) >= int(nlines.group(1)), out)
+
+    check = real_check
+    out = (m.run("python3 /tmp/t37.py; rm -f /tmp/t37.py", 60) or "") if put_file(m, "/tmp/t37.py", py) else "put_file failed"
+    cpr = dict(re.findall(r"^(cpr\d) ESC\[(\d+;\d+)R$", out, re.M))
+    c1 = cpr.get("cpr1", "0;0").split(";")
+    c2 = cpr.get("cpr2", "0;0").split(";")
+    c3 = cpr.get("cpr3", "0;0").split(";")
+    check("cursor position report after K37F 가나 is column 10 (each Hangul syllable takes two columns)", c1[1] == "10", out)
+    check("cursor after a wide character wrapped to the next line is at column 3", c2[1] == "3", out)
+    check("cursor after K37G and three NFD jamo is at column 8 (they join into one two-column 한)", c3[1] == "8", out)
+    check("pty: IUTF8 is on by default; Backspace after 가나 erases the whole 나 and echoes \\b \\b twice (it was two columns)",
+          "iutf8 True" in out and "echo_ok=True" in out and "line_ok=True" in out, out)
+
+    if not screen_ok:
+        return
+    # 화면 그림: 화면 글 영역 첫 칸(6번 줄, 0번 칸)에 '한'을 찍고 QEMU 화면을 떠서 Unifont 모양과 한 픽셀씩 비교해요.
+    m.run("clear; printf '\\355\\225\\234\\352\\270\\200A\\n'")
+    ppm = os.path.join(ROOT, "target", "test-37-screen.ppm")
+    if os.path.exists(ppm):
+        os.remove(ppm)
+    m.monitor("screendump " + ppm)
+    for _ in range(50):
+        if os.path.exists(ppm) and os.path.getsize(ppm) > 100:
+            break
+        time.sleep(0.1)
+    time.sleep(0.3)
+    bad = []
+    try:
+        w, h, px = read_ppm(ppm)
+        top = 6 * 16
+        for n, cp in enumerate((0xD55C, 0xAE00)):
+            rows, wide = unifont_glyph(cp)
+            for y in range(16):
+                for x in range(16):
+                    on = bool(rows[y] & (0x8000 >> x))
+                    i = ((top + y) * w + n * 16 + x) * 3
+                    lit = px[i] > 0x40
+                    if on != lit:
+                        bad.append((hex(cp), x, y))
+        detail = "%dx%d, %d wrong pixels: %s" % (w, h, len(bad), bad[:10])
+    except Exception as e:
+        bad = ["error"]
+        detail = repr(e)
+    check("screen pixels: 한글 is drawn from GNU Unifont, each syllable 16x16 pixels over two cells", not bad, detail)
+
+
 def stage35_main(m, check):
     """(35단계) IPv6: 링크 로컬·SLAAC 주소, 이웃 찾기, ping6, AF_INET6 TCP·UDP, IPv4 매핑 주소, IPV6_V6ONLY, /proc/net, ip -6."""
     out = m.run("sleep 2; cat /proc/net/if_inet6; ip -6 addr; ip -6 route; ifconfig eth0 | grep inet6", 60) or ""
@@ -2834,6 +2995,7 @@ def main():
         stage34_main(m, check)
         stage35_main(m, check)
         stage36_main(m, check)
+        stage37_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

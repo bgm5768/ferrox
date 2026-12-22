@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 36!
+Welcome to Ferrox stage 37!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -301,6 +301,18 @@ Try:
   cat /sys/block/vda/size              disk size in 512-byte sectors
   hwclock -r                           read the clock chip
   hwclock -w -u                        copy the system time to the chip
+
+New in stage 37: Korean (and Japanese, Chinese, Greek, Russian, symbols)
+on the screen. The console reads UTF-8 and draws everything outside ASCII
+with GNU Unifont; Hangul and CJK take two columns, counted like musl's
+wcwidth, so bash and the other programs keep the cursor in the right place.
+Broken bytes show U+FFFD. Typing Korean on the keyboard is not there yet,
+and BusyBox vi does not know UTF-8: edit Korean files with nano.
+Try:
+  cat /usr/share/ferrox/hello-unicode.txt
+  printf '\355\225\234\352\270\200\n'     prints the two syllables 'hangeul'
+  touch "$(printf '\355\225\234').txt"; ls -l   Korean file names
+  cat /proc/console                    the text on the screen (root only)
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

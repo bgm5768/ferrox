@@ -14,12 +14,12 @@
   <img alt="Rust で記述" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI と BIOS で起動" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="自動テスト 365 件" src="https://img.shields.io/badge/tests-365%20automated-2ea44f">
+  <img alt="自動テスト 380 件" src="https://img.shields.io/badge/tests-380%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状態: 実験的" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。段階 21 からは、手元のコンピューターから `ssh` でログインし、`scp` と `sftp` でファイルを転送し、HTTPS で Web ページを配信できます。`curl` は mbedTLS で証明書を検証します。段階 22 からは、Firecracker のように仮想マシンマネージャーがファームウェアやブートローダーなしでカーネルを直接起動でき (PVH)、カーネルが自分の起動時間を測って表示します。段階 23 からは、Firecracker のような microVM の少ないデバイスでも動きます。virtio-mmio のネットワーク、ログインできるシリアルコンソール、カーネルコマンドラインから受け取る IP アドレス・時刻・デバイスです。段階 24 からは、Firecracker が提供する唯一のディスクである virtio-blk にも `/disk` を置けます。段階 25 からは、Cloud Hypervisor のように古い PC のタイマーチップ (PIT) と割り込みコントローラー (PIC) がないマシンでも起動します。I/O APIC とローカル APIC タイマーで動き、縮小ハードウェア ACPI で電源を切ります。段階 26 からは動的リンクしたプログラムも動きます。カーネルが musl のローダー `/lib/ld-musl-x86_64.so.1` を一緒に読み込み、ローダーが `/lib` の共有ライブラリをつなぎます (`dlopen` も使えます)。段階 27 からは、エージェントが bash の次によく呼ぶ git 2.43 と Python 3.12 (sqlite3、ctypes、asyncio、multiprocessing) も動きます。その下には本物の共有メモリ (`mmap` の `MAP_SHARED`) があります。段階 28 からは `ls`、`cp`、`sort`、`date`、`df` など約 90 のコマンドが GNU coreutils 9.7 になり、オプションが Linux と同じです。イベントループを使うプログラムのための `eventfd` もあります。段階 29 からは時計がホストに合わせて動きます。カーネルのコマンドラインに `ferrox.ntp=` を渡すと、起動時に NTP で 1 秒よりずっと小さな差まで合わせ、その後は `ntpd` が保ちます。KVM ではカーネルが kvmclock からホストの時刻を読みます。段階 30 からは、VM の中の誰も止められないカーネルの監査記録が残ります。起動したプログラム、変更したファイル、ネットワーク接続を、誰が行い結果がどうだったかとともに 1 行ずつ JSON で書き、`/proc/audit` で読めるほか、2 つ目のシリアルポートからその場で VM の外へ送ります。段階 31 からは curl 以外でも TLS が使えます。Python に OpenSSL 3.5 の `ssl` が入り、git が https で clone し、`pip` が https のパッケージ一覧から純 Python パッケージを入れ、`openssl` コマンドで鍵と証明書を作れます。段階 32 からはルートファイルシステムをディスクイメージで起動でき、エージェントが `/` に入れたものや変えたものが再起動後も残ります。root は tmpfs、bind マウント、読み取り専用の再マウント、ほかのディスク（Linux と同じ `vda`、`vdb`、…）を `mount`・`umount` できます。段階 33 からは、メモリより多くを求めるプログラムがあっても落ちません。Linux と同じくカーネルが最もメモリを使っているプロセスを終わらせて記録し（`oom_score_adj` で順番を変えられます）、アドレス空間・開いたファイル・ファイルサイズ・CPU 時間・プロセス数の `ulimit` 制限を守ります。段階 34 からは、イベントループやファイル監視、複数プロセスのプログラムが期待する Linux のシステムコールもあります。`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`・`pwritev`、`copy_file_range`、`close_range`、System V の共有メモリ・セマフォ・メッセージキュー（`ipcs`・`ipcrm` も動きます）です。段階 35 からは IPv6 も使えます。eth0 はリンクローカルアドレスと、ルーター広告からのグローバルアドレス（SLAAC）を持ち、近隣探索で相手を見つけます。`ping6` が動き、TCP と UDP が `AF_INET6` ソケットで動きます。`::` に bind したソケットは `IPV6_V6ONLY` でなければ IPv4 の相手も受け付けます（`ip -6 addr` や `/proc/net/tcp6` で見えます）。段階 36 からは `/sys` と `/dev/rtc0` もあります。CPU・ネットワークカード・ディスク・時計チップを Linux と同じく `/sys` から読め（`/sys/class/net/eth0/address`、`/sys/devices/system/cpu/online`）、`hwclock` で時計チップを読み書きします。カーネル全体は約 3 万行で、一人で読み切れる大きさです。
+**Ferrox** は Rust でゼロから書いた x86_64 オペレーティングシステムです。1 行の文字を表示するだけのブートローダーから始まり、段階を重ねて、今ではマルチコアのカーネルが Linux のプログラムを改変なしで動かし、Web ページを配信し、落ちたサービスを再起動し、署名されたパッケージだけをインストールします。段階 20 からは、起動すると Linux のようにログイン画面が迎えます。本物の GNU bash、`sudo` と `su`、`nano`、`man` があり、BusyBox の約 400 のコマンド (`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` など) もそのまま使えます。段階 21 からは、手元のコンピューターから `ssh` でログインし、`scp` と `sftp` でファイルを転送し、HTTPS で Web ページを配信できます。`curl` は mbedTLS で証明書を検証します。段階 22 からは、Firecracker のように仮想マシンマネージャーがファームウェアやブートローダーなしでカーネルを直接起動でき (PVH)、カーネルが自分の起動時間を測って表示します。段階 23 からは、Firecracker のような microVM の少ないデバイスでも動きます。virtio-mmio のネットワーク、ログインできるシリアルコンソール、カーネルコマンドラインから受け取る IP アドレス・時刻・デバイスです。段階 24 からは、Firecracker が提供する唯一のディスクである virtio-blk にも `/disk` を置けます。段階 25 からは、Cloud Hypervisor のように古い PC のタイマーチップ (PIT) と割り込みコントローラー (PIC) がないマシンでも起動します。I/O APIC とローカル APIC タイマーで動き、縮小ハードウェア ACPI で電源を切ります。段階 26 からは動的リンクしたプログラムも動きます。カーネルが musl のローダー `/lib/ld-musl-x86_64.so.1` を一緒に読み込み、ローダーが `/lib` の共有ライブラリをつなぎます (`dlopen` も使えます)。段階 27 からは、エージェントが bash の次によく呼ぶ git 2.43 と Python 3.12 (sqlite3、ctypes、asyncio、multiprocessing) も動きます。その下には本物の共有メモリ (`mmap` の `MAP_SHARED`) があります。段階 28 からは `ls`、`cp`、`sort`、`date`、`df` など約 90 のコマンドが GNU coreutils 9.7 になり、オプションが Linux と同じです。イベントループを使うプログラムのための `eventfd` もあります。段階 29 からは時計がホストに合わせて動きます。カーネルのコマンドラインに `ferrox.ntp=` を渡すと、起動時に NTP で 1 秒よりずっと小さな差まで合わせ、その後は `ntpd` が保ちます。KVM ではカーネルが kvmclock からホストの時刻を読みます。段階 30 からは、VM の中の誰も止められないカーネルの監査記録が残ります。起動したプログラム、変更したファイル、ネットワーク接続を、誰が行い結果がどうだったかとともに 1 行ずつ JSON で書き、`/proc/audit` で読めるほか、2 つ目のシリアルポートからその場で VM の外へ送ります。段階 31 からは curl 以外でも TLS が使えます。Python に OpenSSL 3.5 の `ssl` が入り、git が https で clone し、`pip` が https のパッケージ一覧から純 Python パッケージを入れ、`openssl` コマンドで鍵と証明書を作れます。段階 32 からはルートファイルシステムをディスクイメージで起動でき、エージェントが `/` に入れたものや変えたものが再起動後も残ります。root は tmpfs、bind マウント、読み取り専用の再マウント、ほかのディスク（Linux と同じ `vda`、`vdb`、…）を `mount`・`umount` できます。段階 33 からは、メモリより多くを求めるプログラムがあっても落ちません。Linux と同じくカーネルが最もメモリを使っているプロセスを終わらせて記録し（`oom_score_adj` で順番を変えられます）、アドレス空間・開いたファイル・ファイルサイズ・CPU 時間・プロセス数の `ulimit` 制限を守ります。段階 34 からは、イベントループやファイル監視、複数プロセスのプログラムが期待する Linux のシステムコールもあります。`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`・`pwritev`、`copy_file_range`、`close_range`、System V の共有メモリ・セマフォ・メッセージキュー（`ipcs`・`ipcrm` も動きます）です。段階 35 からは IPv6 も使えます。eth0 はリンクローカルアドレスと、ルーター広告からのグローバルアドレス（SLAAC）を持ち、近隣探索で相手を見つけます。`ping6` が動き、TCP と UDP が `AF_INET6` ソケットで動きます。`::` に bind したソケットは `IPV6_V6ONLY` でなければ IPv4 の相手も受け付けます（`ip -6 addr` や `/proc/net/tcp6` で見えます）。段階 36 からは `/sys` と `/dev/rtc0` もあります。CPU・ネットワークカード・ディスク・時計チップを Linux と同じく `/sys` から読め（`/sys/class/net/eth0/address`、`/sys/devices/system/cpu/online`）、`hwclock` で時計チップを読み書きします。段階 37 からは画面にハングルや漢字、かなも表示されます。コンソールが UTF-8 を読んで GNU Unifont で描き、全角文字は musl の `wcwidth` と同じ数え方で 2 桁を使うので、bash のカーソルがずれません（`cat /usr/share/ferrox/hello-unicode.txt`）。カーネル全体は約 3 万行で、一人で読み切れる大きさです。
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -43,7 +43,7 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 | 💾 **ファイルが残る** | `/disk` は本物のディスク上のファイルシステムです。書いたファイルは再起動後もそのまま残り、バックアップ対象のリストを管理する必要はありません。 |
 | 🔁 **落ちても戻るサービス** | サービスマネージャー `svd` が起動時にサーバーを立ち上げ、落ちたら 1、2、4 … 30 秒の間隔で再起動し、ログを `/var/log` に残します。操作は `svc` で行います。 |
 | ⚡ **マルチコア向け設計** | CPU ごとの実行キューとワークスティーリング、TCP 接続ごとのロック、CPU ごとに受信キューと MSI-X 割り込みを割り当てる virtio-net。組み込みのロック順序チェッカーは負荷の下でも違反 0 件です。 |
-| ✅ **段階ごとに自動テスト** | 365 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
+| ✅ **段階ごとに自動テスト** | 380 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
 
 ## ひと目で
 
@@ -198,7 +198,7 @@ flowchart TB
 Ferrox は学びながら作っている趣味のプロジェクトで、まだ Linux の代わりにはなりません。
 
 - **QEMU でしか試していません。** 実機の PC で USB から起動する方法は書いてありますが、実機では確認していません。
-- **テキスト画面のみです。** グラフィックスとマウスはまだありません。
+- **テキスト画面のみです。** グラフィックスとマウスはまだありません。ハングルなどは画面に表示されますが（段階 37）、キーボードで入力するための入力メソッドはまだありません。
 - **動的リンクは musl のものだけです。** glibc でビルドしたプログラム (多くの Linux ディストリビューション) と IPv6 はまだです。
 - **一部はまだ BusyBox です。** bash、nano、man、sudo、git、Python、GNU coreutils (`ls`、`cp`、`sort` …) は本物ですが、`grep`、`sed`、`awk`、`find`、`tar` とシェル `/bin/sh` は BusyBox 版なので、GNU のまれなオプションはないことがあります。
 - **ジャーナルはまだありません。** `/disk` (MyFS v2) はファイル 1 つ 4 GiB まで扱えますが、書き込み中に電源が切れると不整合が残ることがあります。
@@ -208,7 +208,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 
 [ロードマップ](docs/ROADMAP.md) の次の予定: KVM 上の本物の Firecracker・Cloud Hypervisor・Kata での起動、ルートファイルシステムをディスクイメージから、その後 プロセスごとの権限・エージェントのための取り消し・署名されたプログラムだけの実行。
 
-## 36 段階で作った OS
+## 37 段階で作った OS
 
 1 コミットが 1 段階なので、何もないところから OS が育つ様子をそのまま追えます。コミットをクリックするとその時点のソース全体が見られます (`git checkout <コミット>` でも可)。各段階の詳しい解説は [docs/stages](docs/stages/README.md) にあります (韓国語)。
 
@@ -272,3 +272,4 @@ Ferrox 自身のコードは [MIT ライセンス](LICENSE) です。以下の�
 - **dropbear 2026.95、OpenSSH 10.2p1 の sftp-server、mbedTLS 3.6.7、curl 8.23.0** (`c/ports/bin/`): MIT 形式 (dropbear、curl)、BSD (sftp-server)、Apache-2.0 (mbedTLS)。ルート証明書のバンドルは Mozilla のリスト (MPL 2.0) から作ります。`c/ports/README.md` を参照してください。
 - **pigz 2.8 と zlib 1.3.1** (`c/pigz/pigz`): zlib ライセンス。詳しくは `c/pigz/README.md` を参照してください。
 - **フォント** (`kernel/src/font.rs`): `kernel/src/FONT-LICENSE.txt` を参照してください。
+- **Unifont** (`kernel/src/unifont.bin`、段階 37): GNU Unifont 15.1.01 のグリフで、SIL Open Font License 1.1 です。`kernel/src/UNIFONT-LICENSE.txt` を参照してください。文字幅の表は musl (MIT) 由来です。`kernel/src/WCWIDTH-LICENSE.txt` を参照してください。

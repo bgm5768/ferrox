@@ -2,6 +2,9 @@
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin
 export TERM=${TERM:-linux}
 export PAGER=less
+# (37단계) 글자는 UTF-8: bash, coreutils, busybox가 한글을 글자로 다루고 폭(두 칸)도 맞게 세요.
+# (login이 환경 변수를 비워서 /etc/environment의 값이 여기까지 오지 않아요.)
+export LANG=${LANG:-C.UTF-8}
 export EDITOR=vi
 # (20단계) man은 less로 보여 줘요(-R: 굵은 글씨와 밑줄).
 export MANPAGER='less -R'

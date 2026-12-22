@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-18 "Ferrox 36" "Ferrox Manual"
+.TH FERROX 7 2026-12-22 "Ferrox 37" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -358,6 +358,37 @@ hwclock -r; hwclock -w -u; hwclock -s -u
 .PP
 No device tree under /sys/devices, no /sys/bus or cgroup, no writes to
 /sys, no uevents, and no RTC alarms or update interrupts.
+.SH CONSOLE AND UNICODE
+The screen console reads UTF-8. ASCII and box-drawing lines use the
+Spleen font as before; every other character (Hangul, kanji, kana,
+Greek, Cyrillic, symbols, and the emoji block U+1F000\-1FAFF) is drawn
+from GNU Unifont 15.1.01, about 60,000 glyphs in the kernel.
+Wide characters (Hangul, CJK) take two columns, counted with the same
+table as musl's
+.BR wcwidth (3),
+so bash, readline, coreutils and BusyBox put the cursor where the screen
+expects it. Broken UTF-8 shows U+FFFD. Decomposed Hangul jamo (NFD, as
+macOS names files) are joined into one syllable.
+.PP
+Login shells get LANG=C.UTF-8 from /etc/profile, and terminals start with
+.B iutf8
+on, so Backspace erases a whole character (two columns for a wide one).
+.B /proc/console
+(root only) is the text on the screen, one line per row.
+.PP
+.EX
+cat /usr/share/ferrox/hello-unicode.txt
+printf '\\355\\225\\234\\352\\270\\200\\n'
+cat /proc/console
+.EE
+.PP
+Typing Korean on the keyboard (an input method) is not there yet; paste
+it over ssh or use printf. BusyBox
+.B vi
+does not know UTF-8 (Korean shows as dots); edit such files with
+.BR nano .
+Other combining marks are not drawn, and emoji
+are one column wide, as musl says.
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -441,11 +472,17 @@ notes for every stage.
 .B /sys, /dev/rtc0
 devices as files, and the clock chip (see SYSFS AND RTC).
 .TP
+.B /proc/console
+the text on the screen (see CONSOLE AND UNICODE).
+.TP
+.B /usr/share/ferrox/hello-unicode.txt
+a sample in many scripts.
+.TP
 .B /proc/audit, /proc/audit_status
 the kernel's audit log and its counters.
 .SH LIMITS
 No C compiler, no ext4 or other Linux file systems (only MyFS),
-and the console font has no Korean characters.
+and no Korean input method on the console keyboard.
 .SH SEE ALSO
 .BR bash (1),
 .BR dropbear (8),

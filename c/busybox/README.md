@@ -28,6 +28,10 @@ nc 10.0.2.2 9000                                    호스트와 TCP로 이야�
 httpd -f -p 80 -h /www                              이 OS에서 웹 서버 (호스트에서 http://127.0.0.1:5580/)
 ```
 
+(37단계) 설정에서 유니코드를 넓혔어요: `LOCALE_SUPPORT`, `UNICODE_USING_LOCALE`(글자 폭을 musl의 `wcwidth`로 재요, 콘솔과 같은 표),
+`UNICODE_WIDE_WCHARS`, `UNICODE_COMBINING_WCHARS`, `LAST_SUPPORTED_WCHAR=0`(예전에는 767이라 U+02FF보다 큰 글자, 곧 한글이 `?`로 바뀌었어요).
+`LANG=C.UTF-8`일 때(로그인 셸은 `/etc/profile`이 정해요) `less`와 `wc -m`이 한글을 글자로 다루고, ash의 줄 편집도 넓은 글자를 알아요. `vi`는 BusyBox에서 원래 UTF-8을 몰라서 한글이 `.`으로 보여요(한글 파일은 `nano`로).
+
 다시 만들기: `sh c/busybox/build.sh` (musl-gcc, make, bzip2, 리눅스 커널 헤더가 필요해요).
 
 ## 라이선스

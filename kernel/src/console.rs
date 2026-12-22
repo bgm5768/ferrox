@@ -23,9 +23,15 @@
 //! 사용자 프로그램이 write(1, ...)로 보내는 제어 문자는 6단계와 같아요.
 //!   \x0c (폼 피드)       글 영역 지우기 (셸의 clear 명령)
 //!   ESC [ 숫자 m       글자색 바꾸기 (ANSI 색 코드의 일부)
-//! 글꼴에 없는 글자(한글 등)는 ■로 대신해요. UTF-8 한 글자(여러 바이트)는 ■ 하나가 돼요.
+//! (37단계) 칸에는 유니코드 글자 번호를 기억해요. ASCII와 상자 선처럼 예전 글꼴(font.rs, Spleen)에 있는 글자는
+//! 그대로 그리고, 한글, 한자, 가나, 그림 글자 같은 나머지는 GNU Unifont(unifont.rs)에서 꺼내 그려요.
+//! 글자 폭은 musl과 같은 wcwidth(wcwidth.rs)로 셈해요. 넓은 글자(폭 2)는 칸 두 개를 차지하고, 오른쪽 칸에는
+//! "넓은 글자의 오른쪽 반"이라는 표시(RIGHT)를 남겨요. 깨진 UTF-8 바이트는 U+FFFD(물음표 마름모)로 보여요.
+//! 첫가끝(조합형) 한글 자모가 이어서 오면 완성형 한 글자로 합쳐 그려요. 다른 결합 문자는 아직 그리지 않아요.
 
 use crate::font;
+use crate::unifont;
+use crate::wcwidth::wcwidth;
 use crate::lock::IrqLock;
 use alloc::vec::Vec;
 use core::fmt;
@@ -196,16 +202,65 @@ fn put_pixel(s: &Screen, x: usize, y: usize, value: u32) {
     }
 }
 
-/// 칸 (row, col)에 글자 하나를 그려요. cell = 글자 | 색 << 8 (VGA 시절과 같은 모양의 u16).
-/// 색 바이트의 위 4비트가 배경색, 아래 4비트가 글자색이에요.
-fn draw_cell(row: usize, col: usize, cell: u16) {
+/// (37단계) 칸 하나의 값(u32): 아래 21비트가 유니코드 글자 번호, 21번 비트가 "넓은 글자의 오른쪽 반",
+/// 위 8비트가 색(위 4비트 배경, 아래 4비트 글자색)이에요. 36단계까지는 "글자 | 색 << 8"의 u16이었어요.
+pub type Cell = u32;
+const CP_MASK: u32 = 0x1f_ffff;
+const RIGHT: u32 = 1 << 21;
+
+#[inline(always)]
+const fn make_cell(color: u8, cp: u32) -> Cell {
+    (color as u32) << 24 | cp
+}
+
+/// 칸 하나에 그릴 8x16 픽셀(한 줄 1바이트)을 만들어요.
+fn cell_bits(cell: Cell) -> [u8; 16] {
+    let cp = cell & CP_MASK;
+    if cell & RIGHT == 0 {
+        if let Some(b) = cp437(cp) {
+            return font::FONT[b as usize];
+        }
+    }
+    let wide_cell = cell & RIGHT != 0 || wcwidth(cp) == 2;
+    let glyph = unifont::glyph(cp).or_else(|| unifont::glyph(0xfffd));
+    let mut out = [0u8; 16];
+    let Some(g) = glyph else { return font::FONT[0xfe] };
+    for (line, o) in out.iter_mut().enumerate() {
+        let row = g.row(line);
+        *o = if wide_cell {
+            if !g.wide {
+                // 좁은 모양인데 두 칸을 차지하는 글자: 왼쪽 칸에만 그려요.
+                if cell & RIGHT != 0 { 0 } else { (row >> 8) as u8 }
+            } else if cell & RIGHT != 0 {
+                row as u8
+            } else {
+                (row >> 8) as u8
+            }
+        } else if g.wide {
+            // 넓은 모양인데 한 칸짜리 글자: 이웃한 두 픽셀을 하나로 합쳐 반으로 줄여요.
+            let mut b = 0u8;
+            for i in 0..8 {
+                if row & (0xc000 >> (i * 2)) != 0 {
+                    b |= 0x80 >> i;
+                }
+            }
+            b
+        } else {
+            (row >> 8) as u8
+        };
+    }
+    out
+}
+
+/// 칸 (row, col)에 글자 하나를 그려요. 색 바이트의 위 4비트가 배경색, 아래 4비트가 글자색이에요.
+fn draw_cell(row: usize, col: usize, cell: Cell) {
     let s = screen();
     if !s.present || row >= s.rows || col >= s.cols {
         return;
     }
-    let glyph = &font::FONT[(cell & 0xff) as usize];
-    let fg = s.colors[(cell >> 8 & 0x0f) as usize];
-    let bg = s.colors[(cell >> 12 & 0x0f) as usize];
+    let glyph = &cell_bits(cell);
+    let fg = s.colors[(cell >> 24 & 0x0f) as usize];
+    let bg = s.colors[(cell >> 28 & 0x0f) as usize];
     let x0 = col * font::WIDTH * s.scale;
     let y0 = row * font::HEIGHT * s.scale;
     if s.bpp == 4 && s.scale == 1 {
@@ -274,14 +329,14 @@ pub struct Writer {
     cursor_visible: bool,
     /// ESC 7 / ESC [ s 로 저장한 커서와 색
     saved: (usize, usize, u8, u8, bool, bool),
-    /// UTF-8 한 글자를 모으는 중: (지금까지의 값, 남은 바이트 수)
-    utf8: (u32, u8),
+    /// UTF-8 한 글자를 모으는 중: (지금까지의 값, 남은 바이트 수, 전체 바이트 수)
+    utf8: (u32, u8, u8),
     /// 화면이 프로그램에 답할 것(ESC [ 6 n 에 대한 커서 위치 등). console_write가 꺼내 가요.
     reply: Vec<u8>,
     /// 다른 화면(ESC [ ? 1049 h): 원래 글 영역을 여기 맡겨 둬요.
-    alt_saved: Option<Vec<u16>>,
-    /// 화면에 있는 칸 내용(글자 | 색 << 8). 스크롤할 때 프레임버퍼를 읽지 않으려고 기억해 둬요.
-    cells: [[u16; MAX_COLS]; MAX_ROWS],
+    alt_saved: Option<Vec<Cell>>,
+    /// 화면에 있는 칸 내용(Cell). 스크롤할 때 프레임버퍼를 읽지 않으려고 기억해 둬요.
+    cells: [[Cell; MAX_COLS]; MAX_ROWS],
     /// 커서가 지금 그려져 있는 칸, 그리고 깜빡임 상태
     cursor_at: Option<(usize, usize)>,
     cursor_on: bool,
@@ -291,7 +346,7 @@ pub struct Writer {
 const DEFAULT_COLOR: u8 = (Color::Black as u8) << 4 | Color::LightGray as u8;
 
 /// 빈 칸과 스크롤로 새로 생긴 줄은 항상 검은 바탕으로 채워요.
-const BLANK: u16 = (Color::Black as u16) << 12 | (Color::LightGray as u16) << 8 | b' ' as u16;
+const BLANK: Cell = make_cell((Color::Black as u8) << 4 | Color::LightGray as u8, b' ' as u32);
 
 /// ANSI 색 번호(0 검정, 1 빨강, 2 초록, 3 노랑, 4 파랑, 5 자홍, 6 청록, 7 흰색) -> VGA 팔레트 번호
 const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
@@ -315,7 +370,7 @@ pub static WRITER: IrqLock<Writer> = IrqLock::new(Writer {
     autowrap: true,
     cursor_visible: true,
     saved: (TOP, 0, 7, 0, false, false),
-    utf8: (0, 0),
+    utf8: (0, 0, 0),
     reply: Vec::new(),
     alt_saved: None,
     cells: [[BLANK; MAX_COLS]; MAX_ROWS],
@@ -323,9 +378,9 @@ pub static WRITER: IrqLock<Writer> = IrqLock::new(Writer {
     cursor_on: true,
 });
 
-/// 유니코드 글자 중 글꼴(코드 페이지 437)에 있는 것들. 없으면 ■(0xfe)로 그려요.
-fn cp437(c: u32) -> u8 {
-    match c {
+/// 유니코드 글자 중 예전 글꼴(코드 페이지 437, Spleen)에 있는 것들. 없으면 None이고 Unifont로 그려요.
+fn cp437(c: u32) -> Option<u8> {
+    Some(match c {
         0x20..=0x7e => c as u8,
         0xa0 => b' ',
         0xb0 => 0xf8, 0xb1 => 0xf1, 0xb2 => 0xfd, 0xb7 => 0xfa, 0xe9 => 0x82, 0xfc => 0x81, 0xf6 => 0x94, 0xe4 => 0x84,
@@ -334,8 +389,20 @@ fn cp437(c: u32) -> u8 {
         0x2514 | 0x2570 => 0xc0, 0x2518 | 0x256f => 0xd9, 0x251c => 0xc3, 0x2524 => 0xb4, 0x252c => 0xc2,
         0x2534 => 0xc1, 0x253c => 0xc5, 0x2550 => 0xcd, 0x2551 => 0xba, 0x2554 => 0xc9, 0x2557 => 0xbb,
         0x255a => 0xc8, 0x255d => 0xbc, 0x2580 => 0xdf, 0x2584 => 0xdc, 0x2588 => 0xdb, 0x2591 => 0xb0,
-        0x2592 => 0xb1, 0x2593 => 0xb2, 0x25a0 => 0xfe, 0x2713 => 0xfb, 0x221a => 0xfb,
-        _ => 0xfe,
+        0x2592 => 0xb1, 0x2593 => 0xb2, 0x25a0 => 0xfe, 0x221a => 0xfb,
+        _ => return None,
+    })
+}
+
+/// (37단계) 첫가끝 한글 자모 합치기: 앞 칸의 글자 prev 뒤에 폭 0인 자모 c가 오면 완성형 글자를 돌려줘요.
+///   초성(U+1100~1112) + 중성(U+1161~1175) -> 가~히 (받침 없음)
+///   받침 없는 완성형 + 종성(U+11A8~11C2) -> 받침 있는 글자
+/// macOS가 파일 이름을 이렇게 나눠서(NFD) 저장해요.
+fn compose_hangul(prev: u32, c: u32) -> Option<u32> {
+    match (prev, c) {
+        (0x1100..=0x1112, 0x1161..=0x1175) => Some(0xac00 + ((prev - 0x1100) * 21 + (c - 0x1161)) * 28),
+        (0xac00..=0xd7a3, 0x11a8..=0x11c2) if (prev - 0xac00) % 28 == 0 => Some(prev + (c - 0x11a7)),
+        _ => None,
     }
 }
 
@@ -358,7 +425,7 @@ impl Writer {
     }
 
     /// 칸에 값을 쓰고 그려요. 이미 같은 값이면 그리지 않아요(바뀐 칸만 그리기).
-    fn put(&mut self, row: usize, col: usize, cell: u16) {
+    fn put(&mut self, row: usize, col: usize, cell: Cell) {
         if row >= MAX_ROWS || col >= MAX_COLS {
             return;
         }
@@ -372,9 +439,43 @@ impl Writer {
     }
 
     /// 지울 때 채우는 칸: 지금 배경색의 공백
-    fn blank(&self) -> u16 {
+    fn blank(&self) -> Cell {
         let bg = if self.reverse { self.fg & 7 } else { self.bg };
-        (bg as u16) << 12 | (Color::LightGray as u16) << 8 | b' ' as u16
+        make_cell(bg << 4 | Color::LightGray as u8, b' ' as u32)
+    }
+
+    /// (37단계) from..to 칸을 새로 쓰기 전에, 그 바깥에 걸친 넓은 글자의 반쪽을 지워요.
+    /// (넓은 글자의 한쪽 반만 덮이면 다른 반이 엉뚱하게 남아요.)
+    fn break_wide(&mut self, row: usize, from: usize, to: usize) {
+        let cols = self.cols();
+        if row >= MAX_ROWS || from >= to {
+            return;
+        }
+        if from > 0 && from < cols && self.cells[row][from] & RIGHT != 0 {
+            let b = self.blank();
+            self.put(row, from - 1, b);
+        }
+        if to < cols && self.cells[row][to] & RIGHT != 0 {
+            let b = self.blank();
+            self.put(row, to, b);
+        }
+    }
+
+    /// (37단계) 칸을 밀고 당긴 뒤(ESC [ @, ESC [ P) 짝을 잃은 넓은 글자 반쪽을 공백으로 바꿔요.
+    fn fix_row(&mut self, row: usize) {
+        let cols = self.cols();
+        for col in 0..cols {
+            let cell = self.cells[row][col];
+            let lone_right = cell & RIGHT != 0
+                && (col == 0 || self.cells[row][col - 1] | RIGHT != cell);
+            let lone_left = cell & RIGHT == 0
+                && wcwidth(cell & CP_MASK) == 2
+                && (col + 1 >= cols || self.cells[row][col + 1] != cell | RIGHT);
+            if lone_right || lone_left {
+                let b = (cell & 0xff00_0000) | b' ' as u32;
+                self.put(row, col, b);
+            }
+        }
     }
 
     fn update_color(&mut self) {
@@ -386,27 +487,78 @@ impl Writer {
         self.color = (b & 0x0f) << 4 | (f & 0x0f);
     }
 
-    /// 글자 하나를 지금 위치에 찍고 오른쪽으로 가요(줄 끝이면 다음 줄로).
-    fn put_char(&mut self, byte: u8) {
-        if self.column >= self.cols() {
+    /// (37단계) 글자 하나(유니코드 번호)를 지금 위치에 찍고 폭만큼 오른쪽으로 가요(줄 끝이면 다음 줄로).
+    ///   폭 1   칸 하나
+    ///   폭 2   칸 두 개. 줄 끝에 한 칸만 남았으면 다음 줄로 넘어가서 찍어요(xterm, 리눅스 콘솔과 같아요).
+    ///   폭 0   앞 글자에 얹는 글자. 한글 자모면 앞 글자와 합치고, 아니면 그리지 않아요.
+    fn put_char(&mut self, cp: u32) {
+        let cols = self.cols();
+        let w = wcwidth(cp);
+        if w == 0 {
+            self.combine(cp);
+            return;
+        }
+        if w < 0 && cp < 0xa0 {
+            return; // C1 제어 문자: 그리지 않아요.
+        }
+        let (cp, width) = if w < 0 { (0xfffd, 1) } else if w == 2 && cols >= 2 { (cp, 2) } else { (cp, 1) };
+        if self.column + width > cols {
             if self.autowrap {
+                if width == 2 && self.column < cols {
+                    // 남은 한 칸은 비워 두고 다음 줄로 가요.
+                    let (row, col) = (self.row, self.column);
+                    self.break_wide(row, col, col + 1);
+                    let b = self.blank();
+                    self.put(row, col, b);
+                }
                 self.column = 0;
                 self.line_feed();
             } else {
-                self.column = self.cols() - 1;
+                self.column = cols - width;
             }
         }
-        let cell = (self.color as u16) << 8 | byte as u16;
-        self.put(self.row, self.column, cell);
-        self.column += 1;
+        let (row, col) = (self.row, self.column);
+        self.break_wide(row, col, col + width);
+        let cell = make_cell(self.color, cp);
+        self.put(row, col, cell);
+        if width == 2 {
+            self.put(row, col + 1, cell | RIGHT);
+        }
+        self.column += width;
+    }
+
+    /// 폭 0인 글자를 바로 앞 칸의 글자와 합쳐요(한글 자모만).
+    fn combine(&mut self, cp: u32) {
+        let cols = self.cols();
+        let row = self.row;
+        let mut col = self.column.min(cols);
+        if col == 0 {
+            return;
+        }
+        col -= 1;
+        if self.cells[row][col] & RIGHT != 0 && col > 0 {
+            col -= 1;
+        }
+        let cell = self.cells[row][col];
+        let Some(new) = compose_hangul(cell & CP_MASK, cp) else { return };
+        let color = cell & 0xff00_0000;
+        self.put(row, col, color | new);
+        if col + 1 < cols && wcwidth(new) == 2 {
+            self.put(row, col + 1, color | new | RIGHT);
+        }
     }
 
     /// 커널 메시지(print!)용: 줄바꿈은 맨 앞으로 + 한 줄 아래
-    pub fn write_byte(&mut self, byte: u8) {
-        match byte {
-            b'\n' => self.new_line(),
-            byte => self.put_char(byte),
+    pub fn write_char(&mut self, c: char) {
+        match c {
+            '\n' => self.new_line(),
+            '\0'..='\x1f' | '\x7f' => {}
+            c => self.put_char(c as u32),
         }
+    }
+
+    pub fn write_byte(&mut self, byte: u8) {
+        self.write_char(byte as char);
     }
 
     /// 한 줄 아래로. 스크롤 영역의 맨 아랫줄이면 영역을 한 줄 올려요.
@@ -474,6 +626,7 @@ impl Writer {
 
     fn erase(&mut self, row: usize, from: usize, to: usize) {
         let blank = self.blank();
+        self.break_wide(row, from, to.min(self.cols()));
         for col in from..to.min(self.cols()) {
             self.put(row, col, blank);
         }
@@ -543,18 +696,22 @@ impl Writer {
     }
 
     fn plain(&mut self, byte: u8) {
-        // UTF-8: 여러 바이트를 모아 한 글자로. 글꼴에 있는 글자(상자 그리기 선 등)는 그리고, 없으면 ■.
+        // (37단계) UTF-8: 여러 바이트를 모아 한 글자로. 틀린 바이트(이어지는 바이트가 모자라거나, 너무 길게 쓴
+        // 글자, 서로게이트, U+10FFFF보다 큰 번호)는 U+FFFD 하나로 보여요(리눅스 콘솔과 같아요).
         if self.utf8.1 > 0 {
             if byte & 0xc0 == 0x80 {
                 self.utf8.0 = self.utf8.0 << 6 | (byte & 0x3f) as u32;
                 self.utf8.1 -= 1;
                 if self.utf8.1 == 0 {
-                    let c = cp437(self.utf8.0);
-                    self.put_char(c);
+                    let (c, _, len) = self.utf8;
+                    let min = match len { 2 => 0x80, 3 => 0x800, _ => 0x10000 };
+                    let ok = c >= min && c <= 0x10ffff && !(0xd800..=0xdfff).contains(&c);
+                    self.put_char(if ok { c } else { 0xfffd });
                 }
                 return;
             }
-            self.utf8 = (0, 0);
+            self.utf8 = (0, 0, 0);
+            self.put_char(0xfffd);
         }
         match byte {
             0x1b => self.escape = 1,
@@ -570,11 +727,11 @@ impl Writer {
                 let next = (self.column / 8 + 1) * 8;
                 self.column = next.min(self.cols() - 1);
             }
-            0x20..=0x7e => self.put_char(byte),
-            0xc0..=0xdf => self.utf8 = ((byte & 0x1f) as u32, 1),
-            0xe0..=0xef => self.utf8 = ((byte & 0x0f) as u32, 2),
-            0xf0..=0xf7 => self.utf8 = ((byte & 0x07) as u32, 3),
-            0x80..=0xff => self.put_char(0xfe),
+            0x20..=0x7e => self.put_char(byte as u32),
+            0xc2..=0xdf => self.utf8 = ((byte & 0x1f) as u32, 1, 2),
+            0xe0..=0xef => self.utf8 = ((byte & 0x0f) as u32, 2, 3),
+            0xf0..=0xf4 => self.utf8 = ((byte & 0x07) as u32, 3, 4),
+            0x80..=0xff => self.put_char(0xfffd),
             _ => {} // 벨(0x07) 등 다른 제어 문자는 무시해요.
         }
     }
@@ -684,6 +841,7 @@ impl Writer {
                     let v = if c >= col + n { self.cells[row][c - n] } else { self.blank() };
                     self.put(row, c, v);
                 }
+                self.fix_row(row);
             }
             b'P' => {
                 let n = self.param(0, 1);
@@ -693,6 +851,7 @@ impl Writer {
                     let v = if c + n < cols { self.cells[row][c + n] } else { self.blank() };
                     self.put(row, c, v);
                 }
+                self.fix_row(row);
             }
             b'X' => {
                 let col = self.column.min(cols - 1);
@@ -834,15 +993,10 @@ impl Writer {
         self.clear_screen();
     }
 
+    /// 커널 메시지: (37단계) 이제 한글도 그대로 보여요(예전에는 ■였어요).
     pub fn write_str_bytes(&mut self, s: &str) {
-        for byte in s.bytes() {
-            match byte {
-                // 출력할 수 있는 ASCII 글자와 줄바꿈만 그대로 써요.
-                0x20..=0x7e | b'\n' => self.write_byte(byte),
-                0x80..=0xbf => {} // UTF-8의 이어지는 바이트
-                // 한글 같은 다른 글자는 글꼴에 없어서 ■ 모양(0xfe)으로 대신해요.
-                _ => self.write_byte(0xfe),
-            }
+        for c in s.chars() {
+            self.write_char(c);
         }
     }
 
@@ -882,9 +1036,8 @@ impl Writer {
             self.clear_row(row);
         }
         // 구분선
-        let color = (Color::LightGray as u16) << 8;
         for col in 0..self.cols() {
-            self.put(DIVIDER, col, color | 0xc4); // 0xc4 = 가로줄 모양 글자(코드 페이지 437)
+            self.put(DIVIDER, col, make_cell(Color::LightGray as u8, 0x2500)); // ─ (가로줄)
         }
         self.row = TOP;
         self.column = 0;
@@ -927,6 +1080,30 @@ impl Writer {
     }
 }
 
+/// (37단계) /proc/console: 화면 글 영역에 지금 보이는 글자들(UTF-8, 한 줄에 한 화면 줄, 줄 끝 공백은 빼요).
+/// 넓은 글자의 오른쪽 반 칸은 건너뛰어요. 시험이 "화면에 정말 무엇이 그려졌는지"를 확인할 때 써요.
+pub fn screen_text() -> alloc::string::String {
+    let writer = WRITER.lock();
+    let (cols, rows) = size();
+    let mut out = alloc::string::String::new();
+    if !screen().present {
+        return out;
+    }
+    for row in TOP..rows.min(MAX_ROWS) {
+        let mut line = alloc::string::String::new();
+        for col in 0..cols.min(MAX_COLS) {
+            let cell = writer.cells[row][col];
+            if cell & RIGHT != 0 {
+                continue;
+            }
+            line.push(char::from_u32(cell & CP_MASK).unwrap_or('\u{fffd}'));
+        }
+        out.push_str(line.trim_end_matches(' '));
+        out.push('\n');
+    }
+    out
+}
+
 /// (19단계) 터미널 창 크기(칸, 줄): 상태 표시줄과 태스크 칸을 뺀 글 영역이에요(stty size, vi, less가 봐요).
 pub fn term_size() -> (usize, usize) {
     let (cols, rows) = size();
@@ -938,14 +1115,14 @@ pub fn term_size() -> (usize, usize) {
 /// (칸 배열을 쓰지 않으니 바뀐 칸만 그리기는 못 해요. 대신 바뀐 글자만 비교하려고 지난 내용을 기억해요.)
 pub fn draw_status(ticks: u64) {
     static mut LAST: [u8; MAX_COLS] = [0; MAX_COLS];
-    let color = (Color::Blue as u16) << 4 | Color::White as u16;
+    let color = (Color::Blue as u8) << 4 | Color::White as u8;
     let mut line = StatusLine { buf: [b' '; MAX_COLS], len: 0 };
     let hz = crate::pic::TIMER_HZ as u64;
     let s = screen();
     let _ = fmt::write(
         &mut line,
         format_args!(
-            " Ferrox stage 36 ({} {}x{}, {} CPU)   uptime {}.{}s   tasks {}   switches {}   ip {}",
+            " Ferrox stage 37 ({} {}x{}, {} CPU)   uptime {}.{}s   tasks {}   switches {}   ip {}",
             s.firmware,
             s.width,
             s.height,
@@ -964,7 +1141,7 @@ pub fn draw_status(ticks: u64) {
         let byte = line.buf[col];
         if last[col] != byte {
             last[col] = byte;
-            draw_cell(0, col, color << 8 | byte as u16);
+            draw_cell(0, col, make_cell(color, byte as u32));
         }
     }
 }
@@ -1049,11 +1226,11 @@ pub fn draw_panel(panel: usize, text: &str, fg: Color) {
     let mut writer = WRITER.lock();
     let width = writer.cols() / 2;
     let col0 = (panel % 2) * width;
-    let color = (Color::Black as u16) << 12 | (fg as u16) << 8;
+    let color = (Color::Black as u8) << 4 | fg as u8;
     let mut bytes = text.bytes();
     for col in 0..width - 1 {
         let b = bytes.next().filter(|b| (0x20..=0x7e).contains(b)).unwrap_or(b' ');
-        writer.put(row, col0 + col, color | b as u16);
+        writer.put(row, col0 + col, make_cell(color, b as u32));
     }
 }
 
