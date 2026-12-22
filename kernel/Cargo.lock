@@ -13,4 +13,9 @@ name = "my_os_kernel"
 version = "0.8.0"
 dependencies = [
  "bootloader_api",
+ "xz",
 ]
+
+[[package]]
+name = "xz"
+version = "0.1.0"

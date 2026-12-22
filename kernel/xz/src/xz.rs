@@ -475,56 +475,58 @@ const END_POS_MODEL_INDEX: usize = 14;
 const FULL_DISTANCES: usize = 128;
 const ALIGN_BITS: u32 = 4;
 const MATCH_LEN_MIN: usize = 2;
+/// 글자 하나 뒤의 상태(st < 4 → 0, st < 10 → st - 3, 그 밖 → st - 6)
+const STATE_AFTER_LITERAL: [usize; STATES] = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5];
+
+/// (44단계) 범위 복호기가 읽는 입력 칸. LZMA2 덩어리(최대 64 KiB)를 여기에 복사해 두고 `at & (RC_BUF - 1)`로 읽어요.
+/// 그러면 범위 검사 갈림이 없어지고, normalize도 갈림 없이 쓸 수 있어요(TCG에서는 갈림마다 번역 묶음이 끊겨 느려요).
+/// 덩어리 끝을 넘어 읽으면(망가진 입력) at이 len보다 커지고, 덩어리 끝에서 오류로 돌려줘요.
+const RC_BUF: usize = 0x20000;
 
 struct Rc<'a> {
-    data: &'a [u8],
+    data: &'a [u8; RC_BUF],
+    len: usize,
     at: usize,
     range: u32,
     code: u32,
-    overrun: bool,
 }
 
 impl<'a> Rc<'a> {
     #[inline(always)]
-    fn byte(&mut self) -> u8 {
-        match self.data.get(self.at) {
-            Some(&b) => {
-                self.at += 1;
-                b
-            }
-            None => {
-                // 덩어리 밖을 읽으려 하면 0을 주고 표시만 해 둬요(덩어리 끝에서 오류로 돌려줘요).
-                self.overrun = true;
-                0
-            }
-        }
+    fn overrun(&self) -> bool {
+        self.at > self.len
     }
 
     #[inline(always)]
     fn normalize(&mut self) {
-        if self.range < (1 << 24) {
-            self.range <<= 8;
-            self.code = (self.code << 8) | self.byte() as u32;
-        }
+        // range < 2^24이면 한 바이트를 더 읽어요. 갈림 없이: n은 0 또는 1
+        let n = (self.range < (1 << 24)) as u32;
+        let sh = n * 8;
+        let b = self.data[self.at & (RC_BUF - 1)] as u32;
+        self.range <<= sh;
+        self.code = (self.code << sh) | (b & n.wrapping_neg());
+        self.at += n as usize;
     }
 
     #[inline(always)]
     fn bit(&mut self, prob: &mut u16) -> u32 {
         self.normalize();
-        let bound = (self.range >> 11) * *prob as u32;
-        if self.code < bound {
-            self.range = bound;
-            *prob += (2048 - *prob) >> 5;
-            0
-        } else {
-            self.range -= bound;
-            self.code -= bound;
-            *prob -= *prob >> 5;
-            1
-        }
+        let p = *prob as u32;
+        let bound = (self.range >> 11) * p;
+        // (44단계) 갈림 없이: bit = code >= bound. TCG에서는 갈림마다 번역 묶음이 끊겨서 느려요.
+        let bit = (self.code >= bound) as u32;
+        let mask = bit.wrapping_neg(); // bit이 1이면 모두 1
+        self.range = (bound & !mask) | (self.range.wrapping_sub(bound) & mask);
+        self.code = self.code.wrapping_sub(bound & mask);
+        // 0이면 p += (2048 - p) >> 5, 1이면 p -= p >> 5
+        let up = (2048 - p) >> 5;
+        let down = p >> 5;
+        *prob = ((p + (up & !mask)).wrapping_sub(down & mask)) as u16;
+        bit
     }
 
     /// 확률 없이 반반으로 읽는 비트들
+    #[inline(always)]
     fn direct(&mut self, count: u32) -> u32 {
         let mut r = 0u32;
         for _ in 0..count {
@@ -549,6 +551,7 @@ impl<'a> Rc<'a> {
     }
 
     /// 거꾸로 된 비트 나무(아래 비트부터). probs[off + symbol - 1]을 써요(symbol은 1부터).
+    #[inline(always)]
     fn tree_reverse(&mut self, probs: &mut [u16], off: usize, bits: u32) -> u32 {
         let mut s = 1usize;
         let mut r = 0u32;
@@ -580,6 +583,7 @@ impl LenDec {
         }
     }
 
+    #[inline(always)]
     fn decode(&mut self, rc: &mut Rc, pos_state: usize) -> usize {
         if rc.bit(&mut self.choice) == 0 {
             MATCH_LEN_MIN + rc.tree(&mut self.low[pos_state], 3) as usize
@@ -612,6 +616,8 @@ struct Lzma {
     match_len: LenDec,
     rep_len: LenDec,
     literal: alloc::vec::Vec<u16>,
+    /// 덩어리 입력을 복사해 두는 칸(RC_BUF, 128 KiB라 힙에)
+    input: Option<alloc::boxed::Box<[u8; RC_BUF]>>,
 }
 
 impl Lzma {
@@ -635,6 +641,7 @@ impl Lzma {
             match_len: LenDec::new(),
             rep_len: LenDec::new(),
             literal: alloc::vec![PROB_INIT; LITERAL_CODER_SIZE * LITERAL_CODERS_MAX],
+            input: alloc::vec![0u8; RC_BUF].into_boxed_slice().try_into().ok(),
         })
     }
 
@@ -682,12 +689,24 @@ impl Lzma {
         if chunk.len() < 5 || chunk[0] != 0 {
             return Err("xz: bad LZMA chunk start");
         }
+        if chunk.len() > RC_BUF / 2 {
+            return Err("xz: LZMA chunk too big");
+        }
+        let mut input = self.input.take().ok_or("xz: internal")?;
+        input[..chunk.len()].copy_from_slice(chunk);
+        let r = self.decode_in(&input, chunk, out, pos, end, dict_start);
+        self.input = Some(input);
+        r
+    }
+
+    #[inline(always)]
+    fn decode_in(&mut self, input: &[u8; RC_BUF], chunk: &[u8], out: &mut [u8], pos: &mut usize, end: usize, dict_start: usize) -> Result<(), &'static str> {
         let mut rc = Rc {
-            data: chunk,
+            data: input,
+            len: chunk.len(),
             at: 5,
             range: u32::MAX,
             code: u32::from_be_bytes([chunk[1], chunk[2], chunk[3], chunk[4]]),
-            overrun: false,
         };
         let mut p = *pos;
         // 앞 덩어리에서 이어지는 복사
@@ -701,11 +720,16 @@ impl Lzma {
                 // 글자 하나(literal)
                 let prev = if p > dict_start { out[p - 1] } else { 0 };
                 let lit = (((p - dict_start) & self.lp_mask) << self.lc) + ((prev as usize) >> (8 - self.lc));
-                let probs = &mut self.literal[lit * LITERAL_CODER_SIZE..(lit + 1) * LITERAL_CODER_SIZE];
+                // (44단계) 크기가 정해진 배열로 받아서 아래 인덱스의 범위 검사를 컴파일러가 없애요.
+                let probs: &mut [u16; LITERAL_CODER_SIZE] = match (&mut self.literal[lit * LITERAL_CODER_SIZE..(lit + 1) * LITERAL_CODER_SIZE]).try_into() {
+                    Ok(a) => a,
+                    Err(_) => return Err("xz: internal"),
+                };
                 let mut symbol = 1usize;
                 if st < 7 {
-                    while symbol < 0x100 {
-                        symbol = (symbol << 1) | rc.bit(&mut probs[symbol]) as usize;
+                    // 글자 8비트: 늘 8번이라 펼쳐요.
+                    for _ in 0..8 {
+                        symbol = (symbol << 1) | rc.bit(&mut probs[symbol & 0xff]) as usize;
                     }
                 } else {
                     let back = self.reps[0] + 1;
@@ -714,21 +738,18 @@ impl Lzma {
                     }
                     let mut match_byte = out[p - back] as usize;
                     let mut offset = 0x100usize;
-                    while symbol < 0x100 {
+                    for _ in 0..8 {
                         match_byte <<= 1;
                         let match_bit = match_byte & offset;
-                        if rc.bit(&mut probs[offset + match_bit + symbol]) != 0 {
-                            symbol = (symbol << 1) | 1;
-                            offset = match_bit;
-                        } else {
-                            symbol <<= 1;
-                            offset &= !match_bit;
-                        }
+                        let b = rc.bit(&mut probs[offset + match_bit + symbol]) as usize;
+                        symbol = (symbol << 1) | b;
+                        // b가 1이면 offset = match_bit(= offset & match_bit), 0이면 offset & !match_bit. 갈림 없이 써요.
+                        offset &= match_bit ^ b.wrapping_sub(1);
                     }
                 }
                 out[p] = symbol as u8;
                 p += 1;
-                self.state = if st < 4 { 0 } else if st < 10 { st - 3 } else { st - 6 };
+                self.state = STATE_AFTER_LITERAL[st];
                 continue;
             }
             let len;
@@ -785,12 +806,12 @@ impl Lzma {
                 self.state = if st < 7 { 8 } else { 11 };
             }
             p = self.copy(out, p, end, dict_start, len)?;
-            if rc.overrun {
+            if rc.overrun() {
                 return Err("xz: truncated LZMA chunk");
             }
         }
         rc.normalize();
-        if rc.overrun || rc.at != chunk.len() || rc.code != 0 {
+        if rc.overrun() || rc.at != chunk.len() || rc.code != 0 {
             return Err("xz: corrupt LZMA chunk");
         }
         *pos = p;

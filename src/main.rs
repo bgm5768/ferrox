@@ -18,7 +18,7 @@
 //!   cargo run -- iso-uefi          (42단계) 같은 ISO를 UEFI(OVMF)로 켜요. ISO는 tools/mkiso.py가 만들어요.
 //!
 //! (42단계) MYOS_INITRD_XZ=1이면 xz로 압축한 램디스크를 써요(빌드할 때와 켤 때 같은 값을 주세요).
-//!   부팅 디스크 이미지, ISO, pvh·microvm의 -initrd 모두요. 커널이 켤 때 풀어요(kernel/src/xz.rs).
+//!   부팅 디스크 이미지, ISO, pvh·microvm의 -initrd 모두요. 커널이 켤 때 풀어요(kernel/xz/src/xz.rs).
 //!
 //! (22단계) MYOS_ACCEL=kvm이면 KVM(하드웨어 가상화)으로 켜요(-accel kvm -cpu host). 기본은 지금까지처럼 KVM 없이(TCG).
 //!

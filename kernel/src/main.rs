@@ -58,7 +58,6 @@ mod epoll;
 mod font;
 mod unifont;
 mod wcwidth;
-mod xz;
 /// (43단계) flock(2) 파일 잠금
 mod flock;
 mod fs;
@@ -206,7 +205,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     linux::init();
     ok("syscall instruction open for Linux programs (SSE on)");
     interrupts::init();
-    unsafe { asm!("int3", options(nomem, nostack)) };
+    // (44단계) 부팅 때 자가 시험(int3, 커널 스택 넘침)은 명령줄 ferrox.selftest=1일 때만 해요.
+    let selftest = pvh::cmdline_flag("ferrox.selftest");
+    let verbose = pvh::cmdline_flag("ferrox.verbose");
+    serial::QUIET.store(pvh::cmdline_flag("ferrox.quiet"), core::sync::atomic::Ordering::Relaxed);
+    if selftest {
+        unsafe { asm!("int3", options(nomem, nostack)) };
+    }
     ok("IDT loaded, int 0x80 open for user programs");
     // (25단계) PIT이 없으면(Cloud Hypervisor 같은 기계) 힙이 준비된 뒤 I/O APIC과 로컬 APIC 타이머로 켜요.
     apic::set_rsdp(boot_info.rsdp_addr.into_option());
@@ -239,17 +244,21 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // (11단계) 사용자 공간은 L4 칸 0번과 1번이에요. 0번 칸에는 부트로더가 남긴 제자리 매핑이 있어서 지워요.
     // 커널 자신은 맨 위(511번 칸, 0xffff_ffff_8000_0000)에 있어요(kernel/.cargo/config.toml).
     let cleared = memory::release_low_slot();
-    serial_println!("[memory] 부트로더가 남긴 L4 칸 {}개를 지웠어요(사용자 공간으로 써요)", cleared);
     assert!(memory::user_slots_are_free(), "L4 slots 0 and 1 are already used, cannot place user space there");
-    for slot in memory::used_kernel_slots() {
-        serial_println!("[memory] 커널이 쓰는 L4 칸: {}", slot);
-    }
-    // (7단계) 부트로더가 넘겨준 메모리 지도를 시리얼에 한 번 찍어 둬요. UEFI와 BIOS의 지도가 어떻게 다른지 볼 수 있어요.
-    for r in boot_info.memory_regions.iter() {
-        serial_println!("[memory] {:#014x} - {:#014x} {:?}", r.start, r.end, r.kind);
+    // (7단계) 부트로더가 넘겨준 메모리 지도를 시리얼에 찍어요. UEFI와 BIOS의 지도가 어떻게 다른지 볼 수 있어요.
+    // (44단계) 부팅 시리얼을 줄이려고 명령줄 ferrox.verbose=1일 때만 찍어요.
+    if verbose {
+        serial_println!("[memory] 부트로더가 남긴 L4 칸 {}개를 지웠어요(사용자 공간으로 써요)", cleared);
+        for slot in memory::used_kernel_slots() {
+            serial_println!("[memory] 커널이 쓰는 L4 칸: {}", slot);
+        }
+        for r in boot_info.memory_regions.iter() {
+            serial_println!("[memory] {:#014x} - {:#014x} {:?}", r.start, r.end, r.kind);
+        }
     }
     let highest = boot_info.memory_regions.iter().map(|r| r.end).max().unwrap_or(0);
     let (_, usable) = memory::frame_stats();
+    boot_mark(0);
     ok_fmt(format_args!("paging ready, {} MiB usable RAM ({} regions in the {} memory map, highest {:#x}), user space = L4 slots 0 and 1",
         usable / 1024 / 1024, boot_info.memory_regions.len(), firmware, highest));
 
@@ -276,6 +285,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
         }
     }
+    boot_mark(1);
     kstack::init().expect("kernel stack area init failed");
     ok("kernel stacks: 32 KiB each with an unmapped guard page below");
 
@@ -313,6 +323,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // (32단계) 블록 장치를 모두 찾아요(virtio-blk → vda, vdb ..., ATA → hdb, hdc).
     // root=가 있으면 그 디스크를 루트로, 루트로 안 쓴 첫 디스크를 /disk에 붙여요. 빈 디스크면 먼저 포맷해요.
     // 디스크가 없어도 커널은 계속 돌아요. /disk만 없을 뿐이에요.
+    boot_mark(2);
     let devices = pci::scan();
     let ndisks = vfs::probe_disks(&devices);
     serial_println!("[disk] {} block devices", ndisks);
@@ -366,6 +377,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // --- 4-3. PCI와 네트워크 카드 (6단계) -------------------------------------
     // PCI 버스를 훑어 장치 목록을 만들고, 그중 e1000 네트워크 카드를 켜요.
     // 카드가 없어도 커널은 계속 돌아요. 네트워크 명령만 "장치 없음"이라고 답해요.
+    boot_mark(3);
     ok_fmt(format_args!("PCI: {} devices found", devices.len()));
     // (18단계) virtio-net이 있으면 그것을, 없으면 e1000을 써요(nic.rs).
     let nic_result = nic::init(&devices);
@@ -382,6 +394,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     // --- 5. 멀티태스킹 -------------------------------------------------------
+    boot_mark(4);
     scheduler::init();
     ok_fmt(format_args!("scheduler on: round robin, {} ms time slice",
         scheduler::TIME_SLICE_TICKS * 1000 / pic::TIMER_HZ as u64));
@@ -389,48 +402,47 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // --- 6. 커널 스택 보호 페이지 시험 ----------------------------------------
     // 끝없이 재귀하는 커널 태스크를 띄워요. 스택이 넘쳐 보호 페이지에 닿으면 더블 폴트가
     // 나고, 처리 함수가 그 태스크만 끝내요. 커널(우리)은 계속 돌아야 성공이에요.
-    let test = scheduler::spawn_kernel("kstack-test", stack_overflow_task, 0).expect("spawn failed");
-    match scheduler::wait(test) {
-        Some(scheduler::EXIT_FAULT) => ok("kernel stack overflow caught by guard page, kernel survived"),
-        other => println!("[!!] kernel stack test ended strangely: {:?}", other),
+    // (44단계) 자가 시험이라 명령줄 ferrox.selftest=1일 때만 해요(TCG에서 약 17 ms).
+    if selftest {
+        let test = scheduler::spawn_kernel("kstack-test", stack_overflow_task, 0).expect("spawn failed");
+        match scheduler::wait(test) {
+            Some(scheduler::EXIT_FAULT) => ok("kernel stack overflow caught by guard page, kernel survived"),
+            other => println!("[!!] kernel stack test ended strangely: {:?}", other),
+        }
     }
 
     // (19단계) /proc/loadavg를 5초마다 셈하는 커널 태스크
     let _ = scheduler::spawn_kernel("loadavg", procfs::loadavg_task, 0);
 
-    // (22단계) 로컬 APIC를 켜고 타이머와 TSC 빠르기를 한 번에 재요(50 ms). 네트워크 스택도 이 TSC 값을 써요.
+    // (22단계) 로컬 APIC를 켜고 타이머와 TSC 빠르기를 한 번에 재요. 네트워크 스택도 이 TSC 값을 써요.
+    // (44단계) 50 ms → 10 ms(PIT 카운터를 직접 읽어요, apic::calibrate).
+    boot_mark(5);
     let apic_result = apic::init_bsp();
     if apic_result.is_ok() && !ioapic::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
         apic::calibrate();
     }
     let xz_tsc = XZ_TSC.load(core::sync::atomic::Ordering::Relaxed);
     if xz_tsc != 0 && net::tsc_per_us() > 1 {
-        serial_println!("[boot] xz initrd unpack: {} ms", net::tsc_to_us(xz_tsc) / 1000);
+        serial_println!("[boot] xz initrd unpack: {} ms (memory {} ms)", net::tsc_to_us(xz_tsc) / 1000,
+            net::tsc_to_us(XZ_ALLOC_TSC.load(core::sync::atomic::Ordering::Relaxed)) / 1000);
     }
 
+    boot_mark(6);
     // --- 6-2. 네트워크 스택 (6단계) ------------------------------------------
-    // 스택을 만들고 net 태스크를 띄워 DHCP를 시작해요. 주소를 받을 때까지 5초쯤 기다려 보고,
-    // 못 받아도 셸은 띄워요(나중에 dhcp나 ifconfig 명령으로 다시 할 수 있어요).
+    // 스택을 만들고 net 태스크를 띄워 DHCP를 시작해요.
+    // (44단계) 예전에는 주소를 받을 때까지 최대 0.5초 기다렸어요. 이제 기다리지 않고 로그인 화면으로 가요.
+    // 주소를 받으면 net 태스크가 "[ok] DHCP: ..." 줄을 시리얼에 찍어요(ifconfig로도 볼 수 있어요).
     if nic::present() {
         match net::init() {
             Ok(()) => {
-                for _ in 0..50 {
-                    if net::with_stack(|s| s.config.configured()).unwrap_or(false) {
-                        break;
-                    }
-                    scheduler::sleep(10);
-                }
                 let config = net::with_stack(|s| s.config).unwrap();
-                if config.configured() {
-                    // (23단계) 명령줄 ip=로 정한 고정 주소면 DHCP가 아니에요.
-                    ok_fmt(format_args!("{}: {}/{} gateway {} dns {} ({})",
-                        if config.how == net::How::Static { "static address (ip= on the command line)" } else { "DHCP" },
+                if config.configured() && config.how == net::How::Static {
+                    // (23단계) 명령줄 ip=로 정한 고정 주소
+                    ok_fmt(format_args!("static address (ip= on the command line): {}/{} gateway {} dns {} ({})",
                         net::wire::IpFmt(config.ip), net::wire::IpFmt(config.mask), net::wire::IpFmt(config.gateway),
                         net::wire::IpFmt(config.dns), if net::uses_irq() { "interrupts" } else { "polling" }));
                 } else {
-                    WRITER.lock().set_color(Color::Yellow, Color::Black);
-                    println!("[!!] no DHCP answer yet. if none comes, 10.0.2.15/24 is used. see 'ifconfig'.");
-                    WRITER.lock().set_color(Color::LightGray, Color::Black);
+                    ok("network: DHCP started in the background (see 'ifconfig')");
                 }
             }
             Err(e) => println!("[!!] network stack did not start: {}", e),
@@ -443,6 +455,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     }
 
+    boot_mark(7);
     // (14단계) 나머지 CPU 깨우기
     let rsdp = boot_info.rsdp_addr.into_option();
     match apic_result {
@@ -466,11 +479,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             allocator::enable_cpu_caches();
         }
     }
+    boot_mark(8);
     ok_fmt(format_args!("hardening: {}", security::summary()));
 
     serial_println!("[my_os] 21단계 초기화 완료. 로그인 화면을 띄워요.");
     // (22단계) 부팅 시간과 메모리. 자동 테스트(tools/boot_time.py)가 이 줄을 읽어요.
     pvh::report_boot();
+    report_boot_phases();
     println!();
 
     // (14단계) 서비스 관리자: /etc/services에 적힌 서버들을 띄우고 지켜봐요(죽으면 다시 띄움).
@@ -542,6 +557,7 @@ fn unpack_xz_initrd(packed: &'static [u8]) -> &'static [u8] {
         panic!("not enough memory to unpack the xz initrd ({} KiB packed, {} KiB unpacked)", packed.len() / 1024, size / 1024);
     }
     buf.resize(size, 0);
+    XZ_ALLOC_TSC.store(unsafe { core::arch::x86_64::_rdtsc() } - start, core::sync::atomic::Ordering::Relaxed);
     if let Err(e) = xz::decompress(packed, &mut buf) {
         panic!("the xz initrd is broken: {}", e);
     }
@@ -550,6 +566,37 @@ fn unpack_xz_initrd(packed: &'static [u8]) -> &'static [u8] {
     ok_fmt(format_args!("initrd: unpacked xz {} KiB -> {} KiB", packed.len() / 1024, size / 1024));
     buf.leak()
 }
+
+/// (44단계) 부팅 단계마다 TSC 값. 다 끝난 뒤(TSC 빠르기를 잰 뒤) 한 줄로 찍어요.
+const BOOT_PHASES: [&str; 9] = ["start+memory", "heap+stacks", "ramdisk", "disks", "nic", "scheduler+selftest", "timer", "network", "cpus"];
+static BOOT_MARKS: [core::sync::atomic::AtomicU64; 9] = [const { core::sync::atomic::AtomicU64::new(0) }; 9];
+
+fn boot_mark(i: usize) {
+    BOOT_MARKS[i].store(unsafe { core::arch::x86_64::_rdtsc() }, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// "[boot] phases (ms): start+memory 9.1, heap+stacks 0.4, ..." (PVH로 켰을 때만. 부트로더는 들어온 시각을 몰라요)
+fn report_boot_phases() {
+    use core::fmt::Write;
+    let mut prev = pvh::PVH_ENTRY_TSC.load(core::sync::atomic::Ordering::Relaxed);
+    if prev == 0 || net::tsc_per_us() <= 1 {
+        return;
+    }
+    let mut line = alloc::string::String::from("[boot] phases (ms):");
+    for (i, name) in BOOT_PHASES.iter().enumerate() {
+        let t = BOOT_MARKS[i].load(core::sync::atomic::Ordering::Relaxed);
+        if t == 0 {
+            continue;
+        }
+        let us = net::tsc_to_us(t.saturating_sub(prev));
+        let _ = write!(line, "{} {} {}.{}", if i == 0 { "" } else { "," }, name, us / 1000, us % 1000 / 100);
+        prev = t;
+    }
+    serial_println!("{}", line);
+}
+
+/// (44단계) 그중 메모리를 잡고 0으로 채우는 데 걸린 TSC 값
+static XZ_ALLOC_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// (42단계) xz 램디스크를 푸는 데 걸린 TSC 값(풀지 않았으면 0)
 static XZ_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

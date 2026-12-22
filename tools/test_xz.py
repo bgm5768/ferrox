@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""(42단계) 커널의 xz 풀기(kernel/src/xz.rs)를 호스트에서 시험해요.
+"""(42단계) 커널의 xz 풀기(kernel/xz/src/xz.rs)를 호스트에서 시험해요.
 
     python3 tools/test_xz.py [INITRD ...]
 
@@ -45,7 +45,7 @@ def main():
     binary = os.path.join(tmp, "xztest")
     subprocess.run(["rustc", "--edition", "2021", "-O", os.path.join(ROOT, "tools/xztest/main.rs"), "-o", binary], check=True)
     rnd = random.Random(42)
-    text = open(os.path.join(ROOT, "kernel/src/xz.rs"), "rb").read() * 40
+    text = open(os.path.join(ROOT, "kernel/xz/src/xz.rs"), "rb").read() * 40
     samples = {
         "empty": b"",
         "one byte": b"A",

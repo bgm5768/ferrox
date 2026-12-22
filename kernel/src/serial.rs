@@ -101,6 +101,9 @@ pub struct LogLimit {
     dropped: core::sync::atomic::AtomicU32,
 }
 
+/// (44단계) 진행 메시지를 끌지(명령줄 ferrox.quiet=1)
+pub static QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// 한 곳(메시지 종류)에서 1초에 내보내는 최대 줄 수
 pub const LOG_LINES_PER_SECOND: u32 = 10;
 
@@ -112,6 +115,10 @@ impl LogLimit {
 
     pub fn allow(&self) -> bool {
         use core::sync::atomic::Ordering::Relaxed;
+        // (44단계) 명령줄 ferrox.quiet=1이면 진행 메시지([proc], [sched] ...)를 시리얼에 내지 않아요.
+        if QUIET.load(Relaxed) {
+            return false;
+        }
         let now = crate::interrupts::TICKS.load(Relaxed) / crate::pic::TIMER_HZ as u64;
         let seen = self.second.load(Relaxed);
         if seen != now && self.second.compare_exchange(seen, now, Relaxed, Relaxed).is_ok() {
