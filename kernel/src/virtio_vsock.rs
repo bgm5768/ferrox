@@ -295,12 +295,12 @@ pub fn rx_pop() -> Option<RxPacket> {
     let rx = g.as_mut()?;
     // 한 번에 줄 크기만큼만 봐요(장치가 엉터리 번호를 끝없이 돌려줘도 여기 갇히지 않게).
     for _ in 0..rx.q.size {
-        let (id, used) = rx.q.pop_used()?;
-        let slot = id / 2;
-        if id % 2 != 0 || !rx.posted.get(slot as usize).copied().unwrap_or(false) {
+        let (id, used) = rx.q.pop_used_wide()?;
+        if id % 2 != 0 || !rx.posted.get(id as usize / 2).copied().unwrap_or(false) {
             BAD_USED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        let slot = (id / 2) as u16;
         rx.posted[slot as usize] = false;
         let used = used as usize;
         if used < HDR || used > HDR + DATA {
@@ -348,14 +348,14 @@ pub fn take_reset() -> bool {
     let Some(ev) = g.as_mut() else { return false };
     let mut reset = false;
     for _ in 0..EV_SLOTS {
-        let Some((id, used)) = ev.q.pop_used() else { break };
-        if id >= ev.q.size || !ev.posted[id as usize] {
+        let Some((id, used)) = ev.q.pop_used_wide() else { break };
+        if id >= ev.q.size as u32 || !ev.posted[id as usize] {
             BAD_USED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         let what = unsafe { core::ptr::read_volatile((ev.buf.1 + id as u64 * 8) as *const u32) };
         reset |= used >= 4 && what == 0;
-        ev.post(id);
+        ev.post(id as u16);
         ev.q.publish();
     }
     reset
@@ -384,7 +384,7 @@ impl Tx {
     /// 장치가 다 보낸 자리를 거둬요.
     fn reap(&mut self) {
         for _ in 0..self.q.size {
-            let Some((id, _)) = self.q.pop_used() else { break };
+            let Some((id, _)) = self.q.pop_used_wide() else { break };
             let slot = id as usize / 2;
             if id % 2 != 0 || !self.busy.get(slot).copied().unwrap_or(false) {
                 BAD_USED.fetch_add(1, Ordering::Relaxed);

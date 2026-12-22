@@ -8,6 +8,8 @@
  *   cvsock api PORT            PEEK, FIONREAD, sendmsg/recvmsg, 이름, 옵션, 시간 제한, 반만 닫기, SIGPIPE
  *   cvsock many PORT SEQ PAR   SEQ번 차례로, 그다음 PAR개를 한꺼번에
  *   cvsock hold PORT N         연결을 N개까지 열어 보고 몇 개에서 어떤 errno가 났는지 찍기
+ *   cvsock idle PORT SECS      접속을 받기만 하고 SECS초 동안 읽지 않다가, 그때까지 온 바이트 수를 찍기
+ *   cvsock denied PORT         정책(sandbox) 안에서: connect, bind, listen이 모두 막히는지
  *   cvsock abuse PORT          엉터리 인자와 주소, 여러 스레드가 한 소켓을 동시에 쓰고 닫기(커널이 멈추면 안 돼요)
  * 끝에 "cvsock: NAME all N checks passed"를 찍어요. */
 #define _GNU_SOURCE
@@ -439,6 +441,35 @@ static void t_hold(uint32_t port, int want) {
     check(total == want || last == ENOMEM, "limit is an error, not a crash");
 }
 
+static void t_idle(uint32_t port, int secs) {
+    int s = vsock();
+    if (vbind(s, CID_ANY, port) < 0 || listen(s, 8) < 0) { expect(-1, 0, "bind and listen"); return; }
+    printf("listening on %u\n", port);
+    fflush(stdout);
+    int c = accept(s, NULL, NULL);
+    printf("accepted\n");
+    fflush(stdout);
+    sleep(secs);
+    static char b[65536];
+    long n = 0;
+    ssize_t r;
+    while ((r = recv(c, b, sizeof b, MSG_DONTWAIT)) > 0) n += r;
+    printf("  got %ld bytes, then %s\n", n, r == 0 ? "end of file" : strerror(errno));
+    check(1, "idle");
+    close(c);
+    close(s);
+}
+
+static void t_denied(uint32_t port) {
+    int s = vsock();
+    expect(vconnect(s, CID_HOST, port), EACCES, "connect to the host");
+    expect(vbind(s, CID_ANY, 7000), EACCES, "bind port 7000");
+    expect(vbind(s, CID_ANY, 1000), EACCES, "bind port 1000");
+    expect(vbind(s, CID_ANY, PORT_ANY), 0, "bind any port");
+    expect(listen(s, 1), EACCES, "listen");
+    close(s);
+}
+
 struct race { uint32_t port; int fd; volatile int stop; void *map; };
 
 static void *race_read(void *p) {
@@ -585,8 +616,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(cmd, "api")) t_api(port);
     else if (!strcmp(cmd, "many")) t_many(port, argc > 3 ? atoi(argv[3]) : 100, argc > 4 ? atoi(argv[4]) : 32);
     else if (!strcmp(cmd, "hold")) t_hold(port, argc > 3 ? atoi(argv[3]) : 600);
+    else if (!strcmp(cmd, "idle")) t_idle(port, argc > 3 ? atoi(argv[3]) : 3);
+    else if (!strcmp(cmd, "denied")) t_denied(port);
     else if (!strcmp(cmd, "abuse")) t_abuse(port);
-    else { fprintf(stderr, "usage: cvsock cid|connect|listen|reserved|bulk|nonblock|api|many|hold|abuse PORT ...\n"); return 2; }
+    else { fprintf(stderr, "usage: cvsock cid|connect|listen|reserved|bulk|nonblock|api|many|hold|idle|denied|abuse PORT ...\n"); return 2; }
     if (failed) printf("cvsock: %s %d of %d checks FAILED\n", cmd, failed, checks);
     else printf("cvsock: %s all %d checks passed\n", cmd, checks);
     return failed != 0;
