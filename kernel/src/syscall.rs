@@ -205,6 +205,8 @@ extern "C" fn dispatch(regs: &mut Registers) {
     // (38단계) 정책 안에서는 이 입구의 몇 가지(읽고 쓰기, 끝내기, 시간 등)만 돼요. 나머지는 리눅스 입구로만.
     let allowed = crate::policy::native_allowed(regs.rax);
     let result = if let Err(e) = allowed { Err(e) } else { match regs.rax {
+        // (48단계) 리눅스 쪽의 같은 일(reboot, 디스크 포맷, 주소 설정)처럼 root만
+        nr::FORMAT | nr::SHUTDOWN | nr::NET_CONFIG if vfs::cred().euid != 0 => Err(SysError::Perm),
         nr::EXIT => scheduler::exit_current(a as i64),
         nr::WRITE => sys_write(a, b, c),
         nr::READ => sys_read(a, b, c),
@@ -583,8 +585,13 @@ fn sys_open(ptr: u64, len: u64, flags: u64) -> SysResult {
     // 경로가 /disk로 시작하면 디스크, 아니면 램디스크. 어느 쪽인지는 vfs가 정해요.
     let perm = if flags & 16 != 0 { 0o755 } else { 0o644 };
     let file = if flags & O_CREATE != 0 { match vfs::create(&path, perm) { Ok(f) => f, Err(SysError::Exists) => vfs::lookup(&path)?, Err(e) => return Err(e) } } else { vfs::lookup(&path)? };
-    if vfs::is_dir(file)? {
+    let m = vfs::meta(file)?;
+    if m.is_dir() {
         return Err(SysError::IsDir);
+    }
+    // (48단계) 리눅스 쪽 open과 똑같이 파일 권한을 물어요.
+    if !vfs::permitted(&m, &vfs::cred(), if writable { vfs::R_OK | vfs::W_OK } else { vfs::R_OK }) {
+        return Err(SysError::Access);
     }
     if writable && flags & O_TRUNCATE != 0 {
         vfs::truncate(file)?;
@@ -671,6 +678,9 @@ fn sys_list(ptr: u64, len: u64, out: u64, max: u64) -> SysResult {
     let path = user_path(ptr, len)?;
     let size = core::mem::size_of::<DirEntry>() as u64;
     let buf = user_bytes_mut(out, max.checked_mul(size).ok_or(SysError::Fault)?)?;
+    if !vfs::permitted(&vfs::meta(vfs::lookup(&path)?)?, &vfs::cred(), vfs::R_OK) {
+        return Err(SysError::Access); // (48단계)
+    }
     let entries = vfs::list(&path)?;
     for (i, e) in entries.iter().take(max as usize).enumerate() {
         let mut name = [0u8; LIST_NAME];
