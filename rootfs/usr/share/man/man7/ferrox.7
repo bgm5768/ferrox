@@ -500,6 +500,26 @@ TZ=Asia/Seoul date; date +%Z
 No logread (syslogd writes the file, not a shared memory buffer). Crontabs
 and logs on the RAM disk are gone after a reboot unless the root file
 system is a disk.
+.SH SECRETS
+Real API keys stay on the host. tools/secret_proxy.py keeps them there and
+gives the VM stand-in tokens (fxs_...) that only work at the proxy; it
+checks the token, puts the real key in and sends the request to the one
+place written in its config, for the methods and paths allowed there.
+.PP
+With
+.B ferrox.secrets=HOST:PORT,SESSION
+on the kernel command line the
+.B secrets
+service fetches the variables (OPENAI_API_KEY, OPENAI_BASE_URL, git
+settings, ...) into /run/ferrox/secrets.env and login shells read them.
+.PP
+.EX
+secrets                              services and variable names
+secrets env                          the variables, for a shell
+secrets connect 10.0.2.2:8787 SESSION   in a VM that is already running
+secrets scan [path...]               look for real keys inside the VM
+sandbox -f keyless -- bash -l        a job that can reach only the proxy
+.EE
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP
@@ -533,6 +553,9 @@ the time (seconds since 1970) when the machine has no RTC.
 .TP
 .B ferrox.ntp=SERVER[:PORT]
 an NTP server for the time service (see CLOCK).
+.TP
+.B ferrox.secrets=HOST:PORT,SESSION
+the secret proxy on the host (see SECRETS).
 .TP
 .B root=/dev/vda [ro]
 the root file system on a disk, read-only with
