@@ -3,6 +3,13 @@
  *   csecure addr   스택, brk 힙, mmap 주소를 한 줄로 찍어요(ASLR 확인용).
  *   csecure policy (38단계) 정책 안에서 돌려요: 실행할 메모리를 새로 만들 수 없고, exec 규칙 밖 파일은
  *                  PROT_EXEC로 올릴 수 없고, 우리 OS 자체 시스템 호출(int 0x80)도 몇 개만 돼요.
+ *   csecure signed (51단계) 서명된 프로그램만 도는 곳(sandbox -S, 또는 ferrox.signed=enforce)에서 돌려요.
+ *                  새 코드를 만들거나 들여오는 길(익명 메모리, mprotect, 공유 매핑, memfd, /tmp의 복사본)이
+ *                  모두 EACCES여야 해요. /tmp에 쓸 수 있어야 하고, 경로 규칙 때문에 막힌 것과 헷갈리지 않게
+ *                  exec 규칙은 /tmp까지 넓게 주세요: sandbox -S -r / -x / -w /tmp -- csecure signed
+ *   csecure sharedro [파일]  (51단계) 읽기 전용으로 연 파일의 MAP_SHARED 매핑은 mprotect로 쓰기를 켤 수 없어요.
+ *                  보통 사용자로, root의 파일(기본 /etc/hostname)에 돌려요. 파일 내용은 바꾸지 않아요: mprotect가
+ *                  잘못 성공해도 이미 있던 바이트를 그대로 다시 쓸 뿐이에요. 리눅스에서도 모두 통과해요.
  * 리눅스와 다른 점: 리눅스는 W^X를 기본으로 강제하지 않고(검사 두 개가 FAIL),
  * UMIP가 막은 sgdt를 가짜 값으로 흉내 내 줘서 SIGSEGV가 안 나요(검사 하나가 FAIL). */
 #define _GNU_SOURCE
@@ -15,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cpuid.h>
@@ -120,6 +129,160 @@ static int policy_checks(const char *self) {
     return failed ? 1 : 0;
 }
 
+/* (51단계) 파일을 통째로 복사해요. 다 됐으면 1 */
+static int copy_all(int in, int out) {
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0)
+        if (write(out, buf, (size_t)n) != n) return 0;
+    return n == 0;
+}
+
+/* (51단계) 자식에서 실행해 보고 왜 안 됐는지(errno) 돌려줘요. 0이면 실행됐어요("addr"은 0으로 끝나요).
+ * path가 있으면 execve, 없으면 fd를 fexecve(execveat + AT_EMPTY_PATH)로. */
+static int exec_errno(const char *path, int fd) {
+    char *argv[] = {(char *)"csecure", (char *)"addr", NULL}, *envp[] = {NULL};
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) dup2(null, 1);
+        if (path) {
+            /* 38단계: 정책 안에서는 argv[0]의 이름이 파일 이름과 같아야 해요. */
+            argv[0] = (char *)path;
+            execve(path, argv, envp);
+        } else {
+            fexecve(fd, argv, envp);
+        }
+        _exit(errno ? errno : 255);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 256 + WTERMSIG(st);
+}
+
+static int refused(void *p) {
+    int e = errno;
+    if (p != MAP_FAILED) munmap(p, 4096);
+    return p == MAP_FAILED && e == EACCES;
+}
+
+/* (51단계) 서명된 프로그램만 도는 곳에서: 서명되지 않은 코드가 들어오는 길이 모두 막혔나요? */
+static int signed_checks(const char *self) {
+    const int RX = PROT_READ | PROT_EXEC, RW = PROT_READ | PROT_WRITE;
+    const char *copy = "/tmp/csecure-signed";
+    check(refused(mmap(NULL, 4096, RX, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)), "signed: anonymous memory cannot be mapped executable (EACCES)");
+    check(refused(mmap(NULL, 4096, RX, MAP_SHARED | MAP_ANONYMOUS, -1, 0)), "signed: anonymous shared memory cannot be mapped executable");
+    unsigned char *jit = mmap(NULL, 4096, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memcpy(jit, ret_code, sizeof ret_code);
+    check(mprotect(jit, 4096, RX) < 0 && errno == EACCES, "signed: written memory cannot be switched to executable (no JIT)");
+
+    int fd = open(self, O_RDONLY);
+    unsigned char *own = fd >= 0 ? mmap(NULL, 4096, RX, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    check(own != MAP_FAILED && memcmp(own, "\177ELF", 4) == 0, "signed: the program's own (trusted) file can be mapped executable");
+    /* 믿는 파일에서 올린 실행 코드도, 고친 다음 다시 실행하게 할 수는 없어요. */
+    int back = -1;
+    if (own != MAP_FAILED && mprotect(own, 4096, RW) == 0) {
+        memcpy(own, ret_code, sizeof ret_code);
+        back = mprotect(own, 4096, RX) < 0 ? errno : 0;
+    }
+    check(back == EACCES, "signed: trusted code that was made writable cannot become executable again");
+    void *ro = fd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    check(ro != MAP_FAILED && mprotect(ro, 4096, RX) < 0 && errno == EACCES, "signed: a read-only file mapping cannot be switched to executable");
+    check(fd >= 0 && refused(mmap(NULL, 4096, RX, MAP_SHARED, fd, 0)), "signed: a shared mapping (MAP_SHARED) cannot be executable, even of a trusted file");
+    check(exec_errno(self, -1) == 0, "signed: the trusted program itself still runs");
+
+    /* 같은 내용의 복사본: 이미지에서 온 파일이 아니고 어느 목록에도 없으니 실행하면 안 돼요. */
+    int out = open(copy, O_RDWR | O_CREAT | O_TRUNC, 0755);
+    int copied = fd >= 0 && out >= 0 && lseek(fd, 0, SEEK_SET) == 0 && copy_all(fd, out);
+    if (out >= 0) close(out);
+    int e = copied ? exec_errno(copy, -1) : -1;
+    printf("  (execve of the copy in /tmp: %s)\n", e < 0 ? "no copy" : e == 0 ? "IT RAN" : strerror(e));
+    check(e == EACCES, "signed: a copy of a trusted program in /tmp cannot be run (EACCES)");
+    int cfd = copied ? open(copy, O_RDONLY) : -1;
+    check(cfd >= 0 && refused(mmap(NULL, 4096, RX, MAP_PRIVATE, cfd, 0)), "signed: that copy cannot be mapped executable (the dynamic loader trick)");
+    if (cfd >= 0) close(cfd);
+    unlink(copy);
+
+    /* memfd: 디스크에 아무것도 남기지 않고 프로그램을 들여오는 흔한 길 */
+    int mfd = (int)syscall(SYS_memfd_create, "csecure", 0);
+    copied = mfd >= 0 && fd >= 0 && lseek(fd, 0, SEEK_SET) == 0 && copy_all(fd, mfd);
+    check(copied && refused(mmap(NULL, 4096, RX, MAP_PRIVATE, mfd, 0)), "signed: a memfd cannot be mapped executable");
+    char link[64];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", mfd);
+    int e1 = copied ? exec_errno(NULL, mfd) : -1, e2 = copied ? exec_errno(link, -1) : -1;
+    printf("  (fexecve of the memfd: %s; execve of %s: %s)\n", e1 == 0 ? "IT RAN" : strerror(e1), link, e2 == 0 ? "IT RAN" : strerror(e2));
+    /* 까닭은 두 가지가 될 수 있어요: 서명이 없어서(EACCES), 또는 커널이 이름 없는 파일을 경로로 못 찾아서(ENOENT). */
+    check((e1 == EACCES || e1 == ENOENT) && (e2 == EACCES || e2 == ENOENT), "signed: a program in a memfd cannot be run (fexecve, /proc/self/fd)");
+    if (mfd >= 0) close(mfd);
+    if (fd >= 0) close(fd);
+    printf("csecure signed: %d of %d checks passed\n", checks - failed, checks);
+    return failed ? 1 : 0;
+}
+
+/* (51단계) mprotect로 쓰기를 켜 봐요. 막혔으면(EACCES) 1. 잘못 성공하면 첫 바이트를 그대로 다시 써 보고(내용은 그대로예요)
+ * 0을 돌려줘요. */
+static int stays_readonly(volatile unsigned char *p, size_t n, const char *what) {
+    if (mprotect((void *)p, n, PROT_READ | PROT_WRITE) < 0) return errno == EACCES;
+    p[0] = p[0];
+    printf("  (%s: mprotect made it WRITABLE and a write went through)\n", what);
+    mprotect((void *)p, n, PROT_READ);
+    return 0;
+}
+
+static int sharedro_checks(const char *path) {
+    const int RW = PROT_READ | PROT_WRITE;
+    const size_t PAGE = 4096;
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0 || fstat(fd, &st) < 0 || st.st_size == 0) {
+        printf("csecure: cannot read %s (or it is empty): %s\n", path, strerror(errno));
+        return 1;
+    }
+    printf("  (%s: owner %d, mode %o; running as uid %d)\n", path, (int)st.st_uid, (unsigned)st.st_mode & 07777, (int)geteuid());
+    int wr = open(path, O_RDWR);
+    check(wr < 0 && errno == EACCES, "shared: this user cannot open the file for writing");
+    if (wr >= 0) close(wr);
+    unsigned char first = 0;
+    check(pread(fd, &first, 1, 0) == 1, "shared: this user can read the file");
+    /* 두 쪽을 붙여요. 파일이 짧으면 둘째 쪽은 건드리지 않아요(파일 끝 뒤는 붙어 있지 않아요). */
+    unsigned char *p = mmap(NULL, 2 * PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    check(p != MAP_FAILED && p[0] == first, "shared: a read-only MAP_SHARED mapping of it works");
+    check(mmap(NULL, PAGE, RW, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EACCES, "shared: a writable MAP_SHARED mapping is refused (EACCES)");
+    if (p == MAP_FAILED) goto done;
+    check(stays_readonly(p, 2 * PAGE, "whole mapping"), "shared: mprotect cannot make the read-only mapping writable (EACCES)");
+    check(stays_readonly(p, PAGE, "first page"), "shared: nor a part of it");
+    pid_t pid = fork();
+    if (pid == 0) _exit(stays_readonly(p, PAGE, "after fork") ? 0 : 1);
+    int s = 0;
+    waitpid(pid, &s, 0);
+    check(WIFEXITED(s) && WEXITSTATUS(s) == 0, "shared: nor in a child after fork");
+    munmap(p + PAGE, PAGE);
+    check(stays_readonly(p, PAGE, "after munmap"), "shared: nor after a part was unmapped");
+    unsigned char *none = mmap(NULL, PAGE, PROT_NONE, MAP_SHARED, fd, 0);
+    int ok = none != MAP_FAILED && mprotect(none, PAGE, RW) < 0 && errno == EACCES;
+    check(ok && mprotect(none, PAGE, PROT_READ) == 0 && none[0] == first, "shared: a PROT_NONE mapping can become readable, not writable");
+    /* 막지 말아야 할 것: MAP_PRIVATE는 내 사본이라 써도 되고, 파일은 그대로예요. */
+    unsigned char *mine = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE, fd, 0), now = 0;
+    ok = mine != MAP_FAILED && mprotect(mine, PAGE, RW) == 0;
+    if (ok) mine[0] = (unsigned char)(first ^ 0xff);
+    check(ok && mine[0] != first && pread(fd, &now, 1, 0) == 1 && now == first, "private: a MAP_PRIVATE mapping can become writable, and the file does not change");
+    /* 쓰기로 연 내 파일은 읽기로 붙였다가 쓰기로 바꿔도 돼요(리눅스와 같아요). */
+    char name[] = "/tmp/csecure-shared-XXXXXX";
+    int my = mkstemp(name);
+    unsigned char *q = my >= 0 && write(my, "abc", 3) == 3 ? mmap(NULL, PAGE, PROT_READ, MAP_SHARED, my, 0) : MAP_FAILED;
+    ok = q != MAP_FAILED && mprotect(q, PAGE, RW) == 0;
+    if (ok) q[0] = 'X';
+    check(ok && pread(my, &now, 1, 0) == 1 && now == 'X', "shared: a file opened read-write can still be switched to writable, and the write reaches it");
+    if (my >= 0) {
+        close(my);
+        unlink(name);
+    }
+done:
+    close(fd);
+    printf("csecure sharedro: %d of %d checks passed\n", checks - failed, checks);
+    return failed ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc >= 2 && strcmp(argv[1], "addr") == 0) {
@@ -127,6 +290,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc >= 2 && strcmp(argv[1], "policy") == 0) return policy_checks("/bin/csecure");
+    if (argc >= 2 && strcmp(argv[1], "signed") == 0) return signed_checks(argc >= 3 ? argv[2] : "/bin/csecure");
+    if (argc >= 2 && strcmp(argv[1], "sharedro") == 0) return sharedro_checks(argc >= 3 ? argv[2] : "/etc/hostname");
 
     void *rwx = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(rwx == MAP_FAILED && errno == EACCES, "W^X: mmap with write+execute is refused (EACCES)");
