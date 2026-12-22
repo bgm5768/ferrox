@@ -295,6 +295,33 @@ Services in /etc/services can take
 and
 .BR policy=NAME ;
 web, www and https run as www-data inside their own policies.
+.SH UNDO
+The kernel remembers, per command, what files and directories were like
+before the command changed them (stage 50).
+.BR undo (1)
+puts that back:
+.PP
+.EX
+rm -rf project            # one typed line is one command
+undo                      # project is back
+undo list                 # the recorded commands
+undo -p 12; undo 12       # preview, then undo command 12
+undo to 12                # command 12 and everything after it
+undo run -- sh job.sh     # record a whole job as one command
+undo demo
+.EE
+.PP
+Login shells record each typed line;
+.B /etc/ferrox/undo.conf
+turns that off
+.RB ( login=off )
+or makes it strict. The kernel side is
+.BR /proc/self/undo ,
+.B /proc/undo
+(the history, JSON lines) and
+.BR /proc/undo_status .
+What a command sent over the network cannot be undone, and the history is
+gone after a reboot.
 .SH DISKS AND MOUNTS
 Block devices are named like Linux: virtio disks
 .BR vda ,
@@ -555,6 +582,9 @@ the signed package manager.
 .B sandbox
 run a command inside a policy (see POLICY).
 .TP
+.B undo
+take back what a command did to files (see UNDO).
+.TP
 .B fsh
 the old Ferrox shell from earlier stages.
 .SH TESTS
@@ -600,6 +630,9 @@ the kernel's audit log and its counters.
 .TP
 .B /etc/ferrox/policy, /proc/PID/policy
 example policies, and the policy of a process (see POLICY).
+.TP
+.B /etc/ferrox/undo.conf, /proc/undo
+whether login shells record for undo, and the history (see UNDO).
 .SH LIMITS
 No C compiler, no ext4 or other Linux file systems (only MyFS),
 and no Korean input method on the console keyboard.
@@ -612,4 +645,5 @@ and no Korean input method on the console keyboard.
 .BR man (1),
 .BR sudo (8),
 .BR sudoers (5),
+.BR undo (1),
 .BR visudo (8)
