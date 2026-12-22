@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (39.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 39.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (40.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 40.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 39.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 40.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n39.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n40.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -2285,9 +2285,9 @@ print('allowed38', ask('www.allowed.test'), conn())
 def stage38_main(m, check, host_port=None):
     """(38단계) 프로세스별 권한: 정책 파일(읽기·쓰기·실행·접속), 커널이 지키고 뗄 수 없어요. 서비스는 www-data로."""
     out = m.run("ps -o pid,user,args | grep -E '[c]epoll|[h]ttpd|[t]lsd' | while read p u a; do echo $u $a; grep ^name /proc/$p/policy; done; head -2 /etc/motd") or ""
-    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 39",
+    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 40",
           len(re.findall(r"^www-data\s", out, re.M)) >= 3 and not re.search(r"^root ", out, re.M)
-          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 39" in out, out)
+          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 40" in out, out)
     out = m.run("wget -q -O - http://127.0.0.1:8080/ | head -c 20; echo; wget -q -O - http://127.0.0.1:8081/ | grep -c Hello") or ""
     check("policy: the sandboxed web and www services still answer", "hello from my_os" in out and out.strip().endswith("1"), out)
     m.run("echo top > /root/s38; chmod 600 /root/s38; ln -sf /root/s38 /tmp/l38; rm -f /tmp/h38 /tmp/w38")
@@ -2836,6 +2836,49 @@ def image_paths():
     return dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
 
 
+def stage40_memory(check, profiles):
+    """(40단계) 메모리: 힙은 필요할 때 늘고, initrd는 복사하지 않아요. 핵심판은 48 MB, 전체판은 128 MB에서 켜져요.
+    /tmp(램디스크)는 RAM 절반까지 쓰고 넘으면 ENOSPC, 지우면 메모리가 돌아와요."""
+    for profile, mem in (("core", "48M"), ("full", "128M")):
+        if profile not in profiles:
+            continue
+        m = SerialMachine([], {"MYOS_PROFILE": profile, "MYOS_MEM": mem})
+        try:
+            up = m.boot(180)
+            boot = m.output()
+            line = re.search(r"\[boot\] kernel entry -> first program: [\d.]+ ms, memory in use (\d+) KiB of (\d+) KiB", boot)
+            check("memory (40): the %s image boots in %s to the login prompt, using %s KiB at the first program (at most 16 MiB)"
+                  % (profile, mem, line.group(1) if line else "?"),
+                  bool(up) and bool(line) and int(line.group(1)) <= 16 * 1024, boot[-1200:])
+            if not up:
+                continue
+            out = m.run("cat /etc/ferrox/edition; head -n 3 /etc/motd | grep -q Ferrox && echo 1; echo mem40 >> /etc/motd; tail -n 1 /etc/motd; "
+                        "awk '/^Cached/{print \"cached\", $2}' /proc/meminfo", 60) or ""
+            cached = re.search(r"^cached (\d+)$", out, re.M)
+            check("memory (40, %s): files from the initrd are read in place (Cached stays small) and can still be changed" % profile,
+                  out.split()[:3] == [profile, "1", "mem40"] and bool(cached) and int(cached.group(1)) < 1024, out)
+            script = b"""free40() { awk '/^MemFree/{print $2}' /proc/meminfo; }
+a=$(free40)
+dd if=/dev/zero of=/tmp/big40 bs=1M count=400 2>&1 | grep -c 'No space left'
+s=$(stat -c %s /tmp/big40); t=$(awk '/^MemTotal/{print $2}' /proc/meminfo)
+echo size40 $((s / 1024)) half40 $((t / 2))
+rm -f /tmp/big40
+b=$(free40)
+echo back40 $(( (a - b) / 1024 ))
+echo pipe40 $(dd if=/dev/zero bs=1M count=50 2>/dev/null | gzip -c | wc -c) $(seq 100000 | sort -rn | head -n 1)
+"""
+            out = (m.run("sh /tmp/t40m.sh; rm -f /tmp/t40m.sh", 180) or "") if put_file(m, "/tmp/t40m.sh", script) else "put_file failed"
+            size = re.search(r"size40 (\d+) half40 (\d+)", out)
+            back = re.search(r"back40 (-?\d+)", out)
+            check("memory (40, %s): /tmp stops with ENOSPC before half the RAM, and the memory comes back after rm (within 2 MiB)" % profile,
+                  bool(re.search(r"^1$", out, re.M)) and bool(size) and 1024 <= int(size.group(1)) <= int(size.group(2))
+                  and bool(back) and int(back.group(1)) <= 2, out)
+            check("memory (40, %s): after that, a 50 MiB pipe through gzip and a 100000-line sort still run" % profile,
+                  "pipe40 51138 100000" in out, out)
+        finally:
+            m.quit()
+
+
 def stage39_images(check):
     """(39단계) 빌드한 램디스크 세 개(핵심판, 전체판, 시험판)를 이 컴퓨터에서 열어 봐요."""
     import size_report
@@ -2919,6 +2962,7 @@ def core_main(mode):
         print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + str(detail).replace("\n", "\n        ")))
 
     stage39_images(check)
+    stage40_memory(check, ("core",))
     repo = make_ports_repo()
     ports, servers = start_servers({"ports": repo})
     www_port, www_body = start_http_server()
@@ -2933,8 +2977,8 @@ def core_main(mode):
             sys.exit(1)
         print("booted the core image (%s). running commands:" % mode)
         out = m.run("cat /etc/ferrox/edition; uname -r; grep -E '^(root|user):' /etc/passwd | cut -d: -f7") or ""
-        check("core: /etc/ferrox/edition says core, uname 39.0-ferrox, root and user log in to ash (/bin/sh)",
-              out.split() == ["core", "39.0-ferrox", "/bin/sh", "/bin/sh"], out)
+        check("core: /etc/ferrox/edition says core, uname 40.0-ferrox, root and user log in to ash (/bin/sh)",
+              out.split() == ["core", "40.0-ferrox", "/bin/sh", "/bin/sh"], out)
         out = m.run("readlink /bin/ls; readlink /usr/bin/sort; ls --help 2>&1 | head -n 1") or ""
         check("core: ls and sort are busybox", out.split()[:2] == ["/bin/busybox", "/bin/busybox"] and "BusyBox" in out, out)
         out = m.run("for p in python3 git bash curl openssl sudo nano mandoc; do command -v $p || echo no-$p; done") or ""
@@ -3395,6 +3439,7 @@ def main():
     stage30_tests(check)
     stage32_tests(check)
     stage39_images(check)
+    stage40_memory(check, ("core", "full"))
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

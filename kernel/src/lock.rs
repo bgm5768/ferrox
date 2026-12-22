@@ -121,16 +121,20 @@ pub mod rank {
     /// (27단계) MAP_SHARED 파일 페이지 표. 램디스크 락 안에서 잡고, 이 안에서 fork 나눔 표(SHARED)를 잡아요.
     pub const SHM: u8 = 61;
     pub const SHARED: u8 = 62;
-    pub const FRAMES: u8 = 64;
+    /// (40단계) 64 → 95: 커널 힙이 모자라면 힙 락을 쥔 채 프레임을 받아 늘려요. 그래서 힙보다 안쪽이에요.
+    /// 프레임 락 안에서는 다른 락도, 힙도 잡지 않아요.
+    pub const FRAMES: u8 = 95;
     /// (17단계) 카드의 보내기 링. 문 두드리기(TDT 쓰기)는 이 락 밖에서 해요.
     pub const NIC: u8 = 70;
     /// (17단계) 카드의 받기 링(net 태스크만 써요)
     pub const NIC_RX: u8 = 71;
     pub const HEAP: u8 = 90;
+    /// (40단계) 큰 조각(64 KiB 이상) 영역. 이 안에서 프레임을 받아요.
+    pub const HEAP_BIG: u8 = 92;
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 30] {
+pub fn classes() -> [&'static LockClass; 31] {
     [
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
@@ -147,6 +151,7 @@ pub fn classes() -> [&'static LockClass; 30] {
         &crate::memory::SHARED_CLASS,
         &crate::kstack::KSTACK_CLASS,
         &crate::allocator::HEAP_CLASS,
+        &crate::allocator::BIG_CLASS,
         &crate::e1000::NIC_CLASS,
         &crate::e1000::NIC_RX_CLASS,
         &crate::virtio_net::TX_CLASS,

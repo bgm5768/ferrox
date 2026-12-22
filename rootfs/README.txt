@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 39!
+Welcome to Ferrox stage 40!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -346,6 +346,15 @@ host: python3 tools/pkgtool.py ports && python3 tools/pkgtool.py serve repo-port
 The test programs (chello, cinfo, cthread, csched, forktest, hello, ...) are
 no longer in either edition. They are only in the test image that
 tools/run_tests.py builds (MYOS_TEST_IMAGE=1).
+
+New in stage 40: memory. The kernel heap grows only as needed and the files
+of this RAM disk are read in place (copied only when you change one), so
+Ferrox uses about 5.5 MB when the first program starts and boots in 48 MB
+(core image) or 128 MB (full image). Changed files on the RAM disk may use up
+to half the RAM; after that writes fail with "No space left on device".
+Try:
+  free -k                              memory in KiB
+  dd if=/dev/zero of=/tmp/big bs=1M count=400; rm /tmp/big; free -k
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

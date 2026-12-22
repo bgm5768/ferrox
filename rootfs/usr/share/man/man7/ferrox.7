@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-22 "Ferrox 37" "Ferrox Manual"
+.TH FERROX 7 2026-12-22 "Ferrox 40" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -460,6 +460,19 @@ does not know UTF-8 (Korean shows as dots); edit such files with
 .BR nano .
 Other combining marks are not drawn, and emoji
 are one column wide, as musl says.
+.SH MEMORY
+The kernel heap starts at 4 MiB and grows as needed; blocks of 64 KiB or
+more get their own pages and give them back when freed. Files from the
+initrd are read where the boot loader put them and are copied only when
+changed. 4 MiB stay reserved for the kernel; ordinary allocations fail
+before that (the OOM killer ends a process). The RAM disk (/, /tmp) holds at
+most half the RAM of changed data and then returns ENOSPC. The core image
+boots in 48 MB, the full image in 128 MB (MYOS_MEM=48M on the host).
+.PP
+.EX
+free -k; grep -E 'MemTotal|Cached|VmallocTotal' /proc/meminfo
+df -k /
+.EE
 .SH BOOT TIME
 The kernel prints one line when it starts the first program:
 .PP

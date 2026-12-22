@@ -255,7 +255,8 @@ fn main() {
     } else {
         cmd.arg("-drive").arg(format!("file={},format=raw,index=1,media=disk", disk.display()));
     }
-    cmd.args(["-m", "512M"]);
+    // (40단계) MYOS_MEM으로 메모리를 바꿀 수 있어요(기본 512M). 핵심판은 48M, 전체판은 128M에서도 켜져요.
+    cmd.args(["-m", &env::var("MYOS_MEM").unwrap_or_else(|_| "512M".into())]);
     // 시리얼 포트를 이 터미널로 연결해요.
     cmd.args(["-serial", "stdio"]);
     add_audit(&mut cmd);

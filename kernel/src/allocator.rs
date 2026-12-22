@@ -1,6 +1,6 @@
 //! 커널 힙: Box, Vec, String 같은 alloc 타입이 쓸 메모리.
 //!
-//! 1. 가상 주소 HEAP_START부터 HEAP_SIZE만큼의 페이지를 빈 프레임에 매핑해요.
+//! 1. 가상 주소 HEAP_START부터 페이지를 빈 프레임에 매핑해요. (40단계) 처음엔 HEAP_INITIAL만, 모자라면 늘려요.
 //! 2. 그 구역을 나눠 주는 할당기를 `#[global_allocator]`로 등록해요.
 //!
 //! 3단계에서 할당기를 바꿨어요(4단계도 같아요). 2단계의 범프 할당기는 하나씩 돌려받지 못해서,
@@ -22,9 +22,12 @@ use core::ptr::null_mut;
 
 /// 힙이 시작되는 가상 주소. 아무도 쓰지 않는 곳으로 골랐어요(L4 칸 160번).
 pub const HEAP_START: u64 = 0x0000_5000_0000_0000;
-/// 4단계에서는 램디스크 파일 시스템의 파일 내용도 힙에 들어가서 4 MiB로 늘렸어요.
-/// (태스크 스택은 이제 힙이 아니라 가드 페이지가 있는 따로 영역에서 받아요. kstack.rs)
-pub const HEAP_SIZE: u64 = 192 * 1024 * 1024; // (19단계) 32 MiB → 192 MiB: busybox, 큰 파일(램디스크 96 MiB까지), 디스크 캐시
+/// (40단계) 힙은 켤 때 HEAP_INITIAL만 매핑하고, 모자라면 그때 HEAP_GROW씩(더 큰 요청은 그만큼) 늘려요.
+/// 39단계까지는 192 MiB를 켤 때 한꺼번에 매핑해서, 쓰지 않아도 메모리를 192 MiB 넘게 잡고
+/// 매핑에만 release 커널로 약 225 ms가 걸렸어요. 가상 주소 자리는 HEAP_MAX까지 비워 둬요.
+pub const HEAP_INITIAL: u64 = 4 * 1024 * 1024;
+const HEAP_GROW: u64 = 2 * 1024 * 1024;
+pub const HEAP_MAX: u64 = 4 * 1024 * 1024 * 1024;
 
 /// 빈 조각의 머리. 빈 조각의 맨 앞 16바이트에 그대로 적혀 있어요.
 struct FreeBlock {
@@ -61,19 +64,34 @@ pub fn ready() -> bool {
     READY.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// 힙 페이지들을 매핑하고, 힙 전체를 커다란 빈 조각 하나로 등록해요.
+/// (40단계) 큰 조각 영역을 켰나요(그 L4 칸을 만든 뒤에 켜요).
+static BIG_ON: AtomicBool = AtomicBool::new(false);
+
+/// 힙의 첫 HEAP_INITIAL을 매핑하고 커다란 빈 조각 하나로 등록해요.
 pub fn init() -> Result<(), &'static str> {
-    let mut page = HEAP_START;
-    while page < HEAP_START + HEAP_SIZE {
-        let frame = memory::alloc_frame().ok_or("out of physical frames")?;
-        memory::map(memory::kernel_l4(), page, frame, WRITABLE | memory::NO_EXECUTE)?;
-        page += PAGE_SIZE;
-    }
     let mut heap = ALLOCATOR.0.lock();
-    heap.size = HEAP_SIZE;
-    unsafe { heap.insert_free(HEAP_START, HEAP_SIZE) };
+    if !heap.grow(HEAP_INITIAL) {
+        return Err("out of physical frames");
+    }
+    drop(heap);
+    // (40단계) 큰 조각 영역의 L4 칸을 미리 만들어요(프로세스 주소 공간이 만들 때 복사해 가요).
+    if memory::used_kernel_slots().any(|i| i == memory::table_index(BIG_START, 4)) {
+        return Err("L4 slot for big allocations is already in use");
+    }
+    memory::prepare_kernel_slot(BIG_START)?;
+    BIG_ON.store(true, Ordering::Release);
     READY.store(true, core::sync::atomic::Ordering::Release);
     Ok(())
+}
+
+/// (40단계) 힙을 더 늘리면 얻을 수 있는 바이트(지금 힙의 빈 곳 + 남은 프레임, 남겨 둔 몫은 빼요).
+/// 램디스크 파일 쓰기와 디스크 캐시가 이 안에서만 커지게 봐요.
+pub fn available() -> u64 {
+    let heap_free = {
+        let h = ALLOCATOR.0.lock();
+        h.size - h.used
+    };
+    heap_free.saturating_sub(cached_bytes()) + memory::free_frames() as u64 * PAGE_SIZE
 }
 
 /// 힙 상태 한눈에 보기. (4단계에서는 used와 size만 sysinfo로 보여 줘요.)
@@ -98,7 +116,8 @@ pub fn stats() -> Stats {
             block = (*block).next;
         }
     }
-    Stats { used: heap.used.saturating_sub(cached_bytes()), size: heap.size, live: heap.live, total_allocs: heap.total_allocs, free_blocks, largest_free }
+    let big = BIG_BYTES.load(Ordering::Relaxed);
+    Stats { used: heap.used.saturating_sub(cached_bytes()) + big, size: heap.size + big, live: heap.live, total_allocs: heap.total_allocs, free_blocks, largest_free }
 }
 
 /// addr을 align의 배수로 올림해요. align은 항상 2의 거듭제곱이라 비트 연산으로 돼요.
@@ -145,6 +164,55 @@ impl ListHeap {
                 (*prev).next = (*block).next;
             }
         }
+    }
+
+    /// (40단계) 힙 끝에 페이지를 더 매핑해서 at_least 바이트 이상 늘려요. 프레임은 남겨 둔 몫까지 써요.
+    /// 힙 락을 쥔 채 불러요(프레임 락은 힙 락보다 안쪽이에요). 다른 CPU의 TLB는 비울 필요가 없어요:
+    /// 처음 매핑하는 주소라 어느 CPU도 옛 값을 기억하지 않고, 프로세스 주소 공간은 힙의 L4 칸을 같이 써요.
+    fn grow(&mut self, at_least: u64) -> bool {
+        let want = align_up(at_least.max(HEAP_GROW), HEAP_GROW);
+        let start = HEAP_START + self.size;
+        if self.size + want > HEAP_MAX {
+            return false;
+        }
+        // 프레임이 모자라면 매핑을 시작하지 않아요(반쯤 늘다 실패하면 그 프레임은 힙에 묶여 돌아오지 않아요).
+        // 커널 몫으로 남겨 둔 프레임은 작은 할당(1 MiB 이하)만 써요. 큰 할당(램디스크 파일 같은)은 실패하고
+        // 부른 쪽이 ENOSPC 같은 오류로 돌려줘요.
+        let pages = (want / PAGE_SIZE) as usize;
+        let tables = pages / 512 + 3;
+        let floor = if at_least > 1024 * 1024 { memory::RESERVE_FRAMES } else { 0 };
+        if memory::free_frames_all() < pages + tables + floor {
+            return false;
+        }
+        let mut mapped = 0;
+        while mapped < want {
+            let Some(frame) = memory::alloc_frame_reserve() else { break };
+            if memory::map_reserve(memory::kernel_l4(), start + mapped, frame, WRITABLE | memory::NO_EXECUTE).is_err() {
+                memory::free_frame(frame);
+                break;
+            }
+            mapped += PAGE_SIZE;
+        }
+        if mapped == 0 {
+            return false;
+        }
+        self.size += mapped;
+        unsafe { self.insert_free(start, mapped) };
+        GROWS.fetch_add(1, Ordering::Relaxed);
+        mapped >= at_least
+    }
+
+    /// take, 그리고 자리가 없으면 힙을 늘려서 한 번 더.
+    unsafe fn take_or_grow(&mut self, size: u64, align: u64) -> *mut u8 {
+        let p = unsafe { self.take(size, align) };
+        if !p.is_null() {
+            return p;
+        }
+        // 끝의 빈 조각과 붙을 수 있게, 정렬 몫까지 넉넉히 늘려요.
+        if !self.grow(size + align) {
+            return null_mut();
+        }
+        unsafe { self.take(size, align) }
     }
 
     /// 크기가 맞는 첫 번째 빈 조각을 찾아 잘라 줘요.
@@ -232,6 +300,8 @@ static CACHED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// 바구니에서 바로 나간 할당 수 / 큰 목록까지 간 수
 pub static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 pub static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+/// (40단계) 힙을 늘린 횟수
+pub static GROWS: AtomicU64 = AtomicU64::new(0);
 
 pub fn enable_cpu_caches() {
     CACHES_ON.store(true, Ordering::Release);
@@ -281,6 +351,9 @@ unsafe fn my_cache() -> &'static mut CpuCache {
 
 unsafe impl GlobalAlloc for Locked {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if is_big(layout) && BIG_ON.load(Ordering::Relaxed) {
+            return unsafe { big_alloc(layout.size()) };
+        }
         let class = class_of(layout);
         if let (Some(class), true) = (class, CACHES_ON.load(Ordering::Relaxed)) {
             let _off = IrqOff::new();
@@ -297,7 +370,7 @@ unsafe impl GlobalAlloc for Locked {
             CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
             let size = class_size(class);
             let mut heap = self.0.lock();
-            let first = unsafe { heap.take(size, UNIT) };
+            let first = unsafe { heap.take_or_grow(size, UNIT) };
             if first.is_null() {
                 return first;
             }
@@ -324,7 +397,7 @@ unsafe impl GlobalAlloc for Locked {
             None => fit(layout),
         };
         let mut heap = self.0.lock();
-        let ptr = unsafe { heap.take(size, align) };
+        let ptr = unsafe { heap.take_or_grow(size, align) };
         if !ptr.is_null() {
             heap.used += size;
             heap.live += 1;
@@ -334,6 +407,11 @@ unsafe impl GlobalAlloc for Locked {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // 큰 조각인지는 주소로 가려요(BIG_ON을 켜기 전에 힙에서 받은 큰 조각도 있을 수 있어요).
+        if (ptr as u64) >= BIG_START && (ptr as u64) < BIG_END {
+            unsafe { big_free(ptr, layout.size()) };
+            return;
+        }
         let class = class_of(layout);
         if let (Some(class), true) = (class, CACHES_ON.load(Ordering::Relaxed)) {
             let _off = IrqOff::new();
@@ -368,4 +446,131 @@ unsafe impl GlobalAlloc for Locked {
         heap.used -= size;
         heap.live -= 1;
     }
+}
+
+// ---------------------------------------------------------------------------
+// (40단계) 큰 조각(64 KiB 이상)은 따로: 페이지를 바로 매핑해 주고, 돌려받으면 프레임을 프레임 할당기에 돌려줘요.
+//
+// 힙은 늘기만 하고 줄지 않아서, 램디스크에 큰 파일을 썼다 지우면 그 메모리가 힙에 묶여 사용자 프로그램이 못 썼어요
+// (48 MB VM에서 /tmp에 8 MB를 썼다 지우면 다음 명령이 Out of memory). 큰 파일 내용, 큰 버퍼는 여기로 와요.
+// 리눅스의 vmalloc과 같은 생각이에요. 가상 주소는 L4 칸 161번(512 GiB)에서 차례로 쓰고, 돌려받은 자리는
+// "더러운" 목록에 모았다가 128개가 차면 모든 CPU의 TLB를 한 번 비우고 다시 써요(커널 스택 kstack.rs와 같은 방식).
+// ---------------------------------------------------------------------------
+
+const BIG_MIN: usize = 64 * 1024;
+pub const BIG_START: u64 = 0x0000_5080_0000_0000;
+const BIG_END: u64 = BIG_START + (1 << 39);
+const RANGES: usize = 256;
+const FLUSH_AT: usize = 128;
+
+struct Big {
+    next: u64,
+    clean: [(u64, u64); RANGES], // (시작, 페이지 수): 바로 다시 써도 되는 자리
+    nclean: usize,
+    dirty: [(u64, u64); RANGES], // 돌려받았지만 다른 CPU의 TLB에 옛 기억이 남았을 수 있는 자리
+    ndirty: usize,
+}
+
+pub static BIG_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("heap-big", crate::lock::rank::HEAP_BIG);
+static BIG: IrqLock<Big> = IrqLock::named(&BIG_CLASS, Big { next: BIG_START, clean: [(0, 0); RANGES], nclean: 0, dirty: [(0, 0); RANGES], ndirty: 0 });
+/// 큰 조각으로 나가 있는 바이트(페이지 단위)
+pub static BIG_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn is_big(layout: Layout) -> bool {
+    layout.size() >= BIG_MIN && layout.align() as u64 <= PAGE_SIZE
+}
+
+impl Big {
+    fn take_va(&mut self, pages: u64) -> Option<u64> {
+        if let Some(i) = self.clean[..self.nclean].iter().position(|&(_, n)| n >= pages) {
+            let (start, n) = self.clean[i];
+            if n == pages {
+                self.nclean -= 1;
+                self.clean[i] = self.clean[self.nclean];
+            } else {
+                self.clean[i] = (start + pages * PAGE_SIZE, n - pages);
+            }
+            return Some(start);
+        }
+        if self.ndirty >= FLUSH_AT || self.next + pages * PAGE_SIZE > BIG_END {
+            self.recycle();
+            if let Some(i) = self.clean[..self.nclean].iter().position(|&(_, n)| n >= pages) {
+                let (start, n) = self.clean[i];
+                self.clean[i] = (start + pages * PAGE_SIZE, n - pages);
+                if n == pages {
+                    self.nclean -= 1;
+                    self.clean[i] = self.clean[self.nclean];
+                }
+                return Some(start);
+            }
+        }
+        if self.next + pages * PAGE_SIZE > BIG_END {
+            return None;
+        }
+        let start = self.next;
+        self.next += pages * PAGE_SIZE;
+        Some(start)
+    }
+
+    /// 모든 CPU의 TLB를 비우고 더러운 자리를 깨끗한 자리로 옮겨요.
+    fn recycle(&mut self) {
+        if self.ndirty == 0 {
+            return;
+        }
+        crate::smp::shootdown(memory::kernel_l4(), None);
+        memory::flush_all();
+        while self.ndirty > 0 {
+            self.ndirty -= 1;
+            let r = self.dirty[self.ndirty];
+            if self.nclean < RANGES {
+                self.clean[self.nclean] = r;
+                self.nclean += 1;
+            } // 자리가 없으면 그 가상 주소는 버려요(512 GiB라 넉넉해요).
+        }
+    }
+
+    fn give_back(&mut self, start: u64, pages: u64) {
+        if self.ndirty < RANGES {
+            self.dirty[self.ndirty] = (start, pages);
+            self.ndirty += 1;
+        }
+    }
+}
+
+unsafe fn big_alloc(size: usize) -> *mut u8 {
+    let pages = (size as u64).div_ceil(PAGE_SIZE);
+    let mut big = BIG.lock();
+    let Some(start) = big.take_va(pages) else { return null_mut() };
+    for i in 0..pages {
+        let ok = match memory::alloc_frame() {
+            Some(frame) => memory::map(memory::kernel_l4(), start + i * PAGE_SIZE, frame, WRITABLE | memory::NO_EXECUTE)
+                .map_err(|_| memory::free_frame(frame))
+                .is_ok(),
+            None => false,
+        };
+        if !ok {
+            for j in 0..i {
+                if let Some(frame) = memory::unmap_local(memory::kernel_l4(), start + j * PAGE_SIZE) {
+                    memory::free_frame(frame);
+                }
+            }
+            big.give_back(start, pages);
+            return null_mut();
+        }
+    }
+    BIG_BYTES.fetch_add(pages * PAGE_SIZE, Ordering::Relaxed);
+    start as *mut u8
+}
+
+unsafe fn big_free(ptr: *mut u8, size: usize) {
+    let pages = (size as u64).div_ceil(PAGE_SIZE);
+    let start = ptr as u64;
+    let mut big = BIG.lock();
+    for i in 0..pages {
+        if let Some(frame) = memory::unmap_local(memory::kernel_l4(), start + i * PAGE_SIZE) {
+            memory::free_frame(frame);
+        }
+    }
+    big.give_back(start, pages);
+    BIG_BYTES.fetch_sub(pages * PAGE_SIZE, Ordering::Relaxed);
 }

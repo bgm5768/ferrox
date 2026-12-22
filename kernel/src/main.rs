@@ -256,8 +256,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     audit::init();
     let boxed = Box::new(41);
     let numbers: Vec<u64> = (1..=10).collect();
-    ok_fmt(format_args!("heap {} KiB, Box={} Vec sum={}",
-        allocator::HEAP_SIZE / 1024, *boxed + 1, numbers.iter().sum::<u64>()));
+    ok_fmt(format_args!("heap {} KiB to start, grows as needed, Box={} Vec sum={}",
+        allocator::HEAP_INITIAL / 1024, *boxed + 1, numbers.iter().sum::<u64>()));
     drop((boxed, numbers));
     if let pic::Mode::NoPit = irq_mode {
         match ioapic::start(boot_info.rsdp_addr.into_option()) {

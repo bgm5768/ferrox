@@ -118,8 +118,33 @@ pub fn table_index(virt: u64, level: u64) -> usize {
 // 프레임 할당과 반납
 // ---------------------------------------------------------------------------
 
+/// (40단계) 커널 힙이 늘 때 쓸 몫으로 남겨 두는 프레임 수(4 MiB). 사용자 페이지, 페이지 테이블, 커널 스택 같은
+/// 보통 할당은 빈 프레임이 이만큼 남으면 실패해요(사용자 페이지면 33단계의 OOM이 프로세스를 끝내요).
+/// 힙은 켤 때 다 잡지 않고 쓸 만큼 늘리므로, 이 몫이 없으면 메모리를 다 쓴 순간 커널이 멈춰요.
+pub const RESERVE_FRAMES: usize = 1024;
+
 pub fn alloc_frame() -> Option<u64> {
+    let mut g = FRAMES.lock();
+    let f = g.as_mut()?;
+    if f.free_frames() <= RESERVE_FRAMES {
+        return None;
+    }
+    f.allocate()
+}
+
+/// (40단계) 남겨 둔 몫까지 쓰는 할당. 커널 힙을 늘릴 때만 써요.
+pub fn alloc_frame_reserve() -> Option<u64> {
     FRAMES.lock().as_mut()?.allocate()
+}
+
+/// (40단계) 남겨 둔 몫까지 센 빈 프레임 수
+pub fn free_frames_all() -> usize {
+    FRAMES.lock().as_ref().map(|f| f.free_frames()).unwrap_or(0)
+}
+
+/// (40단계) 보통 할당이 쓸 수 있는 빈 프레임 수(남겨 둔 몫은 빼요)
+pub fn free_frames() -> usize {
+    FRAMES.lock().as_ref().map(|f| f.free_frames().saturating_sub(RESERVE_FRAMES)).unwrap_or(0)
 }
 
 /// 0으로 채운 프레임. 페이지 테이블과 사용자 페이지는 반드시 깨끗해야 해요.
@@ -151,6 +176,15 @@ pub fn frame_stats() -> (usize, u64) {
 /// 중간 단계 테이블이 없으면 새 프레임으로 만들어요.
 /// flags에 USER가 있으면 중간 단계 칸에도 USER를 켜요(모든 단계에 있어야 효과가 있으니까요).
 pub fn map(l4: u64, page: u64, frame: u64, flags: u64) -> Result<(), &'static str> {
+    map_with(l4, page, frame, flags, alloc_frame)
+}
+
+/// (40단계) 커널 힙을 늘릴 때: 중간 단계 테이블도 남겨 둔 몫에서 받아요.
+pub fn map_reserve(l4: u64, page: u64, frame: u64, flags: u64) -> Result<(), &'static str> {
+    map_with(l4, page, frame, flags, alloc_frame_reserve)
+}
+
+fn map_with(l4: u64, page: u64, frame: u64, flags: u64, alloc: fn() -> Option<u64>) -> Result<(), &'static str> {
     if page % PAGE_SIZE != 0 || frame % PAGE_SIZE != 0 {
         return Err("address is not 4 KiB aligned");
     }
@@ -158,7 +192,8 @@ pub fn map(l4: u64, page: u64, frame: u64, flags: u64) -> Result<(), &'static st
     for level in (2..=4).rev() {
         let entry = &mut table.entries[table_index(page, level)];
         if *entry & PRESENT == 0 {
-            let new_table = alloc_zeroed_frame().ok_or("out of physical frames")?;
+            let new_table = alloc().ok_or("out of physical frames")?;
+            unsafe { core::ptr::write_bytes(phys_to_virt(new_table) as *mut u8, 0, PAGE_SIZE as usize) };
             *entry = new_table | PRESENT | WRITABLE | (flags & USER);
         } else if *entry & HUGE_PAGE != 0 {
             return Err("already covered by a huge page");
@@ -623,11 +658,23 @@ pub struct FrameAllocator {
     next: u64,     // 그 구역에서 다음에 줄 프레임의 물리 주소
     free_list: Option<u64>,
     pub in_use: usize,
+    /// (40단계) 나눠 줄 수 있는 프레임 전부(처음에 한 번 세요)
+    total: usize,
 }
 
 impl FrameAllocator {
     fn new(memory_map: &'static [MemoryRegion]) -> FrameAllocator {
-        FrameAllocator { memory_map, region: 0, next: 0, free_list: None, in_use: 0 }
+        let mut f = FrameAllocator { memory_map, region: 0, next: 0, free_list: None, in_use: 0, total: 0 };
+        f.total = memory_map
+            .iter()
+            .filter(|r| r.kind == MemoryRegionKind::Usable && r.end > LOW_MEMORY_END)
+            .map(|r| ((r.end & !(PAGE_SIZE - 1)).saturating_sub((r.start.max(LOW_MEMORY_END) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) / PAGE_SIZE) as usize)
+            .sum();
+        f
+    }
+
+    fn free_frames(&self) -> usize {
+        self.total.saturating_sub(self.in_use)
     }
 
     fn allocate(&mut self) -> Option<u64> {

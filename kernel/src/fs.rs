@@ -28,10 +28,49 @@ use alloc::vec::Vec;
 pub const MAX_NAME: usize = 255;
 /// 파일 하나의 최대 크기, 파일 시스템 전체의 최대 크기. 커널 힙을 다 써 버리지 않게 막아요.
 pub const MAX_FILE_SIZE: usize = 48 * 1024 * 1024; // (19단계) 4 MiB → 48 MiB
-const MAX_TOTAL_SIZE: usize = 96 * 1024 * 1024; // (19단계) 16 MiB → 96 MiB (힙도 160 MiB로 늘렸어요)
+/// (40단계) 고쳐 쓴 파일 내용(힙에 있는 것)은 RAM의 절반까지예요(리눅스 tmpfs의 기본값과 같아요).
+/// 19단계부터 96 MiB로 고정했었는데, 힙이 필요할 때 늘면서 RAM 크기를 따라가요. initrd를 그대로 가리키는 파일은 안 세요.
+fn ram_limit() -> usize {
+    (crate::memory::frame_stats().1 / 2) as usize
+}
+/// (40단계) 램디스크 파일이 커질 때 커널 몫으로 남겨 두는 메모리. 이보다 적게 남으면 ENOSPC예요.
+const RAM_MARGIN: u64 = 2 * 1024 * 1024;
+
+/// (40단계) 파일 내용. 램디스크 이미지에서 온 파일은 부트로더가 올린 initrd를 그 자리에서 가리켜요
+/// (Static, 힙으로 복사하지 않아요). 처음 고칠 때 힙으로 옮겨요(Owned).
+pub enum FileData {
+    Owned(Vec<u8>),
+    Static(&'static [u8]),
+}
+
+impl core::ops::Deref for FileData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            FileData::Owned(v) => v,
+            FileData::Static(s) => s,
+        }
+    }
+}
+
+impl FileData {
+    /// 힙에 있는 고칠 수 있는 내용. Static이면 여기서 복사해요(extra는 곧 늘릴 만큼, 미리 자리를 잡아요).
+    fn make_mut(&mut self, extra: usize) -> Result<&mut Vec<u8>, SysError> {
+        if let FileData::Static(s) = self {
+            let mut v = Vec::new();
+            v.try_reserve_exact(s.len() + extra).map_err(|_| SysError::NoSpace)?;
+            v.extend_from_slice(s);
+            *self = FileData::Owned(v);
+        }
+        match self {
+            FileData::Owned(v) => Ok(v),
+            FileData::Static(_) => unreachable!(),
+        }
+    }
+}
 
 pub enum Kind {
-    File(Vec<u8>),
+    File(FileData),
     Dir(Vec<(String, usize)>),
     Symlink(String),
     Fifo,
@@ -65,6 +104,8 @@ pub struct FileSystem {
     gens: Vec<u32>,
     /// 파일 내용의 총 바이트 수
     total: usize,
+    /// (40단계) total 가운데 initrd를 그대로 가리키는(FileData::Static) 바이트
+    static_bytes: usize,
 }
 
 pub static FS_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("ramfs", crate::lock::rank::DISK);
@@ -87,14 +128,14 @@ pub struct ListEntry {
 /// 옛 형식("MYOSINIT", 모드 칸 없음)도 읽어요(모두 보통 파일, 0755).
 /// (32단계) 램디스크 없이(루트가 디스크) 켤 때: 빈 루트 하나만. tmpfs 마운트가 이 안에 생겨요.
 pub fn init_empty() {
-    let mut fs = FileSystem { nodes: Vec::new(), free: Vec::new(), gens: Vec::new(), total: 0 };
+    let mut fs = FileSystem { nodes: Vec::new(), free: Vec::new(), gens: Vec::new(), total: 0, static_bytes: 0 };
     fs.nodes.push(Some(Inode::new(Kind::Dir(Vec::new()), 0o755, 0, 0, Time::now())));
     *FS.lock() = Some(fs);
 }
 
 pub fn init(image: &[u8]) -> Result<(usize, usize), &'static str> {
     let now = Time::now();
-    let mut fs = FileSystem { nodes: Vec::new(), free: Vec::new(), gens: Vec::new(), total: 0 };
+    let mut fs = FileSystem { nodes: Vec::new(), free: Vec::new(), gens: Vec::new(), total: 0, static_bytes: 0 };
     fs.nodes.push(Some(Inode::new(Kind::Dir(Vec::new()), 0o755, 0, 0, now)));
     let mut reader = Reader { bytes: image, pos: 0 };
     let magic = reader.take(8)?;
@@ -137,7 +178,9 @@ pub fn init(image: &[u8]) -> Result<(usize, usize), &'static str> {
             }
             _ => {
                 let inode = fs.create(parent, name, perm, uid, gid).map_err(|_| "initrd: cannot create file")?;
-                fs.write(inode, 0, data).map_err(|_| "initrd: file too big")?;
+                // (40단계) 복사하지 않고 initrd 안을 그대로 가리켜요. initrd는 부트로더가 올린 그 자리에 계속 있어요.
+                let data: &'static [u8] = unsafe { core::slice::from_raw_parts(data.as_ptr(), data.len()) };
+                fs.set_static(inode, data).map_err(|_| "initrd: file too big")?;
             }
         }
     }
@@ -264,6 +307,9 @@ impl FileSystem {
         if gone && ino != ROOT {
             if let Some(Inode { kind: Kind::File(d), .. }) = &self.nodes[ino] {
                 self.total -= d.len();
+                if matches!(d, FileData::Static(_)) {
+                    self.static_bytes -= d.len();
+                }
             }
             self.nodes[ino] = None;
             if self.gens.len() <= ino {
@@ -338,7 +384,7 @@ impl FileSystem {
     }
 
     pub fn create(&mut self, dir: usize, name: &str, perm: u32, uid: u32, gid: u32) -> Result<usize, SysError> {
-        self.insert(dir, name, Inode::new(Kind::File(Vec::new()), perm, uid, gid, Time::now()))
+        self.insert(dir, name, Inode::new(Kind::File(FileData::Owned(Vec::new())), perm, uid, gid, Time::now()))
     }
 
     pub fn mkdir(&mut self, dir: usize, name: &str, perm: u32, uid: u32, gid: u32) -> Result<usize, SysError> {
@@ -575,9 +621,25 @@ impl FileSystem {
         }
     }
 
+    /// (40단계) 램디스크 이미지의 파일: 내용을 복사하지 않고 그 자리를 가리켜요.
+    fn set_static(&mut self, ino: usize, bytes: &'static [u8]) -> Result<(), SysError> {
+        if bytes.len() > MAX_FILE_SIZE {
+            return Err(SysError::FileTooBig);
+        }
+        let n = self.inode_mut(ino)?;
+        let Kind::File(data) = &mut n.kind else {
+            return Err(SysError::IsDir);
+        };
+        let old = data.len();
+        *data = FileData::Static(bytes);
+        self.total = self.total + bytes.len() - old;
+        self.static_bytes += bytes.len();
+        Ok(())
+    }
+
     /// offset 위치에 써요. 파일보다 뒤에 쓰면 그 사이는 0으로 채워 늘려요.
     pub fn write(&mut self, ino: usize, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
-        let total = self.total;
+        let owned = self.total - self.static_bytes;
         let now = Time::now();
         let n = self.inode_mut(ino)?;
         let Kind::File(data) = &mut n.kind else {
@@ -588,22 +650,44 @@ impl FileSystem {
         if end > MAX_FILE_SIZE {
             return Err(SysError::FileTooBig);
         }
-        if total + grow > MAX_TOTAL_SIZE {
+        // (40단계) 힙은 필요할 때 늘어요. RAM 절반을 넘거나 메모리가 모자라면 커널이 멈추지 않게 ENOSPC예요.
+        let was_static = match data {
+            FileData::Static(st) => Some(st.len()),
+            FileData::Owned(_) => None,
+        };
+        let need = if was_static.is_some() { end.max(data.len()) } else { grow };
+        if owned + need > ram_limit() || need as u64 + RAM_MARGIN > crate::allocator::available() {
             return Err(SysError::NoSpace);
         }
+        let data = data.make_mut(grow)?;
         if end > data.len() {
+            if end > data.capacity() {
+                // 두 배씩 늘려서 여러 번 쓰기가 빠르게 해요. 새 자리를 잡는 동안 옛 내용도 메모리에 있어서,
+                // 두 배를 잡을 메모리가 없으면 꼭 필요한 만큼만 잡아요.
+                let avail = crate::allocator::available().saturating_sub(RAM_MARGIN) as usize;
+                let double = end.max(data.capacity() * 2);
+                let new_cap = if double <= avail { double } else { end };
+                if new_cap > avail {
+                    return Err(SysError::NoSpace);
+                }
+                data.try_reserve_exact(new_cap - data.len()).map_err(|_| SysError::NoSpace)?;
+            }
             data.resize(end, 0);
         }
         data[offset..end].copy_from_slice(bytes);
         n.mtime = now;
         n.ctime = now;
         self.total += grow;
+        if let Some(len) = was_static {
+            self.static_bytes -= len;
+        }
         Ok(bytes.len())
     }
 
     /// 파일 길이를 len으로(줄이거나 0으로 늘리기).
     pub fn set_size(&mut self, ino: usize, len: usize) -> Result<(), SysError> {
         let total = self.total;
+        let owned = self.total - self.static_bytes;
         let now = Time::now();
         let n = self.inode_mut(ino)?;
         let Kind::File(data) = &mut n.kind else {
@@ -613,8 +697,25 @@ impl FileSystem {
             return Err(SysError::FileTooBig);
         }
         let old = data.len();
-        if len > old && total + (len - old) > MAX_TOTAL_SIZE {
+        if let FileData::Static(st) = data {
+            if len <= old {
+                // (40단계) 줄이기만 하면 복사하지 않아요(O_TRUNC는 빈 파일).
+                *data = if len == 0 { FileData::Owned(Vec::new()) } else { FileData::Static(&st[..len]) };
+                n.mtime = now;
+                n.ctime = now;
+                self.total = total + len - old;
+                self.static_bytes = self.static_bytes + if len == 0 { 0 } else { len } - old;
+                return Ok(());
+            }
+        }
+        let was_static = matches!(data, FileData::Static(_));
+        let need = if was_static { len } else { len.saturating_sub(old) };
+        if len > old && (owned + need > ram_limit() || need as u64 + RAM_MARGIN > crate::allocator::available()) {
             return Err(SysError::NoSpace);
+        }
+        let data = data.make_mut(len.saturating_sub(old))?;
+        if len > old {
+            data.try_reserve_exact(len - old).map_err(|_| SysError::NoSpace)?;
         }
         data.resize(len, 0);
         if len < old / 2 {
@@ -623,6 +724,9 @@ impl FileSystem {
         n.mtime = now;
         n.ctime = now;
         self.total = total + len - old;
+        if was_static {
+            self.static_bytes -= old;
+        }
         Ok(())
     }
 
@@ -632,9 +736,15 @@ impl FileSystem {
         }
     }
 
+    /// (40단계) 파일 내용 가운데 힙에 있는 바이트(initrd를 그대로 가리키는 파일은 빼요). /proc/meminfo의 Cached.
+    pub fn heap_bytes(&self) -> usize {
+        self.total - self.static_bytes
+    }
+
     /// df용: (파일 내용 총 바이트, 쓰는 아이노드 수, 전체 크기 제한)
+    /// (40단계) 한도는 initrd 몫 + RAM 절반이에요.
     pub fn usage(&self) -> (usize, usize, usize) {
-        (self.total, self.nodes.len() - self.free.len(), MAX_TOTAL_SIZE)
+        (self.total, self.nodes.len() - self.free.len(), self.static_bytes + ram_limit())
     }
 
     /// 디렉터리 안의 항목들(넣은 순서). "."과 ".."은 vfs가 붙여요.

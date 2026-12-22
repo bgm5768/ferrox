@@ -201,8 +201,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "39.0-ferrox";
-pub const VERSION_TEXT: &str = "#39 SMP Ferrox stage 39 (hobby OS in Rust)";
+pub const RELEASE: &str = "40.0-ferrox";
+pub const VERSION_TEXT: &str = "#40 SMP Ferrox stage 40 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -921,7 +921,8 @@ fn meminfo(s: &mut String) {
     let used = used_frames as u64 * 4096;
     let free = total.saturating_sub(used);
     let heap = crate::allocator::stats();
-    let (ram_used, _, _) = crate::fs::FS.lock().as_ref().map(|r| r.usage()).unwrap_or((0, 0, 0));
+    // (40단계) initrd를 그대로 가리키는 파일은 RAM(MemTotal) 밖이라 빼요.
+    let ram_used = crate::fs::FS.lock().as_ref().map(|r| r.heap_bytes()).unwrap_or(0);
     let cache: u64 = crate::vfs::DISK.lock().iter().filter_map(|d| d.fs.as_ref()).map(|f| f.cache_kib() as u64 * 1024).sum();
     // 커널 힙 중 아직 안 쓴 부분도 "사용 가능"으로 쳐 줘요(램디스크 파일과 디스크 캐시가 거기서 받아요).
     let avail = free + heap.size.saturating_sub(heap.used);

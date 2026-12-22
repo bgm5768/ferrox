@@ -240,10 +240,10 @@ pub struct DiskFs {
     ro: bool,
 }
 
-/// (32단계) 힙(192 MiB) 가운데 비어 있는 곳의 1/4까지 캐시로 써요. 디스크 칸 여러 개가 나눠 써요.
+/// (32단계) 힙 가운데 비어 있는 곳의 1/4까지 캐시로 써요. 디스크 칸 여러 개가 나눠 써요.
+/// (40단계) 힙이 필요할 때 늘어서, 힙을 더 늘려 얻을 수 있는 메모리(allocator::available)로 재요.
 fn cache_limit() -> usize {
-    let st = crate::allocator::stats();
-    let free = (st.size - st.used) as usize;
+    let free = crate::allocator::available() as usize;
     (free / 4 / (BLOCK_SIZE + 64)).clamp(CACHE_BLOCKS, CACHE_MAX)
 }
 
