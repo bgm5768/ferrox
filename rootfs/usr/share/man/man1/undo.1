@@ -1,0 +1,239 @@
+.TH UNDO 1 2026-12-22 "Ferrox 50" "Ferrox Manual"
+.SH NAME
+undo \- take back what a command did to files
+.SH SYNOPSIS
+.B undo
+.RB [ \-k ]
+.RB [ \-p ]
+.RB [ \-s ]
+.RI [ ID ]
+.br
+.B undo to
+.I ID
+.br
+.B undo redo
+.RB [ \-s ]
+.RI [ ID ]
+.br
+.B undo list
+.RB [ \-j ]
+.br
+.B undo show
+.RI [ ID ]
+.br
+.B undo status
+.br
+.B undo run
+.RB [ \-s ]
+.RB [ \-v ]
+.B \-\-
+.I command
+.RI [ arg ...]
+.br
+.B undo each
+.RB [ \-s ]
+.RB [ \-v ]
+.B \-\-
+.I command
+.RI [ arg ...]
+.br
+.B undo on
+.RB [ \-s ]
+.RI [ command
+.RI [ arg ...]]
+.br
+.B undo forget
+.IR ID | \c
+.B all
+.br
+.B undo limit
+.RB [ ram= \c
+.IR MiB ]
+.RB [ disk= \c
+.IR percent ]
+.br
+.B undo demo
+.RB [ \-q ]
+.SH DESCRIPTION
+The kernel can remember, for each command, what every file and directory
+the command touched was like before.
+.B undo
+puts that state back: deleted files return, new files go away, names,
+contents, modes, owners and times are as they were.
+Every program the command started is part of it.
+.PP
+With no arguments
+.B undo
+takes back the last command that changed something. Repeat it to go
+further back. With
+.I ID
+it takes back that command; the numbers are in
+.BR "undo list" .
+.PP
+Login shells record by themselves (see FILES): each line typed at the
+prompt is one command. Anywhere else, use
+.B undo run
+or
+.BR "undo on" .
+.SH OPTIONS
+.TP
+.B \-k
+kill what still runs in that command first. Without it a command that is
+still running is refused.
+.TP
+.B \-p
+preview: say what would change and change nothing.
+.TP
+.B \-s
+skip: when something changed the same files later, leave those out and
+undo the rest. Without it such a command is refused, and the message says
+which file and which later command.
+.SH COMMANDS
+.TP
+.BI "undo to " ID
+undo command
+.I ID
+and everything after it, newest first. It stops at the first one that
+cannot be undone.
+.TP
+.BI "undo redo \fR[\fB\-s\fR] [" ID ]
+undo the undo.
+.TP
+.BR "undo list " [ \-j ]
+the commands that changed something, oldest first. The state is
+.BR running ,
+.BR done ,
+.B undone
+or
+.B lost
+(the old data was not kept). A * after the number means something changed
+the same files later.
+.B \-j
+prints the kernel's JSON lines (/proc/undo) as they are.
+.TP
+.BI "undo show \fR[" ID ]
+everything a command changed.
+.TP
+.B undo status
+is recording on here, and how much memory and disk the history uses.
+.TP
+.BR "undo run " [ \-s "] [" \-v "] \-\- " \fIcommand\fR
+run
+.I command
+as one recorded command, with everything it starts.
+.B \-v
+prints its number on standard error, for scripts.
+What runs inside cannot forget the history, change its limits, reboot or
+unmount.
+.TP
+.BR "undo each " [ \-s "] [" \-v "] \-\- " \fIcommand\fR
+the same, but every program
+.I command
+starts is a command of its own. For a program that runs commands for an
+AI agent.
+.TP
+.BR "undo on " [ \-s "] " \fR[\fIcommand\fR]
+start a recorded shell
+.RB ( $SHELL ,
+or /bin/sh), or
+.IR command .
+.TP
+.BR "undo forget " \fIID\fR|\fBall\fR
+drop the history of one command or of all, for good. Root only.
+.TP
+.BR "undo limit " [ ram=\fIMiB\fR "] [" disk=\fIpercent\fR ]
+how much history to keep. Root only. With no arguments the same as
+.BR "undo status" .
+.TP
+.BR "undo demo " [ \-q ]
+delete a folder, bring it back, and check every byte.
+.B \-q
+does not pause between the steps.
+.PP
+With
+.BR run ,
+.B each
+and
+.BR on ,
+.B \-s
+is strict: when the history is full, a change that would destroy old data
+fails with ENOSPC (\(dqNo space left on device\(dq) and the data stays.
+Without it the oldest history is dropped and the command goes on.
+.SH EXIT STATUS
+.TP
+.B 0
+done.
+.TP
+.B 1
+nothing to undo, or it was refused (still running, changed later, not kept,
+not allowed).
+.TP
+.B 2
+wrong arguments.
+.PP
+.BR run ,
+.B each
+and
+.B on
+exit with the status of
+.IR command ;
+125 if recording could not start (the command is not run), 126 if the
+command could not be run, 127 if it was not found.
+.SH FILES
+.TP
+.B /etc/ferrox/undo.conf
+.B login=on
+(the default),
+.B off
+or
+.BR strict :
+whether login shells record. Read by /etc/profile.d/undo.sh at each login.
+.TP
+.B /proc/self/undo
+the kernel's side: write one request, read the answer.
+.TP
+.B /proc/undo
+the history, one JSON object per line. Root sees every command, others
+their own.
+.TP
+.B /proc/undo_status
+counters and limits.
+.TP
+.B /usr/share/ferrox/undo\-demo.sh
+the script behind
+.BR "undo demo" .
+.SH ENVIRONMENT
+.TP
+.B FERROX_UNDO
+the process number of a login shell that already records, so that it does
+not start again when it execs another shell.
+.SH EXAMPLES
+.EX
+rm -rf project        # oops
+undo                  # project is back
+undo redo             # gone again
+
+undo list
+undo -p 12            # what would undo 12 do?
+undo to 12            # as it was before command 12
+
+undo run -- sh build.sh
+undo
+undo each -- python3 agent.py
+.EE
+.SH LIMITS
+Only files are undone. What left the machine (a network connection, a
+mail) or went to a device cannot come back;
+.B undo
+lists such things as \(dqnot undoable\(dq.
+.PP
+The history is in the kernel's memory: it is gone after a reboot. The files
+themselves are safe on a disk.
+.PP
+BusyBox ash adds every typed line to its history file, which would make
+each line a command that changed a file. A login ash that records therefore
+does not write ~/.ash_history (the arrow keys still work).
+.SH SEE ALSO
+.BR ferrox (7),
+.BR sandbox
+(in ferrox(7), POLICY)

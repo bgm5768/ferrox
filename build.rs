@@ -537,7 +537,7 @@ fn link_target_exists(map: &BTreeMap<String, Entry>, path: &str) -> bool {
     false
 }
 
-/// (39단계) 핵심판: busybox, Ferrox 도구(pkg, svd, svc, sandbox, sntp, cepoll, fsh, http), musl 동적 로더, 설정.
+/// (39단계) 핵심판: busybox, Ferrox 도구(pkg, svd, svc, sandbox, undo, sntp, cepoll, fsh, http), musl 동적 로더, 설정.
 fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<String, Entry> {
     let mut core: BTreeMap<String, Entry> = full.iter()
         .filter(|(p, _)| !FULL_ONLY.contains(&p.as_str()))
@@ -615,6 +615,7 @@ const CORE_MOTD: &str = "
   Linux commands: busybox (ash, ls -al, vi, less, top, tar, wget, ...). More: pkg search
   Big programs come as signed packages: pkg install python git curl bash nano lua
   Sandbox a job: sandbox -f agent -- sh   Ferrox notes: cat /README.txt
+  Undo the last command: undo   (history: undo list, see it work: undo demo)
 ";
 
 /// (22단계) kernel/src/pvh.rs의 KERNEL_VIRT, KERNEL_PHYS와 같아야 해요.
@@ -711,7 +712,9 @@ fn build_c_programs(root: &Path, out_dir: &Path, files: &mut Vec<(String, Vec<u8
     tests.sort();
     for path in tests {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        jobs.push((name, vec![path], vec![]));
+        // (50단계) undo는 핵심판에도 들어가서 8 KiB를 아껴요: 코드와 상수를 한 구역에 담아 4 KiB 맞춤 빈자리를 없애요.
+        let extra = if name == "undo" { vec!["-Wl,-z,noseparate-code".to_string()] } else { vec![] };
+        jobs.push((name, vec![path], extra));
     }
     let lua_src = c_dir.join("lua/src");
     if lua_src.is_dir() {
