@@ -647,6 +647,11 @@ pub fn add_child(make: impl FnOnce(u64, &Task) -> Option<Task>) -> Option<u64> {
     let id = s.next_id;
     let cur = s.cur();
     let parent = s.tasks.iter().find(|t| t.id == cur)?;
+    // (48단계) 큰 커널 잠금을 기다리는 사이에 SIGKILL(또는 exit_group, 다른 스레드의 exec)이 왔으면 새로 만들지 않아요.
+    // 새 스레드는 exiting을 물려받지 않아서, 만들면 아무도 끝내지 않는 스레드가 남고 부모의 waitpid가 영영 안 돌아와요.
+    if parent.exiting.is_some() || parent.state == State::Finished {
+        return None;
+    }
     let task = Box::new(make(id, parent)?);
     // 부모의 숫자를 물려받으면 안 되는 칸은 새로 정해요.
     task.on_cpu.store(false, Ordering::Relaxed);
