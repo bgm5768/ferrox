@@ -74,6 +74,7 @@ mod netif;
 mod pci;
 mod pic;
 mod pipe;
+mod policy;
 mod eventfd;
 mod anonfd;
 mod inotify;

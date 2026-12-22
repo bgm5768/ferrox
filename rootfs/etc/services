@@ -1,18 +1,22 @@
 # (14단계) 서비스 관리자 svd가 부팅 때 띄우는 서비스 목록이에요.
-# 한 줄에 하나: 이름  명령 [인자...]
+# 한 줄에 하나: 이름  [user=사용자] [policy=정책]  명령 [인자...]
+# (38단계) user=는 그 사용자로, policy=는 /etc/ferrox/policy/정책.policy 안에서 띄워요(커널이 지켜요).
 # 서비스가 끝나면 1초, 2초, 4초 ... (최대 30초) 뒤에 다시 띄워요.
 # 출력은 /var/log/이름.log에 쌓여요. 상태는 svc, 로그는 svc log 이름.
 # 재부팅해도 남을 서비스는 /disk/etc/services에 적어요(같은 이름이면 그쪽이 이겨요).
 #
 # web: epoll로 여러 연결을 받는 작은 HTTP 서버. (18단계) 일꾼은 CPU 수만큼(-1). 호스트에서 http://127.0.0.1:5581/
-web     /bin/cepoll serve 8080 -1
+# (38단계) root가 아닌 www-data로, 8080번에서 기다리기만 하는 정책(web.policy) 안에서 돌아요.
+web     user=www-data policy=web /bin/cepoll serve 8080 -1
 # www: busybox httpd가 /www 폴더를 내줘요. 호스트에서 http://127.0.0.1:5582/
-www     /bin/busybox httpd -f -p 8081 -h /www
+# (38단계) www-data로, /www 읽기와 8081번만 되는 정책(www.policy) 안에서 돌아요.
+www     user=www-data policy=www /bin/busybox httpd -f -p 8081 -h /www
 # (21단계) ssh: dropbear ssh 서버(22번). 처음 켤 때 호스트 키를 /disk/etc/dropbear에 만들어요.
 # 호스트에서 ssh -p 5522 user@127.0.0.1 (비밀번호 user), root는 비밀번호 ferrox
 ssh     /sbin/sshd-start
 # (21단계) https: tlsd가 443번에서 TLS를 풀어 www(8081)로 넘겨요. 인증서는 /disk/etc/ssl/ferrox.crt
 # 호스트에서 https://127.0.0.1:5543/ (자체 서명이라 브라우저가 처음에 경고해요)
+# (38단계) https-start가 root로 인증서 폴더를 준비한 뒤 tlsd는 www-data로, https.policy 안에서 돌아요.
 https   /sbin/https-start
 # (29단계) time: 커널 명령줄에 ferrox.ntp=서버[:포트]가 있으면 시계를 맞추고 ntpd로 계속 지켜요. 없으면 쉬어요.
 time    /sbin/timesync-start

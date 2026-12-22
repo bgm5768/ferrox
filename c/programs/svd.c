@@ -2,7 +2,9 @@
  * 리눅스의 systemd나 runit이 하는 일의 아주 작은 판이에요.
  *
  *   설정: /etc/services (부팅 때 같이 들어옴)와 /disk/etc/services (재부팅해도 남음), 한 줄에 하나
- *           이름   명령 [인자...]          # 뒤는 설명
+ *           이름   [user=사용자] [policy=정책] 명령 [인자...]          # 뒤는 설명
+ *         (38단계) user=는 그 사용자로, policy=는 그 정책(/etc/ferrox/policy/이름.policy) 안에서 띄워요.
+ *         둘 다 /bin/sandbox가 해 줘요: sandbox -u 사용자 -f 정책 -- 명령
  *   로그: /var/log/이름.log (프로그램의 표준 출력과 표준 오류), svd 자신은 /var/log/svd.log
  *          64 KiB를 넘으면 이름.log.1로 옮기고 새로 시작해요.
  *   다시 띄우기: 1초, 2초, 4초 ... 최대 30초 기다렸다가. 10초 넘게 잘 돌았으면 다시 1초부터.
@@ -36,7 +38,7 @@
 struct svc {
     char name[32];
     char line[256];
-    char *argv[MAX_ARGS + 1];
+    char *argv[MAX_ARGS + 6];
     pid_t pid;
     int wanted;          /* 켜져 있어야 하나 */
     int restart_now;     /* svc restart: 끝나면 기다리지 않고 바로 다시 띄워요 */
@@ -133,6 +135,27 @@ static void parse_line(char *line) {
         *w++ = 0;
     }
     s->argv[n] = NULL;
+    /* (38단계) 앞쪽의 user=, policy= 옵션: /bin/sandbox로 감싸서 띄워요. */
+    char *user = NULL, *policy = NULL;
+    int skip = 0;
+    while (skip < n) {
+        if (strncmp(s->argv[skip], "user=", 5) == 0) user = s->argv[skip] + 5;
+        else if (strncmp(s->argv[skip], "policy=", 7) == 0) policy = s->argv[skip] + 7;
+        else break;
+        skip++;
+    }
+    if (skip > 0 && skip < n) {
+        char *cmd[MAX_ARGS + 1];
+        int m = 0;
+        for (int k = skip; k < n; k++) cmd[m++] = s->argv[k];
+        int k = 0;
+        s->argv[k++] = "/bin/sandbox";
+        if (user && *user) s->argv[k++] = "-u", s->argv[k++] = user;
+        if (policy && *policy) s->argv[k++] = "-f", s->argv[k++] = policy;
+        s->argv[k++] = "--";
+        for (int j = 0; j < m; j++) s->argv[k++] = cmd[j];
+        s->argv[k] = NULL;
+    }
     s->wanted = 1;
 }
 

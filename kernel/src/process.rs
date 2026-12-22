@@ -302,6 +302,8 @@ impl Built {
 fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
     let mut resolved = fs::resolve(cwd, path);
     let mut args = args;
+    // (38단계) 정책: exec 규칙 안의 파일인가요? argv[0]의 이름도 파일 이름과 같아야 해요.
+    crate::policy::check_exec(&resolved, args.argv.first().map(|a| a.as_slice()))?;
     // (19단계) 실행 권한(x 비트)과 setuid/setgid. 스크립트는 스크립트 파일의 비트를 봐요.
     let cred = crate::linuxfs::exec_cred(&resolved)?;
     let exe = vfs::canonical(&resolved).unwrap_or(resolved.clone());
@@ -327,6 +329,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         argv.extend(args.argv.into_iter().skip(1));
         args = Args::from_argv(argv, args.envp);
         resolved = fs::resolve(cwd, interp);
+        // (38단계) 스크립트의 해석기(#!/bin/sh)도 exec 규칙 안이어야 해요.
+        crate::policy::check_exec(&resolved, None)?;
         crate::linuxfs::exec_cred(&resolved)?;
         file = vfs::read_all(&resolved)?;
         if file.starts_with(b"#!") {
@@ -557,6 +561,8 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
 /// 그다음 일(공유 라이브러리 찾기, mmap으로 올리기, 주소 고치기)은 로더가 사용자 공간에서 해요.
 fn load_interp(l4: u64, main: &mut Elf, path: &str) -> Result<(), SysError> {
     let interp = main.interp.clone().ok_or(SysError::BadExec)?;
+    // (38단계) 동적 로더도 실행하는 코드예요.
+    crate::policy::check_exec(&interp, None)?;
     let data = match vfs::read_all(&interp) {
         Ok(d) => d,
         Err(e) => {

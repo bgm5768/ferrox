@@ -297,6 +297,27 @@ fn borrow_fd(pid: u64, fd: usize) -> Option<crate::task::Fd> {
     found
 }
 
+/// (38단계) /proc/<pid>/fd/<n>을 열어 그 프로세스의 열린 파일을 가져가도 되나요?
+/// 리눅스처럼 같은 사용자거나 root여야 해요(전에는 아무나 됐어요). 정책 안이면 같은 세션 안의 프로세스만.
+fn may_borrow(pid: u64) -> Result<(), SysError> {
+    let me = vfs::cred();
+    let mut owner = None;
+    scheduler::with_each(|t| {
+        if owner.is_none() && t.id == pid {
+            owner = Some(t.cred.clone());
+        }
+    });
+    let owner = owner.ok_or(SysError::NotFound)?;
+    if me.euid != 0 && me.uid != owner.uid && me.euid != owner.uid {
+        return Err(SysError::Access);
+    }
+    if !crate::policy::in_scope(&me.policy, &owner.policy) {
+        crate::policy::check_canon(&alloc::format!("/proc/{}/fd", pid), crate::policy::Access::Read)?;
+        return Err(SysError::Access);
+    }
+    Ok(())
+}
+
 pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
     let path = path_at(dirfd, ptr)?;
     let acc = flags & O_ACCMODE;
@@ -307,6 +328,8 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
     if let Ok(w) = vfs::walk(&path, false) {
         if let FileId::Proc(p) = w.id {
             if let Some((pid, _, fd)) = crate::procfs::fd_target(p) {
+                // (38단계) 남의 열린 파일을 가져가는 길이에요. 같은 사용자(또는 root)여야 하고, 정책 안이면 같은 세션이어야 해요.
+                may_borrow(pid)?;
                 let open = borrow_fd(pid, fd).ok_or(SysError::NotFound)?;
                 let fd = syscall::alloc_fd(open)?;
                 if flags & O_CLOEXEC != 0 {
@@ -318,6 +341,18 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
     }
 
     let follow = flags & O_NOFOLLOW == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0);
+    // (38단계) 정책: O_PATH가 아니면 읽기·쓰기를 진짜 경로로 검사해요. 그 경로를 열린 파일에 적어 둬요(mmap 실행 검사).
+    let canon = if flags & O_PATH != 0 {
+        None
+    } else {
+        let acc = if writable || flags & (O_TRUNC | O_CREAT) != 0 { crate::policy::Access::Write } else { crate::policy::Access::Read };
+        // O_CREAT 없이 못 쓰는(없는) 파일이면 그냥 지나가서 원래 오류(ENOENT)를 받게 해요.
+        match crate::policy::check_path_canon(&path, follow, acc) {
+            Err(SysError::NotFound) => None,
+            r => r?,
+        }
+    };
+    let path = canon.unwrap_or(path);
     let mut created = false;
     let file = match vfs::walk(&path, follow) {
         Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(SysError::Exists),
@@ -577,8 +612,40 @@ fn path_id(dirfd: i64, ptr: u64, flags: u64) -> Result<FileId, SysError> {
     Ok(vfs::walk(&p, flags & AT_SYMLINK_NOFOLLOW == 0)?.id)
 }
 
+/// (38단계) 권한·주인·시각을 바꿀 파일: path_id처럼 찾고, 정책이 있으면 그 경로에 쓰기가 되는지 봐요.
+fn change_id(dirfd: i64, ptr: u64, flags: u64) -> Result<FileId, SysError> {
+    if crate::policy::active() {
+        if empty_path(ptr, flags) {
+            fd_write_ok(dirfd)?;
+        } else {
+            let p = path_at(dirfd, ptr)?;
+            let id = vfs::walk(&p, flags & AT_SYMLINK_NOFOLLOW == 0)?.id;
+            crate::policy::check_path(&p, flags & AT_SYMLINK_NOFOLLOW == 0, crate::policy::Access::Write)?;
+            return Ok(id);
+        }
+    }
+    path_id(dirfd, ptr, flags)
+}
+
+/// (38단계) 열린 번호(fchmod, fchown, futimens)로 바꾸기: 그 파일을 연 경로에 쓰기가 되는지
+fn fd_write_ok(fd: i64) -> Result<(), SysError> {
+    if !crate::policy::active() {
+        return Ok(());
+    }
+    let path = if fd == AT_FDCWD {
+        scheduler::with_current(|t| t.cwd.clone())
+    } else {
+        crate::procfs::describe_fd(&*syscall::file(fd as u64)?)
+    };
+    if path.starts_with('/') {
+        crate::policy::check_path(&path, true, crate::policy::Access::Write)
+    } else {
+        crate::policy::check_canon(&path, crate::policy::Access::Write)
+    }
+}
+
 pub fn sys_fchmodat(dirfd: i64, ptr: u64, mode: u64, flags: u64) -> SysResult {
-    let id = path_id(dirfd, ptr, flags)?;
+    let id = change_id(dirfd, ptr, flags)?;
     if vfs::is_link(id) {
         return Err(SysError::OpNotSupp);
     }
@@ -586,6 +653,7 @@ pub fn sys_fchmodat(dirfd: i64, ptr: u64, mode: u64, flags: u64) -> SysResult {
 }
 
 pub fn sys_fchmod(fd: u64, mode: u64) -> SysResult {
+    fd_write_ok(fd as i64)?;
     vfs::chmod(fd_id(fd as i64)?, mode as u32).map(|_| 0)
 }
 
@@ -595,11 +663,12 @@ fn opt_id(v: u64) -> Option<u32> {
 }
 
 pub fn sys_fchownat(dirfd: i64, ptr: u64, uid: u64, gid: u64, flags: u64) -> SysResult {
-    let id = path_id(dirfd, ptr, flags)?;
+    let id = change_id(dirfd, ptr, flags)?;
     vfs::chown(id, opt_id(uid), opt_id(gid)).map(|_| 0)
 }
 
 pub fn sys_fchown(fd: u64, uid: u64, gid: u64) -> SysResult {
+    fd_write_ok(fd as i64)?;
     vfs::chown(fd_id(fd as i64)?, opt_id(uid), opt_id(gid)).map(|_| 0)
 }
 
@@ -612,7 +681,12 @@ fn read_u64_at(ptr: u64, off: u64) -> Result<u64, SysError> {
 
 /// utimensat(dirfd, path, times[2], flags). path가 NULL이면 dirfd 자체.
 pub fn sys_utimensat(dirfd: i64, ptr: u64, times: u64, flags: u64) -> SysResult {
-    let id = if ptr == 0 { fd_id(dirfd)? } else { path_id(dirfd, ptr, flags)? };
+    let id = if ptr == 0 {
+        fd_write_ok(dirfd)?;
+        fd_id(dirfd)?
+    } else {
+        change_id(dirfd, ptr, flags)?
+    };
     let now = Time::now();
     if times == 0 {
         return vfs::set_times(id, Some(now), Some(now), true).map(|_| 0);
@@ -640,7 +714,7 @@ pub fn sys_utimensat(dirfd: i64, ptr: u64, times: u64, flags: u64) -> SysResult 
 
 /// utimes(path, timeval[2]) / futimesat
 pub fn sys_utimes(dirfd: i64, ptr: u64, times: u64) -> SysResult {
-    let id = path_id(dirfd, ptr, 0)?;
+    let id = change_id(dirfd, ptr, 0)?;
     if times == 0 {
         let now = Time::now();
         return vfs::set_times(id, Some(now), Some(now), true).map(|_| 0);
@@ -652,7 +726,7 @@ pub fn sys_utimes(dirfd: i64, ptr: u64, times: u64) -> SysResult {
 
 /// utime(path, utimbuf{actime, modtime})
 pub fn sys_utime(ptr: u64, times: u64) -> SysResult {
-    let id = path_id(AT_FDCWD, ptr, 0)?;
+    let id = change_id(AT_FDCWD, ptr, 0)?;
     if times == 0 {
         let now = Time::now();
         return vfs::set_times(id, Some(now), Some(now), true).map(|_| 0);
@@ -690,6 +764,7 @@ pub fn sys_faccessat(dirfd: i64, ptr: u64, mode: u64, flags: u64) -> SysResult {
 pub fn sys_truncate(ptr: u64, len: u64) -> SysResult {
     let p = path_at(AT_FDCWD, ptr)?;
     let id = vfs::walk(&p, true)?.id;
+    crate::policy::check_path(&p, true, crate::policy::Access::Write)?;
     let m = vfs::meta(id)?;
     if m.is_dir() {
         return Err(SysError::IsDir);
@@ -864,6 +939,7 @@ pub fn sys_sethostname(ptr: u64, len: u64, domain: bool) -> SysResult {
     if my_cred().euid != 0 {
         return Err(SysError::Perm);
     }
+    crate::policy::deny_admin("sethostname")?;
     if len > 64 {
         return Err(SysError::Invalid);
     }
@@ -883,10 +959,13 @@ pub fn exec_cred(path: &str) -> Result<Cred, SysError> {
     if !vfs::permitted(&m, &c, vfs::X_OK) {
         return Err(SysError::Access);
     }
-    if m.mode & vfs::S_ISUID != 0 {
+    // (38단계) 정책 안에서는 setuid/setgid 비트를 보지 않아요(nosuid). 정책은 사용자가 바뀌어도 남지만,
+    // sudo·su 같은 프로그램이 정책 때문에 반쯤 실패하며 엉뚱한 일을 하지 않게 아예 사용자를 바꾸지 않아요.
+    let suid = crate::policy::suid_allowed();
+    if suid && m.mode & vfs::S_ISUID != 0 {
         c.euid = m.uid;
     }
-    if m.mode & vfs::S_ISGID != 0 {
+    if suid && m.mode & vfs::S_ISGID != 0 {
         c.egid = m.gid;
     }
     c.suid = c.euid;
@@ -912,6 +991,7 @@ pub fn sys_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -
     if vfs::cred().euid != 0 {
         return Err(SysError::Perm);
     }
+    crate::policy::deny_admin("mount")?;
     let target = path_at(AT_FDCWD, target)?;
     let fstype = if fstype == 0 { None } else { Some(c_text(fstype)?) };
     // source가 장치나 bind 원본이면 경로로 풀어요(상대 경로도 돼요). tmpfs의 "none" 같은 이름은 그대로.
@@ -939,6 +1019,7 @@ pub fn sys_umount2(target: u64, flags: u64) -> SysResult {
     if vfs::cred().euid != 0 {
         return Err(SysError::Perm);
     }
+    crate::policy::deny_admin("umount")?;
     if flags & !(vfs::MNT_FORCE | vfs::MNT_DETACH | 4 | 8) != 0 {
         return Err(SysError::Invalid);
     }

@@ -156,8 +156,9 @@ pub fn field(out: &mut String, key: &str, value: &str) {
 
 /// 지금 프로세스 정보로 몸통을 시작해요.
 fn head(ev: &str) -> String {
-    let (pid, ppid, uid, euid, name) =
-        crate::scheduler::with_current(|t| (t.tgid, t.parent, t.cred.uid, t.cred.euid, t.name.clone()));
+    let (pid, ppid, uid, euid, name, pol) = crate::scheduler::with_current(|t| {
+        (t.tgid, t.parent, t.cred.uid, t.cred.euid, t.name.clone(), crate::policy::audit_tag(&t.cred.policy))
+    });
     let mut s = String::with_capacity(160);
     s.push_str("\"t\":");
     time(&mut s);
@@ -166,6 +167,11 @@ fn head(ev: &str) -> String {
         let _ = write!(s, ",\"euid\":{}", euid);
     }
     field(&mut s, "comm", &name);
+    // (38단계) 정책 안 프로세스: 정책 이름과 세션 번호(같은 세션의 줄을 모아 볼 수 있어요)
+    if let Some((pname, id)) = pol {
+        field(&mut s, "policy", &pname);
+        let _ = write!(s, ",\"sbx\":{}", id);
+    }
     let _ = write!(s, ",\"ev\":\"{}\"", ev);
     s
 }
@@ -285,6 +291,43 @@ pub fn rlimit(target: u64, resource: u64, cur: u64, max: u64, result: &Result<u6
     let mut s = head("rlimit");
     let lim = |v: u64| if v == u64::MAX { alloc::string::String::from("-1") } else { alloc::format!("{}", v) };
     let _ = write!(s, ",\"target\":{},\"resource\":{},\"cur\":{},\"max\":{},\"ret\":{}", target, resource, lim(cur), lim(max), ret_of(result));
+    push(s);
+}
+
+/// (38단계) 정책이 막은 일. op: read, write, exec, connect, listen, admin, native, signal, mmap-exec ...
+pub fn deny(op: &str, what: &str, policy: &str, id: u64) {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut s = head("deny");
+    field(&mut s, "op", op);
+    field(&mut s, "what", what);
+    // head가 이미 가장 안쪽 정책을 적었어요. 막은 것이 바깥쪽 정책이면 그 이름도 적어요.
+    if !s.contains(&alloc::format!("\"sbx\":{}", id)) {
+        field(&mut s, "by", policy);
+        let _ = write!(s, ",\"by_sbx\":{}", id);
+    }
+    let _ = write!(s, ",\"ret\":-13");
+    push(s);
+}
+
+/// (38단계) 정책을 붙였어요(layers가 Some) 또는 정책 글이 틀렸어요(error).
+pub fn policy_applied(layers: Option<&alloc::sync::Arc<crate::policy::Layers>>, error: &str) {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut s = head("policy");
+    match layers {
+        Some(l) => {
+            let p = l.list.last().unwrap();
+            field(&mut s, "name", &p.name);
+            let _ = write!(s, ",\"session\":{},\"layers\":{},\"ret\":0", p.id, l.list.len());
+        }
+        None => {
+            field(&mut s, "error", error);
+            let _ = write!(s, ",\"ret\":-22");
+        }
+    }
     push(s);
 }
 

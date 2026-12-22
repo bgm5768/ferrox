@@ -91,7 +91,7 @@ fn root() -> Result<(), SysError> {
     if crate::vfs::cred().euid != 0 {
         return Err(SysError::Perm);
     }
-    Ok(())
+    crate::policy::deny_admin("network config")
 }
 
 /// struct sockaddr_in(16바이트)

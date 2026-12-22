@@ -13,4 +13,8 @@ else
 fi
 # 인증서(공개)는 누구나 읽어도 돼요. 비밀 키 파일은 tlsd가 600으로 만들어요.
 [ -e /etc/ssl/ferrox.crt ] || ln -sfn $dir/ferrox.crt /etc/ssl/ferrox.crt
-exec /usr/sbin/tlsd -p 443 -b 8081 -d $dir
+# (38단계) tlsd는 root가 아니라 www-data로 돌아요. 인증서 폴더(예전에 root가 만든 키도)를 www-data에게 넘기고,
+# https.policy(443번에서 기다리기, 127.0.0.1:8081로 넘기기, 이 폴더 읽고 쓰기만) 안에서 띄워요.
+chown -R www-data:www-data $dir
+chmod 700 $dir
+exec /bin/sandbox -u www-data -f https -- /usr/sbin/tlsd -p 443 -b 8081 -d $dir

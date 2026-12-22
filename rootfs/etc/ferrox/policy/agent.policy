@@ -1,0 +1,25 @@
+# (38단계) 에이전트 작업 하나(세션)에 붙이는 정책의 보기예요.
+#
+#   sandbox -f agent -- bash          이 정책 안에서 bash를 띄워요
+#   sandbox -f agent -w /home/user/proj -- python3 run.py
+#
+# 정책에 없는 것은 모두 막혀요. 붙인 뒤에는 root여도, sudo를 써도 벗어날 수 없어요.
+# 막힌 일은 /proc/audit에 "ev":"deny"로 남아요. 규칙은 man ferrox의 POLICY 절에 있어요.
+name agent
+
+# 프로그램과 라이브러리, 설정은 읽고 실행해요.
+exec  /bin /sbin /usr/bin /usr/sbin /usr/libexec /lib /usr/lib
+read  /etc /usr/share /usr/include /home
+
+# 쓸 수 있는 곳은 임시 폴더뿐이에요. 작업 폴더는 sandbox -w로 더해요.
+write /tmp
+
+# 이름 묻기는 QEMU의 DNS(10.0.2.3)에만. 그 답으로 아래 도메인의 주소를 알아내요.
+dns 10.0.2.3
+# git과 pip가 쓰는 곳(https)
+connect tcp github.com:443 *.github.com:443 *.githubusercontent.com:443
+connect tcp pypi.org:443 files.pythonhosted.org:443
+# 호스트 컴퓨터(QEMU에서 10.0.2.2)의 개발 서버
+connect tcp 10.0.2.2:8000-8999
+# 같은 VM 안의 웹 서버(www, https)
+connect tcp 127.0.0.1:8081 127.0.0.1:443

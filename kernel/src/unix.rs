@@ -218,8 +218,15 @@ fn abstract_key(name: &[u8]) -> Vec<u8> {
 fn find(addr: &Addr) -> Result<Arc<Unix>, SysError> {
     let key = match addr {
         Addr::Unnamed => return Err(SysError::Invalid),
-        Addr::Path(p) => path_key(p)?,
-        Addr::Abstract(n) => abstract_key(n),
+        Addr::Path(p) => {
+            // (38단계) 정책: 소켓 이름에 닿으려면 그 경로에 쓰기가 돼야 해요(리눅스도 소켓 파일의 w 권한을 봐요).
+            crate::policy::check_path(p, true, crate::policy::Access::Write)?;
+            path_key(p)?
+        }
+        Addr::Abstract(n) => {
+            crate::policy::check_abstract(n)?;
+            abstract_key(n)
+        }
     };
     let target = NAMES.lock().get(&key).and_then(|w| w.upgrade());
     match target {

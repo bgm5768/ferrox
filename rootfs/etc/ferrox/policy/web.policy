@@ -1,0 +1,5 @@
+# (38단계) web 서비스(/bin/cepoll serve 8080)의 정책. svd가 www-data 사용자로 이 정책 안에서 띄워요.
+# cepoll은 8080번에서 기다리고 답하기만 해요. 파일을 열 일도, 다른 곳에 접속할 일도, 다른 프로그램을 실행할 일도 없어요.
+name web
+exec /bin/cepoll
+listen tcp 8080

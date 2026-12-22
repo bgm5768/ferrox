@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 37!
+Welcome to Ferrox stage 38!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -313,6 +313,24 @@ Try:
   printf '\355\225\234\352\270\200\n'     prints the two syllables 'hangeul'
   touch "$(printf '\355\225\234').txt"; ls -l   Korean file names
   cat /proc/console                    the text on the screen (root only)
+
+New in stage 38: per-process permissions (policies). A policy says which
+paths a job may read, write and run programs from, and where it may
+connect; the kernel enforces it for the process and all its children, and
+nobody can take it off again, not even root. Anything not allowed fails
+with "Permission denied" and shows up in /proc/audit as a "deny" line.
+Inside a policy sudo and su cannot make root, mount and clock changes are
+refused, and signals only reach the same session. The web, www and https
+services now run as the user www-data, each inside its own policy
+(/etc/ferrox/policy). Try:
+  sandbox -f agent -- bash             an agent job: git and python3 work,
+                                       only /tmp is writable
+  sandbox -r /etc -x /bin -x /lib -w /tmp -- sh
+  echo hi > /etc/x                     (inside) Permission denied
+  sandbox -s                           show the policy of this shell
+  grep '"deny"' /proc/audit            what was refused, and by which policy
+  sandbox -t /etc/ferrox/policy/agent.policy   check a policy file
+  ps -o user,args                      web, www and https run as www-data
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

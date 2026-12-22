@@ -224,6 +224,77 @@ If the VM has a second serial port (COM2) every line is also sent there
 as it happens; with the QEMU runner set
 .B MYOS_AUDIT=FILE
 to collect them on the host.
+.SH POLICY
+A policy limits what a process and all its children may do; the kernel
+enforces it and it cannot be removed, not even by root (stage 38).
+Anything the policy does not allow is refused with EACCES (EPERM for
+administration), and written to the audit log as an
+.B ev
+\(dqdeny\(dq line; every audit line from inside a policy carries
+.B policy
+(its name) and
+.B sbx
+(the session number).
+.PP
+.EX
+sandbox -f agent -- bash
+sandbox -r /etc -x /bin -x /lib -w /tmp -c tcp:10.0.2.2:8000 -- sh
+sandbox -s            # the policy of this shell
+sandbox -t my.policy  # check a policy file
+.EE
+.PP
+A policy file has one rule per line (# starts a comment):
+.TP
+.B name NAME
+the name shown in the audit log and /proc/PID/policy.
+.TP
+.B read PATH...
+open files and list directories under PATH.
+.TP
+.B write PATH...
+also create, write, remove, rename, chmod, chown and touch there.
+.TP
+.B exec PATH...
+also run programs, the dynamic loader and executable mappings from there.
+.TP
+.B connect [tcp|udp|icmp] HOST[:PORTS]
+TCP connect, UDP send, ping. HOST is *, an address (10.0.2.0/24,
+[::1]) or a name (example.com, *.example.com); PORTS is N, A\-B or *.
+Without a protocol the rule covers TCP and UDP.
+.TP
+.B listen [tcp|udp] PORTS
+bind and listen on those ports (port 0 always works for bind).
+.TP
+.B dns ADDR[:PORT]
+allow asking this DNS server; its answers teach the kernel the addresses
+of the name rules. Names in /etc/hosts are learned when the policy is set.
+.PP
+Paths are compared after resolving every symbolic link and \(dq..\(dq,
+so a link in /tmp cannot lead outside. Always allowed: /dev/null, zero,
+full, tty, ptmx and pts; reading /dev/urandom, /dev/random, /sys, and
+/proc except other sessions' processes and /proc/audit.
+Inside a policy setuid and setgid bits are ignored (sudo and su cannot
+make root), root cannot mount, set the clock or host name, reboot or
+change the network, signals and /proc/PID/fd reach only the same
+session, memory cannot be made executable after it was written, AF_UNIX
+abstract names cannot be reached, and argv[0] must name the program that
+is run. Only a few of the old Ferrox native system calls (int 0x80) work.
+.PP
+To set a policy, write it in one write(2) to
+.BR /proc/self/policy ;
+writing again adds another, narrower layer. If the text is wrong the
+write fails with EINVAL and
+.B /proc/self/policy_error
+says why.
+.B /proc/policy_status
+counts policies and denials.
+Example policies are in
+.BR /etc/ferrox/policy .
+Services in /etc/services can take
+.B user=NAME
+and
+.BR policy=NAME ;
+web, www and https run as www-data inside their own policies.
 .SH DISKS AND MOUNTS
 Block devices are named like Linux: virtio disks
 .BR vda ,
@@ -438,6 +509,9 @@ the service manager's services (svd starts them at boot).
 .B pkg
 the signed package manager.
 .TP
+.B sandbox
+run a command inside a policy (see POLICY).
+.TP
 .B fsh
 the old Ferrox shell from earlier stages.
 .SH TESTS
@@ -480,6 +554,9 @@ a sample in many scripts.
 .TP
 .B /proc/audit, /proc/audit_status
 the kernel's audit log and its counters.
+.TP
+.B /etc/ferrox/policy, /proc/PID/policy
+example policies, and the policy of a process (see POLICY).
 .SH LIMITS
 No C compiler, no ext4 or other Linux file systems (only MyFS),
 and no Korean input method on the console keyboard.

@@ -516,6 +516,11 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
     if !wire::is_unspecified(&ip) && !net::is_local_addr(&ip) {
         return Err(SysError::AddrNotAvail);
     }
+    // (38단계) 정책: 정한 포트에 묶으려면 listen 규칙이 있어야 해요(포트 0은 언제나 돼요).
+    if port != 0 {
+        let proto = if sock.kind() == Kind::Dgram { crate::policy::Proto::Udp } else { crate::policy::Proto::Tcp };
+        crate::policy::check_listen(proto, port)?;
+    }
     let mut i = sock.inner.lock();
     let fam = i.fam;
     if i.udp.is_some() || i.tcp.is_some() || i.listener.is_some() || i.port != 0 {
@@ -565,6 +570,12 @@ pub fn sys_listen(fd: u64, backlog: u64) -> SysResult {
     }
     let backlog = (backlog as i32).clamp(1, 128) as usize;
     let port = i.port;
+    // (38단계) 정책: 이 포트에서 기다려도 되나요? (묶지 않고 listen하면 아무 포트라 * 규칙이 있어야 해요)
+    if crate::policy::active() {
+        drop(i);
+        crate::policy::check_listen(crate::policy::Proto::Tcp, port)?;
+        i = sock.inner.lock();
+    }
     let l = tcp::listen(port, i.fam, OWNER, backlog)?;
     let port = l.port;
     i.listener = Some(l);
@@ -641,6 +652,8 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
         return Err(SysError::AfNoSupport);
     }
     check_dst(fam, &fix_dst(ip))?;
+    // (38단계) 정책: 이 주소와 포트에 TCP로 접속해도 되나요?
+    crate::policy::check_connect(crate::policy::Proto::Tcp, &fix_dst(ip), port)?;
     let conn = {
         let mut i = sock.inner.lock();
         if i.listener.is_some() {
@@ -714,6 +727,7 @@ pub fn send(sock: &Socket, bytes: &[u8], flags: u64, nonblock: bool, to: Option<
                 return Err(SysError::MsgSize);
             }
             let dst = fix_dst(dst);
+            crate::policy::check_connect(crate::policy::Proto::Icmp, &dst, 0)?; // (38단계)
             if v6 {
                 net::ipv6::raw_send(&dst, bytes, hops)?;
             } else {
@@ -741,6 +755,8 @@ pub fn send(sock: &Socket, bytes: &[u8], flags: u64, nonblock: bool, to: Option<
             }
             let (dst, port) = to.or(peer).ok_or(SysError::DestAddrRequired)?;
             check_dst(fam, &fix_dst(dst))?;
+            // (38단계) 정책: 이 상대에게 UDP를 보내도 되나요? (데이터그램마다 봐요)
+            crate::policy::check_connect(crate::policy::Proto::Udp, &fix_dst(dst), port)?;
             if bytes.len() > UDP_MAX {
                 return Err(SysError::MsgSize);
             }
@@ -855,6 +871,10 @@ fn recv_hop(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
                 let n = d.data.len().min(buf.len());
                 buf[..n].copy_from_slice(&d.data[..n]);
                 let len = if flags & MSG_TRUNC != 0 { d.data.len() } else { n };
+                // (38단계) 정책 안: 믿는 DNS 서버의 답이면 도메인 규칙의 주소를 배워요.
+                if crate::policy::active() {
+                    crate::policy::snoop_dns(&d.from, d.from_port, &d.data);
+                }
                 return Ok((len as u64, Some((d.from, d.from_port)), None));
             }
         }

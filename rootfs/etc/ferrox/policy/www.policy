@@ -1,0 +1,6 @@
+# (38단계) www 서비스(busybox httpd -h /www)의 정책. svd가 www-data 사용자로 이 정책 안에서 띄워요.
+# /www의 파일을 읽어 8081번으로 내주는 일만 해요. 쓰기, 바깥 접속, 다른 프로그램 실행(CGI)은 막혀요.
+name www
+exec /bin/busybox
+read /www /etc/passwd /etc/group /etc/mime.types /etc/httpd.conf
+listen tcp 8081

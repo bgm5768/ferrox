@@ -1,10 +1,13 @@
 /* 14단계: 보안 장치 시험. W^X, NX, ASLR, UMIP가 정말 켜져 있는지 봐요.
  *   csecure        모든 검사를 하고 "csecure: all N checks passed"를 찍어요.
  *   csecure addr   스택, brk 힙, mmap 주소를 한 줄로 찍어요(ASLR 확인용).
+ *   csecure policy (38단계) 정책 안에서 돌려요: 실행할 메모리를 새로 만들 수 없고, exec 규칙 밖 파일은
+ *                  PROT_EXEC로 올릴 수 없고, 우리 OS 자체 시스템 호출(int 0x80)도 몇 개만 돼요.
  * 리눅스와 다른 점: 리눅스는 W^X를 기본으로 강제하지 않고(검사 두 개가 FAIL),
  * UMIP가 막은 sgdt를 가짜 값으로 흉내 내 줘서 SIGSEGV가 안 나요(검사 하나가 FAIL). */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -79,12 +82,51 @@ static void addrs_of_new_process(const char *self, char *out, size_t n) {
     waitpid(pid, NULL, 0);
 }
 
+/* (38단계) 우리 OS 자체 시스템 호출(int 0x80): rax = 번호, 돌려받은 값이 음수면 오류 번호 */
+static long native(long nr, long a, long b) {
+    long ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(nr), "D"(a), "S"(b) : "memory", "rcx", "r11");
+    return ret;
+}
+
+/* (38단계) 정책 안에서 하는 검사. 정책에 exec /bin/csecure가 있고 /tmp는 쓰기만 돼야 해요. */
+static int policy_checks(const char *self) {
+    void *rx = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(rx == MAP_FAILED && errno == EACCES, "policy: anonymous memory cannot be mapped executable (EACCES)");
+    unsigned char *jit = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memcpy(jit, ret_code, sizeof ret_code);
+    check(mprotect(jit, 4096, PROT_READ | PROT_EXEC) < 0 && errno == EACCES,
+          "policy: written memory cannot be switched to executable (no JIT inside a policy)");
+    int fd = open(self, O_RDONLY);
+    void *ok = fd >= 0 ? mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    check(ok != MAP_FAILED, "policy: a file under an exec rule can be mapped executable");
+    if (fd >= 0) close(fd);
+    /* 같은 내용을 /tmp에 복사하면 exec 규칙 밖이라 실행할 수 있게 올릴 수 없어요(동적 로더로 돌리는 길). */
+    int in = open(self, O_RDONLY), out = open("/tmp/csecure-copy", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    char buf[4096];
+    ssize_t n;
+    while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0) write(out, buf, (size_t)n);
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    fd = open("/tmp/csecure-copy", O_RDONLY);
+    void *bad = fd >= 0 ? mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) : (void *)1;
+    check(bad == MAP_FAILED && errno == EACCES, "policy: a copy in /tmp (outside exec rules) cannot be mapped executable");
+    if (fd >= 0) close(fd);
+    unlink("/tmp/csecure-copy");
+    check(native(8, 0, 0) == getpid(), "policy: the Ferrox native getpid (int 0x80) still works");
+    check(native(21, 0, 0) == -EACCES, "policy: the Ferrox native disk format call (int 0x80) is refused (EACCES)");
+    check(native(5, (long)"/root", 5) == -EACCES, "policy: the Ferrox native directory list (int 0x80) is refused");
+    printf("csecure policy: %d of %d checks passed\n", checks - failed, checks);
+    return failed ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc >= 2 && strcmp(argv[1], "addr") == 0) {
         print_addrs();
         return 0;
     }
+    if (argc >= 2 && strcmp(argv[1], "policy") == 0) return policy_checks("/bin/csecure");
 
     void *rwx = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(rwx == MAP_FAILED && errno == EACCES, "W^X: mmap with write+execute is refused (EACCES)");

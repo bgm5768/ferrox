@@ -673,6 +673,15 @@ fn with_current_unlocked<R>(f: impl FnOnce(&Task) -> R) -> R {
     })
 }
 
+/// (38단계) 지금 프로세스의 정책(정책은 그 프로세스 자신만 붙여요. fork·spawn은 돌기 전에 적어요)
+pub fn current_policy() -> Option<alloc::sync::Arc<crate::policy::Layers>> {
+    with_current_unlocked(|t| t.cred.policy.clone())
+}
+
+pub fn current_has_policy() -> bool {
+    with_current_unlocked(|t| t.cred.policy.is_some())
+}
+
 /// (13단계) 지금 태스크의 프로세스 번호(스레드 그룹 번호). getpid가 돌려주는 값이에요.
 pub fn current_tgid() -> u64 {
     with_current_unlocked(|t| t.tgid)
@@ -1223,6 +1232,39 @@ pub struct SignalResult {
 /// (12단계) 받는 쪽이 정해 둔 대로 해요: 처리 함수가 있으면 기다리는 시그널로 넣고(돌아갈 때 불러 줘요),
 /// 무시면 버리고, 기본 동작이 끝내기면 끝내요.
 pub fn signal_ex(target: i64, sig: u64, code: i32) -> Result<SignalResult, SysError> {
+    signal_inner(target, sig, code, false)
+}
+
+/// (38단계) 사용자 프로그램의 kill: 보낼 수 있는 상대에게만 보내요(리눅스 규칙).
+/// 같은 사용자(진짜·유효 사용자가 상대의 진짜·저장된 사용자와 같음)이거나 root여야 하고, SIGCONT는 같은 세션이면 돼요.
+/// 정책 안이면 같은 세션(정책) 안의 프로세스만. 하나도 못 보내면 EPERM.
+pub fn signal_user(target: i64, sig: u64) -> Result<SignalResult, SysError> {
+    signal_inner(target, sig, 0, true)
+}
+
+fn may_signal_task(sender: &Task, t: &Task, sig: u64) -> bool {
+    let c = &sender.cred;
+    let user_ok = c.euid == 0
+        || c.uid == t.cred.uid
+        || c.euid == t.cred.uid
+        || c.uid == t.cred.suid
+        || c.euid == t.cred.suid
+        || (sig == 18 && sender.sid == t.sid);
+    user_ok && crate::policy::in_scope(&c.policy, &t.cred.policy)
+}
+
+/// (38단계) tgkill/tkill 앞에서: 스레드 tid에게 보내도 되나요?
+pub fn may_signal_thread(tid: u64, sig: u64) -> Result<(), SysError> {
+    let guard = SCHED.lock();
+    let s = guard.as_ref().unwrap();
+    let Some(me) = s.tasks.iter().find(|t| t.id == s.cur()) else { return Ok(()) };
+    match s.tasks.iter().find(|t| t.id == tid && t.state != State::Finished && t.is_user()) {
+        Some(t) if !may_signal_task(me, t, sig) => Err(SysError::Perm),
+        _ => Ok(()),
+    }
+}
+
+fn signal_inner(target: i64, sig: u64, code: i32, from_user: bool) -> Result<SignalResult, SysError> {
     if sig > 64 {
         return Err(SysError::Invalid);
     }
@@ -1231,11 +1273,22 @@ pub fn signal_ex(target: i64, sig: u64, code: i32) -> Result<SignalResult, SysEr
     let sender = s.cur();
     // (13단계) 받는 쪽은 프로세스(스레드 그룹) 단위예요. 스레드 번호로 불러도 그 스레드의 프로세스가 받아요.
     let mut targets: Vec<(u64, String)> = Vec::new();
+    let me = if from_user { s.tasks.iter().position(|t| t.id == sender) } else { None };
+    let mut refused = 0;
     for t in s.tasks.iter().filter(|t| t.state != State::Finished && t.is_user()) {
         let hit = if target > 0 { t.id == target as u64 } else { t.pgid == target.unsigned_abs() };
         if hit && !targets.iter().any(|(g, _)| *g == t.tgid) {
+            if let Some(i) = me {
+                if !may_signal_task(&s.tasks[i], t, sig) {
+                    refused += 1;
+                    continue;
+                }
+            }
             targets.push((t.tgid, t.name.clone()));
         }
+    }
+    if targets.is_empty() && refused > 0 {
+        return Err(SysError::Perm);
     }
     if targets.is_empty() {
         // 커널 태스크(0번, idle, net)는 사용자가 끝낼 수 없어요.

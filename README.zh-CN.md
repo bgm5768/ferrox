@@ -14,12 +14,12 @@
   <img alt="使用 Rust 编写" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="支持 UEFI 和 BIOS 启动" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="380 项自动化测试" src="https://img.shields.io/badge/tests-380%20automated-2ea44f">
+  <img alt="395 项自动化测试" src="https://img.shields.io/badge/tests-395%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状态：实验性" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox** 是一个用 Rust 从零编写的 x86_64 操作系统。它最初只是一个打印一行文字的引导程序，经过一个个阶段的积累，如今已是一个多核内核：可以不加修改地运行 Linux 程序、提供网页服务、自动重启崩溃的服务，并且只安装经过签名的软件包。从阶段 20 开始，开机会像 Linux 一样显示登录提示：有真正的 GNU bash、`sudo` 和 `su`、`nano`、`man`，BusyBox 的约 400 个常用命令（`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` 等）也照常可用。从阶段 21 开始，还可以从自己的电脑用 `ssh` 登录、用 `scp` 和 `sftp` 传文件，并通过 HTTPS 提供网页；`curl` 用 mbedTLS 校验证书。从阶段 22 开始，虚拟机管理器还可以不经固件和引导程序直接启动内核（PVH，Firecracker 启动客户机的方式），内核会自己报告启动用时。从阶段 23 开始，它也能在 Firecracker 式 microVM 的少量设备上运行：virtio-mmio 网络、可以登录的串口控制台，以及从内核命令行获取的 IP 地址、时间和设备。从阶段 24 开始，`/disk` 也可以放在 virtio-blk 磁盘上，这是 Firecracker 提供的唯一一种磁盘。从阶段 25 开始，它也能在没有 PC 定时器芯片 (PIT) 和旧中断控制器 (PIC) 的机器上启动，例如 Cloud Hypervisor：使用 I/O APIC 和本地 APIC 定时器，并通过精简硬件 ACPI 关机。从阶段 26 开始，动态链接的程序也能运行：内核同时加载 musl 的加载器 `/lib/ld-musl-x86_64.so.1`，由它链接 `/lib` 中的共享库，也支持 `dlopen`。从阶段 27 开始，智能体在 bash 之后最常调用的 git 2.43 和 Python 3.12（含 sqlite3、ctypes、asyncio、multiprocessing）也能运行，底层是真正的共享内存（`mmap` 的 `MAP_SHARED`）。从阶段 28 开始，`ls`、`cp`、`sort`、`date`、`df` 等约 90 个命令换成了 GNU coreutils 9.7，选项与 Linux 相同；使用事件循环的程序也有了 `eventfd`。从阶段 29 开始，时钟跟随主机：在内核命令行加上 `ferrox.ntp=`，开机时就通过 NTP 校准到远小于一秒的误差，之后由 `ntpd` 保持；在 KVM 上，内核还会从 kvmclock 读取主机时间。从阶段 30 开始，内核会留下虚拟机内任何人都关不掉的审计记录：启动的每个程序、修改的每个文件和每个网络连接，连同操作者和结果，每条一行 JSON，可在 `/proc/audit` 读取，也会通过第二个串口实时送出虚拟机。从阶段 31 开始，TLS 不再只有 curl 能用：Python 有了基于 OpenSSL 3.5 的 `ssl`，git 能通过 https clone，`pip` 能从 https 软件包索引安装纯 Python 包，`openssl` 命令可以生成密钥和证书。从阶段 32 开始，根文件系统可以是一个磁盘镜像，代理在 `/` 里安装或修改的东西重启后依然存在；root 可以用 `mount`、`umount` 挂载 tmpfs、bind 挂载、只读重新挂载以及更多磁盘（和 Linux 一样叫 `vda`、`vdb`、…）。从阶段 33 开始，程序申请的内存超过实际容量时不会再直接崩溃：内核会像 Linux 一样结束占用内存最多的进程并记录下来（可用 `oom_score_adj` 调整顺序），并执行地址空间、打开文件数、文件大小、CPU 时间和进程数的 `ulimit` 限制。从阶段 34 开始，事件循环、文件监视和多进程程序需要的 Linux 系统调用也有了：`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`/`pwritev`、`copy_file_range`、`close_range`，以及 System V 共享内存、信号量和消息队列（`ipcs` 和 `ipcrm` 可用）。从阶段 35 开始也支持 IPv6：eth0 有链路本地地址，并根据路由器通告得到全局地址（SLAAC），邻居发现能找到其他机器，`ping6` 可用，TCP 和 UDP 可以走 `AF_INET6` 套接字；绑定在 `::` 上的套接字除非设置 `IPV6_V6ONLY`，也接受 IPv4 客户端（`ip -6 addr` 和 `/proc/net/tcp6` 可以看到）。阶段 36 开始也有 `/sys` 和 `/dev/rtc0`：可以像 Linux 一样从 `/sys` 读取 CPU、网卡、磁盘和时钟芯片（`/sys/class/net/eth0/address`、`/sys/devices/system/cpu/online`），`hwclock` 可以读写时钟芯片。阶段 37 开始屏幕也能显示韩文、日文和中文：控制台读取 UTF-8，用 GNU Unifont 绘制，宽字符按与 musl `wcwidth` 相同的方式占两列，所以 bash 的光标不会错位（`cat /usr/share/ferrox/hello-unicode.txt`）。整个内核约 3.0 万行，一个人就能读完。
+**Ferrox** 是一个用 Rust 从零编写的 x86_64 操作系统。它最初只是一个打印一行文字的引导程序，经过一个个阶段的积累，如今已是一个多核内核：可以不加修改地运行 Linux 程序、提供网页服务、自动重启崩溃的服务，并且只安装经过签名的软件包。从阶段 20 开始，开机会像 Linux 一样显示登录提示：有真正的 GNU bash、`sudo` 和 `su`、`nano`、`man`，BusyBox 的约 400 个常用命令（`ls -al`、`vi`、`top`、`grep`、`tar`、`ping` 等）也照常可用。从阶段 21 开始，还可以从自己的电脑用 `ssh` 登录、用 `scp` 和 `sftp` 传文件，并通过 HTTPS 提供网页；`curl` 用 mbedTLS 校验证书。从阶段 22 开始，虚拟机管理器还可以不经固件和引导程序直接启动内核（PVH，Firecracker 启动客户机的方式），内核会自己报告启动用时。从阶段 23 开始，它也能在 Firecracker 式 microVM 的少量设备上运行：virtio-mmio 网络、可以登录的串口控制台，以及从内核命令行获取的 IP 地址、时间和设备。从阶段 24 开始，`/disk` 也可以放在 virtio-blk 磁盘上，这是 Firecracker 提供的唯一一种磁盘。从阶段 25 开始，它也能在没有 PC 定时器芯片 (PIT) 和旧中断控制器 (PIC) 的机器上启动，例如 Cloud Hypervisor：使用 I/O APIC 和本地 APIC 定时器，并通过精简硬件 ACPI 关机。从阶段 26 开始，动态链接的程序也能运行：内核同时加载 musl 的加载器 `/lib/ld-musl-x86_64.so.1`，由它链接 `/lib` 中的共享库，也支持 `dlopen`。从阶段 27 开始，智能体在 bash 之后最常调用的 git 2.43 和 Python 3.12（含 sqlite3、ctypes、asyncio、multiprocessing）也能运行，底层是真正的共享内存（`mmap` 的 `MAP_SHARED`）。从阶段 28 开始，`ls`、`cp`、`sort`、`date`、`df` 等约 90 个命令换成了 GNU coreutils 9.7，选项与 Linux 相同；使用事件循环的程序也有了 `eventfd`。从阶段 29 开始，时钟跟随主机：在内核命令行加上 `ferrox.ntp=`，开机时就通过 NTP 校准到远小于一秒的误差，之后由 `ntpd` 保持；在 KVM 上，内核还会从 kvmclock 读取主机时间。从阶段 30 开始，内核会留下虚拟机内任何人都关不掉的审计记录：启动的每个程序、修改的每个文件和每个网络连接，连同操作者和结果，每条一行 JSON，可在 `/proc/audit` 读取，也会通过第二个串口实时送出虚拟机。从阶段 31 开始，TLS 不再只有 curl 能用：Python 有了基于 OpenSSL 3.5 的 `ssl`，git 能通过 https clone，`pip` 能从 https 软件包索引安装纯 Python 包，`openssl` 命令可以生成密钥和证书。从阶段 32 开始，根文件系统可以是一个磁盘镜像，代理在 `/` 里安装或修改的东西重启后依然存在；root 可以用 `mount`、`umount` 挂载 tmpfs、bind 挂载、只读重新挂载以及更多磁盘（和 Linux 一样叫 `vda`、`vdb`、…）。从阶段 33 开始，程序申请的内存超过实际容量时不会再直接崩溃：内核会像 Linux 一样结束占用内存最多的进程并记录下来（可用 `oom_score_adj` 调整顺序），并执行地址空间、打开文件数、文件大小、CPU 时间和进程数的 `ulimit` 限制。从阶段 34 开始，事件循环、文件监视和多进程程序需要的 Linux 系统调用也有了：`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`/`pwritev`、`copy_file_range`、`close_range`，以及 System V 共享内存、信号量和消息队列（`ipcs` 和 `ipcrm` 可用）。从阶段 35 开始也支持 IPv6：eth0 有链路本地地址，并根据路由器通告得到全局地址（SLAAC），邻居发现能找到其他机器，`ping6` 可用，TCP 和 UDP 可以走 `AF_INET6` 套接字；绑定在 `::` 上的套接字除非设置 `IPV6_V6ONLY`，也接受 IPv4 客户端（`ip -6 addr` 和 `/proc/net/tcp6` 可以看到）。阶段 36 开始也有 `/sys` 和 `/dev/rtc0`：可以像 Linux 一样从 `/sys` 读取 CPU、网卡、磁盘和时钟芯片（`/sys/class/net/eth0/address`、`/sys/devices/system/cpu/online`），`hwclock` 可以读写时钟芯片。阶段 37 开始屏幕也能显示韩文、日文和中文：控制台读取 UTF-8，用 GNU Unifont 绘制，宽字符按与 musl `wcwidth` 相同的方式占两列，所以 bash 的光标不会错位（`cat /usr/share/ferrox/hello-unicode.txt`）。阶段 38 开始，可以把一项工作关进一个策略文件：规定它能读写哪些路径、能运行哪些程序、能连接哪些主机和端口，由内核执行，连 root 也去不掉（`*.github.com` 这样的名字，从它收到的 DNS 应答中学到地址）。`sandbox -f agent -- bash` 就这样开启一个智能体会话，在里面 `sudo` 也拿不到 root，每一次拒绝都写进审计日志。Web 服务器现在以 `www-data` 身份运行，各自在自己的策略里。整个内核约 3.0 万行，一个人就能读完。
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -38,12 +38,13 @@ $ cargo run          # 构建系统并在 QEMU 中以 4 个 CPU 启动
 |---|---|
 | 🦀 **内存安全的内核** | 内核本身用 Rust 编写，缓冲区溢出、释放后使用等 C 内核常见漏洞由语言本身挡住。`unsafe` 只出现在直接操作硬件的地方。 |
 | 🛡️ **默认加固** | 强制 W^X：程序不能映射同时可写又可执行的内存（Linux 默认允许）。另外还启用了栈、堆和 mmap 的 ASLR、NX、SMEP 和 UMIP。 |
+| 🧱 **每项工作都有围栏** | 阶段 38 开始，一个策略文件决定一组进程能读、写、运行和连接什么，由内核执行：符号链接和硬链接、篡改 `argv[0]`、setuid、动态加载器和 JIT 内存都绕不过去，也去不掉。服务以 `www-data` 身份在各自的策略里运行。 |
 | 🐧 **直接运行 Linux 程序** | 支持约 180 个 Linux x86_64 系统调用。用 musl 静态或动态链接的程序无需修改即可运行：包含约 400 个命令的 BusyBox 是默认的用户空间，另外还有 Lua 5.4 和 4 线程运行的 pigz（输出与 Linux 完全一致）。真正的 tty（termios、作业控制）、文件属主和权限、符号链接、`/proc` 和 `/dev`，让 `vi`、`top`、`ps` 等命令用起来和 Linux 一样。 |
 | 🔏 **签名软件包** | 包管理器 `pkg` 只接受由系统信任的 Ed25519 密钥签名的软件源。每个软件包都用 SHA-256 校验，拒绝回滚到旧索引，并支持更换密钥。 |
 | 💾 **文件不会丢** | `/disk` 是真正的磁盘文件系统。写在那里的文件重启后依然存在，无需维护备份清单。 |
 | 🔁 **崩溃后自动恢复的服务** | 服务管理器 `svd` 在启动时拉起服务器，崩溃后按 1、2、4 … 30 秒的间隔重启，并把日志保存在 `/var/log`。用 `svc` 命令管理。 |
 | ⚡ **为多核而设计** | 每个 CPU 独立的运行队列和工作窃取、按 TCP 连接划分的锁，以及为每个 CPU 分配接收队列和 MSI-X 中断的 virtio-net。内置的锁顺序检查器在负载下报告 0 次违规。 |
-| ✅ **每个阶段都有自动化测试** | 380 项自动化测试会真正启动系统，从 shell 命令和按键到软件包、网络和线程逐一检查，覆盖 BIOS、UEFI 和 PVH、4 个 CPU 和 1 个 CPU，以及 QEMU microvm。 |
+| ✅ **每个阶段都有自动化测试** | 395 项自动化测试会真正启动系统，从 shell 命令和按键到软件包、网络和线程逐一检查，覆盖 BIOS、UEFI 和 PVH、4 个 CPU 和 1 个 CPU，以及 QEMU microvm。 |
 
 ## 一览
 
@@ -52,7 +53,7 @@ $ cargo run          # 构建系统并在 QEMU 中以 4 个 CPU 启动
 | 内核 | 约 3.0 万行 Rust |
 | 启动镜像 | 约 11.6 MB（UEFI）、12 MB（BIOS） |
 | 内存 | 256 MB 即可运行 |
-| 自带程序 | bash、sudo、nano、man（mandoc）、OpenSSL、git、Python 3.12 及 pip、GNU coreutils、BusyBox（约 400 个命令）、25 个 Rust 原生工具、29 个 C 程序、Lua、pigz |
+| 自带程序 | bash、sudo、nano、man（mandoc）、OpenSSL、git、Python 3.12 及 pip、GNU coreutils、BusyBox（约 400 个命令）、25 个 Rust 原生工具、30 个 C 程序、Lua、pigz |
 | 网络 | 自研 TCP/IP 协议栈，virtio-net（多队列）和 e1000 驱动 |
 | Web 服务器 | 4 个 CPU 上约每秒 9,200 个请求（无 KVM 的 QEMU、tap 网络、32 个并发连接） |
 
@@ -202,13 +203,13 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 - **动态链接只支持 musl。** 用 glibc 编译的程序（大多数 Linux 发行版）还不能运行，也还没有 IPv6。
 - **部分仍是 BusyBox。** bash、nano、man、sudo、git、Python 和 GNU coreutils（`ls`、`cp`、`sort` ……）是真正的程序，但 `grep`、`sed`、`awk`、`find`、`tar` 和 shell `/bin/sh` 仍是 BusyBox 版本，GNU 的一些少见选项可能没有。
 - **还没有日志（journal）。** `/disk`（MyFS v2）单个文件最大 4 GiB，但写入途中断电可能留下不一致。
-- **只有一个屏幕，默认密码是公开的。** 可以从 QEMU 窗口或通过 SSH 登录（还没有第二个终端），默认密码是公开的（SSH 只对 127.0.0.1 开放），HTTPS 证书是自签名的，服务仍以 root 运行。
+- **只有一个屏幕，默认密码是公开的。** 可以从 QEMU 窗口或通过 SSH 登录（还没有第二个终端），默认密码是公开的（SSH 只对 127.0.0.1 开放），HTTPS 证书是自签名的，ssh 和时钟服务仍以 root 运行（Web 服务从阶段 38 起以 `www-data` 运行）。
 - **缺页异常仍在大内核锁下处理，** 所以大量 fork 的服务器增加 CPU 后提升不大。
 - 性能数据是在无 KVM 的 QEMU 中测得的，真实硬件上会有所不同。
 
-[路线图](docs/ROADMAP.md) 的下一步：在 KVM 上用真正的 Firecracker、Cloud Hypervisor 和 Kata 启动，从磁盘镜像加载根文件系统，然后是按进程划分权限、为智能体提供撤销，以及只运行签名过的程序。
+[路线图](docs/ROADMAP.md) 的下一步：在 KVM 上用真正的 Firecracker、Cloud Hypervisor 和 Kata 启动，从磁盘镜像加载根文件系统，然后是为智能体提供撤销，以及只运行签名过的程序。
 
-## 分 37 个阶段构建
+## 分 38 个阶段构建
 
 每个阶段对应一次提交，可以看到一个操作系统如何从零长大。点击提交即可查看当时的完整源码（也可以用 `git checkout <提交>`）。每个阶段的详细说明在 [docs/stages](docs/stages/README.md)（韩语）。
 

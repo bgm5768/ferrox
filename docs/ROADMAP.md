@@ -9,7 +9,7 @@
 
 E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안에 보통 리눅스를 그대로 넣고, 권한과 기록은 VM 바깥에서 처리해요. Ferrox는 그 VM 안에 들어가는 OS 자리를 노려요. 리눅스 프로그램을 그대로 돌리면서 더 작고 믿을 수 있는 러스트 커널이라는 방향은 그대로예요.
 
-지금은 **37단계**까지 왔어요. 커널은 약 38,100줄, 리눅스 시스템 호출은 약 229개이고, 자동 테스트 380개가 BIOS·UEFI·PVH·microvm에서 돌아요.
+지금은 **38단계**까지 왔어요. 커널은 약 39,400줄, 리눅스 시스템 호출은 약 229개이고, 자동 테스트 395개가 BIOS·UEFI·PVH·microvm에서 돌아요.
 단계마다 자세한 설명은 [단계별 기록](stages/README.md)에 있어요.
 
 - [1. 지금까지 한 것](#1-지금까지-한-것)
@@ -116,6 +116,8 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 
 **30단계에서 8번을 했어요.** 커널이 프로그램 실행(`exec`, `spawn`), 파일 바꾸기(쓰기로 열기, 만들기, 지우기, 이름 바꾸기, 권한·주인 바꾸기), 네트워크(`connect`, `bind`, `listen`, `accept`, 새 상대에게 `sendto`)를 JSON 한 줄씩 적어요. 줄마다 번호(`seq`), 시각, pid, uid, 프로그램 이름, 결과가 있어요. `/proc/audit`(root만)로 읽고, VM에 두 번째 시리얼 포트가 있으면 같은 줄이 그때그때 바깥으로 나가요(QEMU 실행기 `MYOS_AUDIT=파일`). 끄는 방법은 없어요. 부팅 시간은 그대로였고, 바깥으로 내보내면 TCG에서 줄 하나에 약 0.5 ms가 더 들어요. Firecracker에는 시리얼이 하나뿐이라 바깥으로 보내는 길은 D단계 vsock에서 만들어요([30단계 기록](stages/stage-30.md)).
 
+**38단계에서 9번을 했어요.** 정책 파일 하나로 읽을 곳(`read`), 쓸 곳(`write`), 실행할 프로그램(`exec`), 접속할 곳(`connect`, `listen`, `dns`)을 정하고 `sandbox -f 정책 -- 명령`으로 붙이면, 그 프로세스와 자식 모두를 커널이 지켜요. 정책은 프로세스 자격에 들어 있어서 fork·exec가 물려받고, 뗄 수 없고, 쌓으면 좁아지기만 해요. 정책 안에서는 setuid가 꺼지고(sudo·su로 root가 될 수 없어요), root도 mount·시계·이름·reboot·네트워크 설정을 못 하고, 시그널과 `/proc/<pid>/fd`는 같은 세션에만 닿고, 쓴 메모리를 실행할 수 없어요. `*.github.com` 같은 이름 규칙은 믿는 DNS 서버의 답과 `/etc/hosts`에서 주소를 배워요. 막은 일은 커널 기록에 `deny`로 남고, 세션의 모든 줄에 정책 이름과 세션 번호가 붙어요. 원래 계획이던 "서비스마다 다른 UID"도 했어요. web·www·https가 `www-data`로, 저마다 자기 정책 안에서 돌아요(svd의 `user=`·`policy=`). 덤으로 `kill`과 `/proc/<pid>/fd`에 없던 사용자 검사를 넣었어요([38단계 기록](stages/stage-38.md)).
+
 **31단계에서 TLS를 채웠어요.** Alpine과 비교해 꼭 필요한데 빠진 것 가운데 하나였어요. OpenSSL 3.5.5를 넣어 Python `ssl`, git https(libcurl), pip 24.0이 돼요. initrd가 30.9MB에서 49.0MB로 커져 microvm TCG 로그인이 0.606초에서 0.705초가 됐어요([31단계 기록](stages/stage-31.md)).
 
 ### D. 쓰게 만들기
@@ -152,9 +154,9 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | KVM·Firecracker 부팅 | 에이전트 샌드박스는 microVM에서 돌아요 | **[22][23][24][25][일부]** PVH 진입, virtio-mmio, MP 표, RTC 없이, 시리얼 콘솔, virtio-blk, ACPI 없는 poweroff(Firecracker와 같은 방식), PIT·PIC 없이(Cloud Hypervisor와 같은 방식). QEMU `microvm`에서 네트워크와 디스크까지 됨. KVM과 진짜 Firecracker·Cloud Hypervisor에서는 아직 안 켜 봄 |
 | 부팅 시간 측정 | 샌드박스는 빨리 켜져야 해요 | **[22]** 커널이 TSC로 재서 `[boot]` 줄로 알림, `tools/boot_time.py`, 자동 테스트의 예산 검사. KVM 숫자는 앞으로 |
 | 커널 기록(JSON) | 에이전트가 무엇을 했는지 나중에 확인 | **[30]** 실행·파일 바꾸기·네트워크를 JSON 한 줄씩, `/proc/audit`와 두 번째 시리얼 포트로. 끌 수 없음. 이미 열린 파일에 쓰는 내용과 vsock으로 내보내기는 앞으로 |
-| 프로세스별 권한 정책 | 에이전트가 건드릴 범위 제한 | **[19][20][일부]** 사용자와 파일 권한까지. 경로·접속 정책은 앞으로 |
+| 프로세스별 권한 정책 | 에이전트가 건드릴 범위 제한 | **[19][20][38]** 사용자와 파일 권한. **[38]** 정책 파일(`read`·`write`·`exec` 경로, `connect`·`listen`·`dns`), 커널이 지키고 뗄 수 없음, 쌓으면 좁아짐, setuid 끄기, 관리 일 막기, 세션 밖 시그널 막기, 새 실행 메모리 막기, DNS 답으로 이름 규칙 지키기, `sandbox` 명령, 막은 일은 감사 기록에. 경로 대신 아이노드로 지키기, 정책마다 자원 한도는 앞으로 |
 | 명령 단위 되돌리기 | 잘못한 명령 취소 | 앞으로 |
-| 서명된 프로그램만 실행 | 에이전트가 이상한 도구를 깔지 못하게 | **[10][일부]** 설치는 서명 확인. 실행 제한은 앞으로 |
+| 서명된 프로그램만 실행 | 에이전트가 이상한 도구를 깔지 못하게 | **[10][38][일부]** 설치는 서명 확인. **[38]** 정책의 `exec` 규칙으로 실행할 곳을 정할 수 있음. 서명으로 실행 제한은 앞으로 |
 | 호스트 SDK(vsock) | 바깥에서 명령 주고 결과 받기 | 앞으로 |
 
 ### 하드웨어와 가상 머신
@@ -177,7 +179,7 @@ E2B, Daytona, Vercel, Docker, Google 같은 에이전트 샌드박스는 VM 안�
 | 가상 터미널(pty) | SSH, screen, script, sudo | **[20]** `/dev/ptmx`, `/dev/pts/N`(64개), 제어 터미널과 세션, 행업(SIGHUP, EIO). **[21]** SSH 로그인마다 하나씩 |
 | 파일 시스템 | 크고 많은 파일, 정전에도 안전 | **[5][19][32][일부]** MyFS 버전 2: 4 KiB 블록, 파일 하나 4 GiB, 255바이트 이름, 권한과 시각, 링크, 블록 캐시. **[32]** 디스크 루트(`root=/dev/vda`), `mount`·`umount`(tmpfs, bind, remount ro, 디스크 여러 개), `/proc/mounts`·`mountinfo`. 저널, ext4, 마운트 네임스페이스는 앞으로 |
 | 페이지 캐시 | 디스크 읽기를 메모리에 기억 | **[32][일부]** 블록 캐시가 메모리에 맞춰 커지고(최대 64 MiB) 이어진 블록 32개를 미리 읽어요. 파일 단위 페이지 캐시와 디스크 파일 `mmap` 공유는 앞으로 |
-| 사용자와 권한 | 서비스마다 다른 사용자로 돌려 피해를 줄여요 | **[19][일부]** `/etc/passwd`, `/etc/group`, 파일 주인과 권한 검사, `chmod`, `chown` **[20]** 로그인 화면, SHA-512 비밀번호, setuid, `su`, `sudo`, wheel 그룹. 서비스마다 다른 UID는 앞으로 |
+| 사용자와 권한 | 서비스마다 다른 사용자로 돌려 피해를 줄여요 | **[19][일부]** `/etc/passwd`, `/etc/group`, 파일 주인과 권한 검사, `chmod`, `chown` **[20]** 로그인 화면, SHA-512 비밀번호, setuid, `su`, `sudo`, wheel 그룹. **[38]** 서비스마다 다른 사용자(web·www·https는 `www-data`, svd의 `user=`), `kill`과 `/proc/<pid>/fd`의 사용자 검사 |
 | /proc, /dev, /sys | `ps`, `top`, `free` 같은 도구, CPU·장치를 찾는 프로그램 | **[19]** `/proc`, `/dev` **[36]** `/sys`(CPU, 네트워크 카드와 통계, 디스크, 시계 칩, 읽기 전용), `/dev/rtc0`과 `hwclock`. `/sys/devices` 장치 나무·`/sys/bus`·cgroup·uevent는 앞으로 |
 | epoll | nginx 같은 서버 프로그램 | **[14]** |
 | AF_UNIX 소켓 | 프로그램끼리 통신 | **[20]** stream/dgram/seqpacket, `socketpair`, 경로·추상 이름, `SCM_RIGHTS`, `SO_PEERCRED`, `/dev/log` |

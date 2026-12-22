@@ -128,11 +128,13 @@ pub struct Cred {
     pub sgid: u32,
     pub groups: Vec<u32>,
     pub umask: u32,
+    /// (38단계) 정책(프로세스별 권한). 붙이면 fork·스레드·exec가 그대로 물려받고 뗄 수 없어요.
+    pub policy: Option<alloc::sync::Arc<crate::policy::Layers>>,
 }
 
 impl Cred {
     pub const fn root() -> Cred {
-        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022 }
+        Cred { uid: 0, gid: 0, euid: 0, egid: 0, suid: 0, sgid: 0, groups: Vec::new(), umask: 0o022, policy: None }
     }
     pub fn in_group(&self, gid: u32) -> bool {
         self.egid == gid || self.groups.contains(&gid)
@@ -841,6 +843,13 @@ fn new_gid(dir: FileId, c: &Cred) -> u32 {
 pub fn create(path: &str, perm: u32) -> Result<FileId, SysError> {
     let c = cred();
     let (dir, name) = walk_parent(path)?;
+    // (38단계) 정책: 이 자리에 쓰기(만들기·지우기)가 되나요? (이미 있는 이름이면 먼저 EEXIST: mkdir -p가 조용하게요)
+    if crate::policy::active() {
+        if lookup_in(dir, &name).is_ok() {
+            return Err(SysError::Exists);
+        }
+        crate::policy::check_path(path, false, crate::policy::Access::Write)?;
+    }
     may_create(dir, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
@@ -858,6 +867,13 @@ pub fn create(path: &str, perm: u32) -> Result<FileId, SysError> {
 pub fn mkdir(path: &str, perm: u32) -> Result<(), SysError> {
     let c = cred();
     let (dir, name) = walk_parent(path)?;
+    // (38단계) 정책: 이 자리에 쓰기(만들기·지우기)가 되나요? (이미 있는 이름이면 먼저 EEXIST: mkdir -p가 조용하게요)
+    if crate::policy::active() {
+        if lookup_in(dir, &name).is_ok() {
+            return Err(SysError::Exists);
+        }
+        crate::policy::check_path(path, false, crate::policy::Access::Write)?;
+    }
     may_create(dir, &c)?;
     let gid = new_gid(dir, &c);
     let mut perm = perm & 0o7777 & !c.umask;
@@ -879,6 +895,13 @@ pub fn mkdir(path: &str, perm: u32) -> Result<(), SysError> {
 pub fn mkfifo(path: &str, perm: u32) -> Result<(), SysError> {
     let c = cred();
     let (dir, name) = walk_parent(path)?;
+    // (38단계) 정책: 이 자리에 쓰기(만들기·지우기)가 되나요? (이미 있는 이름이면 먼저 EEXIST: mkdir -p가 조용하게요)
+    if crate::policy::active() {
+        if lookup_in(dir, &name).is_ok() {
+            return Err(SysError::Exists);
+        }
+        crate::policy::check_path(path, false, crate::policy::Access::Write)?;
+    }
     may_create(dir, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
@@ -897,6 +920,13 @@ pub fn mkfifo(path: &str, perm: u32) -> Result<(), SysError> {
 pub fn mksock(path: &str, perm: u32) -> Result<FileId, SysError> {
     let c = cred();
     let (dir, name) = walk_parent(path)?;
+    // (38단계) 정책: 이 자리에 쓰기(만들기·지우기)가 되나요? (이미 있는 이름이면 먼저 EEXIST: mkdir -p가 조용하게요)
+    if crate::policy::active() {
+        if lookup_in(dir, &name).is_ok() {
+            return Err(SysError::AddrInUse);
+        }
+        crate::policy::check_path(path, false, crate::policy::Access::Write)?;
+    }
     may_create(dir, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
@@ -920,6 +950,13 @@ pub fn symlink(target: &str, path: &str) -> Result<(), SysError> {
         return Err(SysError::NameTooLong);
     }
     let (dir, name) = walk_parent(path)?;
+    // (38단계) 정책: 이 자리에 쓰기(만들기·지우기)가 되나요? (이미 있는 이름이면 먼저 EEXIST: mkdir -p가 조용하게요)
+    if crate::policy::active() {
+        if lookup_in(dir, &name).is_ok() {
+            return Err(SysError::Exists);
+        }
+        crate::policy::check_path(path, false, crate::policy::Access::Write)?;
+    }
     may_create(dir, &c)?;
     let gid = new_gid(dir, &c);
     let r = match dir {
@@ -941,6 +978,10 @@ pub fn link(old: &str, new: &str, follow: bool) -> Result<(), SysError> {
         return Err(SysError::Perm);
     }
     let (dir, name) = walk_parent(new)?;
+    // (38단계) 정책: 새 이름 자리에 쓰기가 되고, 원본도 쓸 수 있는 파일이어야 해요.
+    // (읽기만 되는 /etc/shadow를 쓰기가 되는 /tmp에 하드 링크로 붙여 고치는 길을 막아요.)
+    crate::policy::check_path(new, false, crate::policy::Access::Write)?;
+    crate::policy::check_path(old, follow, crate::policy::Access::Write)?;
     may_create(dir, &c)?;
     let r = match (dir, src) {
         (FileId::Ram(d), FileId::Ram(s)) => ram(|r| r.link(d, &name, s)),
@@ -985,6 +1026,10 @@ fn is_mountpoint(dir: FileId, name: &str) -> bool {
 pub fn unlink(path: &str) -> Result<(), SysError> {
     let c = cred();
     let (dir, name) = walk_parent(path)?;
+    // (38단계) 정책: 이 자리에 쓰기(만들기·지우기)가 되나요? (이미 있는 이름이면 먼저 EEXIST: mkdir -p가 조용하게요)
+    if crate::policy::active() {
+        crate::policy::check_path(path, false, crate::policy::Access::Write)?;
+    }
     may_create(dir, &c)?;
     if is_mountpoint(dir, &name) {
         return Err(SysError::IsDir);
@@ -1020,6 +1065,7 @@ pub fn rmdir(path: &str) -> Result<(), SysError> {
         Err(SysError::Exists) => return Err(SysError::Busy), // "/"이나 ".."
         r => r?,
     };
+    crate::policy::check_path(path, false, crate::policy::Access::Write)?;
     if is_mountpoint(dir, &name) {
         return Err(SysError::Busy);
     }
@@ -1051,6 +1097,9 @@ pub fn rename(old: &str, new: &str) -> Result<(), SysError> {
     let busy = |e| if e == SysError::Exists { SysError::Busy } else { e };
     let (odir, oname) = walk_parent(old).map_err(busy)?;
     let (ndir, nname) = walk_parent(new).map_err(busy)?;
+    // (38단계) 정책: 옛 자리와 새 자리 모두 쓰기가 돼야 해요.
+    crate::policy::check_path(old, false, crate::policy::Access::Write)?;
+    crate::policy::check_path(new, false, crate::policy::Access::Write)?;
     if is_mountpoint(odir, &oname) || is_mountpoint(ndir, &nname) {
         return Err(SysError::Busy);
     }

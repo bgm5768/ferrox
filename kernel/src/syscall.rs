@@ -202,7 +202,9 @@ extern "C" fn dispatch(regs: &mut Registers) {
     let (a, b, c, d, e) = (regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8);
     // (30단계) 우리 OS 방식 호출도 리눅스 방식과 똑같이 커널 기록에 남겨요(이 입구로 돌아갈 수 없게).
     let pending = audit_before(regs.rax, a, b, c, d);
-    let result = match regs.rax {
+    // (38단계) 정책 안에서는 이 입구의 몇 가지(읽고 쓰기, 끝내기, 시간 등)만 돼요. 나머지는 리눅스 입구로만.
+    let allowed = crate::policy::native_allowed(regs.rax);
+    let result = if let Err(e) = allowed { Err(e) } else { match regs.rax {
         nr::EXIT => scheduler::exit_current(a as i64),
         nr::WRITE => sys_write(a, b, c),
         nr::READ => sys_read(a, b, c),
@@ -264,7 +266,7 @@ extern "C" fn dispatch(regs: &mut Registers) {
             Ok(0)
         }
         _ => Err(SysError::NoSys),
-    };
+    } };
     if let Some(p) = pending {
         crate::audit::finish(p, &result);
     }

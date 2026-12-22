@@ -1284,6 +1284,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
             if vfs::cred().euid != 0 {
                 return Err(SysError::Perm);
             }
+            crate::policy::deny_admin("TIOCSTI")?;
             let c = syscall::user_bytes(arg, 1)?[0];
             let t = t.unwrap();
             if t.receive(&[c]).wake {
@@ -1306,6 +1307,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
             if vfs::cred().euid != 0 {
                 return Err(SysError::Perm);
             }
+            crate::policy::deny_admin("TIOCVHANGUP")?;
             Ok(0)
         }
         TIOCGSID if tty => {
@@ -1412,6 +1414,7 @@ fn rtc_ioctl(request: u64, arg: u64) -> SysResult {
             if vfs::cred().euid != 0 {
                 return Err(SysError::Perm);
             }
+            crate::policy::deny_admin("RTC_SET_TIME")?;
             let b = syscall::user_bytes(arg, 36)?;
             let f = |i: usize| i32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()) as i64;
             let t = crate::clock::RtcTime { sec: f(0), min: f(1), hour: f(2), day: f(3), month: f(4) + 1, year: f(5) + 1900 };
@@ -1737,6 +1740,11 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
     }
     let anonymous = flags & MAP_ANONYMOUS != 0;
     let shared = flags & MAP_SHARED != 0;
+    // (38단계) 정책 안: 실행할 메모리는 exec 규칙 안의 파일에서만 올려요(익명 메모리는 안 돼요).
+    if prot & 4 != 0 && crate::policy::active() {
+        let path = if anonymous { None } else { Some(crate::procfs::describe_fd(&*syscall::file(fd)?)) };
+        crate::policy::check_map_exec(path.as_deref())?;
+    }
     let file = if anonymous {
         None
     } else {
@@ -1881,6 +1889,25 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
         return Err(SysError::NoMemory);
     }
     crate::security::check_wx(prot, "mprotect")?;
+    // (38단계) 정책 안: 실행할 수 없던 곳을 실행할 수 있게 바꾸지 못해요(쓴 내용을 코드로 만드는 길).
+    if prot & 4 != 0 && crate::policy::active() {
+        let ok = scheduler::with_current(|t| {
+            let mm = t.user.as_ref().unwrap().mm();
+            let mut covered = addr;
+            let mut regs: Vec<(u64, u64, u64)> = mm.regions.iter().filter(|r| r.start < end && r.end > addr).map(|r| (r.start, r.end, r.flags)).collect();
+            regs.sort_by_key(|r| r.0);
+            for (st, en, fl) in regs {
+                if st > covered || fl == 0 || fl & memory::NO_EXECUTE != 0 {
+                    return false;
+                }
+                covered = en;
+            }
+            covered >= end
+        });
+        if !ok {
+            return Err(crate::policy::deny_new_exec(addr));
+        }
+    }
     let flags = vm::prot_to_flags(prot);
     let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
     let mut page = addr;
@@ -2127,7 +2154,8 @@ fn sys_kill(pid: i64, sig: u64) -> SysResult {
     if target == 1 && !crate::procfs::user_pid_exists(1) {
         return signal_init(sig);
     }
-    let r = scheduler::signal_ex(target, sig, 0)?;
+    // (38단계) 보낼 수 있는 상대만: 같은 사용자(또는 root), 정책 안이면 같은 세션
+    let r = scheduler::signal_user(target, sig)?;
     if r.current_terminated {
         // 자기 자신에게 보냈고 기본 동작이 끝내기예요(abort()의 SIGABRT 등). 지금 끝내요.
         scheduler::exit_current(-(sig as i64));
@@ -2141,6 +2169,7 @@ fn signal_init(sig: u64) -> SysResult {
     if vfs::cred().euid != 0 {
         return Err(SysError::Perm);
     }
+    crate::policy::deny_admin("signal init")?;
     match sig {
         0 => Ok(0),
         10 | 12 => syscall::power_off(false),
@@ -2319,6 +2348,7 @@ fn sys_syslog(kind: u64, buf: u64, len: u64) -> SysResult {
             if vfs::cred().euid != 0 {
                 return Err(SysError::Perm);
             }
+            crate::policy::deny_admin("syslog clear")?;
             crate::klog::clear();
             Ok(0)
         }
@@ -2336,6 +2366,7 @@ fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
     if vfs::cred().euid != 0 {
         return Err(SysError::Perm);
     }
+    crate::policy::deny_admin("reboot")?;
     match cmd as u32 {
         0x4321_fedc | 0xcdef_0123 => syscall::power_off(false),
         0x0123_4567 => syscall::power_off(true),
@@ -2372,7 +2403,8 @@ fn sys_setpriority(which: u64, who: u64, prio: u64) -> SysResult {
     scheduler::with_each(|t| {
         if t.tgid == target && t.is_user() {
             found = true;
-            if c.euid != 0 && (nice < t.nice || t.cred.uid != c.euid) {
+            if (c.euid != 0 && (nice < t.nice || t.cred.uid != c.euid)) || !crate::policy::in_scope(&c.policy, &t.cred.policy) {
+                // (38단계) 정책 안이면 같은 세션의 프로세스만
                 denied = true;
             } else {
                 t.nice = nice;
@@ -2423,6 +2455,9 @@ fn sys_adjtimex(ptr: u64) -> SysResult {
         (get(8), get(16), get(24), get(32), i32::from_le_bytes(b[40..44].try_into().unwrap()) as i64, get(48), get(72), get(80));
     if modes != 0 && vfs::cred().euid != 0 {
         return Err(SysError::Perm);
+    }
+    if modes != 0 {
+        crate::policy::deny_admin("adjtimex")?;
     }
     if modes & ADJ_TICK != 0 {
         return Err(SysError::Invalid); // 틱 길이는 바꿀 수 없어요
@@ -2484,6 +2519,7 @@ fn sys_settime(ptr: u64, unit: u64) -> SysResult {
     if vfs::cred().euid != 0 {
         return Err(SysError::Perm);
     }
+    crate::policy::deny_admin("settime")?;
     if ptr == 0 {
         return Ok(0);
     }
@@ -2678,6 +2714,7 @@ fn sys_tgkill(tgid: i64, tid: u64, sig: u64) -> SysResult {
     if sig > 64 || tid == 0 || tid > i32::MAX as u64 {
         return Err(SysError::Invalid);
     }
+    scheduler::may_signal_thread(tid, sig)?;
     let r = scheduler::signal_thread(tgid, tid, sig)?;
     if r {
         // 자기 자신(이나 자기 프로세스)에게 보냈고 기본 동작이 끝내기예요. 지금 끝내요.

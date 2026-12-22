@@ -110,6 +110,10 @@ pub fn prlimit(pid: u64, resource: u64, new: Option<Limit>) -> Result<Limit, Sys
     if target != me && caller.euid != 0 && (owner.uid != caller.uid || owner.euid != caller.uid) {
         return Err(SysError::Perm);
     }
+    // (38단계) 정책 안이면 같은 세션의 프로세스만
+    if target != me && !crate::policy::in_scope(&caller.policy, &owner.policy) {
+        return Err(SysError::Perm);
+    }
     if new.cur > new.max {
         return Err(SysError::Invalid);
     }

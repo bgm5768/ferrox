@@ -347,8 +347,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (37.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 37.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (38.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 38.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -843,7 +843,7 @@ def stage19_tests(m, check):
        ["b\nheLLo\n6\nABC"])
     ok("text: grep -E, head, tail, wc -l",
        "grep -E '^(root|user):' /etc/passwd | cut -d: -f1; seq 10 | tail -n 2; wc -l < /etc/passwd",
-       ["root\nuser\n9\n10\n4"])
+       ["root\nuser\n9\n10\n5"])  # (38단계) www-data가 늘어 5줄
     ok("text: diff -u, xargs, tee",
        "printf '1\\n2\\n' > /tmp/d1; printf '1\\n3\\n' > /tmp/d2; diff -u /tmp/d1 /tmp/d2; seq 3 | xargs echo; echo teed | tee /tmp/t1 > /dev/null; cat /tmp/t1",
        ["-2", "+3", "1 2 3", "teed"])
@@ -852,7 +852,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 37.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 38.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1279,7 +1279,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n37.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n38.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -2248,6 +2248,111 @@ grep -c . /usr/share/ferrox/hello-unicode.txt
     check("screen pixels: 한글 is drawn from GNU Unifont, each syllable 16x16 pixels over two cells", not bad, detail)
 
 
+STAGE38_DNS = b"""import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('127.0.0.1', 5353))
+while True:
+    d, a = s.recvfrom(512)
+    i = 12
+    while d[i]:
+        i += 1 + d[i]
+    ans = struct.pack('>HHHLH4s', 0xc00c, 1, 1, 60, 4, bytes([127, 0, 0, 1]))
+    s.sendto(d[:2] + b'\\x81\\x80' + struct.pack('>HHHH', 1, 1, 0, 0) + d[12:i + 5] + ans, a)
+"""
+
+STAGE38_ASK = b"""import socket, struct
+def ask(name):
+    q = b'\\x12\\x34\\x01\\x00' + struct.pack('>HHHH', 1, 0, 0, 0)
+    for part in name.split('.'):
+        q += bytes([len(part)]) + part.encode()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(3)
+    s.sendto(q + b'\\x00\\x00\\x01\\x00\\x01', ('127.0.0.1', 5353))
+    return '.'.join(str(b) for b in s.recv(512)[-4:])
+def conn():
+    c = socket.socket()
+    try:
+        c.connect(('127.0.0.1', 8081))
+        return 'connected'
+    except OSError as e:
+        return 'errno%d' % e.errno
+print('before38', conn())
+print('other38', ask('x.other.test'), conn())
+print('allowed38', ask('www.allowed.test'), conn())
+"""
+
+
+def stage38_main(m, check, host_port=None):
+    """(38단계) 프로세스별 권한: 정책 파일(읽기·쓰기·실행·접속), 커널이 지키고 뗄 수 없어요. 서비스는 www-data로."""
+    out = m.run("ps -o pid,user,args | grep -E '[c]epoll|[h]ttpd|[t]lsd' | while read p u a; do echo $u $a; grep ^name /proc/$p/policy; done; head -2 /etc/motd") or ""
+    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 38",
+          len(re.findall(r"^www-data\s", out, re.M)) >= 3 and not re.search(r"^root ", out, re.M)
+          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 38" in out, out)
+    out = m.run("wget -q -O - http://127.0.0.1:8080/ | head -c 20; echo; wget -q -O - http://127.0.0.1:8081/ | grep -c Hello") or ""
+    check("policy: the sandboxed web and www services still answer", "hello from my_os" in out and out.strip().endswith("1"), out)
+    m.run("echo top > /root/s38; chmod 600 /root/s38; ln -sf /root/s38 /tmp/l38; rm -f /tmp/h38 /tmp/w38")
+    out = m.run("sandbox -n t38 -r /etc -x /bin -x /usr/bin -x /lib -w /tmp -- /bin/sh -c 'cat /etc/hostname; echo w > /tmp/w38 && cat /tmp/w38;"
+                " echo x > /etc/x38; ls /root; cat /tmp/l38; ln /root/s38 /tmp/h38; cat /proc/self/policy'; tail -n 30 /proc/audit") or ""
+    lines = audit_lines(out)
+    check("policy: allowed reads and writes work; writing outside, reading /root, a symlink and a hard link to a root-only file are refused",
+          "ferrox\nw\n" in out and "can't create /etc/x38: Permission denied" in out and "cannot open directory '/root': Permission denied" in out
+          and "cat: /tmp/l38: Permission denied" in out and "hard link" in out and "name t38" in out, out)
+    check("policy: denials go to the audit log as \"deny\" lines with the policy name and session number",
+          bool(audit_find(lines, ev="deny", op="write", what="/etc/x38", policy="t38")) and bool(audit_find(lines, ev="deny", op="read", what="/root/s38"))
+          and bool(audit_find(lines, ev="policy", name="t38", ret=0)) and all("sbx" in l for l in audit_find(lines, policy="t38")), out)
+    out = m.run("ln -sf /bin/busybox /tmp/rm38; sandbox -n x38 -r / -x /bin/sh -x /bin/ls -x /lib -w /tmp -- /bin/sh -c '/bin/ls -d /tmp; cat /etc/hostname;"
+                " /tmp/rm38 -f /tmp/w38; (exec -a rm /bin/ls -f /tmp/w38); ls /tmp/w38'") or ""
+    check("policy: only programs under exec rules run, a /tmp link to busybox is refused, and argv[0] cannot pick another busybox applet",
+          out.lstrip().startswith("/tmp\n") and "cat: Permission denied" in out and "/tmp/rm38: Permission denied" in out
+          and out.strip().endswith("/tmp/w38"), out)
+    out = m.run("sandbox -n adm38 -r / -x / -w / -- /bin/sh -c 'id -u; mount -t tmpfs none /mnt; echo m=$?; hostname evil; echo h=$?;"
+                " date -s 2020-01-01 >/dev/null 2>&1; echo d=$?; poweroff; echo p=$?'; hostname; date +%Y") or ""
+    check("policy: root inside a policy cannot mount, set the host name or clock, or power off",
+          out.lstrip().startswith("0\n") and "m=1" in out and "h=1" in out and "d=1" in out and "p=1" in out and "\nferrox\n" in out
+          and "2020" not in out.split("p=1")[1], out)
+    out = m.run("sandbox -n su38 -r / -x / -w /tmp -u user -- /bin/sh -c 'id -u; sudo -n id -u; su -c id root </dev/null; id -u'") or ""
+    check("policy: setuid is off inside a policy, so sudo and su cannot make root (nosuid)",
+          out.lstrip().startswith("1000\n") and "effective uid is not 0" in out and "must be suid" in out and out.strip().endswith("1000"), out)
+    out = m.run("sleep 300 & sp=$!; sandbox -n k38 -r / -x / -- /bin/sh -c \"kill $sp; echo k=\\$?; cat /proc/$sp/fd/1; echo f=\\$?; kill -0 \\$\\$; echo self=\\$?\";"
+                " su user -c \"kill $sp; echo uk=\\$?; head -c1 /proc/$sp/fd/1; echo uf=\\$?\"; kill $sp; echo done") or ""
+    check("policy: signals and /proc/<pid>/fd stay inside the session; a normal user cannot kill or borrow files of root's processes either",
+          "k=1" in out and "f=1" in out and "self=0" in out and "uk=1" in out and "uf=1" in out, out)
+    out = m.run("sandbox -n n38 -r / -x / -c tcp:127.0.0.1:8081 -l 9000-9010 -- /bin/sh -c 'wget -q -O /dev/null http://127.0.0.1:8081/ && echo ok8081;"
+                " wget -q -O /dev/null http://127.0.0.1:8080/; timeout 1 nc -l -p 9005; echo l1=$?; nc -l -p 9011; echo l2=$?; ping -c1 -W1 10.0.2.2 >/dev/null; echo p=$?'") or ""
+    check("policy: connect and listen rules (allowed port works, other ports, other listen ports and ping are refused)",
+          "ok8081" in out and "8080" not in out.replace("ok8081", "") and "Permission denied" in out
+          and "l1=124" in out and "l2=1" in out and "p=1" in out, out)
+    put_file(m, "/tmp/dns38.py", STAGE38_DNS)
+    put_file(m, "/tmp/ask38.py", STAGE38_ASK)
+    out = m.run("python3 /tmp/dns38.py & sleep 2; sandbox -n d38 -r / -x / -d 127.0.0.1:5353 -c 'tcp:*.allowed.test:8081' -- sh -c"
+                " 'python3 /tmp/ask38.py; grep learned /proc/self/policy'; kill %1", timeout=60) or ""
+    check("policy: a name rule (*.allowed.test) opens only after the trusted DNS server answers that name",
+          "before38 errno13" in out and "other38 127.0.0.1 errno13" in out and "allowed38 127.0.0.1 connected" in out
+          and "learned www.allowed.test=127.0.0.1" in out, out)
+    if host_port:
+        out = m.run("sandbox -n h38 -r / -x / -c tcp:host:%d -- sh -c 'wget -q -O /dev/null http://host:%d/INDEX && echo hostok; grep learned /proc/self/policy;"
+                    " wget -q -O /dev/null http://10.0.2.2:%d/INDEX; echo ip=$?'" % (host_port, host_port, host_port), timeout=60) or ""
+        check("policy: a name from /etc/hosts (host = 10.0.2.2) is learned when the policy is applied",
+              "hostok" in out and "learned host=10.0.2.2" in out and "ip=0" in out, out)
+    out = m.run("sandbox -n c38 -r / -x /bin -x /lib -w /tmp -- csecure policy; cp /bin/cdynamic /tmp/dyn38;"
+                " sandbox -n ld38 -r / -x /bin -x /lib -w /tmp -- /lib/ld-musl-x86_64.so.1 /tmp/dyn38; echo ld=$?; grep -c mmap-exec /proc/audit") or ""
+    check("policy: no new executable memory (anonymous, JIT), no PROT_EXEC from outside exec rules (the dynamic loader trick), native int 0x80 limited",
+          "csecure policy: 7 of 7 checks passed" in out and "ld=0" not in out and not out.strip().endswith("\n0"), out)
+    out = m.run("sandbox -n out38 -r / -x / -w /tmp -- sandbox -n in38 -r / -x / -w /tmp/in38 -- /bin/sh -c 'mkdir -p /tmp/in38; echo a > /tmp/in38/f && echo inner-ok;"
+                " echo b > /tmp/b38; echo exec / > /proc/self/policy; echo w=$?; echo c > /tmp/c38; grep -c ^name /proc/self/policy; echo x > /proc/1/policy'") or ""
+    check("policy: policies stack and only narrow (inner can write /tmp/in38 only); writing a wider policy adds a layer, never removes one",
+          "inner-ok" in out and "can't create /tmp/b38" in out and "can't create /tmp/c38" in out and "\n3\n" in out, out)
+    out = m.run("printf 'name ok\\nreaad /etc\\n' > /tmp/bad38.policy; sandbox -t /etc/ferrox/policy/agent.policy; sandbox -t /tmp/bad38.policy; echo t=$?;"
+                " sandbox -f /tmp/bad38.policy true; echo f=$?; cat /proc/policy_status") or ""
+    check("policy: sandbox -t checks a policy; a mistake names the file and line, and the kernel refuses the whole policy",
+          "sandbox: policy ok" in out and "/tmp/bad38.policy: line 2: unknown rule 'reaad'" in out and "t=1" in out and "f=2" in out
+          and re.search(r"^denied\s+\d+", out, re.M) is not None, out)
+    out = m.run("sandbox -f agent -- sh -c 'git --version; python3 -c \"import ssl; print(38)\"; touch /tmp/a38 && echo tmp-ok; echo x > /etc/a38'", timeout=60) or ""
+    check("policy: the example agent policy runs git and Python, can write /tmp, cannot write /etc",
+          "git version" in out and "\n38\n" in out and "tmp-ok" in out and "can't create /etc/a38" in out, out)
+    m.run("rm -f /root/s38 /tmp/l38 /tmp/rm38 /tmp/dyn38 /tmp/a38 /tmp/bad38.policy /tmp/dns38.py /tmp/ask38.py; rm -rf /tmp/in38")
+
+
 def stage35_main(m, check):
     """(35단계) IPv6: 링크 로컬·SLAAC 주소, 이웃 찾기, ping6, AF_INET6 TCP·UDP, IPv4 매핑 주소, IPV6_V6ONLY, /proc/net, ip -6."""
     out = m.run("sleep 2; cat /proc/net/if_inet6; ip -6 addr; ip -6 route; ifconfig eth0 | grep inet6", 60) or ""
@@ -2996,6 +3101,7 @@ def main():
         stage35_main(m, check)
         stage36_main(m, check)
         stage37_main(m, check)
+        stage38_main(m, check, ports.get("repo"))
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

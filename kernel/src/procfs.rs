@@ -65,6 +65,8 @@ const K_AUDIT: u16 = 20;
 const K_AUDIT_STATUS: u16 = 21;
 /// (37단계) 화면에 보이는 글자들
 const K_CONSOLE: u16 = 22;
+/// (38단계) 정책 숫자(모든 세션)
+const K_POLICY_STATUS: u16 = 23;
 // /proc/net
 const K_NET_DEV: u16 = 30;
 const K_NET_ROUTE: u16 = 31;
@@ -112,6 +114,9 @@ const K_PMOUNTINFO: u16 = 116;
 const K_PLIMITS: u16 = 117;
 const K_POOMADJ: u16 = 118;
 const K_POOMSCORE: u16 = 119;
+/// (38단계) 프로세스의 정책: 읽으면 규칙, 자기 자신이 쓰면 정책을 하나 더 쌓아요. policy_error는 쓰다 틀린 까닭.
+const K_PPOLICY: u16 = 120;
+const K_PPOLICY_ERROR: u16 = 121;
 
 /// (번호, 이름, 종류)
 const TOP: &[(u16, &str, u32)] = &[
@@ -137,6 +142,7 @@ const TOP: &[(u16, &str, u32)] = &[
     (K_AUDIT, "audit", S_IFREG | 0o400),
     (K_AUDIT_STATUS, "audit_status", S_IFREG | 0o444),
     (K_CONSOLE, "console", S_IFREG | 0o400),
+    (K_POLICY_STATUS, "policy_status", S_IFREG | 0o444),
 ];
 
 const NET: &[(u16, &str, u32)] = &[
@@ -186,6 +192,8 @@ const PID: &[(u16, &str, u32)] = &[
     (K_PLIMITS, "limits", S_IFREG | 0o444),
     (K_POOMADJ, "oom_score_adj", S_IFREG | 0o644),
     (K_POOMSCORE, "oom_score", S_IFREG | 0o444),
+    (K_PPOLICY, "policy", S_IFREG | 0o644),
+    (K_PPOLICY_ERROR, "policy_error", S_IFREG | 0o444),
     (K_PTASK, "task", S_IFDIR | 0o555),
 ];
 
@@ -193,8 +201,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "37.0-ferrox";
-pub const VERSION_TEXT: &str = "#37 SMP Ferrox stage 37 (hobby OS in Rust)";
+pub const RELEASE: &str = "38.0-ferrox";
+pub const VERSION_TEXT: &str = "#38 SMP Ferrox stage 38 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -735,6 +743,7 @@ pub fn write(id: ProcId, bytes: &[u8]) -> Result<usize, SysError> {
     let c = crate::vfs::cred();
     match id.kind {
         K_HOSTNAME | K_DOMAINNAME if c.euid != 0 => Err(SysError::Access),
+        K_HOSTNAME | K_DOMAINNAME if crate::policy::active() => crate::policy::deny_admin("sethostname").map(|_| 0),
         K_HOSTNAME => set_hostname(bytes).map(|_| bytes.len()),
         K_DOMAINNAME => set_domainname(bytes).map(|_| bytes.len()),
         K_PCOMM => {
@@ -746,6 +755,14 @@ pub fn write(id: ProcId, bytes: &[u8]) -> Result<usize, SysError> {
                 }
             });
             Ok(bytes.len())
+        }
+        // (38단계) 자기 자신에게만 정책을 붙일 수 있어요(남에게 붙이거나 떼는 길은 없어요).
+        K_PPOLICY => {
+            let info = gather(id.pid as u64, false, false).ok_or(SysError::NotFound)?;
+            if info.tgid != crate::scheduler::current_tgid() {
+                return Err(SysError::Perm);
+            }
+            crate::policy::apply(bytes)
         }
         // (33단계) oom_score_adj: -1000 ~ 1000. 낮추기(덜 끝내지게)는 root만, 남의 프로세스는 root만.
         K_POOMADJ => {
@@ -840,6 +857,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         K_CONSOLE => s = crate::console::screen_text(),
         K_AUDIT => return Ok(crate::audit::read_all()),
         K_AUDIT_STATUS => s.push_str(&crate::audit::status_text()),
+        K_POLICY_STATUS => s.push_str(&crate::policy::status_text()),
         K_SYSVIPC_SHM => s = crate::sysvipc::proc_text("shm"),
         K_SYSVIPC_SEM => s = crate::sysvipc::proc_text("sem"),
         K_SYSVIPC_MSG => s = crate::sysvipc::proc_text("msg"),
@@ -862,7 +880,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
             let _ = writeln!(s, "{}", VERSION_TEXT);
         }
         K_PIDMAX => s.push_str("32768\n"),
-        K_PSTAT | K_PSTATUS | K_PSTATM | K_PCMDLINE | K_PCOMM | K_PENVIRON | K_PMAPS | K_PLIMITS | K_POOMADJ | K_POOMSCORE => {
+        K_PSTAT | K_PSTATUS | K_PSTATM | K_PCMDLINE | K_PCOMM | K_PENVIRON | K_PMAPS | K_PLIMITS | K_POOMADJ | K_POOMSCORE | K_PPOLICY | K_PPOLICY_ERROR => {
             let info = gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?;
             match id.kind {
                 K_PSTAT => pid_stat(&info, &mut s),
@@ -883,6 +901,8 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
                 K_POOMSCORE => {
                     let _ = writeln!(s, "{}", crate::oom::score(info.pages, info.oom_score_adj));
                 }
+                K_PPOLICY => s.push_str(&crate::policy::text_of(&info.cred.policy)),
+                K_PPOLICY_ERROR => s.push_str(&crate::policy::error_text(info.tgid)),
                 _ => {}
             }
         }

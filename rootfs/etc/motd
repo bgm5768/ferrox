@@ -1,4 +1,5 @@
 
-  Ferrox 21 - a hobby OS written in Rust.
-  Linux commands: bash, nano, man, sudo, su, ls -al, vi, less, top, tar, wget, ...
+  Ferrox 38 - a hobby OS written in Rust, made to host AI agents.
+  Linux commands: bash, nano, man, sudo, su, ls -al, vi, less, top, tar, wget, git, python3, ...
+  Sandbox a job: sandbox -f agent -- bash   (rules: man ferrox, /etc/ferrox/policy)
   Ferrox notes: cat /README.txt   Manual pages: man bash, man sudo, man ferrox

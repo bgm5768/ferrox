@@ -1,0 +1,8 @@
+# (38단계) https 서비스(tlsd)의 정책. https-start가 인증서 폴더를 준비한 뒤 www-data 사용자로 이 정책 안에서 띄워요.
+# 443번에서 TLS를 풀어 같은 VM의 www 서비스(127.0.0.1:8081)로 넘겨요. 인증서와 비밀 키는 /disk/etc/ssl
+# (디스크가 없으면 /run/ssl)에만 있어요.
+name https
+exec /usr/sbin/tlsd
+write /disk/etc/ssl /run/ssl
+listen tcp 443
+connect tcp 127.0.0.1:8081

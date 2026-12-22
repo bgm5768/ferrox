@@ -14,12 +14,12 @@
   <img alt="Rust로 작성" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI와 BIOS 부팅" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="자동 테스트 380개" src="https://img.shields.io/badge/tests-380%20automated-2ea44f">
+  <img alt="자동 테스트 395개" src="https://img.shields.io/badge/tests-395%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="상태: 실험 중" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**Ferrox**는 Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 글자 한 줄을 찍는 부트로더에서 시작해서, 한 단계씩 쌓아 올려 지금은 CPU 여러 개를 쓰는 커널이 리눅스 프로그램을 고치지 않고 돌리고, 웹 페이지를 내주고, 죽은 서비스를 다시 살리고, 서명된 패키지만 설치해요. 20단계부터는 켜면 리눅스처럼 로그인 화면이 맞아요. 진짜 GNU bash, `sudo`와 `su`, `nano`, `man`이 있고, BusyBox의 명령 400개(`ls -al`, `vi`, `top`, `grep`, `tar`, `ping` ...)가 그대로 돼요. 21단계부터는 내 컴퓨터에서 `ssh`로 들어오고, `scp`와 `sftp`로 파일을 옮기고, HTTPS로 웹 페이지를 내줘요. `curl`은 mbedTLS로 인증서를 확인해요. 22단계부터는 Firecracker처럼 VM 관리자가 펌웨어와 부트로더 없이 커널을 바로 켤 수 있고(PVH), 커널이 부팅 시간을 스스로 재서 알려 줘요. 23단계부터는 Firecracker 같은 microVM의 적은 장치로도 돌아요. virtio-mmio 네트워크, 로그인할 수 있는 시리얼 콘솔, 커널 명령줄로 받는 IP 주소·시각·장치예요. 24단계부터는 Firecracker가 주는 유일한 디스크인 virtio-blk에도 `/disk`를 둘 수 있어요. 25단계부터는 Cloud Hypervisor처럼 옛 PC 타이머 칩(PIT)과 인터럽트 칩(PIC)이 없는 기계에서도 켜져요. I/O APIC과 로컬 APIC 타이머로 돌고, 축소 하드웨어 ACPI로 전원을 꺼요. 26단계부터는 동적 링크 프로그램도 돌아요. 커널이 musl의 로더 `/lib/ld-musl-x86_64.so.1`을 함께 올리고, 로더가 `/lib`의 공유 라이브러리를 이어 붙여요(`dlopen`도 돼요). 27단계부터는 에이전트가 bash 다음으로 많이 부르는 git 2.43과 Python 3.12(sqlite3, ctypes, asyncio, multiprocessing)도 돌아요. 그 밑에는 진짜 공유 메모리(`mmap`의 `MAP_SHARED`)가 있어요. 28단계부터는 `ls`, `cp`, `sort`, `date`, `df` 등 90여 개 명령이 GNU coreutils 9.7이라 옵션이 리눅스와 같고, 이벤트 루프를 쓰는 프로그램을 위한 `eventfd`도 있어요. 29단계부터는 시계가 호스트를 따라가요. 커널 명령줄에 `ferrox.ntp=`를 주면 부팅 때 NTP로 1초보다 훨씬 작은 차이까지 맞추고 `ntpd`가 계속 지켜요. KVM에서는 커널이 kvmclock으로 호스트 시각을 읽어요. 30단계부터는 VM 안에서 아무도 끌 수 없는 커널 기록이 남아요. 실행한 프로그램, 바꾼 파일, 네트워크 접속을 누가 했고 결과가 어땠는지 JSON 한 줄씩 적고, `/proc/audit`로 읽거나 두 번째 시리얼 포트로 VM 바깥에 바로 내보내요. 31단계부터는 curl 말고도 TLS가 돼요. Python에 OpenSSL 3.5로 `ssl`이 생겼고, git이 https로 clone하고, `pip`가 https 패키지 목록에서 순수 Python 패키지를 깔고, `openssl` 명령으로 키와 인증서를 만들어요. 32단계부터는 루트 파일 시스템을 디스크 이미지로 켤 수 있어서, 에이전트가 `/`에 깔거나 고친 것이 껐다 켜도 남아요. root는 tmpfs, bind 마운트, 읽기 전용 다시 마운트, 다른 디스크(리눅스처럼 `vda`, `vdb`, …)를 `mount`·`umount`해요. 33단계부터는 메모리보다 많이 달라는 프로그램이 있어도 그냥 죽지 않아요. 리눅스처럼 커널이 메모리를 가장 많이 쓰는 프로세스를 끝내고(`oom_score_adj`로 순서를 바꿔요) 기록을 남기고, 주소 공간·열린 파일·파일 크기·CPU 시간·프로세스 수 `ulimit` 한도를 지켜요. 34단계부터는 이벤트 루프, 파일 감시, 여러 프로세스 프로그램이 기대하는 리눅스 시스템 호출도 있어요. `timerfd`, `signalfd`, `inotify`, `memfd_create`, `waitid`, `preadv`·`pwritev`, `copy_file_range`, `close_range`, System V 공유 메모리·세마포어·메시지 큐(`ipcs`·`ipcrm`도 돼요)예요. 35단계부터는 IPv6도 돼요. eth0이 링크 로컬 주소와, 라우터 알림으로 전역 주소(SLAAC)를 받고, 이웃 찾기로 다른 기계를 찾아요. `ping6`가 되고 TCP·UDP가 `AF_INET6` 소켓으로 돌아요. `::`에 묶은 소켓은 `IPV6_V6ONLY`가 아니면 IPv4 손님도 받아요(`ip -6 addr`, `/proc/net/tcp6`로 보여요). 36단계부터는 `/sys`와 `/dev/rtc0`도 있어요. CPU·네트워크 카드·디스크·시계 칩을 리눅스처럼 `/sys`에서 읽고(`/sys/class/net/eth0/address`, `/sys/devices/system/cpu/online`), `hwclock`으로 시계 칩을 읽고 써요. 37단계부터는 화면에 한글도 보여요. 콘솔이 UTF-8을 읽어 한글·한자·가나 같은 글자를 GNU Unifont로 그리고, 넓은 글자는 musl의 `wcwidth`와 똑같이 세어 두 칸을 차지하게 해서 bash의 커서가 어긋나지 않아요(`cat /usr/share/ferrox/hello-unicode.txt`). 커널 전체가 약 3만 줄이라 한 사람이 다 읽을 수 있어요.
+**Ferrox**는 Rust로 바닥부터 직접 만든 x86_64 운영체제예요. 글자 한 줄을 찍는 부트로더에서 시작해서, 한 단계씩 쌓아 올려 지금은 CPU 여러 개를 쓰는 커널이 리눅스 프로그램을 고치지 않고 돌리고, 웹 페이지를 내주고, 죽은 서비스를 다시 살리고, 서명된 패키지만 설치해요. 20단계부터는 켜면 리눅스처럼 로그인 화면이 맞아요. 진짜 GNU bash, `sudo`와 `su`, `nano`, `man`이 있고, BusyBox의 명령 400개(`ls -al`, `vi`, `top`, `grep`, `tar`, `ping` ...)가 그대로 돼요. 21단계부터는 내 컴퓨터에서 `ssh`로 들어오고, `scp`와 `sftp`로 파일을 옮기고, HTTPS로 웹 페이지를 내줘요. `curl`은 mbedTLS로 인증서를 확인해요. 22단계부터는 Firecracker처럼 VM 관리자가 펌웨어와 부트로더 없이 커널을 바로 켤 수 있고(PVH), 커널이 부팅 시간을 스스로 재서 알려 줘요. 23단계부터는 Firecracker 같은 microVM의 적은 장치로도 돌아요. virtio-mmio 네트워크, 로그인할 수 있는 시리얼 콘솔, 커널 명령줄로 받는 IP 주소·시각·장치예요. 24단계부터는 Firecracker가 주는 유일한 디스크인 virtio-blk에도 `/disk`를 둘 수 있어요. 25단계부터는 Cloud Hypervisor처럼 옛 PC 타이머 칩(PIT)과 인터럽트 칩(PIC)이 없는 기계에서도 켜져요. I/O APIC과 로컬 APIC 타이머로 돌고, 축소 하드웨어 ACPI로 전원을 꺼요. 26단계부터는 동적 링크 프로그램도 돌아요. 커널이 musl의 로더 `/lib/ld-musl-x86_64.so.1`을 함께 올리고, 로더가 `/lib`의 공유 라이브러리를 이어 붙여요(`dlopen`도 돼요). 27단계부터는 에이전트가 bash 다음으로 많이 부르는 git 2.43과 Python 3.12(sqlite3, ctypes, asyncio, multiprocessing)도 돌아요. 그 밑에는 진짜 공유 메모리(`mmap`의 `MAP_SHARED`)가 있어요. 28단계부터는 `ls`, `cp`, `sort`, `date`, `df` 등 90여 개 명령이 GNU coreutils 9.7이라 옵션이 리눅스와 같고, 이벤트 루프를 쓰는 프로그램을 위한 `eventfd`도 있어요. 29단계부터는 시계가 호스트를 따라가요. 커널 명령줄에 `ferrox.ntp=`를 주면 부팅 때 NTP로 1초보다 훨씬 작은 차이까지 맞추고 `ntpd`가 계속 지켜요. KVM에서는 커널이 kvmclock으로 호스트 시각을 읽어요. 30단계부터는 VM 안에서 아무도 끌 수 없는 커널 기록이 남아요. 실행한 프로그램, 바꾼 파일, 네트워크 접속을 누가 했고 결과가 어땠는지 JSON 한 줄씩 적고, `/proc/audit`로 읽거나 두 번째 시리얼 포트로 VM 바깥에 바로 내보내요. 31단계부터는 curl 말고도 TLS가 돼요. Python에 OpenSSL 3.5로 `ssl`이 생겼고, git이 https로 clone하고, `pip`가 https 패키지 목록에서 순수 Python 패키지를 깔고, `openssl` 명령으로 키와 인증서를 만들어요. 32단계부터는 루트 파일 시스템을 디스크 이미지로 켤 수 있어서, 에이전트가 `/`에 깔거나 고친 것이 껐다 켜도 남아요. root는 tmpfs, bind 마운트, 읽기 전용 다시 마운트, 다른 디스크(리눅스처럼 `vda`, `vdb`, …)를 `mount`·`umount`해요. 33단계부터는 메모리보다 많이 달라는 프로그램이 있어도 그냥 죽지 않아요. 리눅스처럼 커널이 메모리를 가장 많이 쓰는 프로세스를 끝내고(`oom_score_adj`로 순서를 바꿔요) 기록을 남기고, 주소 공간·열린 파일·파일 크기·CPU 시간·프로세스 수 `ulimit` 한도를 지켜요. 34단계부터는 이벤트 루프, 파일 감시, 여러 프로세스 프로그램이 기대하는 리눅스 시스템 호출도 있어요. `timerfd`, `signalfd`, `inotify`, `memfd_create`, `waitid`, `preadv`·`pwritev`, `copy_file_range`, `close_range`, System V 공유 메모리·세마포어·메시지 큐(`ipcs`·`ipcrm`도 돼요)예요. 35단계부터는 IPv6도 돼요. eth0이 링크 로컬 주소와, 라우터 알림으로 전역 주소(SLAAC)를 받고, 이웃 찾기로 다른 기계를 찾아요. `ping6`가 되고 TCP·UDP가 `AF_INET6` 소켓으로 돌아요. `::`에 묶은 소켓은 `IPV6_V6ONLY`가 아니면 IPv4 손님도 받아요(`ip -6 addr`, `/proc/net/tcp6`로 보여요). 36단계부터는 `/sys`와 `/dev/rtc0`도 있어요. CPU·네트워크 카드·디스크·시계 칩을 리눅스처럼 `/sys`에서 읽고(`/sys/class/net/eth0/address`, `/sys/devices/system/cpu/online`), `hwclock`으로 시계 칩을 읽고 써요. 37단계부터는 화면에 한글도 보여요. 콘솔이 UTF-8을 읽어 한글·한자·가나 같은 글자를 GNU Unifont로 그리고, 넓은 글자는 musl의 `wcwidth`와 똑같이 세어 두 칸을 차지하게 해서 bash의 커서가 어긋나지 않아요(`cat /usr/share/ferrox/hello-unicode.txt`). 38단계부터는 작업 하나를 정책 파일 안에 가둘 수 있어요. 읽고 쓸 경로, 실행할 프로그램, 접속할 주소와 포트를 정하면 커널이 지키고, root여도 뗄 수 없어요(`*.github.com` 같은 이름은 그 작업이 받은 DNS 답에서 주소를 배워요). `sandbox -f agent -- bash`가 그렇게 에이전트 세션을 열어요. 그 안에서는 `sudo`로도 root가 될 수 없고, 막힌 일은 모두 감사 기록에 남아요. 웹 서버들은 이제 `www-data`로, 저마다 자기 정책 안에서 돌아요. 커널 전체가 약 3만 줄이라 한 사람이 다 읽을 수 있어요.
 
 ```text
 $ git clone https://github.com/bgm5768/ferrox && cd ferrox
@@ -38,12 +38,13 @@ $ cargo run          # OS를 빌드해서 QEMU에서 CPU 4개로 켜요
 |---|---|
 | 🦀 **메모리 안전한 커널** | 커널까지 Rust로 짜서, 버퍼 넘침이나 해제한 메모리 쓰기 같은 C 커널의 흔한 버그를 언어가 막아 줘요. `unsafe`는 하드웨어를 직접 만지는 곳에만 있어요. |
 | 🛡️ **처음부터 단단하게** | W^X를 강제해요. 쓰기와 실행을 함께 달라는 메모리는 거절해요(리눅스는 기본으로 허락해요). 여기에 스택·힙·mmap 주소 무작위화(ASLR), NX, SMEP, UMIP까지 켜져 있어요. |
+| 🧱 **작업마다 울타리** | 38단계부터 정책 파일 하나가 프로세스 묶음이 읽고 쓰고 실행하고 접속할 곳을 정하고, 커널이 지켜요. 심볼릭·하드 링크, `argv[0]` 바꾸기, setuid, 동적 로더, JIT 메모리로 돌아갈 수 없고, 뗄 수도 없어요. 서비스는 `www-data`로 자기 정책 안에서 돌아요. |
 | 🐧 **리눅스 프로그램을 그대로** | 리눅스 x86_64 시스템 호출 약 180개를 받아요. musl로 정적 링크하거나 동적 링크한 프로그램은 고치지 않고 돌아요: 명령 400개쯤이 든 BusyBox가 기본 명령이고, Lua 5.4, 스레드 4개로 도는 pigz(출력이 리눅스와 똑같아요)도 있어요. 진짜 tty(termios, 작업 제어), 파일 주인과 권한, 심볼릭 링크, `/proc`, `/dev`가 있어서 `vi`, `top`, `ps`도 리눅스처럼 써요. |
 | 🔏 **서명된 패키지** | 패키지 관리자 `pkg`는 시스템이 믿는 Ed25519 키로 서명한 저장소만 받아요. 패키지마다 SHA-256으로 확인하고, 옛 색인으로 되돌리는 공격을 막고, 키를 바꿀 수도 있어요. |
 | 💾 **파일이 그대로 남아요** | `/disk`는 진짜 디스크 파일 시스템이에요. 거기 쓴 파일은 재부팅해도 그대로 있고, 백업 목록을 따로 챙길 필요가 없어요. |
 | 🔁 **죽어도 다시 살아나는 서비스** | 서비스 관리자 `svd`가 부팅 때 서버를 띄우고, 죽으면 1, 2, 4 … 30초 간격으로 다시 띄우고, 로그를 `/var/log`에 남겨요. `svc`로 다뤄요. |
 | ⚡ **여러 CPU에 맞게** | CPU별 실행 대기열과 작업 훔치기, TCP 연결마다 따로인 락, CPU마다 받기 대기열과 MSI-X 인터럽트를 나눠 주는 virtio-net. 락 순서 검사기가 부하 속에서도 위반 0개를 보여 줘요. |
-| ✅ **단계마다 자동 시험** | 자동 테스트 380개가 OS를 직접 켜서 셸 명령과 키 입력부터 패키지, 네트워크, 스레드까지 확인해요. BIOS·UEFI·PVH, CPU 4개와 1개, QEMU microvm에서 모두 돌려요. |
+| ✅ **단계마다 자동 시험** | 자동 테스트 395개가 OS를 직접 켜서 셸 명령과 키 입력부터 패키지, 네트워크, 스레드까지 확인해요. BIOS·UEFI·PVH, CPU 4개와 1개, QEMU microvm에서 모두 돌려요. |
 
 ## 한눈에 보기
 
@@ -52,7 +53,7 @@ $ cargo run          # OS를 빌드해서 QEMU에서 CPU 4개로 켜요
 | 커널 | Rust 약 3만 줄 |
 | 부팅 이미지 | 약 11.6 MB(UEFI), 12 MB(BIOS) |
 | 메모리 | 256 MB에서 돌아요 |
-| 들어 있는 프로그램 | bash, sudo, nano, man(mandoc), OpenSSL, git, Python 3.12와 pip, GNU coreutils, BusyBox(명령 400개쯤), Rust로 만든 도구 25개, C 프로그램 29개, Lua, pigz |
+| 들어 있는 프로그램 | bash, sudo, nano, man(mandoc), OpenSSL, git, Python 3.12와 pip, GNU coreutils, BusyBox(명령 400개쯤), Rust로 만든 도구 25개, C 프로그램 30개, Lua, pigz |
 | 네트워크 | 직접 만든 TCP/IP 스택, virtio-net(여러 대기열)과 e1000 드라이버 |
 | 웹 서버 | CPU 4개에서 초당 약 9,200 요청(KVM 없는 QEMU, tap 네트워크, 동시 접속 32개) |
 
@@ -202,13 +203,13 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 - **동적 링크는 musl 것만 돼요.** glibc로 만든 프로그램(대부분의 리눅스 배포판)과 IPv6는 아직이에요.
 - **아직 일부는 BusyBox예요.** bash, nano, man, sudo, git, Python, GNU coreutils(`ls`, `cp`, `sort` ...)는 진짜지만 `grep`, `sed`, `awk`, `find`, `tar`와 셸 `/bin/sh`는 BusyBox판이라 GNU의 드문 옵션은 없을 수 있어요.
 - **저널이 아직 없어요.** `/disk`(MyFS 버전 2)는 파일 하나 4 GiB까지 되지만, 쓰는 도중에 전원이 나가면 어긋날 수 있어요.
-- **화면은 하나, 비밀번호는 공개돼 있어요.** QEMU 화면이나 SSH로 들어가요(두 번째 터미널은 아직). 기본 비밀번호는 공개돼 있고(SSH는 127.0.0.1에만 열려요), HTTPS 인증서는 자체 서명이고, 서비스는 아직 root로 돌아요.
+- **화면은 하나, 비밀번호는 공개돼 있어요.** QEMU 화면이나 SSH로 들어가요(두 번째 터미널은 아직). 기본 비밀번호는 공개돼 있고(SSH는 127.0.0.1에만 열려요), HTTPS 인증서는 자체 서명이고, ssh와 시계 서비스는 아직 root로 돌아요(웹 서비스는 38단계부터 `www-data`).
 - **페이지 폴트는 아직 큰 커널 잠금 아래에서 처리해요.** 그래서 fork를 많이 하는 서버는 CPU를 늘려도 잘 빨라지지 않아요.
 - 성능 숫자는 KVM 없는 QEMU에서 쟀어요. 진짜 하드웨어에서는 다를 거예요.
 
-[로드맵](docs/ROADMAP.md)의 다음 차례: KVM 위의 진짜 Firecracker·Cloud Hypervisor·Kata에서 켜기, 루트 파일 시스템을 디스크 이미지로, 그다음 프로세스별 권한·에이전트를 위한 되돌리기·서명된 프로그램만 실행.
+[로드맵](docs/ROADMAP.md)의 다음 차례: KVM 위의 진짜 Firecracker·Cloud Hypervisor·Kata에서 켜기, 루트 파일 시스템을 디스크 이미지로, 그다음 에이전트를 위한 되돌리기·서명된 프로그램만 실행.
 
-## 37단계로 만든 OS
+## 38단계로 만든 OS
 
 커밋 하나가 한 단계라서, 아무것도 없는 데서 OS가 자라는 과정을 그대로 볼 수 있어요. 커밋을 누르면 그때의 전체 코드가 보여요(`git checkout 커밋`으로도 돼요). 단계마다 자세한 설명은 [docs/stages](docs/stages/README.md)에 있어요.
 
