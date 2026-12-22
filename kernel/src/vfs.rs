@@ -1228,29 +1228,22 @@ pub fn readdir(id: FileId) -> Result<Vec<DirEnt>, SysError> {
         FileId::Dev(d) => dev_readdir(d)?,
     };
     // 마운트 자리는 건너간 쪽의 번호로 보여 줘요(ls -i, find).
-    if matches!(id, FileId::Ram(_) | FileId::Disk(..)) {
-        for e in list.iter_mut() {
-            if e.mode == S_IFDIR {
-                if let Ok(child) = lookup_in(id, &e.name) {
-                    if core::mem::discriminant(&child) != core::mem::discriminant(&id) || child != raw_child(id, &e.name) {
-                        if let Ok(m) = meta(child) {
-                            e.ino = m.ino;
-                        }
-                    }
-                }
-            }
+    // (53단계) 폴더마다 이름을 다시 찾던 것(항목 수의 제곱만큼 걸려요)을 마운트 자리만 보게 바꿨어요. 보통 사용자가
+    // /tmp에 폴더 16,000개를 만들고 rm이나 ls를 하면 커널이 몇 분 동안 인터럽트를 끈 채 돌아서, 호스트의 명령도
+    // 시간 제한도 듣지 않았어요.
+    let here = |at: &FileId| match (at, id) {
+        (FileId::Ram(_), FileId::Ram(_)) => true,
+        (FileId::Disk(a, _), FileId::Disk(b, _)) => *a == b,
+        _ => false,
+    };
+    let mounted: Vec<FileId> = MOUNTS.lock().iter().filter_map(|m| m.at).filter(here).collect();
+    for at in mounted {
+        let (Ok(covered), Ok(shown)) = (meta(at), meta(cross(at))) else { continue };
+        if let Some(e) = list.iter_mut().find(|e| e.mode == S_IFDIR && e.ino == covered.ino) {
+            e.ino = shown.ino;
         }
     }
     Ok(list)
-}
-
-/// 마운트를 건너지 않은 디렉터리 칸
-fn raw_child(dir: FileId, name: &str) -> FileId {
-    match dir {
-        FileId::Ram(d) => ram(|r| r.lookup(d, name)).map(FileId::Ram).unwrap_or(dir),
-        FileId::Disk(s, d) => disk(s, |x| x.lookup(d, name)).map(|i| FileId::Disk(s, i)).unwrap_or(dir),
-        _ => dir,
-    }
 }
 
 pub fn setattr(id: FileId, attr: &SetAttr) -> Result<(), SysError> {

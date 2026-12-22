@@ -50,7 +50,13 @@ const STUCK_TICKS: u64 = 100;
 
 const PANELS: usize = console::PANEL_COUNT;
 /// 좀비를 최대 몇 개까지 기억할지. 넘치면 가장 오래된 것부터 잊어요(부모가 안 가져가는 경우 대비).
-const KEEP_EXIT_CODES: usize = 64;
+/// (53단계) 64 → 1024: 태스크가 64개보다 많아질 수 있어서, 자식 100개를 띄우고 나중에 거두는 프로그램이 모자랐어요.
+const KEEP_EXIT_CODES: usize = 1024;
+/// (53단계) 가져갈 부모가 없는 것(고아가 끝난 기록)은 이만큼만
+const KEEP_ORPHANS: usize = 16;
+/// (53단계) 끝난 태스크를 한 번에 이만큼만 치워요. 큰 프로그램 수백 개가 한꺼번에 끝나면, 그 주소 공간을 모두 돌려받는
+/// 몇 초 동안 다른 태스크(호스트의 명령까지)가 기다려야 했어요.
+const REAP_BATCH: usize = 2;
 
 /// 종료 코드 약속: 0은 정상, 음수는 커널이 끝낸 경우예요. (12단계) 시그널로 끝나면 -시그널 번호예요.
 #[allow(dead_code)]
@@ -591,7 +597,7 @@ fn tick_current(cpu: usize) {
         rq.slice_used += 1;
         if c == rq.idle {
             STATS.idle_ticks[cpu].fetch_add(1, Ordering::Relaxed);
-            !rq.queue.is_empty() || others_have(cpu, 1)
+            !rq.queue.is_empty() || others_have(cpu, 1) || MAYBE_DEAD.load(Ordering::Relaxed)
         } else if !t.on_rq {
             true
         } else if rq.slice_used >= TIME_SLICE_TICKS {
@@ -921,12 +927,14 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
         t.parent = KERNEL;
     }
     s.exited.retain(|z| z.parent != id);
-    if s.exited.len() >= KEEP_EXIT_CODES {
+    let orphan = parent == KERNEL;
+    if s.exited.iter().filter(|z| (z.parent == KERNEL) == orphan).count() >= if orphan { KEEP_ORPHANS } else { KEEP_EXIT_CODES } {
         // (53단계) 호스트 명령의 종료 코드(부모가 커널 태스크 hostctl)는 밀어내지 않아요. VM 안의 프로그램이 좀비를
-        // 잔뜩 만들어 그 기록을 없앨 수 있으면 안 되니까요. 가져갈 부모가 없는 것(커널 몫)부터 지워요.
-        let user_parent = |z: &Zombie| s.tasks.iter().any(|t| t.tgid == z.parent && t.is_user());
-        let old = s.exited.iter().position(|z| z.parent == KERNEL).or_else(|| s.exited.iter().position(user_parent)).unwrap_or(0);
-        s.exited.remove(old);
+        // 잔뜩 만들어 그 기록을 없앨 수 있으면 안 되니까요.
+        let old = |z: &Zombie| if orphan { z.parent == KERNEL } else { s.tasks.iter().any(|t| t.tgid == z.parent && t.is_user()) };
+        if let Some(i) = s.exited.iter().position(old) {
+            s.exited.remove(i);
+        }
     }
     // (12단계) 부모가 SIGCHLD를 무시(SIG_IGN)하거나 SA_NOCLDWAIT로 정해 두었으면 좀비를 남기지 않아요(리눅스와 같아요).
     let (no_zombie, parent_is_user) = s
@@ -2372,6 +2380,10 @@ fn reap(s: &mut Scheduler) -> Vec<Box<Task>> {
     let mut left = false;
     let mut i = 0;
     while i < s.tasks.len() {
+        if dead.len() >= REAP_BATCH {
+            left = true; // 나머지는 다음 번에(할 일이 없으면 타이머 틱마다).
+            break;
+        }
         let t = &s.tasks[i];
         if t.state == State::Finished {
             if !t.on_rq && !t.on_cpu.load(Ordering::Acquire) {
