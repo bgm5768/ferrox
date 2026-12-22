@@ -91,7 +91,7 @@ with vm.popen(["cat"], stdin=ferrox.PIPE) as p:
 
 - `VM.start(network=True)`는 QEMU의 사용자 네트워크를 붙여요. 그러면 VM이 바깥 인터넷뿐 아니라 **내 컴퓨터의 127.0.0.1에서 도는 서버에도**(VM에서는 `10.0.2.2`) 닿을 수 있어요. 정책의 `connect`로 좁히세요.
 - `image="core"`(기본)는 busybox와 Ferrox 도구만, `image="full"`은 Python·git·bash까지 있어요.
-- 이미지는 `kernel=`·`initrd=`, 환경 변수 `FERROX_KERNEL`·`FERROX_INITRD`, 저장소의 빌드 차례로 찾아요.
+- 이미지는 `kernel=`·`initrd=`, 환경 변수 `FERROX_KERNEL`·`FERROX_INITRD`, 저장소의 빌드 차례로 찾아요. `pip`으로 깔았으면 저장소를 모르니 두 환경 변수로 알려 주세요(경로는 저장소에서 `cargo run -- images list`의 `vmlinux`와 `initrd_core`).
 - 상태 폴더는 `$XDG_RUNTIME_DIR/ferrox`(없으면 `~/.local/state/ferrox`)예요. 나만 읽을 수 있고(0700), 소켓에는 같은 사용자와 root만 붙을 수 있어요.
 - `VM.start()`로 켠 VM은 내 프로그램이 `kill -9`로 죽어도 함께 꺼져요. `ferrox up`으로 켠 VM만 `ferrox down`까지 남아요.
 - 게스트가 보낸 것(출력, 기록, 콘솔)은 믿지 마세요. CLI는 기록과 콘솔의 제어 글자를 눈에 보이게 바꿔 찍어요. 명령의 출력은 `--json`이 아니면 그대로 나와요.
