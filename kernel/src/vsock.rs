@@ -49,13 +49,15 @@ pub const RESERVED: core::ops::RangeInclusive<u32> = 1000..=1009;
 /// 이보다 작은 포트는 root만, 자동으로 고르는 포트는 여기부터
 const FIRST_FREE_PORT: u32 = 1024;
 
-/// 연결 하나가 받아 둘 수 있는 바이트 수(상대에게 알려 주는 buf_alloc). 데이터가 올 때만 메모리를 잡아요.
+/// 연결 하나가 받아 둘 수 있는 바이트 수(상대에게 알려 주는 buf_alloc). 메모리는 데이터가 올 때만 잡아요.
 const BUF_ALLOC: u32 = 64 * 1024;
-/// 이만큼 꺼내 갈 때마다 상대에게 알려요(CREDIT_UPDATE).
-const CREDIT_STEP: u32 = BUF_ALLOC / 4;
+/// 메모리가 적은 VM에서 약속한 버퍼가 PROMISE_MAX에 닿은 뒤에 생긴 사용자 연결이 받는 크기
+const SMALL_ALLOC: u32 = 4 * 1024;
 /// 동시에 살아 있을 수 있는 연결 수: 사용자 프로그램 모두, 커널(hostctl)
 const MAX_USER_CONNS: usize = 512;
 const MAX_KERNEL_CONNS: usize = 64;
+/// 빈 프레임이 이보다 적으면 사용자 연결의 받기 버퍼를 더 늘리지 않아요(1 MiB)
+const LOW_FRAMES: usize = 256;
 /// 보낼 자리가 없어서 미뤄 둔 RST의 최대 수(넘으면 버려요. 상대는 시간 제한으로 알아요)
 const MAX_STRAY: usize = 256;
 const HZ: u64 = crate::pic::TIMER_HZ as u64;
@@ -135,7 +137,7 @@ impl Pkt {
 }
 
 /// 보낼 머리. 보내는 곳은 언제나 (내 CID, 내 포트), 받는 곳은 언제나 호스트(CID 2)예요.
-fn header((local, peer): Key, ty: u16, op: u16, flags: u32, len: usize, fwd_cnt: u32) -> [u8; HDR] {
+fn header((local, peer): Key, ty: u16, op: u16, flags: u32, len: usize, alloc: u32, fwd_cnt: u32) -> [u8; HDR] {
     let mut b = [0u8; HDR];
     b[0..8].copy_from_slice(&(CID.load(Ordering::Relaxed) as u64).to_le_bytes());
     b[8..16].copy_from_slice(&(CID_HOST as u64).to_le_bytes());
@@ -145,7 +147,7 @@ fn header((local, peer): Key, ty: u16, op: u16, flags: u32, len: usize, fwd_cnt:
     b[28..30].copy_from_slice(&ty.to_le_bytes());
     b[30..32].copy_from_slice(&op.to_le_bytes());
     b[32..36].copy_from_slice(&flags.to_le_bytes());
-    b[36..40].copy_from_slice(&BUF_ALLOC.to_le_bytes());
+    b[36..40].copy_from_slice(&alloc.to_le_bytes());
     b[40..44].copy_from_slice(&fwd_cnt.to_le_bytes());
     b
 }
@@ -221,15 +223,39 @@ pub struct Conn {
     key: Key,
     /// hostctl의 연결인가요? (자리를 따로 세고, 보내기 줄의 남겨 둔 자리도 써요)
     kernel: bool,
+    /// 상대에게 약속한 받기 버퍼 크기(buf_alloc)
+    alloc: u32,
     st: IrqLock<St>,
+}
+
+/// 사용자 연결들에게 약속한 받기 버퍼의 합과 그 한도(바이트). 한도는 켤 때 빈 메모리의 1/4이에요.
+/// 사용자 프로그램이 연결을 잔뜩 열고 읽지 않아도 커널 메모리를 이보다 많이 쓰게 만들 수 없어요.
+static PROMISED: AtomicUsize = AtomicUsize::new(0);
+static PROMISE_MAX: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if !self.kernel {
+            PROMISED.fetch_sub(self.alloc as usize, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Conn {
     fn new(key: Key, kernel: bool, phase: Phase, peer_alloc: u32, peer_fwd: u32) -> Arc<Conn> {
+        let mut alloc = BUF_ALLOC;
+        if !kernel {
+            let before = PROMISED.fetch_add(BUF_ALLOC as usize, Ordering::Relaxed);
+            if before + BUF_ALLOC as usize > PROMISE_MAX.load(Ordering::Relaxed) {
+                PROMISED.fetch_sub((BUF_ALLOC - SMALL_ALLOC) as usize, Ordering::Relaxed);
+                alloc = SMALL_ALLOC;
+            }
+        }
         Arc::new(Conn {
             id: crate::pipe::new_wait_id(),
             key,
             kernel,
+            alloc,
             st: IrqLock::named(&CONN_CLASS, St {
                 phase,
                 rx: VecDeque::new(),
@@ -263,7 +289,7 @@ impl Conn {
 
     /// 패킷 하나를 장치 줄에 올려요(연결 락을 쥔 채로). 데이터 패킷이면 보낸 수를 더해요.
     fn emit(&self, st: &mut St, op: u16, flags: u32, data: &[u8], kick: &mut Option<Kick>) -> Result<(), TxError> {
-        let h = header(self.key, TYPE_STREAM, op, flags, data.len(), st.fwd_cnt);
+        let h = header(self.key, TYPE_STREAM, op, flags, data.len(), self.alloc, st.fwd_cnt);
         if let Some(k) = dev::send(&h, data, self.kernel || data.is_empty())? {
             *kick = Some(k);
         }
@@ -331,10 +357,10 @@ impl Conn {
         r
     }
 
-    /// n바이트를 꺼내 갔어요(또는 버렸어요). 많이 꺼냈으면 상대에게 자리가 났다고 알려요.
+    /// n바이트를 꺼내 갔어요(또는 버렸어요). 버퍼의 1/4만큼 꺼냈으면 상대에게 자리가 났다고 알려요.
     fn consumed(&self, st: &mut St, n: usize, kick: &mut Option<Kick>) {
         st.fwd_cnt = st.fwd_cnt.wrapping_add(n as u32);
-        if st.phase == Phase::Open && st.fwd_cnt.wrapping_sub(st.last_fwd) >= CREDIT_STEP {
+        if st.phase == Phase::Open && st.fwd_cnt.wrapping_sub(st.last_fwd) >= self.alloc / 4 {
             st.pend |= P_CREDIT;
             self.flush(st, kick);
         }
@@ -395,35 +421,38 @@ impl Conn {
 
     fn shut(&self, recv: bool, send: bool) {
         let mut kick = None;
+        let mut left = VecDeque::new();
         {
             let mut st = self.st.lock();
             st.no_recv |= recv;
             st.no_send |= send;
             if recv {
                 // 남은 것은 아무도 읽지 않아요. 상대가 막혀 있지 않게 꺼내 간 것으로 쳐요.
-                let n = st.rx.len();
-                st.rx = VecDeque::new();
-                self.consumed(&mut st, n, &mut kick);
+                left = core::mem::take(&mut st.rx);
+                self.consumed(&mut st, left.len(), &mut kick);
             }
             if st.phase == Phase::Open {
                 st.pend |= P_SHUT;
                 self.flush(&mut st, &mut kick);
             }
         }
+        drop(left); // 큰 버퍼는 락 밖에서 돌려줘요.
         if let Some(k) = kick {
             k.send();
         }
         wake(self.id);
     }
 
-    /// 연결을 닫아요. 이미 보낸 것은 상대에게 가요.
+    /// 연결을 닫아요. 이미 보낸 것은 상대에게 가요. 잠들지 않아요(나머지는 vsock 태스크가 해요).
+    /// 커널 연결(KListener::accept)은 다 쓰면 꼭 불러야 해요. Arc를 버리기만 하면 표에 남아요.
     pub fn close(&self) {
         let mut kick = None;
+        let left;
         let abort = {
             let mut st = self.st.lock();
             st.no_recv = true;
             st.no_send = true;
-            st.rx = VecDeque::new();
+            left = core::mem::take(&mut st.rx);
             match st.phase {
                 Phase::Open => {
                     st.phase = Phase::Closing;
@@ -440,6 +469,7 @@ impl Conn {
                 Phase::Closing | Phase::Dead => false,
             }
         };
+        drop(left);
         if abort {
             detach(self);
             send_rst(self.key, TYPE_STREAM, &mut kick);
@@ -570,15 +600,20 @@ impl Conn {
     /// 데이터 n바이트를 받아 둬요. 상대가 약속을 어겼거나 메모리가 없으면 false(끊어요).
     fn store(&self, st: &mut St, n: usize, raw: &RxPacket, out: &mut Out) -> bool {
         // 머리의 길이가 진짜 온 길이보다 크거나, 보내기를 닫은 뒤에 보냈거나, 알려 준 자리보다 많이 보냈어요.
-        if n > raw.len || st.peer_no_send || st.rx.len() + n > BUF_ALLOC as usize {
+        if n > raw.len || st.peer_no_send || st.rx.len() + n > self.alloc as usize {
             return false;
         }
         if st.no_recv {
             self.consumed(st, n, &mut out.kick);
             return true;
         }
-        if st.rx.try_reserve(n).is_err() {
-            return false;
+        let need = st.rx.len() + n;
+        if need > st.rx.capacity() {
+            // 두 배씩, 약속한 크기까지만 늘려요. 빈 메모리가 바닥이면 커널 힙의 마지막 몫을 쓰지 않고 이 연결을 끊어요.
+            let want = need.next_power_of_two().min(self.alloc as usize);
+            if !self.kernel && crate::memory::free_frames() < LOW_FRAMES || st.rx.try_reserve_exact(want - st.rx.len()).is_err() {
+                return false;
+            }
         }
         raw.append_to(&mut st.rx, n);
         true
@@ -718,7 +753,7 @@ fn detach(c: &Conn) {
 /// 연결 없이 RST를 보내요. 자리가 없으면 미뤄 둬요.
 fn send_rst(key: Key, ty: u16, kick: &mut Option<Kick>) {
     RSTS.fetch_add(1, Ordering::Relaxed);
-    let h = header(key, ty, OP_RST, 0, 0, 0);
+    let h = header(key, ty, OP_RST, 0, 0, 0, 0);
     let mut stray = STRAY.lock();
     if stray.is_empty() {
         if let Ok(k) = dev::send(&h, &[], true) {
@@ -1031,6 +1066,7 @@ pub fn start() {
     if !present() {
         return;
     }
+    PROMISE_MAX.store(crate::memory::free_frames() * 4096 / 4, Ordering::Relaxed);
     let irq = dev::start_irq();
     match scheduler::spawn_kernel("vsock", vsock_task, irq as usize) {
         Some(id) => TASK.store(id, Ordering::Relaxed),

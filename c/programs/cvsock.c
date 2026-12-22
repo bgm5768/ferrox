@@ -7,7 +7,7 @@
  *   cvsock nonblock PORT       논블로킹 connect, SO_ERROR, EAGAIN (PORT+1은 아무도 안 기다려야 해요)
  *   cvsock api PORT            PEEK, FIONREAD, sendmsg/recvmsg, 이름, 옵션, 시간 제한, 반만 닫기, SIGPIPE
  *   cvsock many PORT SEQ PAR   SEQ번 차례로, 그다음 PAR개를 한꺼번에
- *   cvsock hold PORT N         연결을 N개까지 열어 보고 몇 개에서 어떤 errno가 났는지 찍기
+ *   cvsock hold PORT N [SECS]  연결을 N개까지 열어 보고 몇 개에서 어떤 errno가 났는지 찍기(SECS초 쥐고 있기)
  *   cvsock idle PORT SECS      접속을 받기만 하고 SECS초 동안 읽지 않다가, 그때까지 온 바이트 수를 찍기
  *   cvsock denied PORT         정책(sandbox) 안에서: connect, bind, listen이 모두 막히는지
  *   cvsock abuse PORT          엉터리 인자와 주소, 여러 스레드가 한 소켓을 동시에 쓰고 닫기(커널이 멈추면 안 돼요)
@@ -297,6 +297,7 @@ static void t_nonblock(uint32_t port) {
 }
 
 static void on_pipe(int sig) { (void)sig; }
+static void on_alarm(int sig) { (void)sig; }
 
 static void t_api(uint32_t port) {
     int s = dial(port), v = 0;
@@ -341,6 +342,12 @@ static void t_api(uint32_t port) {
     check(t > 0.25 && t < 2, "it waited about that long");
     n = sizeof back;
     check(getsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &back, &n) == 0 && back.tv_usec == 300000, "SO_RCVTIMEO reads back");
+    struct sigaction sa = {.sa_handler = on_alarm};
+    sigaction(SIGALRM, &sa, NULL);
+    tv = (struct timeval){0, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setitimer(ITIMER_REAL, &(struct itimerval){{0, 0}, {0, 200000}}, NULL);
+    expect(recv(s, b, 1, 0), EINTR, "recv interrupted by a signal");
     tv = (struct timeval){-1, 1};
     expect(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv), 0, "SO_RCVTIMEO -1 s means forever");
     tv = (struct timeval){0x7fffffffffffffff, 999999};
@@ -412,7 +419,7 @@ static void t_many(uint32_t port, int seq, int par) {
 }
 
 /* 연결을 할 수 있는 만큼 열어 봐요(프로세스마다 파일 번호 한도가 있어 여러 프로세스로 나눠요). */
-static void t_hold(uint32_t port, int want) {
+static void t_hold(uint32_t port, int want, int secs) {
     int per = 40, total = 0, last = 0, up[2], go[2];
     if (pipe(up) || pipe(go)) return;
     int kids = (want + per - 1) / per;
@@ -436,6 +443,7 @@ static void t_hold(uint32_t port, int want) {
     }
     printf("  held %d connections, last error: %s\n", total, last ? strerror(last) : "none");
     fflush(stdout);
+    sleep(secs);
     close(go[1]);
     while (wait(NULL) > 0) {}
     check(total == want || last == ENOMEM, "limit is an error, not a crash");
@@ -615,7 +623,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(cmd, "nonblock")) t_nonblock(port);
     else if (!strcmp(cmd, "api")) t_api(port);
     else if (!strcmp(cmd, "many")) t_many(port, argc > 3 ? atoi(argv[3]) : 100, argc > 4 ? atoi(argv[4]) : 32);
-    else if (!strcmp(cmd, "hold")) t_hold(port, argc > 3 ? atoi(argv[3]) : 600);
+    else if (!strcmp(cmd, "hold")) t_hold(port, argc > 3 ? atoi(argv[3]) : 600, argc > 4 ? atoi(argv[4]) : 0);
     else if (!strcmp(cmd, "idle")) t_idle(port, argc > 3 ? atoi(argv[3]) : 3);
     else if (!strcmp(cmd, "denied")) t_denied(port);
     else if (!strcmp(cmd, "abuse")) t_abuse(port);
