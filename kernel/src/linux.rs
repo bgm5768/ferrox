@@ -821,7 +821,7 @@ pub(crate) fn c_string(ptr: u64, max: usize) -> Result<Vec<u8>, SysError> {
     let mut out = Vec::new();
     let mut at = ptr;
     loop {
-        let page_end = (at | (PAGE_SIZE - 1)) + 1;
+        let page_end = (at | (PAGE_SIZE - 1)).checked_add(1).ok_or(SysError::Fault)?; // 맨 끝 페이지면 넘쳐요.
         let chunk = syscall::user_bytes(at, page_end - at)?;
         if let Some(i) = chunk.iter().position(|&b| b == 0) {
             out.extend_from_slice(&chunk[..i]);
@@ -937,7 +937,7 @@ pub(crate) fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
         Handle::File { .. } if !syscall::file(fd)?.readable() => Err(SysError::BadFd), // (48단계) O_WRONLY, O_PATH
         Handle::File { file, .. } => chunked(ptr, len, |p, n| {
             let buf = syscall::user_bytes_mut(p, n)?;
-            vfs::read(file.clone(), (offset + (p - ptr)) as usize, buf).map(|n| n as u64)
+            vfs::read(file.clone(), offset.saturating_add(p - ptr) as usize, buf).map(|n| n as u64)
         }),
         Handle::Dir { .. } => Err(SysError::IsDir),
         _ => Err(SysError::Spipe),
@@ -948,7 +948,7 @@ pub(crate) fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult 
     match syscall::handle(fd)? {
         Handle::File { file, writable: true } => chunked(ptr, len, |p, n| {
             let bytes = syscall::user_bytes(p, n)?;
-            let at = offset + (p - ptr);
+            let at = offset.saturating_add(p - ptr);
             let room = crate::rlimit::file_room(at, n)? as usize; // (33단계) RLIMIT_FSIZE
             vfs::write(file.clone(), at as usize, &bytes[..room]).map(|n| n as u64)
         }),
@@ -1665,11 +1665,16 @@ fn sys_select(nfds: u64, r: u64, w: u64, e: u64, timeout: u64) -> SysResult {
     let ticks = if timeout == 0 {
         None
     } else {
-        let b = syscall::user_bytes(timeout, 16)?;
-        if (i64::from_le_bytes(b[0..8].try_into().unwrap())) < 0 {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(syscall::user_bytes(timeout, 16)?);
+        // 리눅스의 select는 100만 마이크로초 이상도 초로 바꿔 받아 줘요.
+        let (sec, usec) = (i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap()));
+        if sec < 0 || usec < 0 {
             return Err(SysError::Invalid);
         }
-        Some(read_timeval_ticks(b))
+        b[0..8].copy_from_slice(&sec.saturating_add(usec / 1_000_000).to_le_bytes());
+        b[8..16].copy_from_slice(&(usec % 1_000_000).to_le_bytes());
+        Some(read_timeval_ticks(&b)?)
     };
     let result = do_select(nfds, [r, w, e], deadline_after_ticks(ticks));
     if timeout != 0 && result == Ok(0) {
@@ -1789,6 +1794,10 @@ pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option
 /// read_only: 쓸 수 없는 번호로 붙여요. MAP_SHARED면 mprotect로도 쓰기를 못 켜요(48단계).
 fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64, read_only: bool) -> SysResult {
     let len = vm::page_up(len);
+    if len > USER_END {
+        return Err(SysError::NoMemory); // (48단계) 뒤의 주소 계산이 넘치지 않게
+    }
+    offset.checked_add(len).ok_or(SysError::Overflow)?;
     let shared = flags & MAP_SHARED != 0;
     let anonymous = file.is_none();
     // 같이 쓰는 매핑: 익명이거나 램디스크 파일
@@ -2033,7 +2042,7 @@ fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64) -> SysResult {
         let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let nsec = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let tick = 1_000_000_000 / pic::TIMER_HZ as u64;
-        crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + (sec * 1_000_000_000 + nsec).div_ceil(tick)
+        crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + sec.saturating_mul(1_000_000_000).saturating_add(nsec).div_ceil(tick)
     } else {
         u64::MAX
     };
@@ -2128,15 +2137,19 @@ fn sys_alarm(secs: u64) -> u64 {
 
 fn itimerval(interval_ticks: u64, value_ticks: u64) -> [u8; 32] {
     let mut b = [0u8; 32];
-    b[0..16].copy_from_slice(&timeval(interval_ticks * TICK_NS));
-    b[16..32].copy_from_slice(&timeval(value_ticks * TICK_NS));
+    b[0..16].copy_from_slice(&timeval(interval_ticks.saturating_mul(TICK_NS)));
+    b[16..32].copy_from_slice(&timeval(value_ticks.saturating_mul(TICK_NS)));
     b
 }
 
-fn read_timeval_ticks(b: &[u8]) -> u64 {
+/// (48단계) 음수나 100만 마이크로초 이상이면 EINVAL(전에는 큰 값에서 셈이 넘쳤어요).
+fn read_timeval_ticks(b: &[u8]) -> Result<u64, SysError> {
     let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
     let usec = u64::from_le_bytes(b[8..16].try_into().unwrap());
-    (sec.saturating_mul(1_000_000_000) + usec * 1000).div_ceil(TICK_NS)
+    if sec as i64 <= -1 || usec >= 1_000_000 {
+        return Err(SysError::Invalid);
+    }
+    Ok(sec.saturating_mul(1_000_000_000).saturating_add(usec * 1000).div_ceil(TICK_NS))
 }
 
 /// getitimer/setitimer: ITIMER_REAL(0)만 돼요(벽시계 시간으로 SIGALRM).
@@ -2159,11 +2172,11 @@ fn sys_setitimer(which: u64, new: u64, old: u64) -> SysResult {
     }
     if new != 0 {
         let b = syscall::user_bytes(new, 32)?;
-        let interval = read_timeval_ticks(&b[0..16]);
-        let value = read_timeval_ticks(&b[16..32]);
+        let interval = read_timeval_ticks(&b[0..16])?;
+        let value = read_timeval_ticks(&b[16..32])?;
         let now = now_tick();
         scheduler::with_current(|t| {
-            t.alarm_at = if value == 0 { 0 } else { now + value };
+            t.alarm_at = if value == 0 { 0 } else { now.saturating_add(value) };
             scheduler::note_deadline(t.alarm_at);
             t.alarm_interval = interval;
         });
@@ -2648,7 +2661,7 @@ fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) 
                 if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
                     return Err(SysError::Invalid);
                 }
-                let mut ns = sec as u64 * 1_000_000_000 + nsec as u64;
+                let mut ns = (sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64);
                 if cmd == 9 {
                     // WAIT_BITSET: 절대 시각(CLOCK_MONOTONIC, 또는 FUTEX_CLOCK_REALTIME이면 벽시계)
                     let now = if op & FUTEX_CLOCK_REALTIME != 0 { crate::clock::now_ns() } else { crate::clock::uptime_ns() };
@@ -2895,7 +2908,7 @@ fn sys_nanosleep(req: u64, flags: u64, clock: u64, rem: u64) -> SysResult {
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(SysError::Invalid);
     }
-    let mut ns = sec as u64 * 1_000_000_000 + nsec as u64;
+    let mut ns = (sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64);
     if flags & 1 != 0 {
         let now = if clock == 0 { crate::clock::now_ns() } else { crate::clock::uptime_ns() };
         ns = ns.saturating_sub(now);

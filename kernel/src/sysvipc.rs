@@ -526,7 +526,7 @@ pub fn semop(id: u64, sops: u64, nsops: u64, timeout_ns: Option<u64>) -> SysResu
         .map(|c| (u16::from_le_bytes([c[0], c[1]]) as usize, i16::from_le_bytes([c[2], c[3]]), u16::from_le_bytes([c[4], c[5]])))
         .collect();
     let alter = ops.iter().any(|o| o.1 != 0);
-    let deadline = timeout_ns.map(|ns| crate::anonfd::now_tick() + crate::anonfd::ns_to_ticks(ns));
+    let deadline = timeout_ns.map(|ns| crate::anonfd::now_tick().saturating_add(crate::anonfd::ns_to_ticks(ns)));
     let me = scheduler::current_tgid() as u32;
     loop {
         let seq = scheduler::poll_seq();

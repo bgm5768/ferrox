@@ -157,6 +157,12 @@ pub enum SysError {
     // 34단계: System V IPC
     IdRemoved = 43,
     NoMsg = 42,
+    // 48단계: 확장 속성, 파일 잠금, ptrace, 잡다한 호환
+    Deadlock = 35,
+    NoLock = 37,
+    NoData = 61,
+    Overflow = 75,
+    Users = 87,
 }
 
 pub(crate) type SysResult = Result<u64, SysError>;
@@ -764,6 +770,9 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
     if uid != 0 && nproc != crate::rlimit::INFINITY && scheduler::processes_of(uid) as u64 >= nproc {
         return Err(SysError::Again);
     }
+    if tls.is_some_and(|t| t >= USER_END) {
+        return Err(SysError::Perm); // (48단계) arch_prctl(ARCH_SET_FS)와 같은 규칙
+    }
     let parent_l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
     // (33단계) 프레임이 모자라면 리눅스처럼 OOM 처리를 불러요. 막 끝난 프로세스의 메모리가 아직
     // 정리되기 전이면 잠깐 기다렸다 다시 해 봐요(기다리는 셸이 그 사이에 fork하다 실패하지 않게요).
@@ -843,6 +852,9 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
 pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: Option<u64>) -> SysResult {
     use crate::linux::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID};
     const CLONE_FILES: u64 = 0x400;
+    if tls.is_some_and(|t| t >= USER_END) {
+        return Err(SysError::Perm); // (48단계) arch_prctl(ARCH_SET_FS)와 같은 규칙
+    }
     let mut child_regs = *regs;
     child_regs.rax = 0;
     child_regs.rsp = stack;

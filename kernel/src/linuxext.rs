@@ -438,7 +438,7 @@ fn vec_io(fd: u64, iov: u64, count: u64, offset: i64, flags: u64, write: bool) -
         if len == 0 {
             continue;
         }
-        let at = offset as u64 + total;
+        let at = (offset as u64).saturating_add(total);
         let r = if write { crate::linux::sys_pwrite(fd, base, len, at) } else { crate::linux::sys_pread(fd, base, len, at) };
         let n = match r {
             Ok(n) => n,
@@ -485,7 +485,7 @@ fn copy_file_range(fd_in: u64, off_in: u64, fd_out: u64, off_out: u64, len: u64,
         return Err(SysError::Invalid);
     }
     // 같은 파일에서 겹치는 범위는 안 돼요(리눅스도 EINVAL).
-    if src == dst && pin < pout + len && pout < pin + len {
+    if src == dst && pin < pout.saturating_add(len) && pout < pin.saturating_add(len) {
         return Err(SysError::Invalid);
     }
     let mut buf = alloc::vec![0u8; 64 * 1024];

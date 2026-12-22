@@ -745,8 +745,12 @@ pub fn sys_utimes(dirfd: i64, ptr: u64, times: u64) -> SysResult {
         let now = Time::now();
         return vfs::set_times(id, Some(now), Some(now), true).map(|_| 0);
     }
-    let a = Time { sec: read_u64_at(times, 0)? as i64, nsec: (read_u64_at(times, 8)? * 1000) as u32 };
-    let m = Time { sec: read_u64_at(times, 16)? as i64, nsec: (read_u64_at(times, 24)? * 1000) as u32 };
+    let (au, mu) = (read_u64_at(times, 8)?, read_u64_at(times, 24)?);
+    if au >= 1_000_000 || mu >= 1_000_000 {
+        return Err(SysError::Invalid); // (48단계)
+    }
+    let a = Time { sec: read_u64_at(times, 0)? as i64, nsec: (au * 1000) as u32 };
+    let m = Time { sec: read_u64_at(times, 16)? as i64, nsec: (mu * 1000) as u32 };
     vfs::set_times(id, Some(a), Some(m), false).map(|_| 0)
 }
 

@@ -139,16 +139,16 @@ impl TimerFd {
         let now = self.now();
         if st.next != 0 && now >= st.next {
             if st.interval != 0 {
-                let n = 1 + (now - st.next) / st.interval;
+                let n = ((now - st.next) / st.interval).saturating_add(1);
                 st.expired = st.expired.saturating_add(n);
-                st.next += n * st.interval;
+                st.next = st.next.saturating_add(n.saturating_mul(st.interval));
             } else {
                 st.expired = st.expired.saturating_add(1);
                 st.next = 0;
             }
         }
         if st.next != 0 {
-            let tick = now_tick() + ns_to_ticks(st.next - now).max(1);
+            let tick = now_tick().saturating_add(ns_to_ticks(st.next.saturating_sub(now)).max(1));
             if st.armed_tick != tick {
                 st.armed_tick = tick;
                 wake_at(tick, self.id);
@@ -170,7 +170,7 @@ impl TimerFd {
             } else if abs {
                 value_ns.max(1)
             } else {
-                self.now() + value_ns
+                self.now().saturating_add(value_ns)
             };
             if st.next == 0 {
                 st.interval = 0;
