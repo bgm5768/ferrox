@@ -594,6 +594,40 @@ extern "x86-interrupt" fn nic_handler(_frame: InterruptStackFrame) {
     scheduler::preempt_idle();
 }
 
+/// (53단계) vsock 장치: PCI면 MSI-X(이 번호), virtio-mmio면 옛 IRQ 선(PIC이나 I/O APIC)이에요.
+/// 0x60~0x67은 virtio-net 받기 줄이 써요.
+pub const VSOCK_MSIX_VECTOR: u8 = 0x68;
+static VSOCK_IRQ_VECTOR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub fn set_vsock_msix() {
+    without_interrupts(|| unsafe {
+        let idt = &mut *(&raw mut IDT);
+        idt[VSOCK_MSIX_VECTOR as usize] = IdtEntry::new(vsock_msix_handler as *const () as u64, 0);
+    });
+}
+
+pub fn set_vsock_irq(irq: u8) {
+    let vector = pic::PIC1_OFFSET + irq;
+    VSOCK_IRQ_VECTOR.store(vector, Ordering::Relaxed);
+    without_interrupts(|| unsafe {
+        let idt = &mut *(&raw mut IDT);
+        idt[vector as usize] = IdtEntry::new(vsock_irq_handler as *const () as u64, 0);
+    });
+    pic::unmask(irq);
+}
+
+extern "x86-interrupt" fn vsock_msix_handler(_frame: InterruptStackFrame) {
+    crate::apic::eoi();
+    crate::vsock::on_interrupt();
+    scheduler::preempt_idle();
+}
+
+extern "x86-interrupt" fn vsock_irq_handler(_frame: InterruptStackFrame) {
+    crate::vsock::on_interrupt();
+    pic::end_of_interrupt(VSOCK_IRQ_VECTOR.load(Ordering::Relaxed));
+    scheduler::preempt_idle();
+}
+
 /// (23단계) 시리얼(COM1, IRQ 4)로 들어온 글자를 키보드 글자처럼 터미널에 넘겨요.
 /// microVM(Firecracker, QEMU microvm)에는 키보드가 없어서 시리얼이 유일한 입력이에요.
 pub fn enable_serial_input() {

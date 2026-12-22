@@ -434,6 +434,12 @@ pub fn check_abstract(name: &[u8]) -> Result<(), SysError> {
     Err(deny(&l, l.inner(), "connect", &alloc::format!("unix:@{}", String::from_utf8_lossy(name))))
 }
 
+/// (53단계) vsock은 VM 밖(호스트)으로 가는 길이라 정책 안에서는 connect, listen, 포트를 정한 bind를 모두 막아요.
+pub fn check_vsock(what: &str, cid: u32, port: u32) -> Result<(), SysError> {
+    let Some(l) = current() else { return Ok(()) };
+    Err(deny(&l, l.inner(), "vsock", &alloc::format!("{} {}", what, crate::vsock::addr_text(cid, port))))
+}
+
 /// 우리 OS 자체 시스템 호출(int 0x80) 가운데 정책 안에서도 되는 것
 pub fn native_allowed(number: u64) -> Result<(), SysError> {
     use crate::syscall::nr;

@@ -419,10 +419,11 @@ fn audit_before(number: u64, regs: &Registers) -> Option<crate::audit::Pending> 
             return Some(Pending { ev: "listen", fields: f, post: Post::Listen(a) });
         }
         nr::ACCEPT | nr::ACCEPT4 => {
-            if socket::audit_proto(a)? != "tcp" {
+            let proto = socket::audit_proto(a)?;
+            if !matches!(proto, "tcp" | "vsock") {
                 return None;
             }
-            field(&mut f, "proto", "tcp");
+            field(&mut f, "proto", proto);
             return Some(Pending { ev: "accept", fields: f, post: Post::Accept });
         }
         // 주소를 붙여 보내는 UDP·ICMP: 이 소켓에서 상대가 바뀔 때만 적어요(DNS 질문 하나하나를 다 적지는 않아요).
@@ -1386,6 +1387,10 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
         }
         // (36단계) /dev/rtc0: hwclock이 쓰는 날짜·시각 읽기와 쓰기
         _ if matches!(h, Handle::File { file: vfs::FileId::Dev(vfs::DEV_RTC), .. }) => rtc_ioctl(request, arg),
+        // (53단계) /dev/vsock의 IOCTL_VM_SOCKETS_GET_LOCAL_CID
+        _ if matches!(h, Handle::File { file: vfs::FileId::Dev(vfs::DEV_VSOCK), .. }) && request == 0x7b9 => {
+            write_user(arg, &crate::vsock::local_cid().to_le_bytes()).map(|_| 0)
+        }
         // (19단계) 소켓의 장치 ioctl(ifconfig, route)
         _ if matches!(h, Handle::Socket(_)) => crate::netif::ioctl(request, arg).unwrap_or(Err(SysError::NotTty)),
         _ => Err(SysError::NotTty),

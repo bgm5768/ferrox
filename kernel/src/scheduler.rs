@@ -1617,7 +1617,11 @@ pub fn wait_for_nic(until: u64, ready: impl Fn() -> bool) {
 
 /// 네트워크 카드 인터럽트가 불러요: 자고 있는 net 태스크를 깨워요.
 pub fn wake_net_task() {
-    let id = NET_TASK.load(Ordering::Relaxed);
+    wake_nic_waiter(NET_TASK.load(Ordering::Relaxed));
+}
+
+/// (53단계) wait_for_nic으로 자는 커널 태스크 하나를 깨워요(net 태스크, vsock 태스크).
+pub fn wake_nic_waiter(id: u64) {
     if id == 0 {
         return;
     }

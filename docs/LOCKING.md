@@ -28,6 +28,9 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 35 | accept-queue | 듣는 소켓 하나의 accept 대기열 | `net/tcp.rs` |
 | 36 | arp | ARP 표(IP → MAC), 답을 기다리는 패킷 | `net/arp.rs` |
 | 38 | loopback | 나에게 보낸 프레임(127.0.0.1, 내 IP) | `net/mod.rs` |
+| 39 | vsock | (53단계) AF_VSOCK 소켓 하나(묶은 포트, 역할, 시간 제한) | `vsock.rs` |
+| 40 | vsock-table | (53단계) vsock 연결 표, 듣는 포트, 묶인 포트 | `vsock.rs` |
+| 41 | vsock-conn | (53단계) vsock 연결 하나(받기 버퍼, credit), 듣는 소켓 하나의 accept 줄, 미뤄 둔 RST | `vsock.rs` |
 | 50 | scheduler | 태스크 목록, 잠든 이유(state), 시그널, 좀비 | `scheduler.rs` |
 | 51 | runqueue | CPU 하나의 실행 대기열(줄, 지금 태스크, 시간 조각), 태스크의 `on_rq` | `scheduler.rs` |
 | 52 | fd-table | 프로세스의 열린 파일 표 | `task.rs` |
@@ -40,6 +43,7 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 71 | nic-rx | e1000 받기 링 | `e1000.rs` |
 | 70 | vnet-tx | (18단계) virtio-net 보내기 대기열 하나(대기열마다 락 하나) | `virtio_net.rs` |
 | 71 | vnet-rx | (18단계) virtio-net 받기 대기열 하나(대기열마다 락 하나) | `virtio_net.rs` |
+| 72 | vsock-dev | (53단계) virtio-vsock 줄 하나(받기, 보내기, 알림)와 장치 레지스터 | `virtio_vsock.rs` |
 | 90 | heap | 커널 힙(`Vec`, `Box`)의 큰 빈 조각 목록. (18단계) 2 KiB 이하는 CPU별 바구니에서 락 없이 나가요(9절) | `allocator.rs` |
 
 규칙 몇 가지:

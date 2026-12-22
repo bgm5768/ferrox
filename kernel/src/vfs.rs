@@ -1660,6 +1660,8 @@ pub const DEV_PTS_BASE: u16 = 0x4000;
 /// (36단계) /dev/rtc0(배터리 시계)와 그리로 가는 링크 /dev/rtc. RTC가 있는 기계에서만 보여요.
 pub const DEV_RTC: u16 = 15;
 const DEV_RTC_LINK: u16 = 16;
+/// (53단계) /dev/vsock: ioctl로 이 VM의 CID를 물어요. vsock 장치가 있을 때만 보여요.
+pub const DEV_VSOCK: u16 = 17;
 /// (36단계) RTC의 장치 번호(252:0)
 pub const RTC_DEVNO: u64 = 252 << 8;
 /// (36단계) /sys의 장치 번호(stat의 st_dev)
@@ -1714,11 +1716,12 @@ const DEV_TABLE: &[(u16, &str, u32, u64)] = &[
     (DEV_LOG, "log", S_IFLNK | 0o777, 0),
     (DEV_RTC, "rtc0", S_IFCHR | 0o600, RTC_DEVNO),
     (DEV_RTC_LINK, "rtc", S_IFLNK | 0o777, 0),
+    (DEV_VSOCK, "vsock", S_IFCHR | 0o666, 0xa79),
 ];
 
 /// (36단계) 표에 있어도 지금 기계에 없는 장치(RTC가 없으면 rtc0, rtc)
 fn dev_hidden(d: u16) -> bool {
-    matches!(d, DEV_RTC | DEV_RTC_LINK) && !crate::clock::rtc_present()
+    matches!(d, DEV_RTC | DEV_RTC_LINK) && !crate::clock::rtc_present() || d == DEV_VSOCK && !crate::vsock::present()
 }
 
 /// 터미널 장치인가요? (열면 키보드+화면 핸들이 돼요)
