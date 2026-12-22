@@ -50,6 +50,13 @@ def die_with_parent():
     return setup
 
 
+def write_all(f, data):
+    """디스크가 거의 찼을 때 일부만 쓰이는 일이 있어서, 다 쓰거나 오류가 날 때까지 써요."""
+    data = memoryview(data)
+    while data:
+        data = data[f.write(data):]
+
+
 class ConsoleLog:
     """콘솔 글을 적는 파일. 다 차면 .1로 넘기고 새로 시작해요(가장 많아야 한도의 두 배)."""
 
@@ -68,7 +75,7 @@ class ConsoleLog:
             os.replace(self.path, self.path + ".1")
             self.f = self._open()
             self.size = 0
-        self.f.write(data)
+        write_all(self.f, data)
         self.size += len(data)
 
 
@@ -158,7 +165,10 @@ class AuditLog:
                 self._drop()
                 return self._retry()
             self.head = None
-            self.sock.send(proto.audit_request(self.next, 0, follow=self.done is None))
+            try:
+                self.sock.send(proto.audit_request(self.next, 0, follow=self.done is None))
+            except OSError:
+                pass                        # 자리가 없어 벌써 끊었어요. 까닭은 다음 읽기에 있어요.
             if not data:
                 return
         self.delay = 0.01
@@ -205,13 +215,16 @@ class AuditLog:
             # 기록을 버리느니 VM을 꺼요. 안 그러면 게스트가 기록을 넘치게 해서 숨을 수 있어요.
             out = []
             self._host(out, ev="log-full", limit=self.limit)
-            self.f.write(out[0])
+            try:
+                write_all(self.f, out[0])
+            except OSError:
+                pass
             self.closed = True
             self._drop()
             return self.full("the audit log reached its limit (%d MiB)" % (self.limit >> 20))
         try:
-            self.f.write(data)
-        except OSError as e:
+            write_all(self.f, data)
+        except OSError as e:                # 호스트 디스크가 찼어요. 기록 없이 도는 VM은 두지 않아요.
             self.closed = True
             self._drop()
             return self.full("cannot write the audit log: %s" % e.strerror)
@@ -248,7 +261,7 @@ class Supervisor:
         self.persist = False
         self.stopping = False
         self.dir = None
-        self.sig_r = None
+        self.was_active = False
 
     # ---- 부른 쪽과의 통로
 
@@ -351,7 +364,8 @@ class Supervisor:
 
     def _active(self, on):
         self.audit.want(on)
-        if on:
+        if on and not self.was_active:
+            self.was_active = True          # 게스트가 장치를 껐다 켰다 해도 소식은 한 번만
             self.tell(ev="active")
 
     # ---- 도는 동안

@@ -162,9 +162,13 @@ class FakeKernel:
                         break
                     p.stdin.write(d)
                     p.stdin.flush()
-                p.stdin.close()
             except OSError:
                 pass
+            finally:
+                try:
+                    p.stdin.close()
+                except OSError:
+                    pass
 
         if p.stdin:
             threading.Thread(target=feeder, daemon=True).start()

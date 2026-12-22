@@ -397,6 +397,31 @@ class Supervised(WithDirs):
         with self.assertRaises(ferrox.VMError):     # 있는 파일은 덮어쓰지 않아요
             ferrox.VM.start(audit_log=log)
 
+    def test_audit_log_when_busy(self):
+        """끌 때 기록 읽기 자리가 차 있어도(4개) 자리가 나면 마저 받아요."""
+        log = self.dir + "/busy.jsonl"
+        with ferrox.VM.start(audit_log=log) as vm:
+            socks = [proto.connect_uds(vm.uds, 1001) for _ in range(3)]
+            for s in socks:
+                s.sendall(proto.audit_request(0, 0, True))
+                s.recv(10)
+            vm.run(["true"], audit=False)
+        with open(log) as f:
+            lines = [json.loads(x) for x in f]
+        self.assertEqual((lines[-1]["ev"], lines[-1]["complete"], lines[-1]["next"]), ("end", True, 3), lines)
+        for s in socks:
+            s.close()
+
+    def test_disk_full(self):
+        """기록을 적을 디스크가 차면 VM을 꺼요."""
+        with ferrox.VM.start() as vm:
+            import resource
+            resource.prlimit(vm.pid, resource.RLIMIT_FSIZE, (3000, 3000))
+            with self.assertRaises(ferrox.VMError):
+                for _ in range(100):
+                    vm.run(["true"], audit=False)
+            self.assertIn("cannot write the audit log", str(vm._dead("")))
+
     def test_audit_limit(self):
         with ferrox.VM.start(audit_limit=20000) as vm:
             with self.assertRaises(ferrox.VMError) as c:
