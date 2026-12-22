@@ -473,6 +473,9 @@ fn copy_file_range(fd_in: u64, off_in: u64, fd_out: u64, off_out: u64, len: u64,
         Handle::Dir { .. } => return Err(SysError::IsDir),
         _ => return Err(SysError::Invalid),
     };
+    if !fin.readable() {
+        return Err(SysError::BadFd); // (48단계) O_WRONLY, O_PATH
+    }
     if fout.flags.load(Ordering::Relaxed) & 0x400 != 0 {
         return Err(SysError::BadFd); // O_APPEND
     }

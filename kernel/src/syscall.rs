@@ -527,6 +527,9 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             t.master_read(buf, nonblock)
         }
         Handle::File { file, .. } => {
+            if !open.readable() {
+                return Err(SysError::BadFd); // (48단계) O_WRONLY, O_PATH
+            }
             let offset = open.offset.load(Ordering::Relaxed);
             drop(open);
             let n = vfs::read(file, offset, buf)?;
