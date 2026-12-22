@@ -553,7 +553,7 @@ class VM:
     # ---------------------------------------------------------------- 명령
 
     def popen(self, argv, *, user=None, cwd=None, env=None, stdin=None, timeout=None, policy=None, policy_name=None, kill_left=False):
-        """명령을 시작하고 Process를 돌려줘요. 인자는 run()과 같아요. stdin=PIPE면 p.write()로 넣어요."""
+        """명령을 시작하고 Process를 돌려줘요(시작하지 못하면 바로 CommandError). 인자는 run()과 같아요. stdin=PIPE면 p.write()로 넣어요."""
         texts = [] if policy is None else [policy_text(p) for p in (policy if isinstance(policy, (list, tuple)) else [policy])]
         names = [] if policy_name is None else list(policy_name) if isinstance(policy_name, (list, tuple)) else [policy_name]
         flags = (proto.FLAG_STDIN if stdin is not None else 0) | (proto.FLAG_KILL_LEFT if kill_left else 0)
@@ -563,7 +563,14 @@ class VM:
         except proto.NotReady as e:
             self._check()
             raise self._dead(str(e)) from None
-        return Process(self, s, req, stdin, timeout)
+        p = Process(self, s, req, stdin, timeout)
+        try:
+            while p.job is None:
+                p._step(None)
+        except BaseException:
+            p.close()
+            raise
+        return p
 
     def run(self, argv, *, user=None, cwd=None, env=None, stdin=None, timeout=None, policy=None, policy_name=None, max_output=MAX_OUTPUT,
             audit=True, on_stdout=None, on_stderr=None, kill_left=False):

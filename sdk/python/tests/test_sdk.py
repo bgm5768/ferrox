@@ -273,8 +273,6 @@ class Commands(WithDirs):
             p.signal(15)
             self.assertEqual(p.wait().signal, 15)
         with self.vm.popen(["sleep", "20"]) as p:       # 버리면 게스트가 작업을 죽여요
-            while p.job is None:
-                p._step(1)
             pid = p.pid
         wait_for(lambda: not alive(pid), "job was not killed")
 

@@ -3,6 +3,7 @@
 
     python3 tools/vsock_tests.py              microvm(virtio-mmio)과 pc(PCI) 둘 다
     python3 tools/vsock_tests.py microvm      하나만
+    python3 tools/vsock_tests.py --image test 시험판으로(MYOS_TEST_IMAGE=1 cargo build): 게스트 프로그램(cvsock)의 vsock까지
     python3 tools/vsock_tests.py --bench      숫자만 재기(켜는 시간, 명령 하나의 시간, 속도)
 
 필요한 것: QEMU, 파이썬 3.10+, `cargo build`로 만든 이미지(또는 FERROX_KERNEL, FERROX_INITRD).
@@ -27,7 +28,7 @@ SDK = os.path.join(ROOT, "sdk", "python")
 sys.path.insert(0, SDK)
 
 import ferrox  # noqa: E402
-from ferrox import proto, state  # noqa: E402
+from ferrox import images, proto, state  # noqa: E402
 from ferrox.vhost_vsock import listen_private  # noqa: E402
 
 FERROX = [sys.executable, os.path.join(ROOT, "tools", "ferrox")]
@@ -176,13 +177,10 @@ def lifetimes(vm):
     kind = None
     try:
         for i in range(33):
-            q = vm.popen(["sleep", "30"])
-            held.append(q)
-            while q.job is None:
-                q._step(5)
+            held.append(vm.popen(["sleep", "30"]))
     except ferrox.CommandError as e:
         kind = e.kind
-    check("the 33rd command at once is refused with 'busy'", kind == "busy" and len(held) == 33, (kind, len(held)))
+    check("the 33rd command at once is refused with 'busy'", kind == "busy" and len(held) == 32, (kind, len(held)))
     for q in held:
         q.close()
     ok = wait_for(lambda: error_kind(lambda: vm.run(["true"])).startswith("<Result exit 0"))
@@ -273,7 +271,7 @@ def echo_server(path):
 @group
 def guest_side(vm):
     if vm.run("command -v cvsock").exit_code:
-        print("  (skipped the guest-side vsock tests: cvsock is only in the test image; MYOS_TEST_IMAGE=1 cargo build, then --image full)")
+        print("  (skipped the guest-side vsock tests: cvsock is only in the test image; MYOS_TEST_IMAGE=1 cargo build, then --image test)")
         return
     lst = echo_server(vm.uds + "_5353")
     try:
@@ -425,11 +423,16 @@ def bench(machine, image):
 def main():
     ap = argparse.ArgumentParser(description="Tests of the host SDK with real Ferrox VMs in QEMU.")
     ap.add_argument("machine", nargs="*", help="microvm, pc (default: both)")
-    ap.add_argument("--image", choices=("core", "full"), default="core")
+    ap.add_argument("--image", choices=("core", "full", "test"), default="core", help="test: the test image (MYOS_TEST_IMAGE=1 cargo build), which also has cvsock")
     ap.add_argument("--bench", action="store_true", help="only measure")
     a = ap.parse_args()
     if [m for m in a.machine if m not in ("microvm", "pc")]:
         ap.error("machine must be microvm or pc")
+    if a.image == "test":
+        if images._repo_images().get("test_image") != "1":
+            sys.exit("build the test image first: MYOS_TEST_IMAGE=1 cargo build")
+        os.environ["FERROX_INITRD"] = images._repo_images()["initrd"]
+        a.image = "full"
     # 다른 VM과 섞이지 않게 상태 폴더를 따로 써요
     home = tempfile.mkdtemp(prefix="fxrt-")
     os.environ["XDG_RUNTIME_DIR"] = home
