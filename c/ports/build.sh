@@ -1,6 +1,6 @@
 #!/bin/sh
 # (20단계) bash, nano, man(mandoc), sudo, (21단계) dropbear(ssh), sftp-server, mbedTLS, curl, tlsd(HTTPS),
-# (27단계) git, Python(libffi, SQLite), (28단계) GNU coreutils, (31단계) OpenSSL, pip를
+# (27단계) git, Python(libffi, SQLite), (28단계) GNU coreutils, (31단계) OpenSSL, pip, (48단계) strace를
 # musl로 정적 링크해서 만들어요. 인증서 묶음(ca-certificates.crt)도 모질라 원본 목록에서 직접 만들어요.
 # 이 폴더의 bin/ 파일들은 이 스크립트로 만든 거예요. 그대로 써도 되고, 직접 다시 만들어도 돼요.
 #
@@ -346,8 +346,22 @@ build_coreutils() {
     cd "$WORK"
 }
 
+build_strace() {
+    # (48단계) strace: 프로그램이 부르는 시스템 호출을 보여 줘요(ptrace). 시험 이미지와 pkg 패키지(ports/strace)에만 넣어요.
+    # 커널 헤더는 소스에 함께 든 것(bundled)을 쓰고, 32비트 프로그램 해석(mpers)과 스택 추적은 빼요.
+    fetch strace_6.8.orig.tar.xz $UB/main/s/strace/strace_6.8.orig.tar.xz \
+        ba6950a96824cdf93a584fa04f0a733896d2a6bc5f0ad9ffe505d9b41e970149
+    rm -rf strace-6.8 && tar xJf strace_6.8.orig.tar.xz && cd strace-6.8
+    CC=musl-gcc CPPFLAGS="-idirafter $KH" CFLAGS="-Os -ffunction-sections -fdata-sections" LDFLAGS="-static -Wl,--gc-sections" \
+        ./configure --prefix=/usr --enable-mpers=no --enable-bundled=yes --disable-gcc-Werror \
+        --without-libunwind --without-libdw --without-libiberty --without-libselinux > /dev/null
+    make -j"$(nproc)" > /dev/null
+    strip -o "$HERE/bin/strace" src/strace
+    cd "$WORK"
+}
+
 mkdir -p "$HERE/man"
-for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd git python coreutils openssl}; do
+for p in ${@:-bash nano mandoc sudo dropbear sftp curl certs tlsd git python coreutils openssl strace}; do
     echo "== $p"
     "build_$p"
 done

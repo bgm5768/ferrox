@@ -131,7 +131,7 @@ impl Pipe {
             if p.readers == 0 {
                 return Progress::Broken;
             }
-            let room = PIPE_SIZE - p.buffer.len();
+            let room = PIPE_SIZE.saturating_sub(p.buffer.len()); // (48단계) unread로 잠깐 넘칠 수 있어요.
             if room == 0 {
                 return Progress::WouldBlock;
             }
@@ -141,6 +141,33 @@ impl Pipe {
         };
         // 데이터가 생겼으니 읽으려고 기다리던 쪽을 깨워요.
         scheduler::wake_pipe_waiters(self.id);
+        Progress::Done(n)
+    }
+
+    /// (48단계) splice가 꺼냈다가 다 못 보낸 바이트를 맨 앞에 되돌려요.
+    pub fn unread(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        {
+            let mut p = self.inner.lock();
+            for b in bytes.iter().rev() {
+                p.buffer.push_front(*b);
+            }
+        }
+        scheduler::wake_pipe_waiters(self.id);
+    }
+
+    /// (48단계) 꺼내지 않고 앞에서부터 베껴요(tee).
+    pub fn peek(&self, buf: &mut [u8]) -> Progress {
+        let p = self.inner.lock();
+        if p.buffer.is_empty() {
+            return if p.writers > 0 || !p.had_writer { Progress::WouldBlock } else { Progress::Done(0) };
+        }
+        let n = buf.len().min(p.buffer.len());
+        for (dst, src) in buf.iter_mut().zip(p.buffer.iter()) {
+            *dst = *src;
+        }
         Progress::Done(n)
     }
 

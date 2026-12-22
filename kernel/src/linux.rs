@@ -305,7 +305,7 @@ extern "C" fn linux_dispatch(regs: &mut Registers) {
     let interrupted = (result == Err(SysError::Interrupted)).then_some(number);
     set_result(regs, result);
     // (48단계) 끝난 뒤 멈춤(ptrace). 부르는 도중에 붙었을 수도 있으니 깃발을 다시 봐요.
-    if scheduler::current_hot() != 0 {
+    if scheduler::current_hot() & crate::compat::HOT_TRACE != 0 {
         crate::compat::syscall_exit(regs, number);
     }
     // (12단계) 사용자 모드로 돌아가기 전에, 처리할 시그널이 있으면 처리 함수로 보내요.
@@ -536,8 +536,6 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::MUNMAP => sys_munmap(a, b),
         nr::MPROTECT => sys_mprotect(a, b, c),
         nr::BRK => sys_brk(a),
-        nr::MREMAP => Err(SysError::NoMemory), // musl의 realloc은 이게 안 되면 새로 받아서 복사해요.
-        nr::MADVISE | nr::MSYNC => Ok(0),
         nr::RT_SIGACTION => sys_rt_sigaction(a, b, c),
         nr::RT_SIGPROCMASK => sys_rt_sigprocmask(a, b, c),
         nr::SIGALTSTACK => sys_sigaltstack(a, b, regs.rsp),
@@ -691,7 +689,8 @@ fn call(regs: &mut Registers) -> SysResult {
             });
             Ok(me)
         }
-        nr::FORK | nr::VFORK => syscall::fork_with(regs, None, None),
+        nr::FORK => syscall::fork_with(regs, None, None),
+        nr::VFORK => sys_clone(regs, CLONE_VM | CLONE_VFORK | scheduler::SIGCHLD, 0, 0, 0, 0),
         nr::CLONE => sys_clone(regs, a, b, c, d, e),
         nr::EXECVE => sys_execve(regs, a, b, c),
         nr::EXECVEAT => sys_execveat(regs, a as i32 as i64, b, c, d, e),
@@ -704,8 +703,8 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::TGKILL => sys_tgkill(a as i32 as i64, b, c),
         nr::UNAME => sys_uname(a),
         nr::SYSINFO => sys_sysinfo(a),
-        nr::TIMES => sys_times(a),
-        nr::GETRUSAGE => sys_getrusage(b),
+        nr::TIMES => crate::sysmisc::times(a),
+        nr::GETRUSAGE => crate::sysmisc::getrusage(a, b),
         nr::GETRLIMIT => sys_prlimit64(0, a, 0, b),
         nr::SETRLIMIT => sys_prlimit64(0, a, b, 0),
         nr::PRLIMIT64 => sys_prlimit64(a, b, c, d),
@@ -833,7 +832,7 @@ pub(crate) fn c_string(ptr: u64, max: usize) -> Result<Vec<u8>, SysError> {
     let mut out = Vec::new();
     let mut at = ptr;
     loop {
-        let page_end = (at | (PAGE_SIZE - 1)) + 1;
+        let page_end = (at | (PAGE_SIZE - 1)).checked_add(1).ok_or(SysError::Fault)?; // 맨 끝 페이지면 넘쳐요.
         let chunk = syscall::user_bytes(at, page_end - at)?;
         if let Some(i) = chunk.iter().position(|&b| b == 0) {
             out.extend_from_slice(&chunk[..i]);
@@ -946,9 +945,10 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
 
 pub(crate) fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     match syscall::handle(fd)? {
+        Handle::File { .. } if !syscall::file(fd)?.readable() => Err(SysError::BadFd), // (48단계) O_WRONLY, O_PATH
         Handle::File { file, .. } => chunked(ptr, len, |p, n| {
             let buf = syscall::user_bytes_mut(p, n)?;
-            vfs::read(file.clone(), (offset + (p - ptr)) as usize, buf).map(|n| n as u64)
+            vfs::read(file.clone(), offset.saturating_add(p - ptr) as usize, buf).map(|n| n as u64)
         }),
         Handle::Dir { .. } => Err(SysError::IsDir),
         _ => Err(SysError::Spipe),
@@ -959,7 +959,7 @@ pub(crate) fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult 
     match syscall::handle(fd)? {
         Handle::File { file, writable: true } => chunked(ptr, len, |p, n| {
             let bytes = syscall::user_bytes(p, n)?;
-            let at = offset + (p - ptr);
+            let at = offset.saturating_add(p - ptr);
             let room = crate::rlimit::file_room(at, n)? as usize; // (33단계) RLIMIT_FSIZE
             vfs::write(file.clone(), at as usize, &bytes[..room]).map(|n| n as u64)
         }),
@@ -1123,20 +1123,21 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
             }
             Ok(new)
         }
-        // (34단계) memfd 봉인(seal)은 아직 없어요: "이미 봉인됨(F_SEAL_SEAL)"이라고 알려서 더 붙이지 못하게 해요.
-        1034 => Ok(1), // F_GET_SEALS
-        1033 => Err(SysError::Perm), // F_ADD_SEALS
+        // (48단계) memfd 봉인
+        1034 => crate::fsmisc::get_seals(&open),
+        1033 => crate::fsmisc::add_seals(&open, arg),
         F_GETFD => Ok((fd < 64 && scheduler::current_files().lock().cloexec & (1 << fd) != 0) as u64),
         F_SETFD => {
             set_cloexec(fd, arg & 1 != 0);
             Ok(0)
         }
         F_GETFL => Ok(match &open.handle {
+            Handle::File { writable: true, .. } if !open.readable() => O_WRONLY,
             Handle::File { writable: true, .. } => O_RDWR,
             Handle::File { .. } | Handle::Dir { .. } | Handle::Keyboard | Handle::PipeRead(_) => 0,
             Handle::Console | Handle::PipeWrite(_) => O_WRONLY,
             _ => O_RDWR,
-        } | (open.flags.load(core::sync::atomic::Ordering::Relaxed) & (crate::task::O_NONBLOCK | 0x400)) as u64),
+        } | (open.flags.load(core::sync::atomic::Ordering::Relaxed) & (crate::task::O_NONBLOCK | 0x400 | crate::task::O_PATH)) as u64),
         // (12단계) O_NONBLOCK만 바꿀 수 있어요: 읽을 게 없으면 기다리지 않고 바로 EAGAIN.
         F_SETFL => {
             // (19단계) O_APPEND(0x400)도 바꿀 수 있어요.
@@ -1149,12 +1150,10 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
             }
             Ok(0)
         }
-        // 잠금: 프로세스끼리 같은 파일을 잠그며 쓰는 일이 아직 없어서 "잘 잠갔다"고만 해요.
-        F_SETLK | F_SETLKW => Ok(0),
-        F_GETLK => {
-            // struct flock의 l_type(맨 앞 2바이트)을 F_UNLCK(2)로: 아무도 안 잠갔어요.
-            write_user(arg, &2u16.to_le_bytes())?;
-            Ok(0)
+        // (48단계) 진짜 잠금(fsmisc.rs). 36~38은 F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW
+        F_SETLK | F_SETLKW | F_GETLK | 36..=38 => {
+            drop(open);
+            crate::fsmisc::fcntl_lock(fd, cmd, arg)
         }
         _ => Err(SysError::Invalid),
     }
@@ -1218,6 +1217,9 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
     // 0x8000_0000 이상인 번호(TIOCGPTN 같은 "읽기" 요청)는 위 32비트가 1로 채워져 와요. 그걸 잘라 내요.
     let request = request & 0xffff_ffff;
     let h = syscall::handle(fd)?;
+    if syscall::file(fd)?.path_only() {
+        return Err(SysError::BadFd); // (48단계) O_PATH
+    }
     let term = match &h {
         Handle::Keyboard | Handle::Console => Some(TermRef::Console),
         Handle::PtySlave(t) | Handle::PtyMaster(t) => Some(TermRef::Pty(t.clone())),
@@ -1672,11 +1674,16 @@ fn sys_select(nfds: u64, r: u64, w: u64, e: u64, timeout: u64) -> SysResult {
     let ticks = if timeout == 0 {
         None
     } else {
-        let b = syscall::user_bytes(timeout, 16)?;
-        if (i64::from_le_bytes(b[0..8].try_into().unwrap())) < 0 {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(syscall::user_bytes(timeout, 16)?);
+        // 리눅스의 select는 100만 마이크로초 이상도 초로 바꿔 받아 줘요.
+        let (sec, usec) = (i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap()));
+        if sec < 0 || usec < 0 {
             return Err(SysError::Invalid);
         }
-        Some(read_timeval_ticks(b))
+        b[0..8].copy_from_slice(&sec.saturating_add(usec / 1_000_000).to_le_bytes());
+        b[8..16].copy_from_slice(&(usec % 1_000_000).to_le_bytes());
+        Some(read_timeval_ticks(&b)?)
     };
     let result = do_select(nfds, [r, w, e], deadline_after_ticks(ticks));
     if timeout != 0 && result == Ok(0) {
@@ -1757,11 +1764,25 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
         let path = if anonymous { None } else { Some(crate::procfs::describe_fd(&*syscall::file(fd)?)) };
         crate::policy::check_map_exec(path.as_deref())?;
     }
+    let mut read_only = false;
     let file = if anonymous {
         None
     } else {
-        match syscall::handle(fd)? {
+        let open = syscall::file(fd)?;
+        if open.path_only() {
+            return Err(SysError::BadFd);
+        }
+        if !open.readable() {
+            return Err(SysError::Access); // (48단계) O_WRONLY로는 못 붙여요(리눅스와 같아요).
+        }
+        match open.handle.clone() {
             Handle::File { file, writable } => {
+                // (48단계) 쓰기를 봉인한 memfd: 쓰기로는 못 붙이고, 읽기로 붙인 것도 나중에 못 바꿔요.
+                let sealed = crate::fsmisc::write_sealed(file);
+                if sealed && shared && prot & 2 != 0 {
+                    return Err(SysError::Perm);
+                }
+                read_only = !writable || sealed;
                 if shared && prot & 2 != 0 {
                     if !matches!(file, vfs::FileId::Ram(_)) {
                         // 공유 쓰기 매핑: 쓴 내용이 디스크 파일로 돌아가야 하는데, 그걸 아직 못 해요.
@@ -1776,12 +1797,21 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
             _ => return Err(SysError::NoDevice),
         }
     };
-    mmap_file(addr, len, prot, flags, file, offset)
+    mmap_file_as(addr, len, prot, flags, file, offset, read_only)
 }
 
 /// (34단계) mmap의 몸통. file이 None이면 익명. SysV shmat도 이걸 불러요(숨은 램디스크 파일을 MAP_SHARED로).
 pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64) -> SysResult {
+    mmap_file_as(addr, len, prot, flags, file, offset, prot & 2 == 0) // shmat(SHM_RDONLY)도 나중에 쓰기를 못 켜요.
+}
+
+/// read_only: 쓸 수 없는 번호로 붙여요. MAP_SHARED면 mprotect로도 쓰기를 못 켜요(48단계).
+fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64, read_only: bool) -> SysResult {
     let len = vm::page_up(len);
+    if len > USER_END {
+        return Err(SysError::NoMemory); // (48단계) 뒤의 주소 계산이 넘치지 않게
+    }
+    offset.checked_add(len).ok_or(SysError::Overflow)?;
     let shared = flags & MAP_SHARED != 0;
     let anonymous = file.is_none();
     // 같이 쓰는 매핑: 익명이거나 램디스크 파일
@@ -1792,7 +1822,16 @@ pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option
     let shared_kind = shared && (anonymous || shm_ino.is_some());
     crate::security::check_wx(prot, "mmap")?;
     let page_flags = vm::prot_to_flags(prot);
-    let kind = if shared_kind { Kind::Shared } else { Kind::Mmap };
+    // (48단계) 디스크 파일의 MAP_SHARED는 읽기용 복사본이라, 쓰기를 켜면 쓴 것이 조용히 사라져요. 그것도 막아요.
+    let kind = if shared && file.is_some() && (read_only || !shared_kind) {
+        Kind::SharedRo
+    } else if shared_kind {
+        Kind::Shared
+    } else if file.is_some() {
+        Kind::File
+    } else {
+        Kind::Mmap
+    };
     let region = |start: u64| Region { start, end: start + len, flags: page_flags, kind };
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
     // (33단계) RLIMIT_AS / RLIMIT_DATA
@@ -1864,13 +1903,14 @@ pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option
         let mut added = 0;
         while page < start + len {
             let file_at = offset + (page - start);
-            if page_flags != 0 && file_at < size {
-                let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
-                let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
-                vfs::read(file, file_at as usize, buf)?;
-                memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
-                added += 1;
+            if page_flags == 0 || file_at >= size {
+                break; // (48단계) 여기부터는 붙일 것이 없어요.
             }
+            let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
+            let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
+            vfs::read(file, file_at as usize, buf)?;
+            memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
+            added += 1;
             page += PAGE_SIZE;
         }
         scheduler::with_current(|t| t.user.as_ref().unwrap().mm().pages += added);
@@ -1892,7 +1932,7 @@ pub(crate) fn sys_munmap(addr: u64, len: u64) -> SysResult {
     Ok(0)
 }
 
-fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
+pub(crate) fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     if addr % PAGE_SIZE != 0 {
         return Err(SysError::Invalid);
     }
@@ -1920,10 +1960,19 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
             return Err(crate::policy::deny_new_exec(addr));
         }
     }
+    // (48단계) 쓸 수 없는 번호로 붙인 MAP_SHARED는 쓰기를 못 켜요(켜면 읽기만 되는 파일이 고쳐져요).
+    if prot & 2 != 0 && scheduler::with_current(|t| t.user.as_ref().unwrap().mm().regions.iter().any(|r| r.kind == Kind::SharedRo && r.start < end && r.end > addr)) {
+        return Err(SysError::Access);
+    }
     let flags = vm::prot_to_flags(prot);
     let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
     let mut page = addr;
     while page < end {
+        let next = memory::skip_hole(l4, page); // (48단계)
+        if next != page {
+            page = next;
+            continue;
+        }
         memory::protect_user(l4, page, flags);
         page += PAGE_SIZE;
     }
@@ -2015,7 +2064,7 @@ fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64) -> SysResult {
         let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let nsec = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let tick = 1_000_000_000 / pic::TIMER_HZ as u64;
-        crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + (sec * 1_000_000_000 + nsec).div_ceil(tick)
+        crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + sec.saturating_mul(1_000_000_000).saturating_add(nsec).div_ceil(tick)
     } else {
         u64::MAX
     };
@@ -2094,56 +2143,65 @@ fn now_tick() -> u64 {
 fn sys_alarm(secs: u64) -> u64 {
     let now = now_tick();
     let hz = pic::TIMER_HZ as u64;
-    scheduler::with_current(|t| {
-        let left = if t.alarm_at > now { (t.alarm_at - now).div_ceil(hz) } else { 0 };
-        t.alarm_at = if secs == 0 { 0 } else { now + secs.min(1 << 32) * hz };
-        scheduler::note_deadline(t.alarm_at);
-        t.alarm_interval = 0;
-        left
-    })
+    let left = scheduler::real_timer().0.saturating_sub(now).div_ceil(hz);
+    scheduler::set_real_timer(if secs == 0 { 0 } else { now + secs.min(1 << 32) * hz }, 0);
+    left
 }
 
 fn itimerval(interval_ticks: u64, value_ticks: u64) -> [u8; 32] {
     let mut b = [0u8; 32];
-    b[0..16].copy_from_slice(&timeval(interval_ticks * TICK_NS));
-    b[16..32].copy_from_slice(&timeval(value_ticks * TICK_NS));
+    b[0..16].copy_from_slice(&timeval(interval_ticks.saturating_mul(TICK_NS)));
+    b[16..32].copy_from_slice(&timeval(value_ticks.saturating_mul(TICK_NS)));
     b
 }
 
-fn read_timeval_ticks(b: &[u8]) -> u64 {
+/// (48단계) 음수나 100만 마이크로초 이상이면 EINVAL(전에는 큰 값에서 셈이 넘쳤어요).
+fn read_timeval_ticks(b: &[u8]) -> Result<u64, SysError> {
     let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
     let usec = u64::from_le_bytes(b[8..16].try_into().unwrap());
-    (sec.saturating_mul(1_000_000_000) + usec * 1000).div_ceil(TICK_NS)
-}
-
-/// getitimer/setitimer: ITIMER_REAL(0)만 돼요(벽시계 시간으로 SIGALRM).
-fn sys_getitimer(which: u64, out: u64) -> SysResult {
-    if which != 0 {
+    if sec as i64 <= -1 || usec >= 1_000_000 {
         return Err(SysError::Invalid);
     }
+    Ok(sec.saturating_mul(1_000_000_000).saturating_add(usec * 1000).div_ceil(TICK_NS))
+}
+
+/// getitimer/setitimer: ITIMER_REAL(0)은 벽시계 시간으로 SIGALRM. (48단계) VIRTUAL(1)·PROF(2)는 CPU 시간(ptimer.rs)
+fn sys_getitimer(which: u64, out: u64) -> SysResult {
+    if which > 2 {
+        return Err(SysError::Invalid);
+    }
+    if which != 0 {
+        let (interval, left) = crate::ptimer::get_itimer(which);
+        write_user(out, &itimerval(interval, left))?;
+        return Ok(0);
+    }
     let now = now_tick();
-    let (interval, at) = scheduler::with_current(|t| (t.alarm_interval, t.alarm_at));
+    let (at, interval) = scheduler::real_timer();
     write_user(out, &itimerval(interval, at.saturating_sub(now)))?;
     Ok(0)
 }
 
 fn sys_setitimer(which: u64, new: u64, old: u64) -> SysResult {
-    if which != 0 {
+    if which > 2 {
         return Err(SysError::Invalid);
     }
     if old != 0 {
-        sys_getitimer(0, old)?;
+        sys_getitimer(which, old)?;
+    }
+    if which != 0 {
+        let (mut value, mut interval) = (0, 0);
+        if new != 0 {
+            let b = syscall::user_bytes(new, 32)?;
+            (interval, value) = (read_timeval_ticks(&b[0..16])?, read_timeval_ticks(&b[16..32])?);
+        }
+        crate::ptimer::set_itimer(which, value, interval);
+        return Ok(0);
     }
     if new != 0 {
         let b = syscall::user_bytes(new, 32)?;
-        let interval = read_timeval_ticks(&b[0..16]);
-        let value = read_timeval_ticks(&b[16..32]);
-        let now = now_tick();
-        scheduler::with_current(|t| {
-            t.alarm_at = if value == 0 { 0 } else { now + value };
-            scheduler::note_deadline(t.alarm_at);
-            t.alarm_interval = interval;
-        });
+        let interval = read_timeval_ticks(&b[0..16])?;
+        let value = read_timeval_ticks(&b[16..32])?;
+        scheduler::set_real_timer(if value == 0 { 0 } else { now_tick().saturating_add(value) }, interval);
     }
     Ok(0)
 }
@@ -2190,10 +2248,7 @@ fn signal_init(sig: u64) -> SysResult {
 // ---------------------------------------------------------------------------
 
 const CLONE_VM: u64 = 0x100;
-const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_VFORK: u64 = 0x4000;
-const CLONE_THREAD: u64 = 0x1_0000;
-const CLONE_SETTLS: u64 = 0x8_0000;
 pub(crate) const CLONE_PARENT_SETTID: u64 = 0x10_0000;
 pub(crate) const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 pub(crate) const CLONE_CHILD_SETTID: u64 = 0x100_0000;
@@ -2208,24 +2263,10 @@ pub(crate) const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 /// musl의 __clone은 새 스택에 (시작 함수, 인자)를 미리 놓아 두고, 0을 받은 쪽이 그걸 꺼내 불러요.
 ///
 /// CLONE_THREAD가 없으면 예전처럼 fork로 복제해요. CLONE_VM|CLONE_VFORK(posix_spawn)는 원래 "부모 메모리를
-/// 같이 쓰며 자식이 exec할 때까지 부모를 재우기"지만, copy-on-write로 복제해도 자식이 하는 일(따로 받은
-/// 스택에서 exec 하기)은 똑같이 돼요.
+/// 같이 쓰며 자식이 exec할 때까지 부모를 재우기"예요. 메모리는 copy-on-write로 복제해도 자식이 하는 일(따로 받은
+/// 스택에서 exec 하기)은 똑같이 돼요. (48단계) 부모 재우기는 이제 진짜로 해요.
 fn sys_clone(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> SysResult {
-    let settls = if flags & CLONE_SETTLS != 0 { Some(tls) } else { None };
-    if flags & CLONE_THREAD != 0 {
-        // 리눅스 규칙: 스레드는 시그널 처리 방법을, 시그널 처리 방법은 주소 공간을 함께 써야 해요.
-        if flags & CLONE_SIGHAND == 0 || flags & CLONE_VM == 0 || stack == 0 {
-            return Err(SysError::Invalid);
-        }
-        return syscall::clone_thread(regs, flags, stack, ptid, ctid, settls);
-    }
-    let _ = CLONE_VFORK;
-    let stack = if stack != 0 { Some(stack) } else { None };
-    let pid = syscall::fork_with(regs, stack, settls)?;
-    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
-        let _ = write_user(ptid, &(pid as u32).to_le_bytes());
-    }
-    Ok(pid)
+    crate::pidfd::legacy_clone(regs, flags, stack, ptid, ctid, tls) // (48단계) clone3과 같은 몸통
 }
 
 fn sys_execve(regs: &mut Registers, path: u64, argv: u64, envp: u64) -> SysResult {
@@ -2288,20 +2329,29 @@ fn sys_wait4(pid: i64, status: u64, options: u64, rusage: u64) -> SysResult {
     if status != 0 {
         c_out(status, 4)?;
     }
-    // (19단계) 자식이 쓴 CPU 시간은 따로 세지 않아요. 쓰레기 값이 보이지 않게 0으로 채워요(busybox time).
+    // (19단계) 쓰레기 값이 보이지 않게 먼저 0으로 채워요(busybox time).
     if rusage != 0 {
         write_user(rusage, &[0u8; 144])?;
     }
     // (19단계) WUNTRACED(2), WCONTINUED(8): 멈추거나 다시 움직인 자식도 알려 줘요(셸의 작업 제어).
-    match scheduler::waitpid_opts(pid, options & (1 | 2 | 8))? {
+    // (48단계) __WALL(0x40000000), __WCLONE(0x80000000)도
+    match scheduler::waitpid_opts(pid, options & (1 | 2 | 8 | 0xc000_0000))? {
         Some((child, st)) => {
             let value = match st {
                 scheduler::WaitStatus::Exited(code) => wait_status(code),
                 scheduler::WaitStatus::Stopped(sig) => ((sig as u32) << 8) | 0x7f,
+                scheduler::WaitStatus::Trapped(code) => (code << 8) | 0x7f, // (48단계) ptrace
                 scheduler::WaitStatus::Continued => 0xffff,
             };
             if status != 0 {
                 write_user(status, &value.to_le_bytes())?;
+            }
+            // (48단계) 끝난 자식이 쓴 CPU 시간
+            if matches!(st, scheduler::WaitStatus::Exited(_)) {
+                let ticks = crate::sysmisc::reaped(child);
+                if rusage != 0 {
+                    write_user(rusage, &crate::sysmisc::rusage_bytes(ticks))?;
+                }
             }
             Ok(child)
         }
@@ -2404,33 +2454,48 @@ fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> SysResult {
     }
 }
 
-fn sys_getpriority(which: u64, who: u64) -> SysResult {
-    if which != 0 {
-        return Ok(20); // 그룹, 사용자 단위는 0으로 봐요.
+/// get/setpriority가 가리키는 것: 0 프로세스, 1 프로세스 그룹, 2 사용자. who가 0이면 나(내 그룹, 내 사용자)예요.
+fn prio_match(which: u64, who: u64) -> Result<impl Fn(&crate::task::Task) -> bool, SysError> {
+    if which > 2 {
+        return Err(SysError::Invalid);
     }
-    let me = scheduler::current_tgid();
-    let mut found = None;
+    let who = who as u32 as u64;
+    let who = match which {
+        _ if who != 0 => who,
+        0 => scheduler::current_tgid(),
+        1 => scheduler::with_current(|t| t.pgid),
+        _ => vfs::cred().uid as u64,
+    };
+    Ok(move |t: &crate::task::Task| {
+        t.is_user()
+            && match which {
+                0 => t.tgid == who,
+                1 => t.pgid == who,
+                _ => t.cred.uid as u64 == who,
+            }
+    })
+}
+
+fn sys_getpriority(which: u64, who: u64) -> SysResult {
+    let hit = prio_match(which, who)?;
+    let mut best: Option<i32> = None;
     scheduler::with_each(|t| {
-        if found.is_none() && (t.tgid == if who == 0 { me } else { who }) {
-            found = Some(t.nice);
+        if hit(t) {
+            best = Some(best.map_or(t.nice, |b| b.min(t.nice)));
         }
     });
     // 커널은 20 - nice를 돌려줘요(음수를 피하려고). musl이 다시 nice로 바꿔요.
-    found.map(|n| (20 - n) as u64).ok_or(SysError::NoProcess)
+    best.map(|n| (20 - n) as u64).ok_or(SysError::NoProcess)
 }
 
-fn sys_setpriority(which: u64, who: u64, prio: u64) -> SysResult {
-    if which != 0 {
-        return Ok(0);
-    }
+pub(crate) fn sys_setpriority(which: u64, who: u64, prio: u64) -> SysResult {
+    let hit = prio_match(which, who)?;
     let nice = (prio as i32).clamp(-20, 19);
     let c = vfs::cred();
-    let me = scheduler::current_tgid();
-    let target = if who == 0 { me } else { who };
     let mut found = false;
     let mut denied = false;
     scheduler::with_each(|t| {
-        if t.tgid == target && t.is_user() {
+        if hit(t) {
             found = true;
             if (c.euid != 0 && (nice < t.nice || t.cred.uid != c.euid)) || !crate::policy::in_scope(&c.policy, &t.cred.policy) {
                 // (38단계) 정책 안이면 같은 세션의 프로세스만
@@ -2595,7 +2660,7 @@ fn sys_arch_prctl(code: u64, addr: u64) -> SysResult {
 /// (27단계) futex의 "누구를 기다리나" 열쇠. 보통은 (주소 공간, 가상 주소)예요. MAP_SHARED 페이지면
 /// 프로세스마다 가상 주소가 달라도 같은 프레임이니 (0, 물리 주소)로 해요. 그래야 다른 프로세스의
 /// sem_post(FUTEX_WAKE)가 sem_wait(FUTEX_WAIT)로 자는 프로세스를 깨워요(Python multiprocessing의 잠금).
-fn futex_key(l4: u64, addr: u64) -> (u64, u64) {
+pub(crate) fn futex_key(l4: u64, addr: u64) -> (u64, u64) {
     match memory::shared_phys(l4, addr) {
         Some(phys) => (0, phys),
         None => (l4, addr),
@@ -2625,7 +2690,7 @@ fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) 
                 if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
                     return Err(SysError::Invalid);
                 }
-                let mut ns = sec as u64 * 1_000_000_000 + nsec as u64;
+                let mut ns = (sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64);
                 if cmd == 9 {
                     // WAIT_BITSET: 절대 시각(CLOCK_MONOTONIC, 또는 FUTEX_CLOCK_REALTIME이면 벽시계)
                     let now = if op & FUTEX_CLOCK_REALTIME != 0 { crate::clock::now_ns() } else { crate::clock::uptime_ns() };
@@ -2816,28 +2881,6 @@ fn sys_sysinfo(out: u64) -> SysResult {
     Ok(0)
 }
 
-fn cpu_ticks() -> u64 {
-    scheduler::with_current(|t| t.cpu_ticks.load(core::sync::atomic::Ordering::Relaxed))
-}
-
-/// times: 이 프로세스가 CPU를 쓴 시간(틱 = 1/100초). 커널 안에서 쓴 시간은 따로 세지 않아요.
-fn sys_times(out: u64) -> SysResult {
-    if out != 0 {
-        let mut b = [0u8; 32];
-        b[0..8].copy_from_slice(&cpu_ticks().to_le_bytes());
-        write_user(out, &b)?;
-    }
-    Ok(crate::interrupts::TICKS.load(Ordering::Relaxed))
-}
-
-fn sys_getrusage(out: u64) -> SysResult {
-    let mut b = [0u8; 144];
-    let ns = cpu_ticks() * (1_000_000_000 / pic::TIMER_HZ as u64);
-    b[0..16].copy_from_slice(&timeval(ns));
-    write_user(out, &b)?;
-    Ok(0)
-}
-
 pub(crate) fn timespec(ns: u64) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
@@ -2845,7 +2888,7 @@ pub(crate) fn timespec(ns: u64) -> [u8; 16] {
     b
 }
 
-fn timeval(ns: u64) -> [u8; 16] {
+pub(crate) fn timeval(ns: u64) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
     b[8..16].copy_from_slice(&((ns % 1_000_000_000) / 1000).to_le_bytes());
@@ -2856,8 +2899,8 @@ fn sys_clock_gettime(clock: u64, out: u64) -> SysResult {
     let ns = match clock {
         0 | 5 => crate::clock::now_ns(),           // CLOCK_REALTIME(_COARSE): 벽시계
         1 | 4 | 6 | 7 => crate::clock::uptime_ns(), // MONOTONIC, BOOTTIME: 부팅 뒤 지난 시간
-        2 | 3 => cpu_ticks() * (1_000_000_000 / pic::TIMER_HZ as u64), // 이 프로세스가 쓴 CPU 시간
-        _ => return Err(SysError::Invalid),
+        // (48단계) 프로세스(모든 스레드)나 스레드 하나가 쓴 CPU 시간, pthread_getcpuclockid의 시계
+        _ => crate::ptimer::cpu_clock_ns(clock).ok_or(SysError::Invalid)?,
     };
     write_user(out, &timespec(ns))?;
     Ok(0)
@@ -2872,7 +2915,7 @@ fn sys_nanosleep(req: u64, flags: u64, clock: u64, rem: u64) -> SysResult {
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(SysError::Invalid);
     }
-    let mut ns = sec as u64 * 1_000_000_000 + nsec as u64;
+    let mut ns = (sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64);
     if flags & 1 != 0 {
         let now = if clock == 0 { crate::clock::now_ns() } else { crate::clock::uptime_ns() };
         ns = ns.saturating_sub(now);

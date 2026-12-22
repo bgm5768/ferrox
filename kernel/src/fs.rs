@@ -317,6 +317,7 @@ impl FileSystem {
             }
             self.gens[ino] = self.gens[ino].wrapping_add(1);
             crate::shm::forget(ino); // (27단계) MAP_SHARED 페이지 표의 몫도 내려놔요.
+            crate::xattr::forget(ino); // (48단계) 확장 속성과 봉인
             self.free.push(ino);
         }
     }
@@ -505,6 +506,36 @@ impl FileSystem {
             d.ctime = now;
         }
         self.inode_mut(ino)?.ctime = now;
+        Ok(())
+    }
+
+    /// (48단계) renameat2(RENAME_EXCHANGE): 두 이름이 가리키는 것을 맞바꿔요.
+    pub fn exchange(&mut self, a: usize, an: &str, b: usize, bn: &str) -> Result<(), SysError> {
+        let (x, y) = (self.lookup(a, an)?, self.lookup(b, bn)?);
+        if x == y {
+            return Ok(());
+        }
+        let is_dir = |s: &Self, i| s.inode(i).map(|n| matches!(n.kind, Kind::Dir(_)));
+        let (xd, yd) = (is_dir(self, x)?, is_dir(self, y)?);
+        for (dir, name, new) in [(a, an, y), (b, bn, x)] {
+            if let Some(e) = self.entries_mut(dir)?.iter_mut().find(|e| e.0 == name) {
+                e.1 = new;
+            }
+        }
+        if a != b && xd != yd {
+            let (up, down) = if xd { (b, a) } else { (a, b) };
+            self.inode_mut(up)?.nlink += 1;
+            self.inode_mut(down)?.nlink -= 1;
+        }
+        let now = Time::now();
+        for i in [a, b] {
+            let d = self.inode_mut(i)?;
+            d.mtime = now;
+            d.ctime = now;
+        }
+        for i in [x, y] {
+            self.inode_mut(i)?.ctime = now;
+        }
         Ok(())
     }
 

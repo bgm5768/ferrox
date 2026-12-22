@@ -95,7 +95,11 @@ pub mod rank {
     pub const UNIX: u8 = 21;
     pub const UNIX_NAMES: u8 = 22;
     pub const PIPE: u8 = 25;
+    /// (48단계) 파일 잠금 표(flock, fcntl). 깨우기는 놓은 뒤에 해요.
+    pub const FILE_LOCKS: u8 = 27;
     pub const DISK: u8 = 28;
+    /// (48단계) 램디스크 파일의 확장 속성·memfd 봉인 표. 램디스크 락 안에서 잡아요(파일이 사라질 때).
+    pub const XATTR: u8 = 29;
     pub const NET: u8 = 30;
     /// (17단계) TCP listen 표와 쓰는 포트 장부
     pub const TCP_LISTEN: u8 = 31;
@@ -116,6 +120,8 @@ pub mod rank {
     pub const RUNQUEUE: u8 = 51;
     // 파일 표와 주소 공간 장부는 "지금 태스크"를 찾은 다음(스케줄러 락 안에서) 잡는 곳이 많아요.
     pub const FD_TABLE: u8 = 52;
+    /// (48단계) 프로세스의 POSIX 타이머 표. 스케줄러 락 안에서 잡고, 이 안에서는 다른 락을 잡지 않아요.
+    pub const PTIMER: u8 = 53;
     pub const MM: u8 = 54;
     pub const KSTACK: u8 = 60;
     /// (27단계) MAP_SHARED 파일 페이지 표. 램디스크 락 안에서 잡고, 이 안에서 fork 나눔 표(SHARED)를 잡아요.
@@ -134,7 +140,7 @@ pub mod rank {
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 31] {
+pub fn classes() -> [&'static LockClass; 35] {
     [
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
@@ -166,6 +172,10 @@ pub fn classes() -> [&'static LockClass; 31] {
         &crate::fs::FS_CLASS,
         &crate::shm::CACHE_CLASS,
         &crate::eventfd::EVENTFD_CLASS,
+        &crate::ptimer::PTIMER_CLASS,
+        &crate::fsmisc::LOCK_CLASS,
+        &crate::fsmisc::SEAL_CLASS,
+        &crate::xattr::CLASS,
         &OTHER,
     ]
 }

@@ -222,23 +222,40 @@ pub struct Mount {
     pub tmpfs: bool,
     /// mountinfo의 넷째 칸: bind면 원래 파일 시스템 안의 경로
     pub bind_root: String,
+    /// (48단계) 이 마운트가 보여 주는 tmpfs(그 뿌리 아이노드). bind나 다른 이름 공간의 사본도 같은 값이에요.
+    /// 같은 값이 어느 표에도 남지 않을 때 그 tmpfs를 지워요.
+    pub sb: Option<usize>,
 }
 
-static MOUNTS: IrqLock<Vec<Mount>> = IrqLock::new(Vec::new());
+/// 처음 마운트 이름 공간의 표
+static INIT_MOUNTS: IrqLock<Vec<Mount>> = IrqLock::new(Vec::new());
+
+/// (48단계) 지금 태스크의 마운트 표. 이름 공간(ns.rs)이 따로 없으면 처음 표예요.
+struct Mounts;
+static MOUNTS: Mounts = Mounts;
+
+impl Mounts {
+    fn lock(&self) -> crate::lock::IrqLockGuard<'static, Vec<Mount>> {
+        match crate::ns::current_mounts() {
+            Some(n) => n.table.lock(),
+            None => INIT_MOUNTS.lock(),
+        }
+    }
+}
 static NEXT_MOUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(21);
 
-fn ram<R>(f: impl FnOnce(&mut fs::FileSystem) -> Result<R, SysError>) -> Result<R, SysError> {
+pub(crate) fn ram<R>(f: impl FnOnce(&mut fs::FileSystem) -> Result<R, SysError>) -> Result<R, SysError> {
     f(FS.lock().as_mut().unwrap())
 }
 
-fn disk<R>(slot: u8, f: impl FnOnce(&mut DiskFs) -> Result<R, SysError>) -> Result<R, SysError> {
+pub(crate) fn disk<R>(slot: u8, f: impl FnOnce(&mut DiskFs) -> Result<R, SysError>) -> Result<R, SysError> {
     let mut g = DISK.lock();
     let s = g.get_mut(slot as usize).ok_or(SysError::NotFound)?;
     f(s.fs.as_mut().ok_or(SysError::NotFound)?)
 }
 
 /// 쓰는 일 앞에서: 읽기 전용으로 마운트한 디스크면 EROFS
-fn writable(id: FileId) -> Result<(), SysError> {
+pub(crate) fn writable(id: FileId) -> Result<(), SysError> {
     if let FileId::Disk(s, _) = id {
         if DISK.lock().get(s as usize).is_some_and(|d| d.ro) {
             return Err(SysError::ReadOnly);
@@ -262,7 +279,10 @@ fn add_mount(at: Option<FileId>, root: FileId, path: &str, fstype: &'static str,
         .map(|m| m.id)
         .unwrap_or(1);
     let id = if at.is_none() && t.is_empty() { 20 } else { NEXT_MOUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) };
-    t.push(Mount { id, parent: if at.is_none() { 1 } else { parent }, at, root, path: String::from(path), fstype, source: String::from(source), ro, tmpfs, bind_root: String::from("/") });
+    t.push(Mount { id, parent: if at.is_none() { 1 } else { parent }, at, root, path: String::from(path), fstype, source: String::from(source), ro, tmpfs, bind_root: String::from("/"), sb: match root {
+        FileId::Ram(d) if tmpfs => Some(d),
+        _ => None,
+    } });
 }
 
 /// 램디스크를 푼 뒤 한 번: 루트(램디스크)와 /proc, /dev를 붙여요.
@@ -459,8 +479,11 @@ pub const MS_RDONLY: u64 = 1;
 pub const MS_REMOUNT: u64 = 32;
 pub const MS_BIND: u64 = 4096;
 pub const MS_MOVE: u64 = 8192;
-/// 나눠 보기(propagation) 깃발들: 이 커널에는 이름 공간이 하나라 받기만 해요.
+/// 나눠 보기(propagation) 깃발들. (48단계) 이 커널의 마운트는 늘 private예요: private·slave는 이미 그러니 받고,
+/// shared·unbindable은 지킬 수 없으니 EINVAL이에요.
 const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+const MS_UNBINDABLE: u64 = 1 << 17;
+const MS_SHARED: u64 = 1 << 20;
 pub const MNT_FORCE: u64 = 1;
 pub const MNT_DETACH: u64 = 2;
 
@@ -501,11 +524,12 @@ pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags:
             d.fs.as_mut().ok_or(SysError::Invalid)?.remount(ro)?;
             d.ro = ro;
         }
-        for m in MOUNTS.lock().iter_mut() {
-            if matches!(m.root, FileId::Disk(s, _) if s == slot) {
+        // (48단계) 디스크의 ro·rw는 그 디스크 전체의 것이라 모든 이름 공간의 표에 적어요.
+        each_table(|t| {
+            for m in t.iter_mut().filter(|m| matches!(m.root, FileId::Disk(s, _) if s == slot)) {
                 m.ro = ro;
             }
-        }
+        });
         return Ok(());
     }
     if flags & MS_MOVE != 0 {
@@ -528,11 +552,12 @@ pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags:
         add_mount(Some(at), src, &canon, owner.fstype, &owner.source, owner.ro, false);
         if let Some(m) = MOUNTS.lock().last_mut() {
             m.bind_root = if inner.is_empty() { String::from("/") } else { inner };
+            m.sb = owner.sb;
         }
         return Ok(());
     }
     if flags & MS_PROPAGATION != 0 && fstype.is_none_or(|f| f.is_empty()) {
-        return Ok(());
+        return if flags & (MS_SHARED | MS_UNBINDABLE) != 0 { Err(SysError::Invalid) } else { Ok(()) };
     }
     if !meta(at)?.is_dir() {
         return Err(SysError::NotDir);
@@ -607,15 +632,91 @@ pub fn do_umount(target: &str, flags: u64) -> Result<(), SysError> {
         unmount_slot(slot, detach)?;
     }
     MOUNTS.lock().retain(|x| x.id != m.id);
-    if m.tmpfs {
-        if let FileId::Ram(dir) = m.root {
-            let _ = ram(|r| {
-                r.remove_tree(dir);
-                Ok(())
-            });
+    drop_tmpfs(m.sb);
+    Ok(())
+}
+
+// ---- (48단계) 마운트 이름 공간(ns.rs) ----------------------------------------------------------
+
+/// 살아 있는 모든 마운트 표(처음 것과 이름 공간들)
+fn each_table(mut f: impl FnMut(&mut Vec<Mount>)) {
+    f(&mut INIT_MOUNTS.lock());
+    for n in crate::ns::mount_tables() {
+        f(&mut n.table.lock());
+    }
+}
+
+/// 어느 표에든 이런 마운트가 있나요?
+fn any_mount(want: impl Fn(&Mount) -> bool) -> bool {
+    let mut hit = false;
+    each_table(|t| hit = hit || t.iter().any(&want));
+    hit
+}
+
+/// 이 tmpfs를 보여 주는 마운트가 어느 표에도 없으면 안의 파일을 모두 지워요.
+fn drop_tmpfs(sb: Option<usize>) {
+    let Some(dir) = sb else { return };
+    if any_mount(|m| m.sb == Some(dir)) {
+        return;
+    }
+    let _ = ram(|r| {
+        r.remove_tree(dir);
+        Ok(())
+    });
+}
+
+/// 새 마운트 이름 공간이 쓸, 지금 표의 사본. 번호는 새로 매기고, 디스크는 마운트 수를 하나씩 늘려요.
+pub fn copy_mounts() -> Vec<Mount> {
+    let mut t = MOUNTS.lock().clone();
+    let old: Vec<u32> = t.iter().map(|m| m.id).collect();
+    for m in t.iter_mut() {
+        m.id = NEXT_MOUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    let new: Vec<u32> = t.iter().map(|m| m.id).collect();
+    for m in t.iter_mut() {
+        if let Some(i) = old.iter().position(|o| *o == m.parent) {
+            m.parent = new[i];
         }
     }
-    Ok(())
+    let mut g = DISK.lock();
+    for m in &t {
+        if let FileId::Disk(s, _) = m.root {
+            if let Some(d) = g.get_mut(s as usize) {
+                d.mounts += 1;
+            }
+        }
+    }
+    t
+}
+
+/// 마운트 이름 공간의 마지막 하나가 사라졌어요: 그 표의 마운트를 모두 놓아요.
+/// 누가 아직 파일을 열어 둔 디스크는 내리지 않고 저장만 해 둬요(다시 마운트하면 그대로 쓰고, 끌 때 깔끔히 내려요).
+pub fn release_mounts(table: Vec<Mount>) {
+    for m in table.iter().rev() {
+        if let FileId::Disk(slot, _) = m.root {
+            if unmount_slot(slot, false).is_err() {
+                if let Some(d) = DISK.lock().get_mut(slot as usize) {
+                    d.mounts = 0;
+                    let _ = d.fs.as_ref().filter(|_| !d.ro).map(|f| f.sync());
+                }
+            }
+        }
+    }
+    let mut done: Vec<usize> = Vec::new();
+    for sb in table.iter().filter_map(|m| m.sb) {
+        if !done.contains(&sb) {
+            done.push(sb);
+            drop_tmpfs(Some(sb));
+        }
+    }
+}
+
+/// 어떤 프로세스가 보는 마운트 표 사본(/proc/<pid>/mounts, mountinfo)
+pub fn mount_table_of(pid: u64) -> Result<Vec<Mount>, SysError> {
+    Ok(match crate::ns::mounts_of(pid)? {
+        Some(n) => n.table.lock().clone(),
+        None => INIT_MOUNTS.lock().clone(),
+    })
 }
 
 /// 칸이 들고 있는 MyFS의 슈퍼블록
@@ -673,7 +774,7 @@ pub struct Walked {
     pub id: FileId,
 }
 
-fn split(path: &str) -> VecDeque<String> {
+pub(crate) fn split(path: &str) -> VecDeque<String> {
     path.split('/').filter(|p| !p.is_empty()).map(|p| p.to_string()).collect()
 }
 
@@ -718,6 +819,11 @@ pub fn walk_as(path: &str, follow_last: bool, c: &Cred) -> Result<Walked, SysErr
         let child = lookup_in(cur, &name)?;
         let last = comps.is_empty();
         if (!last || follow_last || must_be_dir) && is_link(child) {
+            // (48단계) /proc/<pid>/ns/*: 글자를 따라가지 않고 그 이름 공간 자체로 가요.
+            if let Some(t) = crate::procfs::follow_ns(child) {
+                stack.push(t);
+                continue;
+            }
             links += 1;
             if links > MAX_LINKS {
                 return Err(SysError::Loop);
@@ -782,7 +888,7 @@ pub fn canonical(path: &str) -> Result<String, SysError> {
         here.push('/');
         here.push_str(&name);
         let id = walk(&here, false)?.id;
-        if is_link(id) {
+        if is_link(id) && crate::procfs::follow_ns(id).is_none() {
             links += 1;
             if links > MAX_LINKS {
                 return Err(SysError::Loop);
@@ -822,7 +928,7 @@ pub fn lookup_nofollow(path: &str) -> Result<FileId, SysError> {
 }
 
 /// 새 파일을 만들 때 부모 디렉터리에 쓸 권한(w+x)이 있나요?
-fn may_create(dir: FileId, c: &Cred) -> Result<(), SysError> {
+pub(crate) fn may_create(dir: FileId, c: &Cred) -> Result<(), SysError> {
     match dir {
         FileId::Proc(_) | FileId::Dev(_) => return Err(SysError::Access),
         _ => {}
@@ -997,7 +1103,7 @@ pub fn link(old: &str, new: &str, follow: bool) -> Result<(), SysError> {
 }
 
 /// 스티키 비트(/tmp)가 있는 디렉터리에서는 주인(파일이나 디렉터리)과 root만 지우고 옮길 수 있어요.
-fn sticky_ok(dir: FileId, victim: FileId, c: &Cred) -> Result<(), SysError> {
+pub(crate) fn sticky_ok(dir: FileId, victim: FileId, c: &Cred) -> Result<(), SysError> {
     let d = meta(dir)?;
     if d.mode & S_ISVTX == 0 || c.euid == 0 {
         return Ok(());
@@ -1011,14 +1117,15 @@ fn sticky_ok(dir: FileId, victim: FileId, c: &Cred) -> Result<(), SysError> {
 }
 
 /// 이 디렉터리 칸이 마운트 자리인가요? (지우거나 옮기지 못해요)
-fn is_mountpoint(dir: FileId, name: &str) -> bool {
+pub(crate) fn is_mountpoint(dir: FileId, name: &str) -> bool {
     let raw = match dir {
         FileId::Ram(d) => ram(|r| r.lookup(d, name)).map(FileId::Ram),
         FileId::Disk(s, d) => disk(s, |x| x.lookup(d, name)).map(|i| FileId::Disk(s, i)),
         _ => return false,
     };
     match raw {
-        Ok(i) => MOUNTS.lock().iter().any(|m| m.at == Some(i)),
+        // (48단계) 다른 이름 공간의 마운트 자리도요: 지우면 그 표가 없는 아이노드를 가리키게 돼요.
+        Ok(i) => any_mount(|m| m.at == Some(i)),
         Err(_) => false,
     }
 }
@@ -1136,7 +1243,7 @@ pub fn rename(old: &str, new: &str) -> Result<(), SysError> {
     r
 }
 
-fn parent_text(path: &str) -> String {
+pub(crate) fn parent_text(path: &str) -> String {
     let t = path.trim_end_matches('/');
     match t.rfind('/') {
         Some(0) | None => String::from("/"),
@@ -1242,7 +1349,7 @@ pub fn readdir(id: FileId) -> Result<Vec<DirEnt>, SysError> {
 }
 
 /// 마운트를 건너지 않은 디렉터리 칸
-fn raw_child(dir: FileId, name: &str) -> FileId {
+pub(crate) fn raw_child(dir: FileId, name: &str) -> FileId {
     match dir {
         FileId::Ram(d) => ram(|r| r.lookup(d, name)).map(FileId::Ram).unwrap_or(dir),
         FileId::Disk(s, d) => disk(s, |x| x.lookup(d, name)).map(|i| FileId::Disk(s, i)).unwrap_or(dir),
@@ -1348,6 +1455,9 @@ fn set_times_inner(id: FileId, atime: Option<Time>, mtime: Option<Time>, to_now:
 const DISK_CHUNK: usize = 64 * 1024;
 
 pub fn read(id: FileId, offset: usize, buf: &mut [u8]) -> Result<usize, SysError> {
+    if offset.checked_add(buf.len()).is_none_or(|e| e > i64::MAX as usize) {
+        return Err(SysError::Invalid); // (48단계) lseek로 끝까지 가 두면 아래의 더하기가 넘쳐요.
+    }
     match id {
         FileId::Ram(i) => {
             // (27단계) MAP_SHARED로 붙인 페이지가 있으면 그 프레임이 진짜 내용이에요.
@@ -1387,6 +1497,9 @@ pub fn read_ram_raw(ino: usize, offset: usize, buf: &mut [u8]) -> Result<usize, 
 }
 
 pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
+    if offset.checked_add(bytes.len()).is_none_or(|e| e > i64::MAX as usize) {
+        return Err(SysError::FileTooBig); // (48단계)
+    }
     let r = write_inner(id, offset, bytes);
     if matches!(r, Ok(n) if n > 0) && matches!(id, FileId::Ram(_) | FileId::Disk(..)) {
         crate::inotify::target(id, crate::inotify::IN_MODIFY);
@@ -1397,6 +1510,7 @@ pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError>
 fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
     match id {
         FileId::Ram(i) => {
+            crate::fsmisc::seal_write(i, offset, bytes.len())?; // (48단계) memfd 봉인
             let n = ram(|r| r.write(i, offset, bytes))?;
             crate::shm::write_through(i, offset, &bytes[..n]);
             Ok(n)
@@ -1426,7 +1540,7 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
 
 /// 시스템 호출은 인터럽트가 꺼진 채로 돌아요. 큰 디스크 일을 하는 동안 조각 사이에 잠깐 켜서
 /// 키 입력과 타이머가 밀리지 않게 해요(`sti; nop; cli`의 nop 자리에서 밀린 인터럽트가 처리돼요).
-fn let_interrupts_in() {
+pub(crate) fn let_interrupts_in() {
     if !crate::lock::interrupts_enabled() {
         unsafe { core::arch::asm!("sti", "nop", "cli", options(nomem, nostack)) };
     }
@@ -1443,6 +1557,7 @@ pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
 fn set_size_inner(id: FileId, len: u64) -> Result<(), SysError> {
     match id {
         FileId::Ram(i) => {
+            crate::fsmisc::seal_resize(i, len as usize)?; // (48단계) memfd 봉인
             ram(|r| r.set_size(i, len as usize))?;
             crate::shm::truncate(i, len as usize);
             Ok(())
@@ -1632,9 +1747,9 @@ pub fn unmount_all() -> Result<(), SysError> {
 }
 
 /// /proc/mounts의 줄들
-pub fn mounts_text() -> String {
+pub fn mounts_text(table: Vec<Mount>) -> String {
     let mut s = String::new();
-    for m in mount_table() {
+    for m in table {
         s.push_str(&alloc::format!("{} {} {} {},relatime 0 0\n", m.source, m.path, m.fstype, if m.ro { "ro" } else { "rw" }));
     }
     s

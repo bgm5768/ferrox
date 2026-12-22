@@ -45,6 +45,7 @@ import codecs
 import json
 import shutil
 import glob
+import stage48
 
 # (19단계) ash의 프롬프트. root는 "root@ferrox:~# ", 다른 사용자는 "$ "예요.
 PROMPT = r"(root@ferrox:[^\n]*# |\n\$ )"
@@ -2885,6 +2886,24 @@ echo pipe40 $(dd if=/dev/zero bs=1M count=50 2>/dev/null | gzip -c | wc -c) $(se
             m.quit()
 
 
+def secfix_main(m, check):
+    """(41단계 뒤) 권한 확인과 큰 값 검사 보강: c/programs/csecfix.c의 묶음마다 하나."""
+    for group, name in (
+            ("fd", "write-only and O_PATH descriptors are not readable; /proc/<pid>/fd asks for the same user ids"),
+            ("map", "a shared mapping of a read-only descriptor stays read-only"),
+            ("native", "the native system call gate asks the same permissions as the Linux one"),
+            ("range", "munmap, mprotect and mmap of very long ranges return quickly"),
+            ("value", "very large lengths, offsets and times give an error or are clamped"),
+            ("signal", "odd signal stacks and handler addresses end only that process"),
+            ("elf", "damaged ELF headers are refused"),
+            ("script", "set-user-ID bits on #! scripts are ignored"),
+            ("trap", "rare CPU exceptions end only that process"),
+            ("thread", "SIGKILL while threads are being created leaves nothing behind")):
+        t = time.time()
+        out = m.run("csecfix " + group, 60) or "no answer"
+        check(name, bool(re.search(r"^csecfix: [1-9]\d* ok, 0 fail", out, re.M)) and (group != "range" or time.time() - t < 8), out)
+
+
 def stage41_main(m, check):
     """(41단계) 부팅 때 syslogd·klogd·crond, /var/log/messages, crontab, 시간대 자료(zoneinfo)."""
     # crond는 1분마다 보므로 crontab을 먼저 넣고 다른 것을 확인한 뒤 결과를 봐요.
@@ -3054,10 +3073,10 @@ def core_main(mode):
         # ---- 패키지로 받기 ----
         m.run("pkg repo 10.0.2.2 %d" % ports["ports"])
         out = m.run("pkg update") or ""
-        check("core pkg: the ports repository has 9 signed packages", "9 packages available" in out and "signature ok" in out, out)
+        check("core pkg: the ports repository has 10 signed packages", "10 packages available" in out and "signature ok" in out, out)
         out = m.run("pkg search") or ""
-        check("core pkg: pkg search lists python, git, curl, openssl, bash, nano, lua, pigz, ca-certs",
-              all(n in out for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs")), out)
+        check("core pkg: pkg search lists python, git, curl, openssl, bash, nano, lua, pigz, ca-certs, strace",
+              all(n in out for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs", "strace")), out)
         out = m.run("pkg install python", timeout=600) or ""
         check("core pkg: pkg install python pulls in ca-certs first, checks SHA-256 and signatures",
               bool(re.search(r"will install 2 package\(s\)[^:]*: ca-certs \S+ python 3\.12\.3", out)) and "done." in out
@@ -3085,9 +3104,11 @@ def core_main(mode):
         check("core pkg: openssl, bash, lua, pigz and nano run from /disk/bin",
               "OpenSSL 3.5.5" in out and "\n9\n" in out and "bash 5" in out and "1024.0" in out and "\n1000\n" in out
               and "nano, version 9.3" in out, out)
+        out = m.run("pkg install strace; strace -o /tmp/s48 echo traced; grep -c -E '^(execve|write)' /tmp/s48", timeout=300) or ""
+        check("core pkg (48): pkg install strace, and it traces a program", "done." in out and bool(re.search(r"^traced$\n^[2-9]$", out, re.M)), out)
         out = m.run("pkg list") or ""
-        check("core pkg: pkg list shows the 9 packages",
-              all(re.search(r"\b%s\s+\d" % n, out) for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs")), out)
+        check("core pkg: pkg list shows the 10 packages",
+              all(re.search(r"\b%s\s+\d" % n, out) for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs", "strace")), out)
         m.run("sync")
     finally:
         m.quit()
@@ -3423,6 +3444,8 @@ def main():
         stage37_main(m, check)
         stage38_main(m, check, ports.get("repo"))
         stage41_main(m, check)
+        stage48.run(m, check)
+        secfix_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

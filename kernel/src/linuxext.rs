@@ -122,7 +122,7 @@ pub fn call(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> SysResult
             let p = syscall::user_bytes(b, 4)?;
             if i32::from_le_bytes([p[0], p[1], p[2], p[3]]) != 0 { Err(SysError::Invalid) } else { Ok(0) }
         }
-        SCHED_GETSCHEDULER => check_pid(a).map(|_| 0),
+        SCHED_GETSCHEDULER => check_pid(a).and_then(|_| crate::sysmisc::sched_policy(a)).map(|(p, _)| p as u64),
         SCHED_SETSCHEDULER => sched_setscheduler(a, b, c),
         SCHED_GET_PRIORITY_MAX => match a {
             1 | 2 => Ok(99),
@@ -182,7 +182,7 @@ fn sched_setscheduler(pid: u64, policy: u64, param: u64) -> SysResult {
     let p = syscall::user_bytes(param, 4)?;
     let prio = i32::from_le_bytes([p[0], p[1], p[2], p[3]]);
     match policy & !0x4000_0000 {
-        0 | 3 | 5 if prio == 0 => Ok(0),
+        p @ (0 | 3 | 5) if prio == 0 => crate::sysmisc::set_sched_policy(pid, p as u8).map(|_| 0),
         0 | 3 | 5 => Err(SysError::Invalid),
         1 | 2 => Err(SysError::Perm),
         _ => Err(SysError::Invalid),
@@ -190,7 +190,7 @@ fn sched_setscheduler(pid: u64, policy: u64, param: u64) -> SysResult {
 }
 
 /// struct timespec 하나를 나노초로(음수나 1초 넘는 나노초는 EINVAL)
-fn read_timespec(ptr: u64) -> Result<u64, SysError> {
+pub(crate) fn read_timespec(ptr: u64) -> Result<u64, SysError> {
     let sec = read_u64(ptr)? as i64;
     let nsec = read_u64(ptr + 8)? as i64;
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
@@ -200,7 +200,7 @@ fn read_timespec(ptr: u64) -> Result<u64, SysError> {
 }
 
 /// 새 fd를 만들고 CLOEXEC, NONBLOCK을 붙여요.
-fn new_fd(handle: Handle, flags: u64, path: Option<String>) -> SysResult {
+pub(crate) fn new_fd(handle: Handle, flags: u64, path: Option<String>) -> SysResult {
     let open = match path {
         Some(p) => OpenFile::with_path(handle, 0, p),
         None => OpenFile::new(handle),
@@ -344,6 +344,7 @@ fn memfd_create(name: u64, flags: u64) -> SysResult {
     let perm = if flags & MFD_NOEXEC_SEAL != 0 { 0o666 } else { 0o777 };
     let id = vfs::anon_ram_file(perm)?;
     // anon_ram_file이 한 번 열어 둔 것을 fd가 넘겨받아요(with_path가 한 번 더 열어서 하나를 내려놔요).
+    crate::fsmisc::memfd_created(id, flags & MFD_ALLOW_SEALING != 0 || flags & MFD_NOEXEC_SEAL != 0); // (48단계) 봉인
     let r = new_fd(Handle::File { file: id, writable: true }, if flags & MFD_CLOEXEC != 0 { O_CLOEXEC } else { 0 }, Some(alloc::format!("/memfd:{} (deleted)", label)));
     vfs::closed(id);
     r
@@ -360,14 +361,16 @@ fn waitid(idtype: u64, id: u64, info: u64, options: u64) -> SysResult {
     const WEXITED: u64 = 4;
     const WCONTINUED: u64 = 8;
     const WNOWAIT: u64 = 0x0100_0000;
-    // __WNOTHREAD, __WALL, __WCLONE은 받기만 해요.
+    // __WNOTHREAD(받기만 해요), __WALL, __WCLONE
     const EXTRA: u64 = 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+    let options = options as u32 as u64; // int라서 __WCLONE이면 부호가 위 비트까지 번져 와요.
     if options & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | EXTRA) != 0 {
         return Err(SysError::Invalid);
     }
     if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
         return Err(SysError::Invalid);
     }
+    let mut pidfd_nonblock = false;
     let pid: i64 = match idtype {
         P_ALL => -1,
         P_PID => {
@@ -382,12 +385,23 @@ fn waitid(idtype: u64, id: u64, info: u64, options: u64) -> SysResult {
             }
             if id == 0 { 0 } else { -(id as i32 as i64) }
         }
-        _ => return Err(SysError::Invalid), // P_PIDFD(3)는 없어요.
+        // (48단계) P_PIDFD: pidfd가 가리키는 자식
+        3 => {
+            let (pid, nonblock) = crate::pidfd::pid_of(id)?;
+            pidfd_nonblock = nonblock;
+            pid as i64
+        }
+        _ => return Err(SysError::Invalid),
     };
     if info != 0 {
         crate::linux::c_out(info, 128)?;
     }
-    let got = scheduler::waitpid_ex(pid, options & (WNOHANG | WSTOPPED | WCONTINUED), options & WEXITED != 0, options & WNOWAIT != 0)?;
+    // NONBLOCK pidfd: 아직이면 WNOHANG의 0 대신 EAGAIN이에요.
+    let wait = options | if pidfd_nonblock { WNOHANG } else { 0 };
+    let got = scheduler::waitpid_ex(pid, wait & (WNOHANG | WSTOPPED | WCONTINUED | 0xc000_0000), options & WEXITED != 0, options & WNOWAIT != 0)?;
+    if got.is_none() && pidfd_nonblock && options & WNOHANG == 0 {
+        return Err(SysError::Again);
+    }
     let mut b = [0u8; 128];
     if let Some((child, st)) = got {
         const SIGCHLD: i32 = 17;
@@ -400,12 +414,16 @@ fn waitid(idtype: u64, id: u64, info: u64, options: u64) -> SysResult {
             scheduler::WaitStatus::Exited(c) => (CLD_EXITED, (c & 0xff) as i32),
             scheduler::WaitStatus::Stopped(sig) => (CLD_STOPPED, sig as i32),
             scheduler::WaitStatus::Continued => (CLD_CONTINUED, 18), // SIGCONT
+            scheduler::WaitStatus::Trapped(code) => (4, code as i32), // (48단계) CLD_TRAPPED
         };
         b[0..4].copy_from_slice(&SIGCHLD.to_le_bytes());
         b[8..12].copy_from_slice(&code.to_le_bytes());
         b[16..20].copy_from_slice(&(child as u32).to_le_bytes());
         b[20..24].copy_from_slice(&vfs::cred().uid.to_le_bytes());
         b[24..28].copy_from_slice(&status.to_le_bytes());
+        if matches!(st, scheduler::WaitStatus::Exited(_)) && options & WNOWAIT == 0 {
+            crate::sysmisc::reaped(child); // (48단계) 자식이 쓴 CPU 시간
+        }
     }
     // WNOHANG인데 아무도 없으면 si_pid = 0(위에서 0으로 채웠어요).
     if info != 0 {
@@ -438,7 +456,7 @@ fn vec_io(fd: u64, iov: u64, count: u64, offset: i64, flags: u64, write: bool) -
         if len == 0 {
             continue;
         }
-        let at = offset as u64 + total;
+        let at = (offset as u64).saturating_add(total);
         let r = if write { crate::linux::sys_pwrite(fd, base, len, at) } else { crate::linux::sys_pread(fd, base, len, at) };
         let n = match r {
             Ok(n) => n,
@@ -473,6 +491,9 @@ fn copy_file_range(fd_in: u64, off_in: u64, fd_out: u64, off_out: u64, len: u64,
         Handle::Dir { .. } => return Err(SysError::IsDir),
         _ => return Err(SysError::Invalid),
     };
+    if !fin.readable() {
+        return Err(SysError::BadFd); // (48단계) O_WRONLY, O_PATH
+    }
     if fout.flags.load(Ordering::Relaxed) & 0x400 != 0 {
         return Err(SysError::BadFd); // O_APPEND
     }
@@ -482,7 +503,7 @@ fn copy_file_range(fd_in: u64, off_in: u64, fd_out: u64, off_out: u64, len: u64,
         return Err(SysError::Invalid);
     }
     // 같은 파일에서 겹치는 범위는 안 돼요(리눅스도 EINVAL).
-    if src == dst && pin < pout + len && pout < pin + len {
+    if src == dst && pin < pout.saturating_add(len) && pout < pin.saturating_add(len) {
         return Err(SysError::Invalid);
     }
     let mut buf = alloc::vec![0u8; 64 * 1024];

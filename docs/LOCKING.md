@@ -20,7 +20,9 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 20 | socket | 소켓 하나(받은 데이터, 상태) | `socket.rs` |
 | 25 | pipe | 파이프 하나의 버퍼 | `pipe.rs` |
 | 25 | eventfd | (28단계) eventfd 하나의 숫자 | `eventfd.rs` |
+| 27 | file-locks | (48단계) 파일 잠금 표(flock, fcntl, OFD). 깨우기는 놓은 뒤에 해요 | `fsmisc.rs` |
 | 28 | disk, ramfs | 디스크 파일 시스템, 램디스크 | `vfs.rs`, `fs.rs` |
+| 29 | xattr, memfd-seals | (48단계) 램디스크 파일의 확장 속성, memfd 봉인. 램디스크 락 안에서 잡아요 | `xattr.rs`, `fsmisc.rs` |
 | 30 | net | (17단계부터) UDP 소켓, ICMP(ping), DHCP, 포트 고르기. TCP와 ARP는 이제 여기 없어요 | `net/mod.rs` |
 | 31 | tcp-listen | 듣는 소켓 목록(포트 → 듣는 소켓), 쓰는 포트 수 | `net/tcp.rs` |
 | 32 | tcp-hash | 연결 표의 한 칸(64칸 중 하나: 주소·포트 4개를 섞어 고른 칸) | `net/tcp.rs` |
@@ -31,6 +33,7 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 50 | scheduler | 태스크 목록, 잠든 이유(state), 시그널, 좀비 | `scheduler.rs` |
 | 51 | runqueue | CPU 하나의 실행 대기열(줄, 지금 태스크, 시간 조각), 태스크의 `on_rq` | `scheduler.rs` |
 | 52 | fd-table | 프로세스의 열린 파일 표 | `task.rs` |
+| 53 | posix-timers | (48단계) 프로세스의 POSIX 타이머. 스케줄러 락 안에서 잡아요 | `ptimer.rs` |
 | 54 | mm | 프로세스의 주소 공간 장부(영역 목록, brk) | `task.rs` |
 | 60 | kstack | 커널 스택 모음 | `kstack.rs` |
 | 61 | shm | (27단계) MAP_SHARED로 붙인 램디스크 파일 페이지 표 (inode, 페이지) → 프레임 | `shm.rs` |

@@ -27,6 +27,18 @@ pub enum Kind {
     Mmap,
     /// (27단계) MAP_SHARED: 붙일 페이지는 mmap할 때 다 붙여요. 여기서 폴트가 나면(파일 끝 뒤) 진짜 잘못이에요.
     Shared,
+    /// (48단계) 파일의 개인 사본(MAP_PRIVATE). 내용은 mmap할 때 복사했어요. Mmap과 다른 점은 madvise·mremap이 봐요.
+    File,
+    /// (48단계) MAP_SHARED인데 쓸 수 없는 번호로 붙인 것(또는 쓰기가 봉인된 memfd): 나중에 mprotect로도 쓰기를 못 켜요.
+    /// 같은 프레임을 보고 있어서, 켜 주면 읽기만 되는 파일을 고칠 수 있게 돼요.
+    SharedRo,
+}
+
+impl Kind {
+    /// (48단계) 다른 곳과 같은 프레임을 보는 매핑인가요?
+    pub fn is_shared(self) -> bool {
+        matches!(self, Kind::Shared | Kind::SharedRo)
+    }
 }
 
 /// 구역 하나: [start, end) 범위, 붙일 때 쓸 페이지 권한.
@@ -67,7 +79,7 @@ pub fn page_down(a: u64) -> u64 {
 }
 
 pub fn page_up(a: u64) -> u64 {
-    (a + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
+    a.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
 /// 구역 목록에서 [start, end)를 빼요. 걸친 구역은 잘라서 남는 부분만 남겨요.
@@ -168,7 +180,7 @@ fn fault_in_locked(address: u64, write: bool, exec: bool) -> Fault {
         Some((user.l4, r.flags, r.kind))
     });
     let Some((l4, flags, kind)) = found else { return Fault::No };
-    if kind == Kind::Shared || flags == 0 || (write && flags & WRITABLE == 0) || (exec && flags & NO_EXECUTE != 0) {
+    if kind.is_shared() || flags == 0 || (write && flags & WRITABLE == 0) || (exec && flags & NO_EXECUTE != 0) {
         return Fault::No;
     }
     if memory::translate(l4, page).is_some() {
@@ -223,7 +235,7 @@ pub fn within_limits(len: u64, data: bool, replace: Option<(u64, u64)>) -> bool 
                 size -= r.end.min(e).saturating_sub(r.start.max(s));
             }
             total += size;
-            if r.kind == Kind::Brk || (r.kind == Kind::Mmap && r.flags & WRITABLE != 0) {
+            if r.kind == Kind::Brk || (matches!(r.kind, Kind::Mmap | Kind::File) && r.flags & WRITABLE != 0) {
                 data_total += size;
             }
         }
@@ -236,6 +248,11 @@ pub fn unmap_range(l4: u64, start: u64, end: u64) -> usize {
     let mut removed = 0;
     let mut page = page_down(start);
     while page < end {
+        let next = memory::skip_hole(l4, page); // (48단계)
+        if next != page {
+            page = next;
+            continue;
+        }
         if memory::unmap_user(l4, page) {
             removed += 1;
         }

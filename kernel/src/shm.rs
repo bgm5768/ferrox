@@ -149,3 +149,8 @@ pub fn anon_page() -> Option<u64> {
     MAPPED.fetch_add(1, Ordering::Relaxed);
     memory::alloc_zeroed_frame()
 }
+
+/// (48단계) 이 파일을 MAP_SHARED로 붙인 주소 공간이 남아 있나요? (memfd에 쓰기 봉인을 붙이기 전에 봐요)
+pub fn mapped(ino: usize) -> bool {
+    CACHE.lock().range((ino, 0)..=(ino, u64::MAX)).any(|(_, &f)| memory::frame_shared(f))
+}

@@ -111,6 +111,10 @@ impl LogLimit {
     }
 
     pub fn allow(&self) -> bool {
+        self.allow_up_to(LOG_LINES_PER_SECOND)
+    }
+
+    pub fn allow_up_to(&self, lines: u32) -> bool {
         use core::sync::atomic::Ordering::Relaxed;
         let now = crate::interrupts::TICKS.load(Relaxed) / crate::pic::TIMER_HZ as u64;
         let seen = self.second.load(Relaxed);
@@ -121,7 +125,7 @@ impl LogLimit {
                 _print(format_args!("[klog] (같은 종류 메시지 {}줄 생략)\n", dropped));
             }
         }
-        if self.count.fetch_add(1, Relaxed) < LOG_LINES_PER_SECOND {
+        if self.count.fetch_add(1, Relaxed) < lines {
             true
         } else {
             self.dropped.fetch_add(1, Relaxed);

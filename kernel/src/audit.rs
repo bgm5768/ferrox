@@ -294,6 +294,40 @@ pub fn rlimit(target: u64, resource: u64, cur: u64, max: u64, result: &Result<u6
     push(s);
 }
 
+/// (48단계) seccomp가 한 일. action: strict, native, kill_process, kill_thread, trap, log, errno, trace.
+/// 끝내는 일은 늘 적고, 나머지는 프로그램이 1초에 수만 번 일으킬 수도 있어서 1초에 몇 줄까지만 적어요
+/// (안 그러면 옛 기록이 고리 버퍼에서 밀려나요). 건너뛴 수는 다음 줄의 "skipped"예요.
+pub fn seccomp(action: &str, nr: u64, ip: u64, sig: u64) {
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    const PER_SECOND: u64 = 20;
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    if !matches!(action, "strict" | "native" | "kill_process" | "kill_thread") {
+        let now = crate::clock::uptime_ns() / 1_000_000_000;
+        if SECOND.swap(now, Ordering::Relaxed) != now {
+            COUNT.store(0, Ordering::Relaxed);
+        }
+        if COUNT.fetch_add(1, Ordering::Relaxed) >= PER_SECOND {
+            SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    let mut s = head("seccomp");
+    field(&mut s, "action", action);
+    let _ = write!(s, ",\"syscall\":{},\"ip\":\"{:#x}\"", nr as i64, ip);
+    if sig != 0 {
+        let _ = write!(s, ",\"sig\":{}", sig);
+    }
+    let skipped = SKIPPED.swap(0, Ordering::Relaxed);
+    if skipped != 0 {
+        let _ = write!(s, ",\"skipped\":{}", skipped);
+    }
+    push(s);
+}
+
 /// (38단계) 정책이 막은 일. op: read, write, exec, connect, listen, admin, native, signal, mmap-exec ...
 pub fn deny(op: &str, what: &str, policy: &str, id: u64) {
     if !READY.load(Ordering::Acquire) {

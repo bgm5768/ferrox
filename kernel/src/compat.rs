@@ -30,6 +30,8 @@ pub struct TaskExt {
     pub timers: crate::ptimer::State,
     pub proc: crate::pidfd::State,
     pub misc: crate::sysmisc::State,
+    /// 마지막 CPU 예외(trap.rs). 시그널 프레임에 보여 줘요.
+    pub fault: crate::trap::Fault,
 }
 
 impl TaskExt {
@@ -43,6 +45,7 @@ impl TaskExt {
             timers: crate::ptimer::State::new(),
             proc: crate::pidfd::State::new(),
             misc: crate::sysmisc::State::new(),
+            fault: Default::default(),
         }
     }
 
@@ -57,6 +60,7 @@ impl TaskExt {
             timers: self.timers.inherited(thread),
             proc: self.proc.inherited(thread),
             misc: self.misc.inherited(thread),
+            fault: Default::default(),
         };
         x.refresh_hot();
         x
@@ -98,6 +102,8 @@ pub struct ProcExt {
     /// 0 = 없음, 1 = strict, 2 = filter
     pub seccomp: u8,
     pub seccomp_filters: u32,
+    /// PR_SET_DUMPABLE 0이거나 사용자가 바뀐 프로세스: /proc/<pid>의 파일 주인이 root예요(같은 사용자도 못 들여다봐요).
+    pub undumpable: bool,
 }
 
 /// 리눅스 시스템 호출에 들어가기 직전(hot != 0일 때만). 순서는 리눅스와 같아요: ptrace가 먼저 멈춰서 번호와
@@ -138,15 +144,23 @@ pub fn call(number: u64, regs: &mut Registers) -> Option<SysResult> {
 }
 
 /// 감사 기록에 남길 호출이면 미리 모아요(audit.rs).
+#[inline]
 pub fn audit_before(number: u64, regs: &Registers) -> Option<crate::audit::Pending> {
+    // 기록할 것이 있는 번호만(모든 시스템 호출이 여기를 지나가요). 모듈에 번호를 더하면 여기에도 적어요.
+    if !matches!(number, 56 | 101 | 157 | 188..=190 | 197..=199 | 272 | 308 | 311 | 317 | 435 | 437 | 438 | 452) {
+        return None;
+    }
+    audit_modules(number, regs)
+}
+
+#[inline(never)]
+fn audit_modules(number: u64, regs: &Registers) -> Option<crate::audit::Pending> {
     crate::ptrace::audit_before(number, regs)
         .or_else(|| crate::seccomp::audit_before(number, regs))
-        .or_else(|| crate::ptimer::audit_before(number, regs))
         .or_else(|| crate::pidfd::audit_before(number, regs))
         .or_else(|| crate::xattr::audit_before(number, regs))
         .or_else(|| crate::fsmisc::audit_before(number, regs))
         .or_else(|| crate::ns::audit_before(number, regs))
-        .or_else(|| crate::sysmisc::audit_before(number, regs))
 }
 
 /// exec할 때 setuid·setgid 비트를 볼까요? no_new_privs이거나, root가 아닌 프로세스가 지켜보고 있으면 안 봐요.

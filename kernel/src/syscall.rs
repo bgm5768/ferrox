@@ -215,6 +215,8 @@ extern "C" fn dispatch(regs: &mut Registers) {
         crate::compat::native_enter(regs);
     }
     let result = if let Err(e) = allowed { Err(e) } else { match regs.rax {
+        // (48단계) 리눅스 쪽의 같은 일(reboot, 디스크 포맷, 주소 설정)처럼 root만
+        nr::FORMAT | nr::SHUTDOWN | nr::NET_CONFIG if vfs::cred().euid != 0 => Err(SysError::Perm),
         nr::EXIT => scheduler::exit_current(a as i64),
         nr::WRITE => sys_write(a, b, c),
         nr::READ => sys_read(a, b, c),
@@ -537,6 +539,9 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             t.master_read(buf, nonblock)
         }
         Handle::File { file, .. } => {
+            if !open.readable() {
+                return Err(SysError::BadFd); // (48단계) O_WRONLY, O_PATH
+            }
             let offset = open.offset.load(Ordering::Relaxed);
             drop(open);
             let n = vfs::read(file, offset, buf)?;
@@ -590,8 +595,13 @@ fn sys_open(ptr: u64, len: u64, flags: u64) -> SysResult {
     // 경로가 /disk로 시작하면 디스크, 아니면 램디스크. 어느 쪽인지는 vfs가 정해요.
     let perm = if flags & 16 != 0 { 0o755 } else { 0o644 };
     let file = if flags & O_CREATE != 0 { match vfs::create(&path, perm) { Ok(f) => f, Err(SysError::Exists) => vfs::lookup(&path)?, Err(e) => return Err(e) } } else { vfs::lookup(&path)? };
-    if vfs::is_dir(file)? {
+    let m = vfs::meta(file)?;
+    if m.is_dir() {
         return Err(SysError::IsDir);
+    }
+    // (48단계) 리눅스 쪽 open과 똑같이 파일 권한을 물어요.
+    if !vfs::permitted(&m, &vfs::cred(), if writable { vfs::R_OK | vfs::W_OK } else { vfs::R_OK }) {
+        return Err(SysError::Access);
     }
     if writable && flags & O_TRUNCATE != 0 {
         vfs::truncate(file)?;
@@ -656,6 +666,7 @@ pub(crate) fn sys_close(fd: u64) -> SysResult {
         }
         taken.ok_or(SysError::BadFd)
     })?;
+    crate::fsmisc::fd_closed(Some(&closed)); // (48단계) fcntl 잠금
     drop(closed); // 스케줄러 락을 놓은 뒤에 버려요.
     Ok(0)
 }
@@ -678,6 +689,9 @@ fn sys_list(ptr: u64, len: u64, out: u64, max: u64) -> SysResult {
     let path = user_path(ptr, len)?;
     let size = core::mem::size_of::<DirEntry>() as u64;
     let buf = user_bytes_mut(out, max.checked_mul(size).ok_or(SysError::Fault)?)?;
+    if !vfs::permitted(&vfs::meta(vfs::lookup(&path)?)?, &vfs::cred(), vfs::R_OK) {
+        return Err(SysError::Access); // (48단계)
+    }
     let entries = vfs::list(&path)?;
     for (i, e) in entries.iter().take(max as usize).enumerate() {
         let mut name = [0u8; LIST_NAME];
@@ -756,10 +770,18 @@ fn sys_fork(regs: &Registers) -> SysResult {
 /// (11단계) fork의 몸통. 리눅스의 clone(자식 스택을 따로 주는 posix_spawn/vfork 방식)도 이걸 써요.
 /// child_stack이 있으면 자식은 그 스택에서 돌아가고, tls가 있으면 자식의 FS 기준 주소가 그 값이 돼요.
 pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -> SysResult {
+    fork_setup(regs, child_stack, tls, &mut |_, _| {})
+}
+
+/// (48단계) setup(자식, 부모)은 자식이 돌기 전에 스케줄러 락 안에서 한 번 불려요(clone3의 나머지 설정, pidfd.rs).
+pub fn fork_setup(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>, setup: &mut dyn FnMut(&mut crate::task::Task, &crate::task::Task)) -> SysResult {
     // (33단계) RLIMIT_NPROC: root가 아니면 이 사용자의 프로세스 수를 넘게 만들 수 없어요.
     let (uid, nproc) = scheduler::with_current(|t| (t.cred.uid, t.rlimits[crate::rlimit::NPROC].cur));
     if uid != 0 && nproc != crate::rlimit::INFINITY && scheduler::processes_of(uid) as u64 >= nproc {
         return Err(SysError::Again);
+    }
+    if tls.is_some_and(|t| t >= USER_END) {
+        return Err(SysError::Perm); // (48단계) arch_prctl(ARCH_SET_FS)와 같은 규칙
     }
     let parent_l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
     // (33단계) 프레임이 모자라면 리눅스처럼 OOM 처리를 불러요. 막 끝난 프로세스의 메모리가 아직
@@ -816,6 +838,7 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
         // (12단계) 기다리던 시그널과 alarm은 물려주지 않고, sigaltstack은 물려줘요(리눅스와 같아요).
         child.altstack = parent.altstack;
         child.fpu = fpu;
+        setup(&mut child, parent);
         Some(child)
     });
     match pid {
@@ -841,6 +864,9 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
 pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: Option<u64>) -> SysResult {
     use crate::linux::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID};
     const CLONE_FILES: u64 = 0x400;
+    if tls.is_some_and(|t| t >= USER_END) {
+        return Err(SysError::Perm); // (48단계) arch_prctl(ARCH_SET_FS)와 같은 규칙
+    }
     let mut child_regs = *regs;
     child_regs.rax = 0;
     child_regs.rsp = stack;
@@ -902,10 +928,15 @@ pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u
 /// fork로 생긴 자식이 처음 실행하는 커널 함수. arg는 부모의 레지스터 복사본(Box)이에요.
 /// 그 값을 자기 커널 스택에 놓고, syscall_entry의 끝부분과 똑같이 꺼내서 iretq해요.
 fn fork_child_start(arg: usize) {
-    let regs: Registers = *unsafe { alloc::boxed::Box::from_raw(arg as *mut Registers) };
+    let mut regs: Registers = *unsafe { alloc::boxed::Box::from_raw(arg as *mut Registers) };
     // (13단계) 처음 돌기도 전에 프로세스가 끝나는 중이 됐으면(exit_group) 사용자 모드로 가지 않고 끝나요.
     scheduler::exit_if_dying();
+    crate::pidfd::child_start(); // (48단계) CLONE_CHILD_SETTID
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    // (48단계) 추적자가 fork를 따라오는 중이면(PTRACE_O_TRACEFORK) 첫 명령을 하기 전에 멈춰요.
+    if scheduler::current_hot() != 0 {
+        crate::ptrace::child_start(&mut regs);
+    }
     // (14단계) 사용자 모드로 가니 큰 커널 잠금을 내놔요.
     crate::smp::bkl_release_all();
     unsafe {
@@ -993,6 +1024,7 @@ pub(crate) fn sys_dup2(old: u64, new: u64) -> SysResult {
         table.cloexec &= !(1u64 << new);
         table.fds[new as usize].replace(open)
     });
+    crate::fsmisc::fd_closed(replaced.as_ref()); // (48단계) fcntl 잠금
     drop(replaced); // 원래 있던 것은 락 밖에서 닫아요.
     Ok(new)
 }
@@ -1210,7 +1242,7 @@ fn sys_ps(out: u64, max: u64) -> SysResult {
             crate::task::State::WaitingForChild => 10,
             crate::task::State::WaitingForPipe { .. } => 9,
             crate::task::State::WaitingForPoll { .. } => 7,
-            crate::task::State::WaitingForFutex { .. } => 2,
+            crate::task::State::WaitingForFutex { .. } | crate::task::State::WaitingForVfork { .. } => 2,
             crate::task::State::Stopped | crate::task::State::Traced => 11,
         };
         // (8단계) 8 = 좀비
@@ -1757,6 +1789,9 @@ fn sys_sbrk(increment: u64) -> SysResult {
 /// flags 1이면 숫자를 모두 0으로 되돌려요(부하 시험 직전에 써요).
 fn sys_lockstat(ptr: u64, len: u64, flags: u64) -> SysResult {
     use core::fmt::Write;
+    if flags != 0 && crate::vfs::cred().euid != 0 {
+        return Err(SysError::Perm); // (48단계) 통계 지우기와 스케줄러 조절은 root만
+    }
     if flags & 1 != 0 {
         for c in crate::lock::classes() {
             c.reset();

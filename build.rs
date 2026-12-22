@@ -137,6 +137,13 @@ fn main() {
     // sudo는 setuid root(4755)라야 다른 사람 권한으로 명령을 돌릴 수 있어요.
     let ports = root.join("c/ports/bin");
     let mut have_ports = 0;
+    // (48단계) strace는 시험 이미지에만 넣어요(TEST_PROGRAMS). 다른 판에서는 pkg install strace로 받아요(ports/strace).
+    match fs::read(ports.join("strace")) {
+        Ok(data) => {
+            entries.insert("/bin/strace".to_string(), file(0o755, data));
+        }
+        Err(_) => println!("cargo:warning=c/ports/bin/strace is missing: the test image has no strace (run sh c/ports/build.sh strace)"),
+    }
     for (name, path, mode) in [("bash", "/bin/bash", 0o755), ("nano", "/usr/bin/nano", 0o755), ("mandoc", "/usr/bin/mandoc", 0o755),
                                ("sudo", "/usr/bin/sudo", 0o4755), ("visudo", "/usr/sbin/visudo", 0o755)] {
         match fs::read(ports.join(name)) {
@@ -444,6 +451,7 @@ pub const TEST_PROGRAMS: &[&str] = &[
     "cthread", "ctime", "cudpecho", "cunix",
     // (48단계) 리눅스 호환
     "cptrace", "ctrap", "cseccomp", "cposixtimer", "cpidfd", "cxattr", "cfsmisc", "cnamespace", "csysmisc", "strace",
+    "csecfix",
 ];
 const TEST_FILES: &[&str] = &["/lib/libgreet.so"];
 

@@ -51,6 +51,8 @@ pub enum State {
     Stopped,
     /// (48단계) ptrace로 지켜보는 프로세스가 다시 움직이라고 할 때까지 멈춤(SIGKILL만 깨워요).
     Traced,
+    /// (48단계) vfork: 자식이 exec하거나 끝나기를 기다리는 중(끝내기만 깨워요).
+    WaitingForVfork { id: u64 },
     /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
     Finished,
 }
@@ -166,7 +168,7 @@ pub fn enable_sse() {
     unsafe {
         let mut cr0: u64;
         core::arch::asm!("mov {}, cr0", out(reg) cr0);
-        cr0 = (cr0 & !(1 << 2)) | (1 << 1);
+        cr0 = (cr0 & !(1 << 2)) | (1 << 1) | (1 << 5); // (48단계) NE: x87 예외를 옛 IRQ 13이 아니라 16번으로
         core::arch::asm!("mov cr0, {}", in(reg) cr0);
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4);
@@ -296,6 +298,9 @@ pub struct OpenFile {
 
 /// (12단계) "기다리지 말고 바로 EAGAIN을 줘요"
 pub const O_NONBLOCK: u32 = 0x800;
+/// (48단계) 열 때 적어 두는 것(F_SETFL로는 못 바꿔요)
+pub const O_WRONLY: u32 = 1;
+pub const O_PATH: u32 = 0x20_0000;
 
 pub type Fd = Arc<OpenFile>;
 
@@ -339,6 +344,17 @@ impl OpenFile {
         self.flags.load(core::sync::atomic::Ordering::Relaxed) & O_NONBLOCK != 0
     }
 
+    /// (48단계) 읽어도 되는 번호인가요? O_PATH나 O_WRONLY로 연 번호로는 내용을 읽을 수 없어요(EBADF).
+    /// open이 O_PATH·O_WRONLY를 flags에 적어 둬요.
+    pub fn readable(&self) -> bool {
+        self.flags.load(core::sync::atomic::Ordering::Relaxed) & (O_PATH | O_WRONLY) == 0
+    }
+
+    /// (48단계) O_PATH: 자리만 가리키는 번호
+    pub fn path_only(&self) -> bool {
+        self.flags.load(core::sync::atomic::Ordering::Relaxed) & O_PATH != 0
+    }
+
     /// 디스크(/disk) 위의 파일을 가리키나요? (format이 확인해요)
     pub fn is_disk_file(&self) -> bool {
         matches!(self.handle, Handle::File { file: crate::vfs::FileId::Disk(..), .. })
@@ -350,6 +366,7 @@ impl OpenFile {
 /// 잡은 채로 버리면 안 돼요. 파일 표에서 꺼낸 뒤 락을 놓고 버려요(scheduler.rs의 reap, exit_current).
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        crate::fsmisc::open_file_gone(self); // (48단계) flock·OFD 잠금
         match &self.handle {
             // (6단계) 소켓이면 네트워크 스택에도 알려요(UDP는 포트를 놓고, TCP는 FIN으로 끊어요).
             Handle::Udp { id } => {
@@ -424,7 +441,8 @@ pub struct Task {
     pub sigmask: u64,
     /// (12단계) 도착했지만 아직 처리하지 않은 시그널들(비트 n = n번)과 그 설명
     pub pending: u64,
-    pub siginfo: [SigInfo; 65],
+    /// (48단계) 힙에 둬요: SigInfo가 커져서 Task 안에 두면 fork·spawn이 커널 스택(32 KiB)을 넘겨요.
+    pub siginfo: alloc::boxed::Box<[SigInfo]>,
     /// (12단계) sigaltstack
     pub altstack: AltStack,
     /// (12단계) sigsuspend/ppoll/pselect가 잠깐 바꾼 마스크: 시그널을 처리한 뒤 이걸로 되돌려요.
@@ -504,7 +522,7 @@ impl Task {
             sigactions: [SigAction::default(); 65],
             sigmask: 0,
             pending: 0,
-            siginfo: [SigInfo::default(); 65],
+            siginfo: alloc::vec![SigInfo::default(); 65].into_boxed_slice(),
             altstack: AltStack { sp: 0, size: 0, disabled: true },
             saved_mask: None,
             sigwait: 0,

@@ -18,7 +18,7 @@
 use crate::gdt::{TablePointer, DOUBLE_FAULT_IST, KERNEL_CODE};
 use crate::pic::{self, KEYBOARD_VECTOR, TIMER_VECTOR};
 use crate::scheduler::EXIT_FAULT;
-use crate::{keyboard, kstack, memory, println, process, scheduler, serial_println, console};
+use crate::{keyboard, kstack, scheduler, serial_println, console};
 use core::arch::asm;
 use core::fmt;
 use core::mem::size_of;
@@ -90,13 +90,8 @@ impl IdtEntry {
 }
 
 /// CPU 예외 번호들.
-const DIVIDE_ERROR: usize = 0;
 const NMI: usize = 2;
-const BREAKPOINT: usize = 3;
-const INVALID_OPCODE: usize = 6;
 const DOUBLE_FAULT: usize = 8;
-const GENERAL_PROTECTION: usize = 13;
-const PAGE_FAULT: usize = 14;
 /// 시스템 호출 번호. 리눅스가 옛날에 쓰던 번호를 따라 했어요.
 pub const SYSCALL_VECTOR: usize = 0x80;
 
@@ -106,13 +101,12 @@ static mut IDT: [IdtEntry; 256] = [IdtEntry::EMPTY; 256];
 pub fn init() {
     unsafe {
         let idt = &mut *(&raw mut IDT);
-        idt[DIVIDE_ERROR] = IdtEntry::new(divide_error_handler as *const () as u64, 0);
-        idt[BREAKPOINT] = IdtEntry::new(breakpoint_handler as *const () as u64, 0);
-        idt[INVALID_OPCODE] = IdtEntry::new(invalid_opcode_handler as *const () as u64, 0);
+        // (48단계) 사용자 프로그램이 낼 수 있는 예외는 시그널이 돼요(trap.rs).
+        for (vector, entry, ist, dpl) in crate::trap::entries() {
+            idt[vector] = IdtEntry::with_privilege(entry, ist, dpl);
+        }
         // 더블 폴트만 비상 스택(IST 1번)을 써요.
         idt[DOUBLE_FAULT] = IdtEntry::new(double_fault_handler as *const () as u64, DOUBLE_FAULT_IST);
-        idt[GENERAL_PROTECTION] = IdtEntry::new(general_protection_handler as *const () as u64, 0);
-        idt[PAGE_FAULT] = IdtEntry::new(page_fault_handler as *const () as u64, 0);
         // (12단계) 타이머와 키보드는 어셈블리 입구(아래)를 거쳐요. 사용자 모드로 돌아가기 직전에
         // 시그널 처리 함수를 부를 수 있게 레지스터를 전부 쌓아 두려고요.
         idt[TIMER_VECTOR as usize] = IdtEntry::new(timer_entry as *const () as u64, 0);
@@ -174,13 +168,6 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
 // CPU 예외 처리 함수
 // ---------------------------------------------------------------------------
 
-/// 3번: int3 명령이 실행되면 와요. 디버거가 중단점을 걸 때 쓰는 명령이에요.
-/// 처리하고 나면 커널은 아무 일 없었다는 듯이 다음 줄부터 계속 실행돼요.
-extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
-    println!("[exception] BREAKPOINT caught at {:#x}, continuing", frame.instruction_pointer);
-    serial_println!("[예외] 중단점(int3)을 잡았어요: {:?}", frame);
-}
-
 /// 8번: 예외를 처리하는 도중에 또 예외가 나면 와요.
 /// 이 함수는 IST 비상 스택에서 실행되니 원래 스택이 망가져 있어도 괜찮아요.
 ///
@@ -189,7 +176,7 @@ extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
 /// 주소가 남아 있어요. 그 경우엔 그 태스크만 끝내고 커널은 계속 돌아요.
 /// 이 함수는 돌아가지 않아요(넘친 스택으로 돌아갈 수는 없으니까요). 다른 태스크로 넘어가요.
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code: u64) -> ! {
-    let address = read_cr2();
+    let address = crate::trap::read_cr2();
     serial_println!("[예외] 더블 폴트! cr2={:#x} {:?}", address, frame);
     if kstack::is_guard_page(address) {
         // 넘친 게 타이머 인터럽트를 받던 순간이었다면 그 인터럽트의 EOI가 영영 안 가요.
@@ -203,123 +190,6 @@ extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code
         scheduler::exit_current(EXIT_FAULT);
     }
     panic!("DOUBLE FAULT (ran on the emergency IST stack)\n{:?}", frame);
-}
-
-/// 예외가 사용자 모드(링 3)에서 났나요? CPU가 쌓아 준 cs의 아래 2비트가 그때의 권한이에요.
-fn from_user(frame: &InterruptStackFrame) -> bool {
-    frame.code_segment & 3 == 3
-}
-
-/// 사용자 프로그램이 규칙을 어겼어요. 커널은 멈추지 않고 그 프로세스만 끝내요.
-/// 화면에 빨간 글씨로 이유를 남겨요. 이 함수는 돌아가지 않아요.
-fn kill_user(what: &str, frame: &InterruptStackFrame) -> ! {
-    let id = scheduler::current_id();
-    let name = scheduler::with_current(|t| t.name.clone());
-    console::kernel_message(format_args!("process #{} {} killed: {}", id, name, what));
-    serial_println!("[kernel] #{} {} 강제 종료: {} ({:?})", id, name, what, frame);
-    scheduler::exit_current(EXIT_FAULT);
-}
-
-/// 사용자 코드의 rip 자리에 있는 첫 바이트를 봐요(어떤 명령이었는지 설명하려고요).
-/// 그 페이지가 사용자 페이지로 매핑돼 있을 때만 읽어요.
-fn user_byte_at(address: u64) -> Option<u8> {
-    let t = memory::translate(memory::current_l4(), address)?;
-    t.user.then(|| unsafe { *(memory::phys_to_virt(t.physical) as *const u8) })
-}
-
-/// 0번: 0으로 나누기
-extern "x86-interrupt" fn divide_error_handler(frame: InterruptStackFrame) {
-    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_EXCEPTION);
-    if from_user(&frame) {
-        kill_user("divide by zero", &frame);
-    }
-    panic!("DIVIDE ERROR\n{:?}", frame);
-}
-
-/// 6번: CPU가 모르는 명령(ud2 같은)
-extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
-    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_EXCEPTION);
-    if from_user(&frame) {
-        kill_user("invalid instruction", &frame);
-    }
-    panic!("INVALID OPCODE\n{:?}", frame);
-}
-
-/// 13번: 권한이나 세그먼트 규칙을 어기면 와요.
-/// 사용자 모드에서 cli, hlt, in/out 같은 "특권 명령"을 쓰면 여기로 와요.
-extern "x86-interrupt" fn general_protection_handler(frame: InterruptStackFrame, code: u64) {
-    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_EXCEPTION);
-    if from_user(&frame) {
-        let what = match user_byte_at(frame.instruction_pointer) {
-            Some(0xfa) => "privileged instruction (cli)",
-            Some(0xf4) => "privileged instruction (hlt)",
-            Some(0xe4..=0xe7) | Some(0xec..=0xef) => "privileged instruction (port I/O)",
-            Some(0x0f) => "privileged instruction",
-            _ => "general protection fault",
-        };
-        kill_user(what, &frame);
-    }
-    panic!("GENERAL PROTECTION FAULT code={:#x}\n{:?}", code, frame);
-}
-
-fn read_cr2() -> u64 {
-    let address: u64;
-    unsafe { core::arch::asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
-    address
-}
-
-/// 14번: 매핑되지 않았거나 권한이 없는 메모리를 건드리면 와요.
-/// CR2 레지스터에 문제의 주소가, 에러 코드에 이유가 들어 있어요.
-///   비트 0: 1이면 매핑은 있지만 권한 위반, 0이면 매핑이 없음
-///   비트 1: 1이면 쓰기, 0이면 읽기
-///   비트 2: 1이면 사용자 모드에서 남
-///   비트 4: 1이면 명령을 가져오다가 남(실행 금지 페이지를 실행)
-extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, code: u64) {
-    let address = read_cr2();
-    // (14단계) 다른 CPU가 커널 안에 있으면 기다려요(페이지 테이블은 한 번에 한 CPU만 고쳐요).
-    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_FAULT);
-    // (14단계) 다른 CPU가 이미 이 페이지를 고쳐 놨는데(COW 복사 등) 내 TLB에 옛 값이 남아서 난 폴트면,
-    // TLB만 비우고 다시 해 보면 돼요.
-    if from_user(&frame) && (memory::USER_START..memory::USER_END).contains(&address)
-        && memory::access_allowed(memory::current_l4(), address, code & 2 != 0, code & 16 != 0)
-    {
-        unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
-        return;
-    }
-    let action = if code & 16 != 0 { "execute" } else if code & 2 != 0 { "write" } else { "read" };
-    // (8단계) 사용자 페이지에 "쓰기"를 하다가 권한 위반(비트 0과 1)이 났고, 그 페이지가 fork 뒤
-    // 나눠 쓰는(copy-on-write) 페이지라면 잘못이 아니에요. 지금 복사해 주고 그냥 돌아가면,
-    // CPU가 같은 명령을 다시 실행하고 이번에는 잘 써져요.
-    if from_user(&frame) && code & 3 == 3 && (memory::USER_START..memory::USER_END).contains(&address)
-        && crate::vm::break_cow(memory::current_l4(), address)
-    {
-        return;
-    }
-    // (11단계) 아직 안 붙인 페이지(스택이 자라는 곳, brk/mmap으로 받은 곳)를 처음 건드렸어요.
-    // 그 구역에 맞는 권한으로 새 페이지를 붙이고 돌아가면 CPU가 같은 명령을 다시 실행해요.
-    if from_user(&frame) && code & 1 == 0 && crate::vm::fault_in(address, code & 2 != 0, code & 16 != 0) {
-        return;
-    }
-    if from_user(&frame) {
-        use core::fmt::Write;
-        let mut text = console::PanelText::new();
-        let _ = if address >= memory::USER_END || address < memory::USER_START {
-            if address < 0x1000 {
-                write!(text, "null pointer {} at {:#x}", action, address)
-            } else {
-                write!(text, "tried to {} kernel memory at {:#x}", action, address)
-            }
-        } else if (process::USER_STACK_GUARD..process::USER_STACK_GUARD + memory::PAGE_SIZE).contains(&address) {
-            write!(text, "stack overflow (hit guard page {:#x})", address)
-        } else if code & 1 != 0 {
-            write!(text, "{} not allowed at {:#x}", action, address)
-        } else {
-            write!(text, "{} of unmapped memory at {:#x}", action, address)
-        };
-        kill_user(text.as_str(), &frame);
-    }
-    let present = if code & 1 != 0 { "protection violation" } else { "page not mapped" };
-    panic!("PAGE FAULT at {:#x} ({}, {})\n{:?}", address, action, present, frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +408,9 @@ extern "C" fn timer_handler(regs: &mut crate::syscall::Registers) {
         console::tick(ticks);
     }
     pic::end_of_interrupt(TIMER_VECTOR);
+    if regs.cs & 3 == 3 {
+        crate::ptimer::user_tick(); // (48단계) ITIMER_VIRTUAL
+    }
     scheduler::on_timer_tick(ticks);
     crate::signal::deliver(regs, None);
 }
@@ -546,6 +419,9 @@ extern "C" fn timer_handler(regs: &mut crate::syscall::Registers) {
 /// 여기서는 이 CPU에서 도는 태스크의 시간 조각만 세요.
 extern "C" fn lapic_timer_handler(regs: &mut crate::syscall::Registers) {
     crate::apic::eoi();
+    if regs.cs & 3 == 3 {
+        crate::ptimer::user_tick(); // (48단계) ITIMER_VIRTUAL
+    }
     // (15단계) 큰 커널 잠금 없이: 스케줄러는 자기 락이 있어요.
     scheduler::on_cpu_tick();
     crate::signal::deliver(regs, None);

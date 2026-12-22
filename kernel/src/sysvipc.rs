@@ -9,7 +9,7 @@
 //!
 //! 번호: 칸 번호 + 32768 × 그 칸을 다시 쓴 횟수(리눅스와 같은 모양). ipcs가 쓰는 *_STAT은 칸 번호로 불러요.
 //!
-//! 아직 없는 것: SEM_UNDO(끝날 때 되돌리기)는 받기만 하고 되돌리지 않아요. MSG_COPY, SHM_LOCK, 이름공간.
+//! 아직 없는 것: SEM_UNDO(끝날 때 되돌리기)는 받기만 하고 되돌리지 않아요. MSG_COPY, SHM_LOCK. (48단계: IPC 이름 공간마다 표가 따로 있어요, ns.rs)
 //! shm_nattch는 shmat한 프로세스 + 그 프로세스가 fork한 자식을 세요(exec나 끝난 프로세스는 다음 호출 때 빠져요).
 
 use crate::lock::IrqLock;
@@ -226,14 +226,61 @@ struct Shm {
     attaches: Vec<(u64, u64)>,
 }
 
-static SHMS: IrqLock<Table<Shm>> = IrqLock::new(Table::new());
+/// (48단계) IPC 이름 공간 하나의 표 셋. 처음 이름 공간의 것은 INIT이에요.
+pub struct Tables {
+    shms: IrqLock<Table<Shm>>,
+    sems: IrqLock<Table<SemSet>>,
+    msgs: IrqLock<Table<MsgQ>>,
+    /// POSIX 메시지 큐의 이름들(mqueue.rs)
+    mqs: IrqLock<crate::mqueue::Names>,
+}
+
+/// 지금 태스크의 IPC 이름 공간에 있는 POSIX 메시지 큐 이름들
+pub fn mqueues() -> &'static IrqLock<crate::mqueue::Names> {
+    &crate::ns::current_ipc().map_or(&INIT, |n| &n.tables).mqs
+}
+
+impl Tables {
+    pub const fn new() -> Tables {
+        Tables { shms: IrqLock::new(Table::new()), sems: IrqLock::new(Table::new()), msgs: IrqLock::new(Table::new()), mqs: IrqLock::new(crate::mqueue::Names::new()) }
+    }
+
+    /// 이름 공간이 사라져요: 공유 메모리의 숨은 파일을 닫아요(아직 붙어 있는 페이지는 그 프로세스가 들고 있어요).
+    pub fn clear(&self) {
+        let slots = core::mem::take(&mut self.shms.lock().slots);
+        for s in slots.into_iter().filter_map(|(_, s)| s) {
+            vfs::closed(FileId::Ram(s.ino));
+        }
+        drop(self.mqs.lock().take_named());
+    }
+}
+
+static INIT: Tables = Tables::new();
+
+/// 지금 태스크의 IPC 이름 공간에 있는 표
+struct Cur<T: 'static>(fn(&'static Tables) -> &'static IrqLock<Table<T>>);
+
+impl<T> Cur<T> {
+    fn lock(&self) -> crate::lock::IrqLockGuard<'static, Table<T>> {
+        (self.0)(crate::ns::current_ipc().map_or(&INIT, |n| &n.tables)).lock()
+    }
+}
+
+static SHMS: Cur<Shm> = Cur(|t| &t.shms);
+
+/// 모든 이름 공간의 공유 메모리 표. 붙인 것은 unshare·setns로 이름 공간을 옮겨도 그대로 붙어 있어요.
+fn each_shms(mut f: impl FnMut(&mut Table<Shm>)) {
+    f(&mut INIT.shms.lock());
+    for n in crate::ns::ipc_namespaces() {
+        f(&mut n.tables.shms.lock());
+    }
+}
 
 /// 끝났거나 exec한 프로세스의 붙이기를 빼고, 지운 표시가 있고 붙인 곳이 없는 조각을 치워요.
 /// 숨은 파일을 닫는 일(vfs)은 락 밖에서 해요.
 fn shm_sweep() {
     let mut dead: Vec<usize> = Vec::new();
-    {
-        let mut t = SHMS.lock();
+    each_shms(|t| {
         for (_, slot) in t.slots.iter_mut() {
             let Some(s) = slot else { continue };
             s.attaches.retain(|&(tgid, _)| scheduler::tgid_alive(tgid));
@@ -242,7 +289,7 @@ fn shm_sweep() {
                 *slot = None;
             }
         }
-    }
+    });
     for ino in dead {
         vfs::closed(FileId::Ram(ino));
     }
@@ -341,18 +388,19 @@ pub fn shmat(id: u64, addr: u64, flags: u64) -> SysResult {
 pub fn shmdt(addr: u64) -> SysResult {
     let me = scheduler::current_tgid();
     let size = {
-        let mut t = SHMS.lock();
         let mut found = None;
-        for (_, slot) in t.slots.iter_mut() {
+        each_shms(|t| for (_, slot) in t.slots.iter_mut() {
             let Some(s) = slot else { continue };
+            if found.is_some() {
+                break;
+            }
             if let Some(i) = s.attaches.iter().position(|&(p, a)| p == me && a == addr) {
                 s.attaches.remove(i);
                 s.dtime = now_secs();
                 s.lpid = me as u32;
                 found = Some(s.size);
-                break;
             }
-        }
+        });
         found.ok_or(SysError::Invalid)?
     };
     crate::linux::sys_munmap(addr, size)?;
@@ -362,22 +410,20 @@ pub fn shmdt(addr: u64) -> SysResult {
 
 /// fork: 부모가 붙인 조각은 자식에게도 붙어 있어요(주소 공간을 나눠 가지니까요).
 pub fn forked(parent: u64, child: u64) {
-    let mut t = SHMS.lock();
-    for (_, slot) in t.slots.iter_mut() {
+    each_shms(|t| for (_, slot) in t.slots.iter_mut() {
         let Some(s) = slot else { continue };
         let add: Vec<(u64, u64)> = s.attaches.iter().filter(|&&(p, _)| p == parent).map(|&(_, a)| (child, a)).collect();
         s.attaches.extend(add);
-    }
+    });
 }
 
 /// exec: 주소 공간이 바뀌어 붙인 것이 다 떨어져요.
 pub fn exec_dropped(tgid: u64) {
-    let mut t = SHMS.lock();
-    for (_, slot) in t.slots.iter_mut() {
+    each_shms(|t| for (_, slot) in t.slots.iter_mut() {
         if let Some(s) = slot {
             s.attaches.retain(|&(p, _)| p != tgid);
         }
-    }
+    });
 }
 
 pub fn shmctl(id: u64, cmd: u64, buf: u64) -> SysResult {
@@ -483,7 +529,7 @@ struct SemSet {
     wait_id: u64,
 }
 
-static SEMS: IrqLock<Table<SemSet>> = IrqLock::new(Table::new());
+static SEMS: Cur<SemSet> = Cur(|t| &t.sems);
 
 pub fn semget(key: u64, nsems: u64, flags: u64) -> SysResult {
     let key = key as i32;
@@ -526,7 +572,7 @@ pub fn semop(id: u64, sops: u64, nsops: u64, timeout_ns: Option<u64>) -> SysResu
         .map(|c| (u16::from_le_bytes([c[0], c[1]]) as usize, i16::from_le_bytes([c[2], c[3]]), u16::from_le_bytes([c[4], c[5]])))
         .collect();
     let alter = ops.iter().any(|o| o.1 != 0);
-    let deadline = timeout_ns.map(|ns| crate::anonfd::now_tick() + crate::anonfd::ns_to_ticks(ns));
+    let deadline = timeout_ns.map(|ns| crate::anonfd::now_tick().saturating_add(crate::anonfd::ns_to_ticks(ns)));
     let me = scheduler::current_tgid() as u32;
     loop {
         let seq = scheduler::poll_seq();
@@ -749,7 +795,7 @@ struct MsgQ {
     wait_id: u64,
 }
 
-static MSGS: IrqLock<Table<MsgQ>> = IrqLock::new(Table::new());
+static MSGS: Cur<MsgQ> = Cur(|t| &t.msgs);
 
 pub fn msgget(key: u64, flags: u64) -> SysResult {
     let key = key as i32;

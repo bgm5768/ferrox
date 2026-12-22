@@ -169,6 +169,7 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
                 if t.id == pid {
                     if let Some(x) = ext.take() {
                         t.x = x;
+                        t.x.sec.exec_creds(&built.cred, &built.cred, true);
                     }
                     t.cred = built.cred.clone();
                     t.cmdline = built.cmdline.clone();
@@ -219,10 +220,16 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
     crate::audit::exec(&resolved, &argv, None, &Ok(0));
     drop(argv);
     let name = String::from(built.path.rsplit('/').next().unwrap_or("?"));
+    // (48단계) 실행만 되고 읽을 수 없는 프로그램은 다른 프로세스가 메모리를 들여다봐서도 안 돼요(dumpable = 0).
+    let readable = built.cred.euid == 0 || [&built.path, &built.exe].iter().all(|p| {
+        vfs::walk(p, true).and_then(|w| vfs::meta(w.id)).is_ok_and(|m| vfs::permitted(&m, &built.cred, vfs::R_OK))
+    });
 
     // (13단계) 스레드가 여럿인 프로세스가 exec하면 다른 스레드는 모두 사라져요(리눅스와 같아요).
     // 그 스레드들은 옛 주소 공간을 쓰고 있으니, 옛 주소 공간은 그들이 정리될 때 돌려받아요.
+    let robust = crate::sysmisc::robust_lists(); // (48단계) 모두가 쥐고 있던 robust 잠금: 옛 주소 공간이 있을 때 풀어요.
     scheduler::kill_other_threads();
+    crate::sysmisc::release_robust(&robust);
 
     // 여기부터는 실패하지 않아요. 새 주소 공간으로 갈아타고 옛것을 버려요.
     let (old_l4, old_mm, closed) = scheduler::with_current(|t| {
@@ -232,6 +239,7 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         let old_mm = core::mem::replace(user, new_user).mm;
         t.clear_child_tid = 0;
         t.name = name;
+        t.x.sec.exec_creds(&t.cred, &built.cred, readable); // (48단계)
         t.cred = built.cred.clone();
         t.cmdline = built.cmdline.clone();
         t.exe = built.exe.clone();
@@ -249,6 +257,7 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         // (12단계) 옛 프로그램의 시그널 전용 스택은 이제 없는 메모리예요.
         t.altstack = crate::task::AltStack { sp: 0, size: 0, disabled: true };
         t.saved_mask = None;
+        crate::ptimer::exec_drop(t); // (48단계)
         t.x.on_exec(); // (48단계)
         // (11단계) FD_CLOEXEC 번호들을 닫아요(락 밖에서 버려요).
         let mut closed = Vec::new();
@@ -264,14 +273,18 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         drop(table);
         (old, old_mm, closed)
     });
+    for f in &closed {
+        crate::fsmisc::fd_closed(Some(f)); // (48단계) fcntl 잠금
+    }
     drop(closed);
     unsafe { memory::switch_l4(l4) };
     // 옛 프로그램의 부동소수점/SSE 레지스터 값이 새 프로그램에 남지 않게 처음 상태로 돌려요.
     crate::task::reset_fpu();
     crate::task::write_fs_base(0);
+    scheduler::vfork_done(); // (48단계) vfork한 부모가 기다리고 있었으면 이제 움직여요.
     // 옛 주소 공간을 쓰는 스레드가 더 없을 때만 지금 돌려받아요(남은 것은 그 스레드들이 정리될 때).
-    let freed = if alloc::sync::Arc::strong_count(&old_mm) == 1 { memory::free_address_space(old_l4) } else { 0 };
-    drop(old_mm);
+    // (48단계) process_vm_readv로 잠깐 빌려 간 쪽(tracing::MmRef)이 있어도 마지막으로 놓는 하나만 돌려줘요.
+    let freed = if alloc::sync::Arc::into_inner(old_mm).is_some() { memory::free_address_space(old_l4) } else { 0 };
     crate::serial_println_limited!("[proc] #{} exec {}: 진입점 {:#x}, 옛 주소 공간 프레임 {}개 반납", scheduler::current_id(), built.path, built.entry, freed);
     Ok(NewImage { entry: built.entry, stack_pointer: built.stack_pointer, arg_ptr: built.arg_ptr, arg_len: built.arg_len })
 }
@@ -312,8 +325,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
     let mut args = args;
     // (38단계) 정책: exec 규칙 안의 파일인가요? argv[0]의 이름도 파일 이름과 같아야 해요.
     crate::policy::check_exec(&resolved, args.argv.first().map(|a| a.as_slice()))?;
-    // (19단계) 실행 권한(x 비트)과 setuid/setgid. 스크립트는 스크립트 파일의 비트를 봐요.
-    let cred = crate::linuxfs::exec_cred(&resolved)?;
+    // (19단계) 실행 권한(x 비트)과 setuid/setgid.
+    let mut cred = crate::linuxfs::exec_cred(&resolved)?;
     let exe = vfs::canonical(&resolved).unwrap_or(resolved.clone());
     let mut file = vfs::read_all(&resolved)?;
     // (11단계) "#!"로 시작하는 스크립트: 첫 줄에 적힌 해석기를 대신 실행하고 스크립트 경로를 인자로 줘요.
@@ -339,7 +352,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         resolved = fs::resolve(cwd, interp);
         // (38단계) 스크립트의 해석기(#!/bin/sh)도 exec 규칙 안이어야 해요.
         crate::policy::check_exec(&resolved, None)?;
-        crate::linuxfs::exec_cred(&resolved)?;
+        // (48단계) 스크립트의 setuid 비트는 안 봐요. 리눅스처럼 실제로 도는 해석기의 비트만 봐요.
+        cred = crate::linuxfs::exec_cred(&resolved)?;
         file = vfs::read_all(&resolved)?;
         if file.starts_with(b"#!") {
             return Err(SysError::BadExec);
@@ -392,13 +406,13 @@ const PF_X: u32 = 1; // 실행 가능
 const PF_W: u32 = 2; // 쓰기 가능
 
 fn read_u16(b: &[u8], at: usize) -> Result<u16, SysError> {
-    b.get(at..at + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    b.get(at..).and_then(|s| s.get(..2)).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
 }
 fn read_u32(b: &[u8], at: usize) -> Result<u32, SysError> {
-    b.get(at..at + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    b.get(at..).and_then(|s| s.get(..4)).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
 }
 fn read_u64(b: &[u8], at: usize) -> Result<u64, SysError> {
-    b.get(at..at + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    b.get(at..).and_then(|s| s.get(..8)).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
 }
 
 /// 올린 프로그램에 대해 스택(보조 벡터)에 적어 줄 것들
@@ -461,8 +475,11 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
     let mut phdr = None;
     let mut interp = None;
     for i in 0..ph_count {
-        let ph = ph_offset + i * ph_size;
+        let ph = ph_offset.checked_add(i * ph_size).ok_or(SysError::BadExec)?;
         let kind = read_u32(elf, ph)?;
+        if elf.len() - ph < 56 {
+            return Err(SysError::BadExec); // (48단계) 항목이 파일 밖으로 나가요.
+        }
         if kind == PT_INTERP {
             // (26단계) 로더 경로: 파일 안의 글자(끝에 NUL). 절대 경로만 받아요.
             let offset = read_u64(elf, ph + 8)? as usize;
@@ -470,7 +487,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
             if size < 2 || size > 256 {
                 return Err(SysError::BadExec);
             }
-            let bytes = elf.get(offset..offset + size).ok_or(SysError::BadExec)?;
+            let bytes = elf.get(offset..).and_then(|s| s.get(..size)).ok_or(SysError::BadExec)?;
             let text = core::str::from_utf8(bytes.split(|&b| b == 0).next().unwrap_or(b"")).map_err(|_| SysError::BadExec)?;
             if !text.starts_with('/') {
                 return Err(SysError::BadExec);
@@ -480,7 +497,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
             continue;
         }
         if kind == PT_PHDR {
-            phdr = Some(read_u64(elf, ph + 16)? + bias);
+            phdr = Some(read_u64(elf, ph + 16)?.wrapping_add(bias));
         }
         if kind != PT_LOAD {
             continue; // LOAD가 아닌 항목(스택 설정 정보 등)은 건너뛰어요.
@@ -496,7 +513,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
         if vaddr < USER_START || end > vm::MMAP_BASE || filesz > memsz {
             return Err(SysError::BadExec);
         }
-        let file_bytes = elf.get(offset..offset + filesz as usize).ok_or(SysError::BadExec)?;
+        let file_bytes = elf.get(offset..).and_then(|s| s.get(..filesz as usize)).ok_or(SysError::BadExec)?;
         // 프로그램 헤더 표가 이 구역 안에 들어 있으면, 메모리에서 그 주소를 알 수 있어요(AT_PHDR).
         if phdr.is_none() && offset <= ph_offset && ph_offset < offset + filesz as usize {
             phdr = Some(vaddr + (ph_offset - offset) as u64);
