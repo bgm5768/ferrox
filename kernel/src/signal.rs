@@ -60,7 +60,7 @@ fn restartable(number: u64) -> bool {
 
 /// 지금 태스크가 rsp에서 sigaltstack 위에 있나요?
 fn on_altstack(alt: &AltStack, rsp: u64) -> bool {
-    !alt.disabled && rsp > alt.sp && rsp <= alt.sp + alt.size
+    !alt.disabled && rsp > alt.sp && rsp - alt.sp <= alt.size
 }
 
 /// sigaltstack에 보여 줄 ss_flags
@@ -217,11 +217,11 @@ fn get(buf: &[u8], at: usize) -> u64 {
 
 /// 사용자 스택에 시그널 프레임을 쌓고 regs를 처리 함수로 돌려요.
 fn setup_frame(regs: &mut Registers, sig: u64, act: &SigAction, info: &SigInfo, alt: &AltStack, old_mask: u64) -> Result<(), SysError> {
-    if act.flags & SA_RESTORER == 0 || act.restorer == 0 {
-        return Err(SysError::Fault);
+    if act.flags & SA_RESTORER == 0 || act.restorer == 0 || act.handler >= memory::USER_END {
+        return Err(SysError::Fault); // (48단계) 처리 함수가 사용자 주소가 아니어도요(그리로 iretq하면 커널 안에서 예외가 나요).
     }
     let mut sp = if act.flags & SA_ONSTACK != 0 && !alt.disabled && !on_altstack(alt, regs.rsp) {
-        alt.sp + alt.size
+        alt.sp.wrapping_add(alt.size)
     } else {
         regs.rsp.wrapping_sub(RED_ZONE)
     };
@@ -229,7 +229,7 @@ fn setup_frame(regs: &mut Registers, sig: u64, act: &SigAction, info: &SigInfo, 
     let fp = sp;
     sp = (sp.wrapping_sub(FRAME_SIZE) & !15).wrapping_sub(8);
     // 처리 함수에 들어갈 때 rsp % 16 == 8 (방금 call로 들어온 것과 같아요). 프레임 전체를 한 번에 검사해요.
-    let total = fp + FPSTATE_SIZE - sp;
+    let total = fp.wrapping_sub(sp) + FPSTATE_SIZE;
     let dst = syscall::user_bytes_mut(sp, total)?;
 
     let mut frame = [0u8; FRAME_SIZE as usize];

@@ -345,7 +345,8 @@ fn ticks_from_timeval(ptr: u64, len: u64) -> Result<u64, SysError> {
     let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
     let usec = u64::from_le_bytes(b[8..16].try_into().unwrap());
     let tick_us = 1_000_000 / crate::pic::TIMER_HZ as u64;
-    Ok(sec.saturating_mul(crate::pic::TIMER_HZ as u64) + usec.div_ceil(tick_us))
+    // (48단계) 뒤에서 지금 시각을 더해도 넘치지 않게 끝을 둬요.
+    Ok(sec.saturating_mul(crate::pic::TIMER_HZ as u64).saturating_add(usec.div_ceil(tick_us)).min(u64::MAX / 4))
 }
 
 fn timeval_from_ticks(ticks: u64) -> [u8; 16] {

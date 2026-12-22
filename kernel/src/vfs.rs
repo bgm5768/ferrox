@@ -1348,6 +1348,9 @@ fn set_times_inner(id: FileId, atime: Option<Time>, mtime: Option<Time>, to_now:
 const DISK_CHUNK: usize = 64 * 1024;
 
 pub fn read(id: FileId, offset: usize, buf: &mut [u8]) -> Result<usize, SysError> {
+    if offset.checked_add(buf.len()).is_none_or(|e| e > i64::MAX as usize) {
+        return Err(SysError::Invalid); // (48단계) lseek로 끝까지 가 두면 아래의 더하기가 넘쳐요.
+    }
     match id {
         FileId::Ram(i) => {
             // (27단계) MAP_SHARED로 붙인 페이지가 있으면 그 프레임이 진짜 내용이에요.
@@ -1387,6 +1390,9 @@ pub fn read_ram_raw(ino: usize, offset: usize, buf: &mut [u8]) -> Result<usize, 
 }
 
 pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
+    if offset.checked_add(bytes.len()).is_none_or(|e| e > i64::MAX as usize) {
+        return Err(SysError::FileTooBig); // (48단계)
+    }
     let r = write_inner(id, offset, bytes);
     if matches!(r, Ok(n) if n > 0) && matches!(id, FileId::Ram(_) | FileId::Disk(..)) {
         crate::inotify::target(id, crate::inotify::IN_MODIFY);
