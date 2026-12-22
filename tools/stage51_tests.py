@@ -7,6 +7,7 @@
     enforce    전체판을 ferrox.signed=enforce로: 로그인과 서비스는 되고, 서명되지 않은 코드가 들어오는 길은 모두 막혀요
     log        전체판을 ferrox.signed=log로: 같은 시도가 모두 되지만 기록에 남아요. 그다음 enforce로 올려요
     packages   핵심판에서 서명된 저장소의 패키지(python, calc, banner), 목록 바꿔치기, 되돌리기, 재부팅
+    conf       이미지의 /etc/ferrox/signed.conf로 켜기, 모르는 낱말
     root-ro    호스트가 읽기 전용으로 준 루트 디스크는 믿어요
     root-rw    쓸 수 있는 루트 디스크는 믿지 않아요. ferrox.signkey=와 base.signed가 있어야 켜져요
 
@@ -74,7 +75,7 @@ printf x >> /usr/bin/python3; t interpreter pip --version
 # 도구
 # ---------------------------------------------------------------------------
 
-def machine(tag, append, **env):
+def machine(tag, append, extra=(), **env):
     """시리얼로 쓰는 microvm 한 대. run_tests.py의 SerialMachine과 같지만 소켓과 기록 파일이 따로라서 나란히 켤 수 있어요."""
     import codecs
     import socket
@@ -89,7 +90,7 @@ def machine(tag, append, **env):
                 os.remove(self.mon_path)
             full = dict(os.environ, MYOS_MEM="256M", MYOS_SMP="2", MYOS_DISK="", MYOS_NET=NET, MYOS_APPEND=append)
             full.update(env)
-            args = ["cargo", "run", "-q", "--", "microvm", "-display", "none", "-monitor", "unix:%s,server,nowait" % self.mon_path]
+            args = ["cargo", "run", "-q", "--", "microvm", "-display", "none", "-monitor", "unix:%s,server,nowait" % self.mon_path, *extra]
             self.log = ""
             self.lock = threading.Lock()
             self.live = open(base + ".log", "w", encoding="utf-8")
@@ -271,6 +272,16 @@ rm -rf /tmp/m51
         out = m.run("su user -c 'csecure sharedro; csecure sharedro /bin/busybox'", 60) or ""
         check("signed (51): a normal user cannot turn a read-only shared mapping of a root-owned file into a writable one (csecure sharedro)",
               len(re.findall(r"csecure sharedro: (\d+) of \1 checks passed", out)) == 2 and "WRITABLE" not in out, out)
+        out = m.run("su user -c 'csecure numbers'; echo alive51", 60) or ""
+        check("signed (51): a normal user's sizes and offsets near 2^64 (mmap, munmap, mprotect) and nonsense ELF headers are errors, and the kernel goes on",
+              csecure_ok(out, "numbers") and out.rstrip().endswith("alive51"), out)
+        out = m.run("cd /tmp; echo one51 > a51; echo two51 > b51; mkdir d51; cp a51 b51; cat b51; cp a51 d51; cat d51/a51; rm -r a51 b51 d51; cd", 60) or ""
+        check("signed (51): 'cp a b' overwrites a file that exists, 'cp a dir' puts it inside (open with O_PATH|O_DIRECTORY tells them apart)",
+              out.split() == ["one51", "one51"], out)
+        # 저장소는 이제 pkg key add로 더한 키로 서명돼 있어요. 커널은 그 목록을 안 믿지만, 막지 않는 상태(off)에서 겁을 주면 안 돼요.
+        out = m.run("pkg remove calc; pkg install calc; calc '6*7'; grep last_error /proc/signed", 60) or ""
+        check("signed (51): while the mode is off, pkg install does not warn about a list that the kernel does not trust; the program runs",
+              "done." in out and "warning" not in out and re.search(r"^42$", out, re.M) is not None and "only by keys" in out, out)
     finally:
         www.close()
 
@@ -360,7 +371,10 @@ def log_vm(check):
         lost = [w for w in (("exec", "/tmp/c51/echo"), ("script", "/tmp/c51/s.sh"), ("mmap", "/tmp/c51/g.so")) if not unsigned_lines(out, how=w[0], path=w[1], mode="log", ret=0)]
         check("%s: each of them is an \"unsigned\" audit line with mode log and ret 0; would_deny counts, denied stays 0" % name,
               not lost and not unsigned_lines(out, ret=-13) and number(st, "would_deny") >= 8 and number(st, "denied") == 0, (lost, out))
-        out = www.run(m, "u51.sh", """w up enforce
+        out = www.run(m, "u51.sh", """cp /bin/busybox /tmp/c51/sleep; /tmp/c51/sleep 1000 & P=$!; sleep 1
+w up enforce
+t running kill -0 $P
+t new-one /tmp/c51/sleep 0
 t copy /tmp/c51/echo ran51
 t image busybox echo ran51
 w down log
@@ -369,9 +383,46 @@ grep '^mode:' /proc/signed
         r = Results(out)
         check("%s: root raises it to enforce while running: the copy that just ran is refused, and there is no way back" % name,
               r["up"][0] == 0 and r.refused("copy") and r.ran("image") and r["down"][0] > 0 and "write error: " in r["down"][1] and status(out).get("mode") == ["enforce"], out)
+        check("%s: a program that was already running when the mode went up keeps running (a known limit), but it cannot be started again" % name,
+              r["running"][0] == 0 and r.refused("new-one"), out)
     finally:
         m.quit()
         www.close()
+
+
+def conf_vm(check):
+    """램디스크의 /etc/ferrox/signed.conf: 명령줄이 없는 BIOS·UEFI에서 켜는 길. 램디스크에 파일 하나를 더해서 켜요."""
+    import struct
+    from run_tests import ROOT
+    name = "signed (51, conf)"
+
+    def boot(tag, conf, append):
+        with open(initrd("initrd_core"), "rb") as f:
+            data = bytearray(f.read())
+        (count,) = struct.unpack_from("<I", data, 8)        # 형식은 build.rs 맨 위
+        path, at = b"/etc/ferrox/signed.conf", 12
+        for _ in range(count):                              # 끝에 정렬용 0이 붙어 있을 수 있어서 세면서 가요
+            (n,) = struct.unpack_from("<H", data, at)
+            at += 2 + n + 16 + struct.unpack_from("<I", data, at + 2 + n + 12)[0]
+        struct.pack_into("<I", data, 8, count + 1)
+        data[at:] = struct.pack("<H", len(path)) + path + struct.pack("<IIII", 0o100644, 0, 0, len(conf)) + conf
+        image = os.path.join(ROOT, "target", "test-51-%s.initrd" % tag)
+        with open(image, "wb") as f:
+            f.write(data)
+        m = machine(tag, append, extra=("-initrd", image), MYOS_PROFILE="core")
+        try:
+            if not m.boot(180):
+                return m.output()[-2000:]
+            return m.run("cat /etc/ferrox/signed.conf /proc/signed; cp /bin/busybox /tmp/echo; /tmp/echo ran51; echo rc=$?", 60) or ""
+        finally:
+            m.quit()
+
+    out = boot("conf", b"# comment\n\nenforce   # from the image\n", "ferrox.signed=off")
+    check("%s: enforce in the image's /etc/ferrox/signed.conf works, and ferrox.signed=off on the command line does not lower it" % name,
+          "from the image" in out and status(out).get("mode") == ["enforce"] and "ran51" not in out and "rc=126" in out, out)
+    out = boot("conf-odd", b"enfroce\n", "")
+    check("%s: a word that the kernel does not know counts as enforce, not as off" % name,
+          "enfroce" in out and status(out).get("mode") == ["enforce"] and "rc=126" in out, out)
 
 
 def make_lists(www):
@@ -448,10 +499,30 @@ printf x >> /disk/bin/calc; t tampered /disk/bin/calc 6*7
 cat /tmp/keep51 > /disk/bin/calc; t restored /disk/bin/calc 6*7
 cp /disk/bin/calc /disk/calc51; t moved /disk/calc51 6*7; rm /disk/calc51
 cp /bin/busybox /tmp/echo; t copy /tmp/echo ran51
+# 크기는 그대로 두고 한 바이트만(ELF 머리의 안 쓰는 자리라 돌려 보면 돌아요). 방금 돌려서 커널이 지문을 기억하고 있어요.
+poke() { printf "$2" | dd of=$1 bs=1 seek=9 conv=notrunc 2>/dev/null; }
+cp /disk/bin/calc /tmp/calc51
+for f in /disk/bin/calc /tmp/calc51; do
+  d=$(echo $f | cut -d/ -f2); s=$(wc -c < $f)
+  t $d-first $f 6*7; t $d-again $f 6*7
+  poke $f '\\001'; t $d-poked $f 6*7
+  poke $f '\\000'; t $d-back $f 6*7
+  test $s = $(wc -c < $f) && echo $d same size
+done
+M='import mmap,sys; f = open("/tmp/calc51", "r+b"); m = mmap.mmap(f.fileno(), 0); m[9] = int(sys.argv[1])'
+python3 -c "$M" 1; t mapped-poked /tmp/calc51 6*7
+python3 -c "$M" 0; t mapped-back /tmp/calc51 6*7
+python3 -c 'import os; os.rename("/tmp/calc51", "/tmp/c"); b = bytearray(open("/tmp/c", "rb").read()); b[9] = 1; open("/tmp/calc51", "wb").write(b); os.chmod("/tmp/calc51", 0o755)'
+t replaced /tmp/calc51 6*7; t renamed /tmp/c 6*7
 """)
         r = Results(out)
         check("%s: a package's file with one byte added is refused; with its old contents, or as a copy elsewhere, it runs (the contents count, not the path)" % name,
               r.refused("tampered", "copy") and r["restored"] == (0, "42") and r["moved"] == (0, "42"), out)
+        check("%s: the kernel remembers a file's hash only until its contents change: after a write of the same size (on the disk and in /tmp) it is refused, with the old byte back it runs" % name,
+              all(r[n] == (0, "42") for d in ("disk", "tmp") for n in (d + "-first", d + "-again", d + "-back"))
+              and r.refused("disk-poked", "tmp-poked") and "disk same size" in out and "tmp same size" in out, out)
+        check("%s: the same for a write through a shared mapping, and for another file under the same name" % name,
+              r.refused("mapped-poked", "replaced") and r["mapped-back"] == (0, "42") and r["renamed"] == (0, "42"), out)
 
         out = www.run(m, "l51.sh", """cd /tmp
 for f in tool51 evil51 good.signed old.signed evil.signed other.signed shape.signed forged.signed test-other.pub; do wget -q %s$f; done
@@ -608,7 +679,7 @@ cd /tmp; wget -q %sevil.signed; w evil 'load /tmp/evil.signed'
         www.close()
 
 
-PARTS = {"packages": packages_vm, "enforce": enforce_vm, "log": log_vm, "root-rw": root_rw_vm, "root-ro": root_ro_vm}
+PARTS = {"packages": packages_vm, "enforce": enforce_vm, "log": log_vm, "root-rw": root_rw_vm, "root-ro": root_ro_vm, "conf": conf_vm}
 
 
 def stage51_tests(check, parts=tuple(PARTS)):

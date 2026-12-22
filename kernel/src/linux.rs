@@ -1738,6 +1738,13 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
     if len == 0 || offset % PAGE_SIZE != 0 {
         return Err(SysError::Invalid);
     }
+    // (51단계) 아래의 덧셈이 넘치지 않게 여기서 걸러요.
+    if len > USER_END {
+        return Err(SysError::NoMemory);
+    }
+    if offset > i64::MAX as u64 - USER_END {
+        return Err(SysError::Invalid);
+    }
     let anonymous = flags & MAP_ANONYMOUS != 0;
     let shared = flags & MAP_SHARED != 0;
     // (38단계) 정책 안: 실행할 메모리는 exec 규칙 안의 파일에서만 올려요(익명 메모리는 안 돼요).

@@ -102,11 +102,14 @@ struct State {
     error: String,
 }
 
+/// 아래 락 셋은 서로 겹쳐 잡지 않아요.
+pub static CLASS: crate::lock::LockClass = crate::lock::LockClass::new("signed", crate::lock::rank::SIGNED);
+
 /// 부팅 때 읽어 둔 공개 키 글 (어디서 왔나, 내용). 처음 필요할 때 풀어요: 서명 검사를 안 쓰는 부팅이 느려지지 않게요.
-static KEY_TEXTS: IrqLock<Vec<(String, String)>> = IrqLock::new(Vec::new());
+static KEY_TEXTS: IrqLock<Vec<(String, String)>> = IrqLock::named(&CLASS, Vec::new());
 
 /// 이 락을 쥔 채로 파일을 읽거나 잠들지 않아요.
-static STATE: IrqLock<State> = IrqLock::new(State { keys: Vec::new(), lists: Vec::new(), error: String::new() });
+static STATE: IrqLock<State> = IrqLock::named(&CLASS, State { keys: Vec::new(), lists: Vec::new(), error: String::new() });
 
 /// 파일 지문 기억. 내용이 바뀌는 모든 자리(vfs.rs)가 changed()로 지워요.
 struct Cached {
@@ -117,7 +120,7 @@ struct Cached {
     stamp: u64,
 }
 
-static CACHE: IrqLock<Vec<Cached>> = IrqLock::new(Vec::new());
+static CACHE: IrqLock<Vec<Cached>> = IrqLock::named(&CLASS, Vec::new());
 static CACHED: AtomicUsize = AtomicUsize::new(0);
 /// 아무 파일이든 내용이 바뀔 때마다 1씩
 static CHANGES: AtomicU64 = AtomicU64::new(0);

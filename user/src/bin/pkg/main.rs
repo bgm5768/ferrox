@@ -555,7 +555,8 @@ fn is_signed_list(path: &str) -> bool {
 /// 파일은 이미 다 깔렸으니 거절당해도 설치 실패는 아니에요. 대신 돌려준 글을 경고로 보여 줘요.
 fn load_signed_list(name: &str, files: &[(String, Vec<u8>)]) -> Option<String> {
     let status = read_file(PROC_SIGNED).ok()?; // 이 창구가 없는 커널이면 할 일이 없어요.
-    let enforce = status_line(&status, "mode").is_some_and(|m| m.split_whitespace().next() == Some("enforce"));
+    let mode = status_line(&status, "mode").unwrap_or_default();
+    let enforce = mode == "enforce";
     let list = format::signed_list(name);
     if !files.iter().any(|(p, _)| *p == list) {
         let runs = files.iter().any(|(p, d)| format::can_run(p, d));
@@ -564,6 +565,9 @@ fn load_signed_list(name: &str, files: &[(String, Vec<u8>)]) -> Option<String> {
         });
     }
     let e = write_once(PROC_SIGNED, &format!("load {}/{}\n", ROOT, list)).err()?;
+    if mode == "off" {
+        return None; // 아무것도 막지 않는 상태라 알릴 것이 없어요. 커널 기록에는 남아요.
+    }
     let status = read_file(PROC_SIGNED).unwrap_or_default();
     let reason = status_line(&status, "last_error").filter(|r| !r.is_empty()).unwrap_or_default();
     let effect = if enforce { "\n  its programs may not run: only signed programs do now" } else { "" };

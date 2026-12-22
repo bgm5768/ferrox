@@ -10,9 +10,11 @@
  *   csecure sharedro [파일]  (51단계) 읽기 전용으로 연 파일의 MAP_SHARED 매핑은 mprotect로 쓰기를 켤 수 없어요.
  *                  보통 사용자로, root의 파일(기본 /etc/hostname)에 돌려요. 파일 내용은 바꾸지 않아요: mprotect가
  *                  잘못 성공해도 이미 있던 바이트를 그대로 다시 쓸 뿐이에요. 리눅스에서도 모두 통과해요.
+ *   csecure numbers (51단계) 넘칠 만큼 큰 크기·위치와 엉터리 ELF 헤더. 모두 오류로 끝나야 해요. 보통 사용자로 돌려요.
  * 리눅스와 다른 점: 리눅스는 W^X를 기본으로 강제하지 않고(검사 두 개가 FAIL),
  * UMIP가 막은 sgdt를 가짜 값으로 흉내 내 줘서 SIGSEGV가 안 나요(검사 하나가 FAIL). */
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <setjmp.h>
@@ -285,6 +287,77 @@ done:
     return failed ? 1 : 0;
 }
 
+/* (51단계) 이상한 숫자: 아주 큰 크기와 위치, 헤더 숫자가 엉터리인 실행 파일. 모두 오류로 끝나고 커널은 멀쩡해야 해요. */
+static int bad_elf(const char *what, uint64_t phoff, uint32_t type, uint64_t offset, uint64_t vaddr, uint64_t filesz, uint64_t memsz) {
+    static unsigned char file[4096];
+    const char *path = "/tmp/csecure-elf";
+    memset(file, 0, sizeof file);
+    Elf64_Ehdr *e = (Elf64_Ehdr *)file;
+    memcpy(e->e_ident, ELFMAG, SELFMAG);
+    e->e_ident[EI_CLASS] = ELFCLASS64;
+    e->e_ident[EI_DATA] = ELFDATA2LSB;
+    e->e_ident[EI_VERSION] = EV_CURRENT;
+    e->e_type = type == PT_PHDR ? ET_DYN : ET_EXEC; /* 위치 독립이면 커널이 주소에 더하기를 해요. */
+    e->e_machine = EM_X86_64;
+    e->e_version = EV_CURRENT;
+    e->e_entry = 0x401000;
+    e->e_phoff = phoff;
+    e->e_ehsize = sizeof *e;
+    e->e_phentsize = sizeof(Elf64_Phdr);
+    e->e_phnum = 1;
+    Elf64_Phdr *p = (Elf64_Phdr *)(file + sizeof *e);
+    p->p_type = type;
+    p->p_flags = PF_R | PF_X;
+    p->p_offset = offset;
+    p->p_vaddr = vaddr;
+    p->p_filesz = filesz;
+    p->p_memsz = memsz;
+    p->p_align = 4096;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int ok = fd >= 0 && write(fd, file, sizeof file) == (ssize_t)sizeof file;
+    if (fd >= 0) close(fd);
+    int got = ok ? exec_errno(path, -1) : -1;
+    unlink(path);
+    printf("  (%s: %s)\n", what, got <= 0 ? "IT RAN, or no file" : got > 255 ? "killed" : strerror(got));
+    return got > 0;
+}
+
+static int number_checks(void) {
+    const uint64_t TOP = ~0ull, PAGE = 4096;
+    int fd = open("/etc/hostname", O_RDONLY), fails = 0;
+    void *p = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const uint64_t sizes[] = {TOP, TOP - PAGE + 1, TOP / 2, 1ull << 47};
+    for (int i = 0; i < 4; i++) {
+        fails += syscall(SYS_mmap, NULL, sizes[i], PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == -1;
+        fails += syscall(SYS_mmap, NULL, sizes[i], PROT_READ, MAP_SHARED, fd, 0) == -1;
+        fails += syscall(SYS_mmap, p, sizes[i], PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == -1;
+        fails += syscall(SYS_munmap, p, sizes[i]) == -1;
+        fails += syscall(SYS_mprotect, p, sizes[i], PROT_READ) == -1;
+    }
+    check(fd >= 0 && fails == 20, "numbers: mmap, munmap and mprotect with a size near 2^64 fail (20 calls)");
+    fails = 0;
+    const uint64_t offsets[] = {TOP - PAGE + 1, TOP - 2 * PAGE + 1, 1ull << 63, (1ull << 63) - PAGE};
+    for (int i = 0; i < 4; i++) {
+        fails += syscall(SYS_mmap, NULL, 2 * PAGE, PROT_READ, MAP_PRIVATE, fd, offsets[i]) == -1;
+        fails += syscall(SYS_mmap, NULL, 2 * PAGE, PROT_READ, MAP_SHARED, fd, offsets[i]) == -1;
+        fails += syscall(SYS_mmap, NULL, 2 * PAGE, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, offsets[i]) == -1;
+    }
+    check(fails == 12, "numbers: mmap of a file at an offset near 2^63 or 2^64 fails (12 calls)");
+    const uint64_t H = sizeof(Elf64_Ehdr);
+    int bad = 0;
+    bad += bad_elf("program headers at 2^64-1", TOP, PT_LOAD, 0, 0x400000, PAGE, PAGE);
+    bad += bad_elf("program headers at 2^64-57", TOP - 56, PT_LOAD, 0, 0x400000, PAGE, PAGE);
+    bad += bad_elf("segment at file offset 2^64-1", H, PT_LOAD, TOP, 0x400000, PAGE, PAGE);
+    bad += bad_elf("segment of 2^64-1 bytes", H, PT_LOAD, 1, 0x400000, TOP, TOP);
+    bad += bad_elf("segment ending at 2^64", H, PT_LOAD, 0, TOP - PAGE + 1, PAGE, PAGE);
+    bad += bad_elf("loader path at file offset 2^64-1", H, PT_INTERP, TOP, 0, 16, 16);
+    bad += bad_elf("header table at address 2^64-1", H, PT_PHDR, 0, TOP, 0, 0);
+    check(bad == 7, "numbers: 7 programs with nonsense in their ELF headers are refused");
+    if (fd >= 0) close(fd);
+    printf("csecure numbers: %d of %d checks passed\n", checks - failed, checks);
+    return failed ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc >= 2 && strcmp(argv[1], "addr") == 0) {
@@ -293,6 +366,7 @@ int main(int argc, char **argv) {
     }
     if (argc >= 2 && strcmp(argv[1], "policy") == 0) return policy_checks("/bin/csecure");
     if (argc >= 2 && strcmp(argv[1], "signed") == 0) return signed_checks(argc >= 3 ? argv[2] : "/bin/csecure");
+    if (argc >= 2 && strcmp(argv[1], "numbers") == 0) return number_checks();
     if (argc >= 2 && strcmp(argv[1], "sharedro") == 0) return sharedro_checks(argc >= 3 ? argv[2] : "/etc/hostname");
 
     void *rwx = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

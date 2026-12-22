@@ -1419,6 +1419,8 @@ pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError>
 fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
     match id {
         FileId::Ram(i) => {
+            // (51단계) 바꾸기 전에도, 바꾼 뒤에도 알려요. 사이에 누가 읽어도 옛 지문이 새 내용에 붙지 않아요.
+            crate::signed::changed(id);
             let n = ram(|r| r.write(i, offset, bytes))?;
             crate::shm::write_through(i, offset, &bytes[..n]);
             crate::signed::changed(id);

@@ -128,14 +128,17 @@ pub mod rank {
     pub const NIC: u8 = 70;
     /// (17단계) 카드의 받기 링(net 태스크만 써요)
     pub const NIC_RX: u8 = 71;
+    /// (51단계) 서명된 프로그램 목록·공개 키·파일 지문. 이 안에서는 힙만 써요.
+    pub const SIGNED: u8 = 80;
     pub const HEAP: u8 = 90;
     /// (40단계) 큰 조각(64 KiB 이상) 영역. 이 안에서 프레임을 받아요.
     pub const HEAP_BIG: u8 = 92;
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 31] {
+pub fn classes() -> [&'static LockClass; 32] {
     [
+        &crate::signed::CLASS,
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
         &crate::scheduler::RQ_CLASS,

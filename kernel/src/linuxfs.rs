@@ -372,6 +372,10 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
     if m.is_link() {
         return Err(SysError::Loop); // O_NOFOLLOW인데 링크
     }
+    // (51단계) O_PATH에도 통해요. GNU cp는 `cp a b`에서 b가 폴더인지 O_PATH|O_DIRECTORY로 알아봐요.
+    if flags & O_DIRECTORY != 0 && !m.is_dir() {
+        return Err(SysError::NotDir);
+    }
     if flags & O_PATH != 0 {
         let h = if m.is_dir() { Handle::Dir { file, path: vfs::canonical(&path)? } } else { Handle::File { file, writable: false } };
         let fd = syscall::alloc_fd(OpenFile::with_path(h, 0, path))?;
@@ -386,9 +390,6 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
         if !vfs::permitted(&m, &c, want) {
             return Err(SysError::Access);
         }
-    }
-    if flags & O_DIRECTORY != 0 && !m.is_dir() {
-        return Err(SysError::NotDir);
     }
     let handle = match m.mode & S_IFMT {
         S_IFDIR => {
