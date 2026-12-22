@@ -39,6 +39,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod undo; // (50단계) 명령 단위 되돌리기
+pub use undo::Saved as SavedDisk;
+
 pub const BLOCK_SIZE: usize = 4096;
 const SECTORS_PER_BLOCK: u32 = (BLOCK_SIZE / SECTOR_SIZE) as u32;
 type Block = [u8; BLOCK_SIZE];

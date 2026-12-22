@@ -24,6 +24,9 @@ use crate::vfs::{DirEnt, Meta, SetAttr, Time, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT,
 use alloc::string::String;
 use alloc::vec::Vec;
 
+mod undo; // (50단계) 명령 단위 되돌리기
+pub use undo::Saved as SavedRam;
+
 /// 이름 한 개의 최대 길이(리눅스와 같아요)
 pub const MAX_NAME: usize = 255;
 /// 파일 하나의 최대 크기, 파일 시스템 전체의 최대 크기. 커널 힙을 다 써 버리지 않게 막아요.

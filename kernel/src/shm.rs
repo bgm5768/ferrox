@@ -144,6 +144,53 @@ pub fn forget(ino: usize) {
     truncate(ino, 0);
 }
 
+/// (50단계) 표에 든 페이지의 내용을 파일로 옮겨요. 붙어 있는 동안은 프레임이 진짜 내용이라서, 파일의 옛 내용을 남기거나
+/// 맞바꾸기 전에 불러야 메모리로만 쓴 것도 함께 남아요. 파일의 시각은 안 바꿔요. 표에 든 페이지가 없으면 아무 일도 안 해요.
+/// ENOSPC는 initrd를 가리키던 파일을 힙으로 옮길 메모리가 없을 때뿐이에요.
+/// 램디스크 락을 이미 쥐고 있으면 sync_back_in을 쓰세요.
+pub fn sync_back(ino: usize) -> Result<(), crate::syscall::SysError> {
+    match crate::fs::FS.lock().as_mut() {
+        Some(fs) => sync_back_in(fs, ino),
+        None => Ok(()),
+    }
+}
+
+/// sync_back과 같아요. 램디스크 락을 쥔 채로 불러요(락 순서: 램디스크 -> 이 표).
+pub fn sync_back_in(fs: &mut crate::fs::FileSystem, ino: usize) -> Result<(), crate::syscall::SysError> {
+    let cache = CACHE.lock();
+    if cache.is_empty() || !has_pages(&cache, ino) {
+        return Ok(());
+    }
+    // 다른 CPU의 프로세스가 그 사이에도 프레임에 쓸 수 있어서, 한 장씩 옮겨 와서 견줘요.
+    let mut page_copy = [0u8; PAGE_SIZE as usize];
+    for (&(_, page), &frame) in cache.range((ino, 0)..=(ino, u64::MAX)) {
+        unsafe { core::ptr::copy_nonoverlapping(memory::phys_to_virt(frame) as *const u8, page_copy.as_mut_ptr(), page_copy.len()) };
+        fs.undo_patch(ino, (page * PAGE_SIZE) as usize, &page_copy)?;
+    }
+    Ok(())
+}
+
+/// (50단계) 파일 내용이 통째로 바뀌었어요(되돌리기): 새 끝 뒤의 페이지는 표에서 빼고(truncate와 같아요),
+/// 남은 페이지는 파일 내용으로 다시 채워요. 붙여 둔 프로세스도 되돌린 내용을 봐요.
+/// 램디스크 락을 이미 쥐고 있으면 refresh_in을 쓰세요.
+pub fn refresh(ino: usize) {
+    if let Some(fs) = crate::fs::FS.lock().as_ref() {
+        refresh_in(fs, ino);
+    }
+}
+
+/// refresh와 같아요. 램디스크 락을 쥔 채로 불러요.
+pub fn refresh_in(fs: &crate::fs::FileSystem, ino: usize) {
+    let data = fs.data(ino).unwrap_or(&[]);
+    truncate(ino, data.len()); // 끝이 걸친 페이지의 끝 뒤도 여기서 0이 돼요.
+    let cache = CACHE.lock();
+    for (&(_, page), &frame) in cache.range((ino, 0)..=(ino, u64::MAX)) {
+        let from = ((page * PAGE_SIZE) as usize).min(data.len());
+        let part = &data[from..(from + PAGE_SIZE as usize).min(data.len())];
+        unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), memory::phys_to_virt(frame) as *mut u8, part.len()) };
+    }
+}
+
 /// 익명 MAP_SHARED: 0으로 찬 프레임 하나(부른 쪽 몫 하나).
 pub fn anon_page() -> Option<u64> {
     MAPPED.fetch_add(1, Ordering::Relaxed);
