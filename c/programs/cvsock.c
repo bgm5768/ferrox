@@ -504,6 +504,29 @@ static void *race_map(void *p) {
     return 0;
 }
 
+static void *late_read(void *p) {
+    struct race *r = p;
+    r->stop = recv(r->fd, r->map, 4096, 0) < 0 ? errno : 0;
+    return 0;
+}
+
+/* 읽으려고 자는 동안 다른 스레드가 그 버퍼를 떼어 내면: EFAULT여야 하고, 데이터는 남아 있어야 해요. */
+static void t_unmapped(uint32_t port) {
+    struct race r = {.fd = dial(port), .stop = -1};
+    r.map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(r.map, 1, 4096);
+    pthread_t th;
+    pthread_create(&th, 0, late_read, &r);
+    usleep(200000);
+    munmap(r.map, 4096);
+    char b[8] = {0};
+    write_all(r.fd, "boom", 4);
+    pthread_join(th, 0);
+    check(r.stop == EFAULT, "recv into a buffer unmapped while it slept: EFAULT");
+    check(read_all(r.fd, b, 4) == 0 && !memcmp(b, "boom", 4), "and the data is still there");
+    close(r.fd);
+}
+
 static void t_abuse(uint32_t port) {
     struct svm a = at(CID_HOST, port);
     static char big[65536];
@@ -583,6 +606,7 @@ static void t_abuse(uint32_t port) {
     close(s);
     close(l);
     close(c);
+    t_unmapped(port);
     /* 여러 스레드가 한 번호를 두고 읽고, 쓰고, 버퍼를 떼어 내고, 닫고 다시 열어요. */
     struct race r = {.port = port, .stop = 0};
     r.map = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
