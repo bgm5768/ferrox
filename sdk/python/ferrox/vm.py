@@ -104,7 +104,7 @@ class Process:
             self._queue_stdin(memoryview(data).cast("B"))
             self._queue_eof()
         else:
-            self.source = stdin
+            self.source = getattr(stdin, "buffer", stdin)       # 글 파일(sys.stdin 등)이면 그 안의 바이트 파일
         sock.setblocking(False)
 
     # ---- 부르는 쪽이 쓰는 것
@@ -191,12 +191,12 @@ class Process:
         self._queue_stdin(memoryview(data.encode() if isinstance(data, str) else data))
 
     def _source_fd(self):
+        """기다릴 수 있는 파일 번호(BytesIO처럼 없는 것이면 None). 파이썬 쪽 버퍼에 남은 것은 다음 읽기나 파일 끝에서 함께 나와요."""
         if isinstance(self.source, int):
             return self.source
-        # 파이썬 쪽 버퍼에 남은 것이 있으면 poll이 모르니, 버퍼가 없는 파일만 poll해요.
         try:
-            return self.source.fileno() if hasattr(self.source, "readinto") and not hasattr(self.source, "peek") else None
-        except OSError:
+            return self.source.fileno()
+        except (AttributeError, OSError):
             return None
 
     def _step(self, timeout):
@@ -487,6 +487,7 @@ class VM:
         """supervisor가 보낸 소식을 읽어요. until이 오면 True, 시간이 다 되면 False(quiet) 또는 VMError."""
         end = proto.Deadline(timeout)
         with self._lock:
+            chan = self._chan           # 다른 스레드가 stop()을 불러도 이 번호로 끝까지 봐요
             while True:
                 while b"\n" in self._chan_buf:
                     line, _, self._chan_buf = self._chan_buf.partition(b"\n")
@@ -505,15 +506,15 @@ class VM:
                             raise self._dead("the VM stopped early")
                     if ev == until:
                         return True
-                if self._chan is None:
+                if chan is None or chan.fileno() < 0:
                     return False
-                r, _, _ = select.select([self._chan], [], [], end.left())
+                r, _, _ = select.select([chan], [], [], end.left())
                 if not r:
                     if until and not quiet:
                         raise self._dead("the VM supervisor does not answer")
                     return False
                 try:
-                    data = self._chan.recv(65536)
+                    data = chan.recv(65536)
                 except OSError:
                     data = b""
                 if not data:
@@ -717,7 +718,7 @@ class VM:
         """게스트가 잃어버린 [a, b)를 우리가 적어 둔 파일에서 찾아요. 빠진 것이 있으면 lost 줄을 그대로 내줘요."""
         want = a
         found = []
-        for raw, d in read_log(self.audit_path):
+        for raw, d in read_log(self.audit_path, a):
             seq = proto.as_int(d.get("seq"), 0)
             if seq is None or seq < a:
                 continue
@@ -731,13 +732,36 @@ class VM:
         yield from found
 
 
-def read_log(path):
-    """audit.jsonl을 한 줄씩 (줄, dict)로 읽어요."""
+def _seek_log(f, seq):
+    """번호가 seq인 줄보다 조금 앞으로 가요. 줄은 번호 순서라 반씩 좁혀 찾아요(기록이 1 GiB여도 다 읽지 않게)."""
+    lo, hi = 0, f.seek(0, os.SEEK_END)
+    while hi - lo > 4 * proto.MAX_LINE:
+        mid = (lo + hi) // 2
+        f.seek(mid)
+        f.readline(2 * proto.MAX_LINE)          # 중간부터 읽힌 줄은 버려요
+        at = None
+        for _ in range(8):                      # 우리가 덧붙인, 번호 없는 줄은 건너뛰어요
+            at = proto.as_int((proto.parse_json(f.readline(2 * proto.MAX_LINE)) or {}).get("seq"), 0)
+            if at is not None:
+                break
+        if at is not None and at < seq:
+            lo = mid
+        else:
+            hi = mid
+    f.seek(lo)
+    if lo:
+        f.readline(2 * proto.MAX_LINE)
+
+
+def read_log(path, since=0):
+    """audit.jsonl을 한 줄씩 (줄, dict)로 읽어요. since를 주면 그 번호보다 조금 앞에서 시작해요."""
     try:
         f = open(path, "rb")
     except OSError:
         return
     with f:
+        if since:
+            _seek_log(f, since)
         lines = proto.LineReader()
         while True:
             data = f.read(1 << 18)

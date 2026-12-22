@@ -228,7 +228,7 @@ def do_audit(a):
     if state.running(d):
         lines = VM.attach(a.name).audit(follow=a.follow, since=a.since, job=a.job)
     else:
-        lines = (v for _raw, v in read_log(state.info(d).get("audit_path") or os.path.join(d, "audit.jsonl"))
+        lines = (v for _raw, v in read_log(state.info(d).get("audit_path") or os.path.join(d, "audit.jsonl"), a.since)
                  if (proto.as_int(v.get("seq")) is None or v["seq"] >= a.since) and (a.job is None or v.get("job") == a.job))
     for v in lines:
         print(proto.dump_json(v), flush=a.follow)

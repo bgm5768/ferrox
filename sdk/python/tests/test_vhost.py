@@ -598,6 +598,77 @@ class Hostile(Base):
         self.open()
 
 
+class Fuzz(Base):
+    """아무 숫자나 적힌 고리와 패킷: 백엔드가 예외로 죽거나, 게스트 메모리 밖을 건드리거나, 멈추지 않는 고리에 빠지면 안 돼요."""
+
+    ROUNDS = int(os.environ.get("FERROX_FUZZ", "150"))
+
+    def test_fuzz(self):
+        import random
+
+        self.q.handshake()
+        for seed in range(self.ROUNDS):
+            rnd = random.Random(seed)
+            self.q.start()
+            q = self.q
+            g = F.GuestDriver(q, split=rnd.random() < 0.3)
+            lst = None
+            if seed == 0:
+                lst = V.listen_private(self.uds + "_80")
+                self.socks.append(lst)
+            hosts = [self.client(rnd.choice([1000, 80, 5])) for _ in range(rnd.randrange(3))]
+            for s in hosts:
+                s.setblocking(False)
+
+            def addr():
+                return rnd.choice([q.HIGH + rnd.randrange(q.size), rnd.randrange(q.LOW), rnd.getrandbits(64), q.HIGH + q.size - rnd.randrange(100),
+                                   q.LOW - rnd.randrange(100), 0x1000 + rnd.randrange(0x3000)])
+
+            def small():
+                return rnd.choice([0, 1, 43, 44, 45, 100, 4096, 65536, 0xFFFFFFFF, rnd.getrandbits(32)])
+
+            for _ in range(rnd.randrange(1, 40)):
+                ring = rnd.choice([q.rx, q.tx, q.tx])
+                act = rnd.random()
+                if act < 0.35:
+                    ports = [1000, 80, 5, (1 << 30) + rnd.randrange(1, 50), rnd.getrandbits(32)]
+                    data = bytes(rnd.randrange(300))
+                    if ring.free:
+                        g.send(rnd.randrange(0, 9), rnd.choice(ports), rnd.choice(ports), data, flags=rnd.randrange(5), alloc=rnd.choice([0, 100, 65536, 2 ** 32 - 1]),
+                               fwd=rnd.choice([0, 0, rnd.getrandbits(32)]), size=rnd.choice([len(data)] * 9 + [small()]),
+                               src=rnd.choice([3] * 9 + [rnd.getrandbits(64)]), dst=rnd.choice([2] * 9 + [rnd.getrandbits(64)]), kind=rnd.choice([1] * 9 + [2, 0]))
+                elif act < 0.6:
+                    ring.set_desc(rnd.randrange(q.num), addr(), small(), rnd.randrange(8), rnd.choice([rnd.randrange(q.num), rnd.getrandbits(16)]))
+                elif act < 0.8:
+                    ring.push(rnd.choice([rnd.randrange(q.num)] * 5 + [rnd.getrandbits(16)]))
+                elif act < 0.85:
+                    q.write(ring.avail + 2, struct.pack("<H", rnd.getrandbits(16)))
+                elif act < 0.9:
+                    q.write(rnd.choice([ring.desc, ring.avail, ring.used]) + rnd.randrange(64), rnd.randbytes(8))
+                else:
+                    for s in hosts:
+                        try:
+                            s.send(bytes(rnd.randrange(5000)))
+                        except OSError:
+                            pass
+                if rnd.random() < 0.5:
+                    ring.force_kick()
+            for r in (q.rx, q.tx):
+                r.force_kick()
+            q.stop()
+            for s in hosts:
+                s.close()
+                self.socks.remove(s)
+            self.assertTrue(self.t.is_alive(), "seed %d: %r" % (seed, self.err))
+        self.q.start()                      # 다 끝난 뒤에도 멀쩡한 게스트와는 잘 돼요
+        self.g = F.GuestDriver(self.q)
+        s, _hp = self.open()
+        s.sendall(b"fine")
+        self.assertEqual(self.g.expect(F.RW)[1], b"fine")
+        self.assertGreater(self.b.stats["broken"], self.ROUNDS // 4)
+        os.unlink(self.uds + "_80")
+
+
 class Speed(Base):
     """속도는 재기만 해요(기계마다 달라서 숫자로 떨어뜨리지 않아요). FERROX_BENCH=1이면 찍어요."""
 

@@ -243,11 +243,17 @@ class Commands(WithDirs):
         self.assertEqual(self.vm.run(["cat"]).stdout, b"")
         r = self.vm.run(["head", "-c", "3"], stdin=data)        # 다 읽지 않는 명령
         self.assertEqual((r.stdout, r.exit_code), (data[:3], 0))
-        a, b = os.pipe()
-        t = threading.Timer(0.1, lambda: (os.write(b, b"late"), os.close(b)))
-        t.start()
-        self.assertEqual(self.vm.run(["cat"], stdin=a).stdout, b"late")
-        os.close(a)
+        for wrap in (lambda fd: fd, lambda fd: os.fdopen(fd, "rb"), lambda fd: os.fdopen(fd, "r")):
+            a, b = os.pipe()
+            t = threading.Timer(0.1, lambda b=b: (os.write(b, b"late"), os.close(b)))
+            t.start()
+            f = wrap(a)
+            self.assertEqual(self.vm.run(["cat"], stdin=f).stdout, b"late")
+            os.close(a) if f is a else f.close()
+        p = subprocess.Popen(["sleep", "30"], stdout=subprocess.PIPE)       # 아무것도 주지 않는 stdin이 있어도 끝난 명령은 끝나요
+        self.assertEqual(self.vm.run(["echo", "x"], stdin=p.stdout).stdout, b"x\n")
+        p.kill()
+        p.communicate()
 
     def test_limits(self):
         r = self.vm.run(["sh", "-c", "head -c 3000000 /dev/zero; echo tail >&2; exit 5"], max_output=1000)
@@ -401,6 +407,21 @@ class Supervised(WithDirs):
             with open(vm.audit_path) as f:
                 self.assertIn("log-full", f.read())
             self.assertTrue(c.exception)
+
+    def test_seek_log(self):
+        path = self.dir + "/big.jsonl"
+        with open(path, "w") as f:
+            for i in range(40000):
+                f.write(json.dumps({"seq": i, "pad": "x" * (i % 97)}) + "\n")
+                if i % 1000 == 0:
+                    f.write('{"ev":"gap","src":"host"}\n')
+        for since in (0, 1, 999, 20000, 39999, 50000):
+            got = [d["seq"] for _, d in ferrox.vm.read_log(path, since) if d.get("seq") is not None]
+            self.assertEqual(got[-1], 39999)
+            self.assertLessEqual(got[0], since)
+            self.assertEqual(got, list(range(got[0], 40000)))
+            if since >= 20000:
+                self.assertGreater(got[0], min(since, 39999) - 12000)
 
     def test_console_limit(self):
         old = supervisor.CONSOLE_MAX

@@ -1,0 +1,19 @@
+# (53단계) 아직 어디에도 올리지 않았어요(PyPI에 없어요). 이 저장소에서 `pip install ./sdk/python`으로만 깔아요.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ferrox-sdk"
+version = "0.1.0"
+description = "Run commands in small Ferrox VMs from the host over vsock, with the kernel's audit log as JSON"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+classifiers = ["Private :: Do Not Upload", "Operating System :: POSIX :: Linux", "Programming Language :: Python :: 3"]
+
+[project.scripts]
+ferrox = "ferrox.cli:main"
+
+[tool.setuptools]
+packages = ["ferrox"]
