@@ -5,6 +5,7 @@ import select
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -114,6 +115,31 @@ class Protocol(Base):
             V.listen_private(d + "/s")
         os.unlink(d + "/s")
         os.rmdir(d)
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root to become another user")
+    def test_other_user(self):
+        """다른 사용자는 파일 권한에서 막히고, 누가 권한을 풀어 놔도 접속한 사람을 보고 끊어요(양쪽 방향 모두)."""
+        self.up()
+        code = ("import os, socket, sys\nos.setgroups([]); os.setgid(65534); os.setuid(65534)\ns = socket.socket(socket.AF_UNIX); s.settimeout(3)\n"
+                "try:\n    s.connect(sys.argv[1]); s.sendall(b'CONNECT 1000\\n'); print(s.recv(10))\nexcept OSError as e: print(type(e).__name__)")
+
+        def other():
+            return subprocess.run([sys.executable, "-c", code, self.uds], stdout=subprocess.PIPE, text=True).stdout.strip()
+
+        self.assertEqual(other(), "PermissionError")
+        os.chmod(self.dir, 0o755)
+        os.chmod(self.uds, 0o666)
+        self.assertIn(other(), ("b''", "BrokenPipeError", "ConnectionResetError"))
+        self.assertIsNone(self.g.recv(0.1))         # 게스트에게는 아무것도 가지 않았어요
+        # 게스트가 거는 쪽: 다른 사용자가 미리 만들어 둔 <uds>_N에는 이어 주지 않아요
+        os.chmod(self.dir, 0o777)
+        code2 = ("import os, socket, sys\nos.setgroups([]); os.setgid(65534); os.setuid(65534)\ns = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(5)\n"
+                 "os.chmod(sys.argv[1], 0o777); print('up', flush=True); sys.stdin.read()")
+        p = subprocess.Popen([sys.executable, "-c", code2, self.uds + "_90"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        p.stdout.readline()
+        self.g.send(F.REQUEST, 5555, 90)
+        self.g.expect(F.RST)
+        p.communicate()
 
     def test_long_path(self):
         d = os.path.join(self.dir, "x" * 100)
