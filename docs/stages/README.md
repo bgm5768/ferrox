@@ -8,6 +8,7 @@ Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 37 | [한글 화면(UTF-8 콘솔과 Unifont)](stage-37.md) | [`83741c3`](https://github.com/bgm5768/ferrox/tree/83741c320a47a412172ccaecf31dd31f5a675afb) |
 | 36 | [/sys와 /dev/rtc(CPU·네트워크·디스크·시계 칩, hwclock)](stage-36.md) | [`b963c93`](https://github.com/bgm5768/ferrox/tree/b963c93856ae92bfd8165abd4bca0a62aa06f4b9) |
 | 35 | [IPv6(링크 로컬·SLAAC, 이웃 찾기, ping6, AF_INET6)](stage-35.md) | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) |
 | 34 | [리눅스 시스템 호출 묶음(timerfd·signalfd·inotify·memfd·SysV IPC)](stage-34.md) | [`3e58f09`](https://github.com/bgm5768/ferrox/tree/3e58f09147cfac4c021902d58e770bdaffa8324b) |

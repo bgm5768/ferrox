@@ -250,6 +250,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 34 | [`3e58f09`](https://github.com/bgm5768/ferrox/tree/3e58f09147cfac4c021902d58e770bdaffa8324b) | Llamadas al sistema de Linux para bucles de eventos y programas de varios procesos: `timerfd`, `signalfd`, `inotify`, `memfd_create`, `waitid`, `preadv`/`pwritev`, `copy_file_range`, `close_range` y memoria compartida, semáforos y colas de mensajes de System V (`ipcs`, `/proc/sysvipc`) | [etapa 34](docs/stages/stage-34.md) |
 | 35 | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) | IPv6: direcciones de enlace local y SLAAC, descubrimiento de vecinos, `ping6`, sockets TCP y UDP `AF_INET6` con doble pila e `IPV6_V6ONLY`, `/proc/net/if_inet6` e `ip -6` | [etapa 35](docs/stages/stage-35.md) |
 | 36 | [`b963c93`](https://github.com/bgm5768/ferrox/tree/b963c93856ae92bfd8165abd4bca0a62aa06f4b9) | `/sys` (CPU, tarjetas de red y estadísticas, discos, reloj del hardware), `/dev/rtc0` y `hwclock` | [etapa 36](docs/stages/stage-36.md) |
+| 37 | [`83741c3`](https://github.com/bgm5768/ferrox/tree/83741c320a47a412172ccaecf31dd31f5a675afb) | Coreano en pantalla: consola UTF-8, GNU Unifont (unos 60.000 glifos), caracteres anchos en dos columnas contadas como `wcwidth` de musl, `/proc/console`, `iutf8` | [etapa 37](docs/stages/stage-37.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 

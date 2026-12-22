@@ -250,6 +250,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 34 | [`3e58f09`](https://github.com/bgm5768/ferrox/tree/3e58f09147cfac4c021902d58e770bdaffa8324b) | 面向事件循环和多进程程序的 Linux 系统调用：`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`/`pwritev`、`copy_file_range`、`close_range`，以及 System V 共享内存、信号量和消息队列（`ipcs`、`/proc/sysvipc`） | [阶段 34](docs/stages/stage-34.md) |
 | 35 | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) | IPv6：链路本地和 SLAAC 地址、邻居发现、`ping6`、支持双栈和 `IPV6_V6ONLY` 的 `AF_INET6` TCP/UDP 套接字、`/proc/net/if_inet6` 和 `ip -6` | [阶段 35](docs/stages/stage-35.md) |
 | 36 | [`b963c93`](https://github.com/bgm5768/ferrox/tree/b963c93856ae92bfd8165abd4bca0a62aa06f4b9) | `/sys`（CPU、网卡和统计、磁盘、时钟芯片）、`/dev/rtc0` 和 `hwclock` | [阶段 36](docs/stages/stage-36.md) |
+| 37 | [`83741c3`](https://github.com/bgm5768/ferrox/tree/83741c320a47a412172ccaecf31dd31f5a675afb) | 屏幕显示韩文：UTF-8 控制台、GNU Unifont（约 6 万字）、按 musl `wcwidth` 计算的双列宽字符、`/proc/console`、`iutf8` | [阶段 37](docs/stages/stage-37.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 

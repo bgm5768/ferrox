@@ -250,6 +250,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 34 | [`3e58f09`](https://github.com/bgm5768/ferrox/tree/3e58f09147cfac4c021902d58e770bdaffa8324b) | イベントループと複数プロセスのプログラム向けの Linux システムコール：`timerfd`、`signalfd`、`inotify`、`memfd_create`、`waitid`、`preadv`・`pwritev`、`copy_file_range`、`close_range`、System V の共有メモリ・セマフォ・メッセージキュー（`ipcs`、`/proc/sysvipc`） | [段階 34](docs/stages/stage-34.md) |
 | 35 | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) | IPv6：リンクローカル・SLAAC アドレス、近隣探索、`ping6`、デュアルスタックと `IPV6_V6ONLY` に対応した `AF_INET6` の TCP・UDP ソケット、`/proc/net/if_inet6`、`ip -6` | [段階 35](docs/stages/stage-35.md) |
 | 36 | [`b963c93`](https://github.com/bgm5768/ferrox/tree/b963c93856ae92bfd8165abd4bca0a62aa06f4b9) | `/sys`（CPU、ネットワークカードと統計、ディスク、時計チップ）、`/dev/rtc0` と `hwclock` | [段階 36](docs/stages/stage-36.md) |
+| 37 | [`83741c3`](https://github.com/bgm5768/ferrox/tree/83741c320a47a412172ccaecf31dd31f5a675afb) | 画面にハングル: UTF-8 コンソール、GNU Unifont（約 6 万字）、musl の `wcwidth` と同じ数え方の 2 桁の全角文字、`/proc/console`、`iutf8` | [段階 37](docs/stages/stage-37.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 
