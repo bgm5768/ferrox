@@ -19,7 +19,6 @@ QEMU는 vsock 장치를 직접 흉내 내지 않고, 다른 프로그램에게 �
 기다리는 일은 epoll 하나로 해요. 연결은 모서리 알림(EPOLLET)이라 할 일이 없으면 깨어나지 않아요.
 """
 
-import argparse
 import collections
 import errno
 import heapq
@@ -377,15 +376,97 @@ class Conn:
         return self.peer_alloc - used if used < self.peer_alloc else 0
 
 
+# ---------------------------------------------------------------- 기다리는 고리
+
+class Loop:
+    """epoll 하나로 파일 번호와 시계를 기다려요. 스레드 하나로 장치, 콘솔, 기록 받기를 함께 돌려요."""
+
+    def __init__(self):
+        self.ep = select.epoll()
+        self.handlers = {}
+        self.timers = []
+        self.seq = itertools.count()
+        self.hooks = []             # 알림을 모두 처리한 뒤 부를 함수. 할 일이 더 남았으면 True를 돌려줘요.
+        self.again = False
+        self.stopping = False
+        self.graveyard = []         # 이번 바퀴가 끝나면 닫을 소켓(같은 바퀴에서 번호가 다시 쓰이지 않게)
+
+    def add_fd(self, fd, mask, handler):
+        self.handlers[fd] = handler
+        self.ep.register(fd, mask)
+
+    def del_fd(self, fd):
+        if self.handlers.pop(fd, None) is not None:
+            try:
+                self.ep.unregister(fd)
+            except OSError:
+                pass
+
+    def call_later(self, delay, fn, *args):
+        t = [time.monotonic() + delay, next(self.seq), fn, args]
+        heapq.heappush(self.timers, t)
+        return t
+
+    @staticmethod
+    def cancel(timer):
+        timer[2] = None
+
+    def bury(self, sock):
+        self.graveyard.append(sock)
+
+    def stop(self):
+        self.stopping = True
+
+    def run(self):
+        while not self.stopping:
+            self.step()
+
+    def step(self, timeout=None):
+        """일을 한 바퀴 해요. 할 일이 없으면 생길 때까지(또는 timeout초까지) 자요."""
+        if self.again:
+            timeout = 0
+        else:
+            while self.timers and self.timers[0][2] is None:
+                heapq.heappop(self.timers)
+            if self.timers:
+                left = max(0.0, self.timers[0][0] - time.monotonic())
+                timeout = left if timeout is None else min(left, timeout)
+        for fd, ev in self.ep.poll(timeout, 64):
+            h = self.handlers.get(fd)
+            if h is not None:
+                h(ev)
+        if self.timers:
+            now = time.monotonic()
+            while self.timers and self.timers[0][0] <= now:
+                _, _, fn, args = heapq.heappop(self.timers)
+                if fn is not None:
+                    fn(*args)
+        again = False
+        for hook in self.hooks:
+            again |= bool(hook())
+        self.again = again
+        if self.graveyard:
+            for s in self.graveyard:
+                s.close()
+            self.graveyard.clear()
+
+    def close(self):
+        for s in self.graveyard:
+            s.close()
+        self.graveyard.clear()
+        if not self.ep.closed:
+            self.ep.close()
+
+
 # ---------------------------------------------------------------- 백엔드
 
 class VsockBackend:
-    """vhost-user 서버 + virtio-vsock 장치 + 하이브리드 UNIX 소켓. 스레드 하나, epoll 하나.
+    """vhost-user 서버 + virtio-vsock 장치 + 하이브리드 UNIX 소켓. 스레드 하나, Loop 하나에서 돌아요.
 
-    add_fd()와 call_later()로 같은 고리에 다른 일(콘솔, 기록 받기)을 얹을 수 있어요(supervisor가 그렇게 해요).
+    vhost_path면 QEMU가 붙을 소켓을 열고, vhost_sock이면 이미 이어진 소켓(socketpair)을 써요.
     """
 
-    def __init__(self, uds_path, guest_cid=3, vhost_path=None, vhost_sock=None, log=None):
+    def __init__(self, uds_path, guest_cid=3, vhost_path=None, vhost_sock=None, log=None, loop=None):
         if sys.byteorder != "little":
             raise OSError(errno.ENOTSUP, "only little-endian hosts are supported")
         if not 3 <= guest_cid < M32:
@@ -394,11 +475,9 @@ class VsockBackend:
         self.uds_path = os.path.abspath(os.fspath(uds_path))
         self.vhost_path = os.path.abspath(os.fspath(vhost_path)) if vhost_path else None
         self.log = log or (lambda msg: None)
-        self.ep = select.epoll()
-        self.handlers = {}
-        self.timers = []
-        self.timer_seq = itertools.count()
-        self.stopping = False
+        self.loop = loop or Loop()
+        self.own_loop = loop is None
+        self.loop.hooks.append(self._pump)
 
         self.front = None               # QEMU와의 연결
         self.front_buf = bytearray()
@@ -421,7 +500,6 @@ class VsockBackend:
         self.next_port = 1 << 30
         self.tx_more = self.rx_more = False
         self.tx_stalled = False         # 거절이 너무 쌓여서 게스트 말을 그만 듣는 중
-        self.graveyard = []             # 이번 바퀴가 끝나면 닫을 소켓(같은 바퀴에서 번호가 다시 쓰이지 않게)
         self.stats = collections.Counter()
 
         self.listener = listen_private(self.uds_path)
@@ -429,96 +507,32 @@ class VsockBackend:
         try:
             if self.vhost_path:
                 self.vhost_listener = listen_private(self.vhost_path, 1)
-                self.add_fd(self.vhost_listener.fileno(), select.EPOLLIN, self._accept_front)
-            self.add_fd(self.listener.fileno(), select.EPOLLIN, self._accept_host)
+                self.loop.add_fd(self.vhost_listener.fileno(), select.EPOLLIN, self._accept_front)
+            self.loop.add_fd(self.listener.fileno(), select.EPOLLIN, self._accept_host)
             if vhost_sock is not None:
                 self._set_front(vhost_sock)
         except BaseException:
             self.close()
             raise
 
-    # ---- 바깥에서 쓰는 것
-
-    def add_fd(self, fd, mask, handler):
-        self.handlers[fd] = handler
-        self.ep.register(fd, mask)
-
-    def mod_fd(self, fd, mask):
-        self.ep.modify(fd, mask)
-
-    def del_fd(self, fd):
-        if self.handlers.pop(fd, None) is not None:
-            try:
-                self.ep.unregister(fd)
-            except OSError:
-                pass
-
-    def call_later(self, delay, fn, *args):
-        t = [time.monotonic() + delay, next(self.timer_seq), fn, args]
-        heapq.heappush(self.timers, t)
-        return t
-
-    @staticmethod
-    def cancel(timer):
-        timer[2] = None
-
-    def stop(self):
-        self.stopping = True
-
-    def run(self):
-        while not self.stopping:
-            self.step()
-
-    def step(self, timeout=None):
-        """일을 한 바퀴 해요. 할 일이 없으면 생길 때까지(또는 timeout초까지) 자요."""
-        if self.tx_more or self.rx_more:
-            timeout = 0
-        else:
-            while self.timers and self.timers[0][2] is None:
-                heapq.heappop(self.timers)
-            if self.timers:
-                left = max(0.0, self.timers[0][0] - time.monotonic())
-                timeout = left if timeout is None else min(left, timeout)
-        try:
-            events = self.ep.poll(timeout, 64)
-        except InterruptedError:
-            events = ()
-        handlers = self.handlers
-        for fd, ev in events:
-            h = handlers.get(fd)
-            if h is not None:
-                h(ev)
-        if self.timers:
-            now = time.monotonic()
-            while self.timers and self.timers[0][0] <= now:
-                _, _, fn, args = heapq.heappop(self.timers)
-                if fn is not None:
-                    fn(*args)
-        self._pump()
-        self._bury()
-
-    def _bury(self):
-        for s in self.graveyard:
-            s.close()
-        self.graveyard.clear()
-
     def close(self):
         """모두 닫고 소켓 파일을 지워요."""
         self._drop_front("closing", quiet=True)
         for c in list(self.others):
             self._kill(c)
-        self._bury()
         for lst, path in ((self.listener, self.uds_path), (getattr(self, "vhost_listener", None), self.vhost_path)):
             if lst is not None:
-                self.del_fd(lst.fileno())
+                self.loop.del_fd(lst.fileno())
                 lst.close()
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
         self.listener = self.vhost_listener = None
-        if not self.ep.closed:
-            self.ep.close()
+        if self._pump in self.loop.hooks:
+            self.loop.hooks.remove(self._pump)
+        if self.own_loop:
+            self.loop.close()
 
     # ---- QEMU와 이야기하기(vhost-user)
 
@@ -536,7 +550,7 @@ class VsockBackend:
         s.setblocking(False)
         self.front = s
         self.front_buf.clear()
-        self.add_fd(s.fileno(), select.EPOLLIN, self._front_event)
+        self.loop.add_fd(s.fileno(), select.EPOLLIN, self._front_event)
         self.log("qemu connected")
 
     def _drop_front(self, why, quiet=False):
@@ -552,7 +566,7 @@ class VsockBackend:
         for fd in self.front_fds:
             os.close(fd)
         self.front_fds = []
-        self.del_fd(self.front.fileno())
+        self.loop.del_fd(self.front.fileno())
         self.front.close()
         self.front = None
         self.mem = None
@@ -674,11 +688,11 @@ class VsockBackend:
                 os.set_blocking(fd, False)
             if req == SET_VRING_KICK:
                 if r.kick >= 0:
-                    self.del_fd(r.kick)
+                    self.loop.del_fd(r.kick)
                     os.close(r.kick)
                 r.kick = fd
                 if fd >= 0:
-                    self.add_fd(fd, select.EPOLLIN, self._kick_tx if r is self.tx else self._kick_rx)
+                    self.loop.add_fd(fd, select.EPOLLIN, self._kick_tx if r is self.tx else self._kick_rx)
                 self._try_start()
             else:
                 name = "call" if req == SET_VRING_CALL else "err"
@@ -722,7 +736,7 @@ class VsockBackend:
         if r.live:
             r.stop()
         if r.kick >= 0:
-            self.del_fd(r.kick)
+            self.loop.del_fd(r.kick)
             os.close(r.kick)
             r.kick = -1
 
@@ -769,7 +783,7 @@ class VsockBackend:
             if r.live:
                 r.stop()
             if r.kick >= 0:
-                self.del_fd(r.kick)     # 알림이 와도 할 일이 없으니 듣지 않아요(바쁘게 돌지 않게)
+                self.loop.del_fd(r.kick)     # 알림이 와도 할 일이 없으니 듣지 않아요(바쁘게 돌지 않게)
                 os.close(r.kick)
                 r.kick = -1
 
@@ -790,10 +804,10 @@ class VsockBackend:
         self.rx_more = True
 
     def _pump(self):
-        """게스트가 보낸 것을 읽고, 게스트에게 보낼 것을 보내요."""
+        """게스트가 보낸 것을 읽고, 게스트에게 보낼 것을 보내요. 할 일이 더 남았으면 True."""
         if not (self.rx.live and self.tx.live):
             self.tx_more = self.rx_more = False
-            return
+            return False
         try:
             if self.tx_more:
                 self._pump_tx()
@@ -803,6 +817,7 @@ class VsockBackend:
                 self.rx_more = False
         except GuestError as e:
             self._break(e)
+        return self.tx_more or self.rx_more
 
     def _pump_tx(self):
         ring, mem = self.tx, self.mem
@@ -1042,12 +1057,12 @@ class VsockBackend:
             self._want(c, OP_CREDIT_REQUEST)
 
     def _register(self, c):
-        self.add_fd(c.fd, select.EPOLLIN | select.EPOLLOUT | select.EPOLLRDHUP | select.EPOLLET,
+        self.loop.add_fd(c.fd, select.EPOLLIN | select.EPOLLOUT | select.EPOLLRDHUP | select.EPOLLET,
                     lambda ev, c=c: self._conn_event(c, ev))
 
     def _expire(self, c, delay):
         c.deadline = time.monotonic() + delay
-        self.call_later(delay, self._timeout, c, c.deadline)
+        self.loop.call_later(delay, self._timeout, c, c.deadline)
 
     def _timeout(self, c, deadline):
         if c.deadline != deadline or c.state == ST_DEAD:
@@ -1065,7 +1080,7 @@ class VsockBackend:
         if c.tx_cnt == before:
             return self._reset(c)
         c.deadline = time.monotonic() + CLOSE_TIME
-        self.call_later(CLOSE_TIME, self._stalled, c, c.deadline, c.tx_cnt)
+        self.loop.call_later(CLOSE_TIME, self._stalled, c, c.deadline, c.tx_cnt)
 
     def _accept_host(self, _ev):
         for _ in range(64):
@@ -1077,8 +1092,8 @@ class VsockBackend:
                 self.log("accept: %s" % e)
                 if e.errno in (errno.EMFILE, errno.ENFILE):
                     # 파일 번호가 모자라요. 잠깐 쉬었다가 다시 받아요(바쁘게 돌지 않게).
-                    self.del_fd(self.listener.fileno())
-                    self.call_later(0.5, self._resume_accept)
+                    self.loop.del_fd(self.listener.fileno())
+                    self.loop.call_later(0.5, self._resume_accept)
                 return
             if not peer_ok(s) or self.handshakes >= MAX_HANDSHAKES or len(self.conns) >= MAX_CONNS:
                 s.close()
@@ -1092,7 +1107,7 @@ class VsockBackend:
 
     def _resume_accept(self):
         if self.listener is not None:
-            self.add_fd(self.listener.fileno(), select.EPOLLIN, self._accept_host)
+            self.loop.add_fd(self.listener.fileno(), select.EPOLLIN, self._accept_host)
 
     def _conn_event(self, c, ev):
         if ev & (select.EPOLLRDHUP | select.EPOLLHUP | select.EPOLLERR):
@@ -1117,7 +1132,7 @@ class VsockBackend:
                 self._mark_ready(c)
                 if c.hup and not c.deadline:
                     c.deadline = time.monotonic() + CLOSE_TIME
-                    self.call_later(CLOSE_TIME, self._stalled, c, c.deadline, c.tx_cnt)
+                    self.loop.call_later(CLOSE_TIME, self._stalled, c, c.deadline, c.tx_cnt)
         elif st == ST_HANDSHAKE:
             self._handshake(c)
         elif st == ST_LINGER:
@@ -1301,11 +1316,13 @@ class VsockBackend:
         c.todo = 0
         c.out.clear()
         c.out_len = 0
-        self.del_fd(c.fd)
-        self.graveyard.append(c.sock)
+        self.loop.del_fd(c.fd)
+        self.loop.bury(c.sock)
 
 
 def main(argv=None):
+    import argparse
+
     ap = argparse.ArgumentParser(prog="vhost_vsock.py", description="vhost-user vsock backend with a hybrid UNIX socket (CONNECT <port>)")
     ap.add_argument("--vhost", required=True, metavar="SOCK", help="UNIX socket that QEMU connects to")
     ap.add_argument("--uds", required=True, metavar="PATH", help="UNIX socket for host programs; guest connections to port N go to PATH_N")
@@ -1326,10 +1343,10 @@ def main(argv=None):
     r, w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
     signal.set_wakeup_fd(w)
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: b.stop())
-    b.add_fd(r, select.EPOLLIN, lambda _ev: os.read(r, 64))
+        signal.signal(sig, lambda *_: b.loop.stop())
+    b.loop.add_fd(r, select.EPOLLIN, lambda _ev: os.read(r, 64))
     try:
-        b.run()
+        b.loop.run()
     finally:
         log("stats: %s" % dict(b.stats))
         b.close()

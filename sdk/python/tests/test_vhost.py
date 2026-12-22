@@ -29,7 +29,7 @@ class Base(unittest.TestCase):
         self.b = V.VsockBackend(self.uds, self.cid, vhost_path=self.dir + "/vh.sock", log=self.logs.append)
         self.err = None
         self.wr, self.ww = os.pipe()
-        self.b.add_fd(self.wr, select.EPOLLIN, lambda ev: self.b.stop())
+        self.b.loop.add_fd(self.wr, select.EPOLLIN, lambda ev: self.b.loop.stop())
         self.t = threading.Thread(target=self._run, daemon=True)
         self.t.start()
         self.q = F.FakeQemu(self.dir + "/vh.sock", self.cid)
@@ -37,7 +37,7 @@ class Base(unittest.TestCase):
 
     def _run(self):
         try:
-            self.b.run()
+            self.b.loop.run()
         except BaseException as e:  # noqa: BLE001 - 시험이 보게 적어 둬요
             self.err = e
             raise
@@ -384,8 +384,7 @@ class Flow(Base):
         self.open()
         time.sleep(0.1)
         n = [0]
-        old = self.b._pump
-        self.b._pump = lambda: (n.__setitem__(0, n[0] + 1), old())
+        self.b.loop.hooks.append(lambda: n.__setitem__(0, n[0] + 1))
         time.sleep(0.4)
         self.assertLessEqual(n[0], 1)
 
