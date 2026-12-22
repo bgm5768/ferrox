@@ -252,6 +252,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 35 | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) | IPv6: 링크 로컬·SLAAC 주소, 이웃 찾기, `ping6`, 이중 스택과 `IPV6_V6ONLY`를 지원하는 `AF_INET6` TCP·UDP 소켓, `/proc/net/if_inet6`, `ip -6` | [35단계](docs/stages/stage-35.md) |
 | 36 | [`b963c93`](https://github.com/bgm5768/ferrox/tree/b963c93856ae92bfd8165abd4bca0a62aa06f4b9) | `/sys`(CPU, 네트워크 카드와 통계, 디스크, 시계 칩), `/dev/rtc0`과 `hwclock` | [36단계](docs/stages/stage-36.md) |
 | 37 | [`83741c3`](https://github.com/bgm5768/ferrox/tree/83741c320a47a412172ccaecf31dd31f5a675afb) | 한글 화면: UTF-8 콘솔, GNU Unifont(약 6만 자), musl `wcwidth`와 같게 세는 두 칸 넓은 글자, `/proc/console`, `iutf8` | [37단계](docs/stages/stage-37.md) |
+| 38 | [`4dd65a9`](https://github.com/bgm5768/ferrox/tree/4dd65a916140f488dc901e20b36a45589a8c79ae) | 프로세스별 권한: 세션마다 정책 파일 하나로 읽고 쓸 경로, 실행할 프로그램, 접속할 주소와 포트를 정하고 커널이 지킴(root도 못 뗌), `sandbox`, 웹 서버는 `www-data`로 | [38단계](docs/stages/stage-38.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

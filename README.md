@@ -252,6 +252,7 @@ Every stage is one commit, so you can watch an OS grow from nothing. Click a com
 | 35 | [`0fc908c`](https://github.com/bgm5768/ferrox/tree/0fc908cc3155ad3992847b8e6b586f7b0e7e364b) | IPv6: link-local and SLAAC addresses, neighbor discovery, `ping6`, `AF_INET6` TCP and UDP sockets with dual stack and `IPV6_V6ONLY`, `/proc/net/if_inet6` and `ip -6` | [stage 35](docs/stages/stage-35.md) |
 | 36 | [`b963c93`](https://github.com/bgm5768/ferrox/tree/b963c93856ae92bfd8165abd4bca0a62aa06f4b9) | `/sys` (CPUs, network cards and statistics, disks, clock chip), `/dev/rtc0` and `hwclock` | [stage 36](docs/stages/stage-36.md) |
 | 37 | [`83741c3`](https://github.com/bgm5768/ferrox/tree/83741c320a47a412172ccaecf31dd31f5a675afb) | Korean on the screen: UTF-8 console, GNU Unifont (about 60,000 glyphs), wide characters in two columns counted like musl's `wcwidth`, `/proc/console`, `iutf8` | [stage 37](docs/stages/stage-37.md) |
+| 38 | [`4dd65a9`](https://github.com/bgm5768/ferrox/tree/4dd65a916140f488dc901e20b36a45589a8c79ae) | Per-process permissions: one policy file per session decides readable and writable paths, runnable programs, reachable hosts and ports; enforced by the kernel, cannot be removed even by root; `sandbox`, web servers run as `www-data` | [stage 38](docs/stages/stage-38.md) |
 
 More reading (Korean): [locking design](docs/LOCKING.md) · [roadmap](docs/ROADMAP.md)
 
