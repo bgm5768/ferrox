@@ -1191,8 +1191,21 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, SysError> {
     if is_dir(id)? {
         return Err(SysError::IsDir);
     }
-    let mut data = vec![0u8; size(id)?];
-    let n = read(id, 0, &mut data)?;
+    read_part(id, 0, usize::MAX)
+}
+
+/// (51단계) 파일의 [from, to)를 읽어요(파일 끝에서 잘려요). 큰 파일에 커널이 멈추지 않게, 자리가 없으면 ENOMEM이에요.
+pub fn read_part(id: FileId, from: usize, to: usize) -> Result<Vec<u8>, SysError> {
+    let to = to.min(size(id)?);
+    let want = to.saturating_sub(from);
+    let mut data = Vec::new();
+    data.try_reserve_exact(want).map_err(|_| SysError::NoMemory)?;
+    // resize(want, 0)은 디버그 커널에서 한 바이트씩 채워서 1 MB에 10 ms가 들어요. memset으로 채워요.
+    unsafe {
+        core::ptr::write_bytes(data.as_mut_ptr(), 0, want);
+        data.set_len(want);
+    }
+    let n = read(id, from, &mut data)?;
     data.truncate(n);
     Ok(data)
 }

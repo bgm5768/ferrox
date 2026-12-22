@@ -315,7 +315,8 @@ There are three modes,
 .B log
 (allow, but write it down) and
 .BR enforce ;
-a running system can go up but not back down. Turn it on with
+a running system can go up but not back down, and programs that already
+run then keep running. Turn it on with
 .B ferrox.signed=enforce
 on the kernel command line, with the word enforce in the image's
 /etc/ferrox/signed.conf, or for one session with
@@ -326,7 +327,7 @@ reboot.
 .EX
 cat /proc/signed                       mode, trusted keys, lists, counters
 echo log > /proc/signed                watch first
-grep unsigned /proc/audit              what enforce would refuse
+grep '"ev":"unsigned"' /proc/audit    what enforce would refuse
 echo enforce > /proc/signed            no way back until a reboot
 sandbox -S -f agent -- bash            only this session
 .EE
@@ -356,6 +357,7 @@ enough), make a list on the host:
 .PP
 .EX
 python3 tools/pkgtool.py signed-list -o apk.jq.signed jq-1.7.1-r0.apk
+mkdir -p /disk/share/signed            then copy the list there
 echo "load /disk/share/signed/apk.jq.signed" > /proc/signed
 echo "unload apk.jq" > /proc/signed
 .EE

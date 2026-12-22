@@ -218,27 +218,11 @@ fn digest(data: &[u8]) -> Hash {
     h.finish()
 }
 
-/// 파일의 [from, to)를 읽어요(파일 끝에서 잘려요). 큰 파일에 커널이 멈추지 않게, 자리가 없으면 ENOMEM이에요.
-fn read_part(id: FileId, from: usize, to: usize) -> Result<Vec<u8>, SysError> {
-    let to = to.min(vfs::size(id)?);
-    let want = to.saturating_sub(from);
-    let mut data = Vec::new();
-    data.try_reserve_exact(want).map_err(|_| SysError::NoMemory)?;
-    // resize(want, 0)은 디버그 커널에서 한 바이트씩 채워서 1 MB에 10 ms가 들어요. memset으로 채워요.
-    unsafe {
-        core::ptr::write_bytes(data.as_mut_ptr(), 0, want);
-        data.set_len(want);
-    }
-    let n = vfs::read(id, from, &mut data)?;
-    data.truncate(n);
-    Ok(data)
-}
-
 /// 파일 전체와 그 지문. 지문은 언제나 돌려주는 바로 그 바이트의 것이에요.
 fn read_hashed(id: FileId) -> Result<(Vec<u8>, Hash), SysError> {
     let before = cached(id);
     let changes = CHANGES.load(Ordering::Acquire);
-    let data = read_part(id, 0, usize::MAX)?;
+    let data = vfs::read_part(id, 0, usize::MAX)?;
     if let Some((size, hash, stamp)) = before {
         // 읽는 동안 안 바뀌었으면(기억이 그대로 있으면) 다시 계산하지 않아요.
         if size == data.len() && cached(id).is_some_and(|(_, _, s)| s == stamp) {
@@ -307,7 +291,7 @@ pub fn read_exec(path: &str, how: &str) -> Result<Vec<u8>, SysError> {
     }
     let how_of = |data: &[u8]| if how == "exec" && data.starts_with(b"#!") { "script" } else { how }.to_string();
     if from_host(id) {
-        let data = read_part(id, 0, usize::MAX)?;
+        let data = vfs::read_part(id, 0, usize::MAX)?;
         // 읽은 뒤에 봐요: 아직 원래 그대로라면 방금 읽은 것도 원래 내용이에요(이 표시는 다시 켜지지 않아요).
         if from_host(id) {
             allow();
@@ -353,7 +337,7 @@ pub fn check_map(file: Option<FileId>, path: &str, shared: bool, offset: u64, le
     // 이미 확인한 파일이면 붙일 부분만 읽고, 읽는 동안 안 바뀌었는지 봐요.
     if let Some((_, hash, stamp)) = cached(id) {
         if listed(&hash) {
-            let part = read_part(id, from, to)?;
+            let part = vfs::read_part(id, from, to)?;
             if cached(id).is_some_and(|(_, _, s)| s == stamp) {
                 allow();
                 return Ok(Some(part));
@@ -529,7 +513,7 @@ fn load_inner(path: &str, about: &mut (String, u64)) -> Result<(), (SysError, St
     if meta.size > MAX_LIST as u64 {
         return Err((SysError::Invalid, format!("larger than {} bytes", MAX_LIST)));
     }
-    let data = read_part(id, 0, MAX_LIST).map_err(io)?;
+    let data = vfs::read_part(id, 0, MAX_LIST).map_err(io)?;
     let p = parse(&data).map_err(|e| (SysError::Invalid, e))?;
     let key_id = signer(&p).map_err(|e| (SysError::Access, e))?;
     // 여기부터는 서명이 맞아서 이름과 번호를 믿어도 돼요.
@@ -729,7 +713,7 @@ pub fn init() -> Option<String> {
             crate::serial_println!("[signed] {}: 부팅 이미지에서 온 것이 아니라서 안 믿어요", path);
             return None;
         }
-        Some(String::from_utf8_lossy(&read_part(id, 0, 4096).ok()?).into_owned())
+        Some(String::from_utf8_lossy(&vfs::read_part(id, 0, 4096).ok()?).into_owned())
     };
     for path in files_in(KEYS_DIR, ".pub") {
         if let Some(text) = from_image(&path) {
