@@ -12,7 +12,7 @@
     python3 tools/pkgtool.py inspect repo/calc-1.0.0.mpk   패키지 안 보기 + CRC + 서명 검사
     python3 tools/pkgtool.py signed-list -o OUT.signed FILE_OR_DIR_OR_APK...
                                                   (51단계) 우리가 만들지 않은 것(알파인 .apk, 폴더, 파일, 램디스크)의 서명된 파일 목록 만들기
-                                                  (--name, --version, --serial, --key. .apk 하나면 이름과 버전은 .PKGINFO에서)
+                                                  (--name, --version, --serial, --key. .apk 하나면 이름은 apk.패키지이름, 버전은 .PKGINFO에서)
     python3 tools/pkgtool.py keys                 내 공개 키와 비밀 키 목록
     python3 tools/pkgtool.py selftest             Ed25519 구현을 RFC 8032 시험 값으로 검사
     python3 tools/pkgtool.py serve repo           패키지 서버 띄우기 (127.0.0.1:8080, QEMU 안에서는 10.0.2.2:8080)
@@ -99,6 +99,11 @@ LIST_FILE_RE = re.compile(r"file: ([0-9a-f]{64}) (0|[1-9][0-9]{0,19}) (.+)")
 LIST_END_RE = re.compile(r"end: ([1-9][0-9]{0,4})")
 LIST_KEY_RE = re.compile(r"key: ([0-9a-f]{16})")
 LIST_SIG_RE = re.compile(r"sig: ([0-9a-f]{128})")
+# 알파인 .apk로 만든 목록의 이름은 apk.이름이에요. 커널은 이름이 같은 목록을 새것으로 바꿔치워서, 우리 패키지 python의
+# 목록이 알파인 python의 것으로 바뀌면 안 돼요. 우리 패키지 이름(NAME_RE)에는 점이 없어서 겹치지 않아요.
+APK_PREFIX = "apk."
+# apk가 설치·업그레이드·삭제할 때 직접 실행하는 스크립트들(파일로 깔리지는 않아요)
+APK_SCRIPTS = {".pre-install", ".post-install", ".pre-upgrade", ".post-upgrade", ".pre-deinstall", ".post-deinstall", ".trigger"}
 # signed-list가 읽는 것은 남이 만든 파일이라, 압축을 풀면 끝없이 커지는 파일에 메모리를 다 쓰지 않게 한도를 둬요.
 MAX_INPUT = 512 * 1024 * 1024
 MAX_MEMBERS = 200000
@@ -431,11 +436,12 @@ def read_limited(path):
 
 
 def read_apk(data):
-    """알파인 .apk -> (이름, 버전, 항목들). 디스크에는 풀지 않고 메모리에서만 읽어요.
+    """알파인 .apk -> ("apk." + 이름, 버전, 항목들). 디스크에는 풀지 않고 메모리에서만 읽어요.
 
     .apk(v2)는 gzip 세 덩어리(서명, 설명 .PKGINFO, 파일들)를 이어 붙인 것이고, 풀면 tar도 이어 붙인 모양이에요.
     앞 덩어리의 tar는 끝 표시(0 블록)가 있을 수도 없을 수도 있어서 ignore_zeros로 끝까지 읽어요.
-    알파인의 서명은 여기서 확인하지 않아요. 믿을 수 있게 받은 .apk에만 쓰세요."""
+    설치 스크립트(APK_SCRIPTS)도 #! 로 시작하면 담아요. apk가 그것을 파일로 풀어 직접 실행하니까요.
+    알파인의 서명은 여기서 확인하지 않아요(signed_list가 그렇다고 알려 줘요)."""
     if data[:2] != b"\x1f\x8b":
         raise ValueError("not an apk v2 package (gzip)")
     fields, entries = {}, []
@@ -458,13 +464,13 @@ def read_apk(data):
                         k, eq, v = line.partition("=")
                         if eq and not k.startswith("#"):
                             fields.setdefault(k.strip(), v.strip())
-                elif not m.name.startswith("."):
+                elif m.name in APK_SCRIPTS or not m.name.startswith("."):
                     entries += run_entry(m.name, tar.extractfile(m).read())
     except (OSError, EOFError, zlib.error, tarfile.TarError, RecursionError) as e:
         raise ValueError("broken apk: %s" % e)
     if not fields.get("pkgname") or not fields.get("pkgver"):
         raise ValueError("no .PKGINFO with pkgname and pkgver")
-    return fields["pkgname"], fields["pkgver"], entries
+    return APK_PREFIX + fields["pkgname"], fields["pkgver"], entries
 
 
 def read_initrd(data):
@@ -537,6 +543,9 @@ def signed_list(inputs):
             fail("%s: %s" % (path, e))
         if len(inputs) == 1:
             name, version = its_name, its_version
+        if path.endswith(".apk"):
+            print("pkgtool: note: %s: the Alpine signature inside this .apk was NOT checked. your key vouches for these files, so sign only\n"
+                  "         an .apk you got from a place you trust ('apk verify' on Alpine checks its signature)" % path, file=sys.stderr)
         if not found:
             print("pkgtool: warning: nothing in %s can be executed" % path, file=sys.stderr)
         entries += found

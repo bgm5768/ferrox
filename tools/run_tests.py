@@ -46,6 +46,7 @@ import json
 import shutil
 import glob
 
+from stage51_tests import stage51_main, stage51_tests
 from stage52_tests import stage52_tests
 
 # (19단계) ash의 프롬프트. root는 "root@ferrox:~# ", 다른 사용자는 "$ "예요.
@@ -3425,6 +3426,7 @@ def main():
         stage37_main(m, check)
         stage38_main(m, check, ports.get("repo"))
         stage41_main(m, check)
+        stage51_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
@@ -3496,6 +3498,7 @@ def main():
     stage32_tests(check)
     stage39_images(check)
     stage40_memory(check, ("core", "full"))
+    stage51_tests(check)
     stage52_tests(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
