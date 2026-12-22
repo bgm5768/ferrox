@@ -508,6 +508,43 @@ class Supervised(WithDirs):
             ferrox.VM.start()
         os.unlink(self.dir + "/ferrox")
 
+    def test_supervisor_hangs(self):
+        """supervisor가 멈춰도 부른 쪽은 멈추지 않아요(예외로 알려 주고, stop()은 끝까지 치워요)."""
+        vm = ferrox.VM.start()
+        os.kill(vm.pid, signal.SIGSTOP)
+        t0 = time.monotonic()
+        with self.assertRaises(ferrox.VMError):
+            vm._events(until="nothing", timeout=0.1)
+        self.assertLess(time.monotonic() - t0, 3)
+        os.kill(vm.pid, signal.SIGCONT)
+        vm.stop()
+
+    def test_few_fds(self):
+        """파일 번호가 모자라도 supervisor는 죽지 않아요. 여유가 생기면 다시 받아요."""
+        with ferrox.VM.start() as vm:
+            import resource
+            old = resource.prlimit(vm.pid, resource.RLIMIT_NOFILE)
+            n = max(map(int, os.listdir("/proc/%d/fd" % vm.pid))) + 4
+            resource.prlimit(vm.pid, resource.RLIMIT_NOFILE, (n, old[1]))
+            socks = []
+            for _ in range(20):
+                s = socket.socket(socket.AF_UNIX)
+                s.connect(vm.uds)
+                socks.append(s)
+            time.sleep(0.2)
+            self.assertTrue(alive(vm.pid))
+            for s in socks:
+                s.close()
+            resource.prlimit(vm.pid, resource.RLIMIT_NOFILE, old)
+            wait_for(lambda: self.echo_ok(vm), "supervisor did not recover")
+
+    @staticmethod
+    def echo_ok(vm):
+        try:
+            return vm.run(["echo", "ok"]).text == "ok\n"
+        except ferrox.VMError:
+            return False
+
     def test_parallel(self):
         with ferrox.VM.start() as vm:
             out = {}
@@ -607,7 +644,7 @@ class Cli(WithDirs):
             self.ferrox("put", "box", "out", "/tmp/", code=125)
             self.assertEqual(sorted(os.listdir(self.dir + "/out")), ["f", "s"])         # 실패한 것은 조각도 남지 않아요
             # 스스로 꺼진 VM은 down할 때까지 기록을 볼 수 있어요
-            self.ferrox("exec", "box", "--", "x-poweroff", code=125)
+            self.assertIn(b"powered off", self.ferrox("exec", "box", "--", "x-poweroff", code=125).stderr)
             wait_for(lambda: state.running(state.vm_dir("box")) is False, "supervisor did not end")
             self.assertEqual(json.loads(self.ferrox("ps", "--json").stdout)[0]["state"], "stopped")
             self.assertIn(b"boot", self.ferrox("audit", "box").stdout)

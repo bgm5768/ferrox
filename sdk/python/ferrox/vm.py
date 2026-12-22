@@ -293,7 +293,7 @@ class Process:
         elif kind == proto.EXIT:
             v = proto.need_json(body)
             r.exit_code = proto.as_int(v.get("code"))
-            r.signal = proto.as_int(v.get("signal"), 0, 256)
+            r.signal = proto.as_int(v.get("signal"), 1, 128)
             r.timed_out = v.get("timed_out") is True
             r.duration = (proto.as_int(v.get("duration_us"), 0) or 0) / 1e6
             r.audit_to = proto.as_int(v.get("audit_to"), 0)
@@ -325,7 +325,7 @@ class VM:
         self._exit = None               # VM이 꺼진 까닭
         self._active = False
         self._disk = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()      # _events와 _dead가 서로 불러요
         self._readers = threading.Semaphore(2)
 
     # ---------------------------------------------------------------- 켜기와 끄기
@@ -436,7 +436,7 @@ class VM:
                 left = end.left()
                 s = self._open(proto.PORT_CONTROL, 5.0 if left is None else max(0.05, min(5.0, left)))
                 with s:
-                    if s.recv(1):       # HELLO의 첫 글자
+                    if s.recv(1) == bytes([proto.HELLO]):       # HELLO의 첫 글자
                         return self
             except (proto.NotReady, socket.timeout, ConnectionError):
                 pass
@@ -502,7 +502,7 @@ class VM:
                         raise VMError("cannot start the VM: %s" % m["message"], self.console_tail())
                     elif ev == "exit":
                         self._exit = m["reason"] + (": " + proto.clean(m["stderr"]).strip() if m["stderr"] and m["code"] else "")
-                        if until:
+                        if until and until != "exit":
                             raise self._dead("the VM stopped early")
                     if ev == until:
                         return True
@@ -533,9 +533,15 @@ class VM:
 
     def _dead(self, message):
         """message에 VM이 꺼진 까닭과 콘솔 끝부분을 붙인 VMError를 만들어요."""
+        # 연결이 끊긴 것이 VM이 꺼졌다는 소식보다 먼저 보일 수 있어서 잠깐 기다려 봐요
         if self._chan is not None and self._exit is None:
-            time.sleep(0.05)                # 연결이 끊긴 소식이 VM이 꺼진 소식보다 먼저 올 수 있어요
-            self._events()
+            self._events(until="exit", timeout=0.3, quiet=True)
+        elif self._chan is None and self._exit is None and self.dir:
+            end = proto.Deadline(0.3)
+            while state.running(self.dir) and not end.over():
+                time.sleep(0.02)
+            if not state.running(self.dir):
+                self._exit = state.info(self.dir).get("reason") or "the VM was stopped"
         if self._exit:
             message += " (%s)" % self._exit
         return VMError(message, self.console_tail())

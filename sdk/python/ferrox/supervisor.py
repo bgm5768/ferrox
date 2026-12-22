@@ -14,6 +14,7 @@
 
 import json
 import os
+import resource
 import select
 import signal
 import socket
@@ -100,15 +101,17 @@ class AuditLog:
     def _connect(self):
         if self.sock is not None or not self.wanted or self.closed:
             return
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
+        s = None
         try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
             with UnixPath(self.uds) as p:
                 s.connect(p)
             if not peer_ok(s):
                 raise OSError("listener belongs to another user")
             s.send(b"CONNECT %d\n" % proto.PORT_AUDIT)
         except OSError:
-            s.close()
+            if s is not None:
+                s.close()
             return self._retry()
         self.sock, self.head, self.lines = s, b"", proto.LineReader()
         self.loop.add_fd(s.fileno(), select.EPOLLIN, self._event)
@@ -465,6 +468,11 @@ class Supervisor:
 
 def main():
     os.umask(0o077)
+    try:                            # 연결마다 파일 번호가 하나씩 들어요. 허락된 만큼 늘려 둬요.
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard if hard != resource.RLIM_INFINITY else 65536, hard))
+    except (OSError, ValueError):
+        pass
     chan = socket.socket(fileno=int(sys.argv[1]))
     lock_fd = int(sys.argv[2])
     for fd in (chan.fileno(), lock_fd):

@@ -612,6 +612,7 @@ class Fuzz(Base):
             self.q.start()
             q = self.q
             g = F.GuestDriver(q, split=rnd.random() < 0.3)
+            gentle = seed % 2
             lst = None
             if seed == 0:
                 lst = V.listen_private(self.uds + "_80")
@@ -630,12 +631,15 @@ class Fuzz(Base):
             for _ in range(rnd.randrange(1, 40)):
                 ring = rnd.choice([q.rx, q.tx, q.tx])
                 act = rnd.random()
+                if gentle:                  # 고리는 멀쩡하고 패킷의 뜻만 엉터리인 게스트(연결 상태를 깊이 봐요)
+                    act = 0 if act < 0.7 else 1
                 if act < 0.35:
-                    ports = [1000, 80, 5, (1 << 30) + rnd.randrange(1, 50), rnd.getrandbits(32)]
+                    near = self.b.next_port - rnd.randrange(2)      # 방금 호스트가 건 연결의 포트
+                    ports = [1000, 1000, 80, 5, near, near, near, rnd.getrandbits(32)]
                     data = bytes(rnd.randrange(300))
                     if ring.free:
-                        g.send(rnd.randrange(0, 9), rnd.choice(ports), rnd.choice(ports), data, flags=rnd.randrange(5), alloc=rnd.choice([0, 100, 65536, 2 ** 32 - 1]),
-                               fwd=rnd.choice([0, 0, rnd.getrandbits(32)]), size=rnd.choice([len(data)] * 9 + [small()]),
+                        g.send(rnd.choice([0, 1, 2, 2, 2, 3, 4, 5, 5, 5, 6, 7, 8]), rnd.choice(ports), rnd.choice(ports), data, flags=rnd.randrange(5), alloc=rnd.choice([0, 100, 65536, 2 ** 32 - 1]),
+                               fwd=rnd.choice([0, 0, rnd.getrandbits(32)]), size=rnd.choice([len(data)] * (99 if gentle else 9) + [small()]),
                                src=rnd.choice([3] * 9 + [rnd.getrandbits(64)]), dst=rnd.choice([2] * 9 + [rnd.getrandbits(64)]), kind=rnd.choice([1] * 9 + [2, 0]))
                 elif act < 0.6:
                     ring.set_desc(rnd.randrange(q.num), addr(), small(), rnd.randrange(8), rnd.choice([rnd.randrange(q.num), rnd.getrandbits(16)]))
@@ -655,6 +659,8 @@ class Fuzz(Base):
                     ring.force_kick()
             for r in (q.rx, q.tx):
                 r.force_kick()
+            for _ in range(2):              # 두 번 묻고 답을 들으면, 앞의 알림은 모두 처리한 뒤예요
+                q.msg(1, reply=True)
             q.stop()
             for s in hosts:
                 s.close()
@@ -666,6 +672,8 @@ class Fuzz(Base):
         s.sendall(b"fine")
         self.assertEqual(self.g.expect(F.RW)[1], b"fine")
         self.assertGreater(self.b.stats["broken"], self.ROUNDS // 4)
+        if os.environ.get("FERROX_FUZZ"):
+            print(dict(self.b.stats))
         os.unlink(self.uds + "_80")
 
 

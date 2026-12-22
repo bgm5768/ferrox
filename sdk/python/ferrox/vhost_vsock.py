@@ -350,7 +350,7 @@ ST_HANDSHAKE, ST_CONNECTING, ST_OPEN, ST_LINGER, ST_DEAD = range(5)
 class Conn:
     __slots__ = ("sock", "fd", "state", "hport", "gport", "can_read", "can_write", "rdhup", "hup", "eof",
                  "out", "out_len", "tx_cnt", "peer_alloc", "peer_fwd", "fwd_cnt", "told_fwd", "guest_shut",
-                 "sent_shut", "todo", "in_ready", "asked", "deadline")
+                 "sent_shut", "todo", "in_ready", "asked", "timer")
 
     def __init__(self, sock, state):
         self.sock, self.fd, self.state = sock, sock.fileno(), state
@@ -369,7 +369,7 @@ class Conn:
         self.todo = 0               # 보낼 것이 남은 조종 패킷(op 번호의 비트)
         self.in_ready = False
         self.asked = False          # credit이 없어서 알려 달라고 했어요
-        self.deadline = 0.0
+        self.timer = None
 
     def credit(self):
         used = (self.tx_cnt - self.peer_fwd) & M32
@@ -409,7 +409,7 @@ class Loop:
 
     @staticmethod
     def cancel(timer):
-        timer[2] = None
+        timer[2], timer[3] = None, ()   # 차례가 올 때까지 줄에 남지만, 붙잡고 있던 연결은 놓아줘요
 
     def bury(self, sock):
         self.graveyard.append(sock)
@@ -886,7 +886,7 @@ class VsockBackend:
             if c.state != ST_CONNECTING:
                 return self._reset(c)
             c.state = ST_OPEN
-            c.deadline = 0.0
+            self._expire(c, None)
             self._send_host(c, b"OK %d\n" % c.hport)
             if c.state != ST_OPEN:
                 return
@@ -1060,27 +1060,28 @@ class VsockBackend:
         self.loop.add_fd(c.fd, select.EPOLLIN | select.EPOLLOUT | select.EPOLLRDHUP | select.EPOLLET,
                     lambda ev, c=c: self._conn_event(c, ev))
 
-    def _expire(self, c, delay):
-        c.deadline = time.monotonic() + delay
-        self.loop.call_later(delay, self._timeout, c, c.deadline)
+    def _expire(self, c, delay, *args):
+        """이 연결의 알람을 새로 맞춰요(delay가 None이면 끄기만). 연결마다 알람은 하나예요."""
+        if c.timer is not None:
+            self.loop.cancel(c.timer)
+            c.timer = None
+        if delay is not None:
+            c.timer = self.loop.call_later(delay, *(args or (self._timeout, c)))
 
-    def _timeout(self, c, deadline):
-        if c.deadline != deadline or c.state == ST_DEAD:
-            return
+    def _timeout(self, c):
+        c.timer = None
         self.stats["timeouts"] += 1
         if c.state in (ST_CONNECTING, ST_OPEN):
             self._reset(c)
         else:
             self._kill(c)
 
-    def _stalled(self, c, deadline, before):
+    def _stalled(self, c, before):
         """호스트 프로그램은 가 버렸는데 남긴 데이터를 게스트가 읽지 않아요. 한동안 그대로면 끊어요."""
-        if c.deadline != deadline or c.state != ST_OPEN or c.eof:
-            return
+        c.timer = None
         if c.tx_cnt == before:
             return self._reset(c)
-        c.deadline = time.monotonic() + CLOSE_TIME
-        self.loop.call_later(CLOSE_TIME, self._stalled, c, c.deadline, c.tx_cnt)
+        self._expire(c, CLOSE_TIME, self._stalled, c, c.tx_cnt)
 
     def _accept_host(self, _ev):
         for _ in range(64):
@@ -1130,9 +1131,8 @@ class VsockBackend:
                     self._shut_guest(c)
             elif c.can_read:
                 self._mark_ready(c)
-                if c.hup and not c.deadline:
-                    c.deadline = time.monotonic() + CLOSE_TIME
-                    self.loop.call_later(CLOSE_TIME, self._stalled, c, c.deadline, c.tx_cnt)
+                if c.hup and c.timer is None:
+                    self._expire(c, CLOSE_TIME, self._stalled, c, c.tx_cnt)
         elif st == ST_HANDSHAKE:
             self._handshake(c)
         elif st == ST_LINGER:
@@ -1182,14 +1182,15 @@ class VsockBackend:
         """게스트가 호스트의 포트에 접속하려고 해요: <uds>_<포트> 소켓이 있으면 이어 줘요."""
         s = None
         if len(self.conns) < MAX_CONNS:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
             try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
                 with UnixPath("%s_%d" % (self.uds_path, hport)) as p:
                     s.connect(p)
                 if not peer_ok(s):
                     raise OSError(errno.EPERM, "listener belongs to another user")
-            except OSError:
-                s.close()
+            except OSError:                 # 아무도 없거나, 줄이 찼거나, 파일 번호가 모자라요: 모두 거절이에요
+                if s is not None:
+                    s.close()
                 s = None
         if s is None:
             self.replies.append((hport, gport, TYPE_STREAM))
@@ -1299,7 +1300,7 @@ class VsockBackend:
         c.todo = 0
         if c.out_len and not c.hup and c.state == ST_OPEN:
             c.state = ST_LINGER
-            c.deadline = 0.0
+            self._expire(c, None)
             self.others.add(c)
         else:
             self._kill(c)
@@ -1310,7 +1311,7 @@ class VsockBackend:
         if c.state == ST_HANDSHAKE:
             self.handshakes -= 1
         c.state = ST_DEAD
-        c.deadline = 0.0
+        self._expire(c, None)
         self.conns.pop((c.hport, c.gport), None)
         self.others.discard(c)
         c.todo = 0
