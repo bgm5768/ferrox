@@ -21,6 +21,7 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 25 | pipe | 파이프 하나의 버퍼 | `pipe.rs` |
 | 25 | eventfd | (28단계) eventfd 하나의 숫자 | `eventfd.rs` |
 | 28 | disk, ramfs | 디스크 파일 시스템, 램디스크 | `vfs.rs`, `fs.rs` |
+| 29 | flock | (43단계) flock(2) 잠금 표(열린 파일마다 주인). 그 안에서 다른 락을 잡지 않아요 | `flock.rs` |
 | 30 | net | (17단계부터) UDP 소켓, ICMP(ping), DHCP, 포트 고르기. TCP와 ARP는 이제 여기 없어요 | `net/mod.rs` |
 | 31 | tcp-listen | 듣는 소켓 목록(포트 → 듣는 소켓), 쓰는 포트 수 | `net/tcp.rs` |
 | 32 | tcp-hash | 연결 표의 한 칸(64칸 중 하나: 주소·포트 4개를 섞어 고른 칸) | `net/tcp.rs` |
