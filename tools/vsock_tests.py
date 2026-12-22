@@ -242,60 +242,74 @@ def policies(vm):
 
 # ---------------------------------------------------------------- 게스트에서 호스트로
 
-VS = r"""
-import socket, sys
-def t(name, f):
-    try: print(name, f() or "ok", flush=True)
-    except OSError as e: print(name, "errno", e.errno, flush=True)
-def con(cid, port, data=None):
-    s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM); s.settimeout(5); s.connect((cid, port))
-    if data:
-        s.sendall(data); s.shutdown(1); out = b""
-        while True:
-            d = s.recv(65536)
-            if not d: break
-            out += d
-        return "echo %s" % (out == data)
-def bind(port):
-    s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM); s.bind((socket.VMADDR_CID_ANY, port)); s.listen(1)
-"""
-
-
-@group
-def guest_side(vm):
-    if vm.run("python3 -c 'import socket; socket.AF_VSOCK'").exit_code:
-        print("  (skipped: this image has no Python with AF_VSOCK; use --image full)")
-        return
-    lst = listen_private(vm.uds + "_5353")
+def echo_server(path):
+    """받은 것을 그대로 돌려주는 호스트 쪽 서버(<uds>_포트)"""
+    lst = listen_private(path)
     lst.setblocking(True)
 
-    def echo():
+    def one(c):
+        with c:
+            try:
+                while True:
+                    d = c.recv(65536)
+                    if not d:
+                        return
+                    c.sendall(d)
+            except OSError:
+                pass
+
+    def loop():
         while True:
             try:
                 c, _ = lst.accept()
             except OSError:
                 return
-            with c:
-                while True:
-                    d = c.recv(65536)
-                    if not d:
-                        break
-                    c.sendall(d)
+            threading.Thread(target=one, args=(c,), daemon=True).start()
 
-    threading.Thread(target=echo, daemon=True).start()
-    r = vm.run(["python3", "-c", VS + "t('echo', lambda: con(2, 5353, bytes(range(256)) * 4000))\nt('closed', lambda: con(2, 5354))\n"
-                "for c, p in ((2, 1000), (1, 1000), (3, 1000), (3, 1001), (1, 5353)): t('%d:%d' % (c, p), lambda: con(c, p))\n"
-                "for p in (1000, 1001, 1009, 80, 20000): t('bind%d' % p, lambda: bind(p))\n"], timeout=60)
-    out = dict(line.split(" ", 1) for line in r.text.splitlines())
-    check("a guest program talks to a host program (1 MB echo)", out.get("echo") == "echo True", r.to_json())
-    check("no listener on the host: refused", out.get("closed", "").startswith("errno"), out)
-    check("the guest cannot reach its own control and audit ports", all(out.get(k, "").startswith("errno") for k in ("2:1000", "1:1000", "3:1000", "3:1001", "1:5353")), out)
-    check("root cannot take the kernel's ports", all(out.get(k) == "errno 13" for k in ("bind1000", "bind1001", "bind1009")) and out.get("bind80") == "ok" and out.get("bind20000") == "ok", out)
-    p = ferrox.Policy().exec("/bin", "/usr/bin", "/lib", "/usr/lib").read("/etc", "/usr")
-    r = vm.run(["python3", "-c", VS + "t('con', lambda: con(2, 5353))\nt('bind', lambda: bind(20001))"], policy=p, timeout=30)
-    check("a policy denies vsock", r.text.splitlines() == ["con errno 13", "bind errno 13"] and any(d.get("op") == "vsock" for d in r.audit), r.to_json())
-    lst.close()
-    os.unlink(vm.uds + "_5353")
+    threading.Thread(target=loop, daemon=True).start()
+    return lst
+
+
+@group
+def guest_side(vm):
+    if vm.run("command -v cvsock").exit_code:
+        print("  (skipped the guest-side vsock tests: cvsock is only in the test image; MYOS_TEST_IMAGE=1 cargo build, then --image full)")
+        return
+    lst = echo_server(vm.uds + "_5353")
+    try:
+        for args in (["connect", "5353"], ["bulk", "5353", str(4 << 20)], ["nonblock", "5353"], ["api", "5353"], ["many", "5353", "100", "32"], ["reserved"], ["abuse", "5353"]):
+            r = vm.run(["cvsock"] + args, timeout=120)
+            check("cvsock %s in the VM" % " ".join(args), r.ok and "checks passed" in r.text, r.to_dict()["stdout"][-1200:] + repr(r))
+        r = vm.run(["cvsock", "connect", "5354"], timeout=30)
+        check("nobody listens on the host port: refused", not r.ok, r.text)
+        p = ferrox.Policy("novs").exec("/bin", "/usr/bin", "/lib", "/usr/lib").read("/etc", "/usr", "/dev")
+        r = vm.run(["cvsock", "connect", "5353"], policy=p, timeout=30)
+        check("a policy denies vsock and logs it", not r.ok and any(d.get("ev") == "deny" and d.get("op") == "vsock" for d in r.audit), r.to_json())
+        with vm.popen(["cvsock", "listen", "6000", "2"], timeout=30) as p:
+            data = os.urandom(300000)
+            for _ in range(2):
+                s = None
+                for _try in range(200):
+                    try:
+                        s = proto.connect_uds(vm.uds, 6000)
+                        break
+                    except proto.NotReady:
+                        time.sleep(0.02)
+                got = b""
+                if s:
+                    with s:
+                        threading.Thread(target=lambda s=s: (s.sendall(data), s.shutdown(socket.SHUT_WR)), daemon=True).start()
+                        while True:
+                            d = s.recv(65536)
+                            if not d:
+                                break
+                            got += d
+                check("a host program talks to a guest program (300 KB echo)", got == data, len(got))
+            p.wait()
+    finally:
+        lst.close()
+        os.unlink(vm.uds + "_5353")
+    check("the VM still takes commands", vm.run(["echo", "ok"]).text == "ok\n")
 
 
 # ---------------------------------------------------------------- VM의 삶과 CLI
