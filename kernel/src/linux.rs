@@ -1750,11 +1750,20 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
         let path = if anonymous { None } else { Some(crate::procfs::describe_fd(&*syscall::file(fd)?)) };
         crate::policy::check_map_exec(path.as_deref())?;
     }
+    let mut read_only = false;
     let file = if anonymous {
         None
     } else {
-        match syscall::handle(fd)? {
+        let open = syscall::file(fd)?;
+        if open.path_only() {
+            return Err(SysError::BadFd);
+        }
+        if !open.readable() {
+            return Err(SysError::Access); // (48단계) O_WRONLY로는 못 붙여요(리눅스와 같아요).
+        }
+        match open.handle.clone() {
             Handle::File { file, writable } => {
+                read_only = !writable;
                 if shared && prot & 2 != 0 {
                     if !matches!(file, vfs::FileId::Ram(_)) {
                         // 공유 쓰기 매핑: 쓴 내용이 디스크 파일로 돌아가야 하는데, 그걸 아직 못 해요.
@@ -1769,11 +1778,16 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
             _ => return Err(SysError::NoDevice),
         }
     };
-    mmap_file(addr, len, prot, flags, file, offset)
+    mmap_file_as(addr, len, prot, flags, file, offset, read_only)
 }
 
 /// (34단계) mmap의 몸통. file이 None이면 익명. SysV shmat도 이걸 불러요(숨은 램디스크 파일을 MAP_SHARED로).
 pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64) -> SysResult {
+    mmap_file_as(addr, len, prot, flags, file, offset, prot & 2 == 0) // shmat(SHM_RDONLY)도 나중에 쓰기를 못 켜요.
+}
+
+/// read_only: 쓸 수 없는 번호로 붙여요. MAP_SHARED면 mprotect로도 쓰기를 못 켜요(48단계).
+fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64, read_only: bool) -> SysResult {
     let len = vm::page_up(len);
     let shared = flags & MAP_SHARED != 0;
     let anonymous = file.is_none();
@@ -1785,7 +1799,14 @@ pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option
     let shared_kind = shared && (anonymous || shm_ino.is_some());
     crate::security::check_wx(prot, "mmap")?;
     let page_flags = vm::prot_to_flags(prot);
-    let kind = if shared_kind { Kind::Shared } else { Kind::Mmap };
+    // (48단계) 디스크 파일의 MAP_SHARED는 읽기용 복사본이라, 쓰기를 켜면 쓴 것이 조용히 사라져요. 그것도 막아요.
+    let kind = if shared && file.is_some() && (read_only || !shared_kind) {
+        Kind::SharedRo
+    } else if shared_kind {
+        Kind::Shared
+    } else {
+        Kind::Mmap
+    };
     let region = |start: u64| Region { start, end: start + len, flags: page_flags, kind };
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
     // (33단계) RLIMIT_AS / RLIMIT_DATA
@@ -1912,6 +1933,10 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
         if !ok {
             return Err(crate::policy::deny_new_exec(addr));
         }
+    }
+    // (48단계) 쓸 수 없는 번호로 붙인 MAP_SHARED는 쓰기를 못 켜요(켜면 읽기만 되는 파일이 고쳐져요).
+    if prot & 2 != 0 && scheduler::with_current(|t| t.user.as_ref().unwrap().mm().regions.iter().any(|r| r.kind == Kind::SharedRo && r.start < end && r.end > addr)) {
+        return Err(SysError::Access);
     }
     let flags = vm::prot_to_flags(prot);
     let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
