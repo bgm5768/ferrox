@@ -872,6 +872,12 @@ pub fn apply(bytes: &[u8]) -> Result<usize, SysError> {
         set_error(pid, Some(msg));
         SysError::Invalid
     };
+    // (43단계) chroot 안에서는 정책을 붙이지 않아요. 정책 규칙은 진짜 경로인데 이 프로세스의 경로는 루트 안 기준이라
+    // 뜻이 어긋나요. 정책을 붙인 뒤에는 chroot도 막혀요(linuxfs::sys_chroot).
+    if crate::vfs::cred().root.is_some() {
+        set_error(pid, Some(String::from("a process inside chroot cannot take a policy (apply it before chroot)")));
+        return Err(SysError::Perm);
+    }
     if crate::scheduler::current_is_multithreaded() {
         set_error(pid, Some(String::from("a process with several threads cannot take a policy (apply it before starting threads)")));
         return Err(SysError::Busy);

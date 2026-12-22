@@ -83,13 +83,16 @@ fn physical(base: &str, path: &str) -> String {
     }
 }
 
+/// (43단계) 열린 디렉터리는 진짜 경로를 기억해요. chroot한 프로세스에게는 그 루트 안 경로로 바꿔 주고,
+/// 루트 밖의 디렉터리(chroot 전에 연 번호, 밖에서 받은 번호)로는 풀지 않아요(EACCES). 리눅스는 이런 번호로
+/// 루트 밖에 닿을 수 있지만(고전적인 chroot 탈출) Ferrox는 막아요.
 fn base_dir(dirfd: i64, path: &str) -> Result<String, SysError> {
     if path.starts_with('/') || dirfd == AT_FDCWD {
-        return Ok(scheduler::with_current(|t| t.cwd.clone()));
+        return Ok(vfs::cwd());
     }
     let f = syscall::file(dirfd as u64)?;
     match &f.handle {
-        Handle::Dir { path, .. } => Ok(path.clone()),
+        Handle::Dir { path, .. } => vfs::view_path(path).ok_or(SysError::Access),
         _ => Err(SysError::NotDir),
     }
 }
@@ -102,8 +105,7 @@ fn empty_path(ptr: u64, flags: u64) -> bool {
 /// 열린 번호가 가리키는 파일(디렉터리 포함)
 fn fd_id(fd: i64) -> Result<FileId, SysError> {
     if fd == AT_FDCWD {
-        let cwd = scheduler::with_current(|t| t.cwd.clone());
-        return Ok(vfs::walk(&cwd, true)?.id);
+        return Ok(vfs::walk(&vfs::cwd(), true)?.id);
     }
     match syscall::handle(fd as u64)? {
         Handle::File { file, .. } | Handle::Dir { file, .. } => Ok(file),
@@ -373,8 +375,8 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
         return Err(SysError::Loop); // O_NOFOLLOW인데 링크
     }
     if flags & O_PATH != 0 {
-        let h = if m.is_dir() { Handle::Dir { file, path: vfs::canonical(&path)? } } else { Handle::File { file, writable: false } };
-        let fd = syscall::alloc_fd(OpenFile::with_path(h, 0, path))?;
+        let h = if m.is_dir() { Handle::Dir { file, path: vfs::real_path(&vfs::canonical(&path)?) } } else { Handle::File { file, writable: false } };
+        let fd = syscall::alloc_fd(OpenFile::with_path(h, 0, vfs::real_path(&path)))?;
         if flags & O_CLOEXEC != 0 {
             crate::linux::set_cloexec(fd, true);
         }
@@ -395,7 +397,8 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
             if writable {
                 return Err(SysError::IsDir);
             }
-            Handle::Dir { file, path: vfs::canonical(&path).unwrap_or(path.clone()) }
+            // (43단계) 진짜 경로로 기억해요(chroot 안팎에서 같은 디렉터리를 가리키게).
+            Handle::Dir { file, path: vfs::real_path(&vfs::canonical(&path).unwrap_or(path.clone())) }
         }
         S_IFIFO => open_fifo(file, writable),
         // (20단계) 소켓 이름은 open으로 열 수 없어요(connect로 이어요).
@@ -431,7 +434,7 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
             Handle::File { file, writable }
         }
     };
-    let open = OpenFile::with_path(handle, 0, path);
+    let open = OpenFile::with_path(handle, 0, vfs::real_path(&path));
     let mut fl = 0u32;
     if flags & O_APPEND != 0 {
         fl |= O_APPEND as u32;
@@ -458,7 +461,12 @@ pub fn sys_getdents64(fd: u64, ptr: u64, len: u64) -> SysResult {
         _ => return Err(SysError::NotDir),
     };
     let me = vfs::meta(dir)?;
-    let parent = vfs::walk(&fs::resolve(&path, ".."), true).ok().and_then(|w| vfs::meta(w.id).ok()).map(|m| m.ino).unwrap_or(me.ino);
+    // (43단계) path는 진짜 경로예요. 루트 안이면 루트 안에서(루트의 ".."은 자기 자신), 밖에서 받은 번호면 진짜 루트에서 찾아요.
+    let up = match vfs::view_path(&path) {
+        Some(v) => vfs::walk(&fs::resolve(&v, ".."), true),
+        None => vfs::walk_real(&fs::resolve(&path, ".."), true),
+    };
+    let parent = up.ok().and_then(|w| vfs::meta(w.id).ok()).map(|m| m.ino).unwrap_or(me.ino);
     let mut entries: Vec<(u64, u8, String)> = Vec::new();
     entries.push((me.ino, 4, String::from(".")));
     entries.push((parent, 4, String::from("..")));
@@ -500,7 +508,8 @@ pub fn chdir(path: &str) -> SysResult {
     if !vfs::permitted(&m, &vfs::cred(), vfs::X_OK) {
         return Err(SysError::Access);
     }
-    let canon = vfs::canonical(path)?;
+    // (43단계) 지금 디렉터리도 진짜 경로로 기억해요.
+    let canon = vfs::real_path(&vfs::canonical(path)?);
     scheduler::with_group(|t| t.cwd = canon.clone());
     Ok(0)
 }
@@ -512,15 +521,18 @@ pub fn sys_chdir(ptr: u64) -> SysResult {
 
 pub fn sys_fchdir(fd: u64) -> SysResult {
     match syscall::handle(fd)? {
-        Handle::Dir { path, .. } => chdir(&path),
+        // (43단계) 루트 밖 디렉터리로는 못 옮겨요(EACCES).
+        Handle::Dir { path, .. } => chdir(&vfs::view_path(&path).ok_or(SysError::Access)?),
         _ => Err(SysError::NotDir),
     }
 }
 
 /// (43단계) chroot(2): 이 프로세스(스레드 모두)의 루트를 path로 바꿔요. root만, 정책 밖에서만 돼요.
 /// - 경로 풀기(vfs::walk_as)가 새 루트에서 시작하고 ".."과 절대 경로 링크도 그 밑에서 멈춰요.
-/// - 리눅스와 달리 지금 디렉터리를 새 루트("/")로 옮겨요. 경로를 글자로 기억해서, 옛 지금 디렉터리를
-///   새 루트 안에서 다시 풀면 엉뚱한 곳이 되니까요. 보통 프로그램(busybox chroot, apk)은 어차피 바로 chdir("/")해요.
+/// - 리눅스와 달리 지금 디렉터리를 새 루트("/")로 옮겨요. 리눅스는 그대로 두어서, 루트 밖에 남은 지금 디렉터리로
+///   빠져나갈 수 있어요. 보통 프로그램(busybox chroot, apk)은 어차피 바로 chdir("/")해요.
+/// - 열린 디렉터리·지금 디렉터리는 진짜 경로로 기억해요. 루트 밖을 가리키는 번호(chroot 전에 연 것, 밖에서 받은 것)로
+///   openat·fchdir하면 EACCES예요(리눅스는 이걸로 빠져나갈 수 있어요).
 /// - 정책(38단계) 안에서는 EPERM이에요. 정책의 경로 규칙은 진짜 경로라서, 루트를 바꾸면 규칙을 비켜 갈 수 있어요.
 pub fn sys_chroot(ptr: u64) -> SysResult {
     let p = path_at(AT_FDCWD, ptr)?;
@@ -536,23 +548,17 @@ pub fn sys_chroot(ptr: u64) -> SysResult {
     if !vfs::permitted(&m, &c, vfs::X_OK) {
         return Err(SysError::Access);
     }
-    let canon = vfs::canonical(&p)?;
-    let real = match &c.root {
-        Some(r) if canon == "/" => r.path.clone(),
-        Some(r) if r.path == "/" => canon,
-        Some(r) => alloc::format!("{}{}", r.path, canon),
-        None => canon,
-    };
-    let root = Some(alloc::sync::Arc::new(vfs::Chroot { id, path: real }));
+    let real = vfs::real_path_as(&vfs::canonical(&p)?, &c);
+    let root = Some(alloc::sync::Arc::new(vfs::Chroot { id, path: real.clone() }));
     scheduler::with_group(|t| {
         t.cred.root = root.clone();
-        t.cwd = String::from("/");
+        t.cwd = real.clone(); // 진짜 경로(새 루트의 "/")
     });
     Ok(0)
 }
 
 pub fn sys_getcwd(ptr: u64, size: u64) -> SysResult {
-    let cwd = scheduler::with_current(|t| t.cwd.clone());
+    let cwd = vfs::cwd();
     if cwd.len() + 1 > size as usize {
         return Err(SysError::Range);
     }

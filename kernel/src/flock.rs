@@ -6,6 +6,9 @@
 //! 리눅스처럼 잠금의 주인은 "열린 파일"(OpenFile)이에요. dup이나 fork로 나눈 번호는 같은 잠금을 같이 갖고,
 //! 같은 파일을 open을 두 번 해서 얻은 번호끼리는 서로 막아요. 마지막 번호가 닫히면(OpenFile::drop) 풀려요.
 //! fcntl의 F_SETLK(POSIX 줄 단위 잠금)는 아직 "잘 잠갔다"고만 해요.
+//!
+//! (43단계 점검) 공유를 독점으로 바꾸다 막히면 리눅스처럼 가진 잠금을 먼저 내려놓아요. 안 그러면 공유를 쥔 둘이
+//! 함께 독점을 청할 때 서로를 영원히 기다려요. 그래서 LOCK_NB로 바꾸다 막혀도 원래 잠금은 없어져요(리눅스와 같아요).
 
 use alloc::vec::Vec;
 
@@ -26,7 +29,10 @@ struct Lock {
     exclusive: bool,
 }
 
-static LOCKS: SpinLock<Vec<Lock>> = SpinLock::new(Vec::new());
+pub static FLOCK_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("flock", crate::lock::rank::FLOCK);
+
+/// 이 락 안에서는 Vec를 늘리는 것(힙) 말고 다른 락을 잡지 않아요.
+static LOCKS: SpinLock<Vec<Lock>> = SpinLock::named(&FLOCK_CLASS, Vec::new());
 
 fn key_of(open: &OpenFile) -> Option<u64> {
     match &open.handle {
@@ -43,6 +49,8 @@ fn try_lock(key: u64, owner: usize, exclusive: bool) -> bool {
     let mut t = LOCKS.lock();
     let blocked = t.iter().any(|l| l.key == key && l.owner != owner && (l.exclusive || exclusive));
     if blocked {
+        // 바꾸려던 내 잠금은 내려놓아요(리눅스처럼). 둘이 서로를 기다리지 않게요.
+        t.retain(|l| !(l.key == key && l.owner == owner && l.exclusive != exclusive));
         return false;
     }
     match t.iter_mut().find(|l| l.key == key && l.owner == owner) {
@@ -53,6 +61,10 @@ fn try_lock(key: u64, owner: usize, exclusive: bool) -> bool {
 }
 
 pub fn sys_flock(fd: u64, op: u64) -> Result<u64, SysError> {
+    // (43단계 점검) 잘못된 op는 파일 종류와 상관없이 EINVAL이에요(리눅스처럼).
+    if !matches!(op & !LOCK_NB, LOCK_SH | LOCK_EX | LOCK_UN) {
+        return Err(SysError::Invalid);
+    }
     let open = crate::syscall::file(fd)?;
     let Some(key) = key_of(&open) else {
         return Ok(0); // 파이프·소켓 같은 것은 잠글 게 없어요(예전처럼 0).

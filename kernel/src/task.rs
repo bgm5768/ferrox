@@ -354,7 +354,7 @@ impl Drop for OpenFile {
                 // (34단계) 쓰려고 연 파일을 닫으면 inotify에 IN_CLOSE_WRITE
                 if *writable && crate::inotify::active() {
                     crate::inotify::target(*file, crate::inotify::IN_CLOSE_WRITE);
-                    crate::inotify::in_parent(&self.path, crate::inotify::IN_CLOSE_WRITE);
+                    crate::inotify::in_parent_real(&self.path, crate::inotify::IN_CLOSE_WRITE);
                 }
                 crate::flock::release(self);
                 crate::vfs::closed(*file)

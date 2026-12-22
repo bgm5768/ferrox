@@ -16,7 +16,9 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -86,10 +88,10 @@ static int copy_file(const char *from, int dfd, const char *to) {
 static int chrooted_child(int root_fd, int outside_fd, int ready, int go) {
     int bad = 0;
     if (fchdir(root_fd) != 0 || chroot(".") != 0)
-        _exit(100);
+        _exit(200);
     char c = 'r';
     if (write(ready, &c, 1) != 1 || read(go, &c, 1) != 1)
-        _exit(101);
+        _exit(201);
     char cwd[256];
     if (!getcwd(cwd, sizeof cwd) || strcmp(cwd, "/") != 0)
         bad |= 1;                                  /* chroot 뒤 지금 디렉터리는 새 루트 */
@@ -100,6 +102,14 @@ static int chrooted_child(int root_fd, int outside_fd, int ready, int go) {
         bad |= 4;                                  /* 절대 경로 링크(/../../etc)도 */
     if (fchdir(outside_fd) == 0 && stat("ferrox/edition", &st) == 0)
         bad |= 8;                                  /* chroot 전에 연 디렉터리 번호로도 못 나가요 */
+    /* (43단계 점검) 루트 밖을 가리키는 번호로는 openat·fchdir 모두 EACCES예요(리눅스는 여기서 빠져나가요). */
+    errno = 0;
+    int esc = openat(outside_fd, "ferrox/edition", O_RDONLY);
+    int e1 = errno;
+    errno = 0;
+    int esc2 = fchdir(outside_fd);
+    if (!(esc == -1 && e1 == EACCES && esc2 == -1 && errno == EACCES))
+        bad |= 64;
     chdir("/");
     if (mkdir("/sub", 0755) != 0 || chroot("/sub") != 0 || chdir("/..") != 0 || stat("/bin/busybox", &st) == 0)
         bad |= 16;                                 /* 안에서 한 번 더 chroot하면 그 밑으로 좁아져요 */
@@ -254,12 +264,207 @@ int main(void) {
     write(r2[1], "g", 1);
     waitpid(p, &status, 0);
     int bits = WIFEXITED(status) ? WEXITSTATUS(status) : 255;
-    result("chroot: getcwd is / afterwards", bits < 100 && !(bits & 1), "getcwd");
-    result("chroot: \"..\" stops at the new root", bits < 100 && !(bits & 2), "dotdot");
-    result("chroot: an absolute symlink stays inside", bits < 100 && !(bits & 4), "symlink");
-    result("chroot: a directory fd opened before chroot does not lead outside", bits < 100 && !(bits & 8), "old fd");
-    result("chroot: a nested chroot narrows the root", bits < 100 && !(bits & 16), "nested");
-    result("chroot: fchdir to / inside and getcwd", bits < 100 && !(bits & 32), "fchdir");
+    if (bits >= 200)
+        bits = 255;
+    result("chroot: getcwd is / afterwards", bits != 255 && !(bits & 1), "getcwd");
+    result("chroot: \"..\" stops at the new root", bits != 255 && !(bits & 2), "dotdot");
+    result("chroot: an absolute symlink stays inside", bits != 255 && !(bits & 4), "symlink");
+    result("chroot: a directory fd opened before chroot does not lead outside", bits != 255 && !(bits & 8), "old fd");
+    result("chroot: a nested chroot narrows the root", bits != 255 && !(bits & 16), "nested");
+    result("chroot: fchdir to / inside and getcwd", bits != 255 && !(bits & 32), "fchdir");
+    result("chroot: openat and fchdir through a dir fd outside the root give EACCES", bits != 255 && !(bits & 64), "EACCES");
+
+    /* (43단계 점검) chroot 전에 연 번호가 새 루트 안이면, fstat·openat·fchdir가 모두 같은 디렉터리를 봐요. */
+    int inside = open(R "/lib/apk/db", O_RDONLY | O_DIRECTORY);
+    p = fork();
+    if (p == 0) {
+        if (chroot(R) != 0 || chdir("/") != 0)
+            _exit(2);
+        struct stat a, b;
+        int f = openat(inside, "installed", O_RDONLY);
+        if (f < 0 || fstat(inside, &a) != 0 || stat("/lib/apk/db", &b) != 0 || a.st_ino != b.st_ino)
+            _exit(3);
+        if (fstat(f, &a) != 0 || stat("/lib/apk/db/installed", &b) != 0 || a.st_ino != b.st_ino)
+            _exit(4);
+        if (fchdir(inside) != 0 || !getcwd(buf, sizeof buf) || strcmp(buf, "/lib/apk/db") != 0)
+            _exit(5);
+        _exit(0);
+    }
+    waitpid(p, &status, 0);
+    result("a dir fd opened before chroot inside the new root: fstat, openat and fchdir agree",
+           WIFEXITED(status) && WEXITSTATUS(status) == 0, "child");
+    close(inside);
+
+    /* (43단계 점검) chroot 안에서 연 "/"를 밖으로 보내면(SCM_RIGHTS) 받은 쪽에는 진짜 그 디렉터리예요. */
+    int sv[2];
+    ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+    p = fork();
+    if (p == 0) {
+        close(sv[0]);
+        if (chroot(R) != 0)
+            _exit(2);
+        int d = open("/", O_RDONLY | O_DIRECTORY);
+        char cbuf[CMSG_SPACE(sizeof(int))];
+        memset(cbuf, 0, sizeof cbuf);
+        char one = 'x';
+        struct iovec io = {&one, 1};
+        struct msghdr mh = {0};
+        mh.msg_iov = &io;
+        mh.msg_iovlen = 1;
+        mh.msg_control = cbuf;
+        mh.msg_controllen = sizeof cbuf;
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &d, sizeof(int));
+        _exit(sendmsg(sv[1], &mh, 0) == 1 ? 0 : 3);
+    }
+    close(sv[1]);
+    int passed = -1;
+    {
+        char cbuf[CMSG_SPACE(sizeof(int))];
+        char one;
+        struct iovec io = {&one, 1};
+        struct msghdr mh = {0};
+        mh.msg_iov = &io;
+        mh.msg_iovlen = 1;
+        mh.msg_control = cbuf;
+        mh.msg_controllen = sizeof cbuf;
+        if (recvmsg(sv[0], &mh, 0) == 1) {
+            struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+            if (cm && cm->cmsg_type == SCM_RIGHTS)
+                memcpy(&passed, CMSG_DATA(cm), sizeof(int));
+        }
+    }
+    waitpid(p, &status, 0);
+    struct stat rst;
+    int via = passed >= 0 ? openat(passed, "lib/apk/db/installed", O_RDONLY) : -1;
+    int out_of = passed >= 0 ? openat(passed, "etc/ferrox/edition", O_RDONLY) : 0;
+    ok = ok && passed >= 0 && fstat(passed, &st) == 0 && stat(R, &rst) == 0 && st.st_ino == rst.st_ino && via >= 0 && out_of < 0;
+    result("a \"/\" fd sent out of a chroot (SCM_RIGHTS) is the real chroot directory for the receiver", ok, "scm_rights");
+    if (via >= 0)
+        close(via);
+    if (passed >= 0)
+        close(passed);
+    close(sv[0]);
+
+    /* (43단계 점검) 공유 잠금을 쥔 둘이 함께 독점으로 바꿔도 서로 기다리지 않아요(바꾸다 막히면 쥔 것을 내려놓아요). */
+    int ra[2], ga[2];
+    pipe(ra);
+    pipe(ga);
+    pid_t kids[2];
+    for (int i = 0; i < 2; i++) {
+        kids[i] = fork();
+        if (kids[i] == 0) {
+            alarm(10);
+            int f = open(R "/lib/apk/db/lock", O_RDWR);
+            if (f < 0 || flock(f, LOCK_SH) != 0)
+                _exit(2);
+            char x = 'r';
+            write(ra[1], &x, 1);
+            read(ga[0], &x, 1);
+            if (flock(f, LOCK_EX) != 0)
+                _exit(3);
+            usleep(100000);
+            _exit(0);
+        }
+    }
+    char two[2];
+    ok = read(ra[0], two, 1) == 1 && read(ra[0], two + 1, 1) == 1;
+    write(ga[1], "gg", 2);
+    for (int i = 0; i < 2; i++) {
+        waitpid(kids[i], &status, 0);
+        ok = ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    result("two processes holding LOCK_SH both upgrade to LOCK_EX without a deadlock", ok, "upgrade");
+    close(ra[0]); close(ra[1]); close(ga[0]); close(ga[1]);
+
+    /* (43단계 점검) 잘못된 op는 파일이든 파이프든 EINVAL */
+    int lkx = open(R "/lib/apk/db/lock", O_RDWR);
+    int pp[2];
+    pipe(pp);
+    errno = 0;
+    int r1e = flock(lkx, 99), e_1 = errno;
+    errno = 0;
+    int r2e = flock(pp[0], 99), e_2 = errno;
+    result("flock with a bad op is EINVAL (file and pipe)", r1e == -1 && e_1 == EINVAL && r2e == -1 && e_2 == EINVAL, "op 99");
+    close(lkx); close(pp[0]); close(pp[1]);
+
+    /* (43단계 점검) chroot 안에서는 정책을 못 붙여요(EPERM). /proc는 밖에서 붙여 줘요(안에서는 mount가 막혀요). */
+    mkdirat(root_fd, "proc", 0555);
+    ok = mount("proc", R "/proc", "proc", 0, NULL) == 0;
+    p = fork();
+    if (p == 0) {
+        if (chroot(R) != 0 || chdir("/") != 0)
+            _exit(2);
+        int f = open("/proc/self/policy", O_WRONLY);
+        if (f < 0)
+            _exit(3);
+        const char *pol = "name capk\nread /\n";
+        errno = 0;
+        _exit(write(f, pol, strlen(pol)) == -1 && errno == EPERM ? 0 : 4);
+    }
+    waitpid(p, &status, 0);
+    result("a process inside chroot cannot take a policy (EPERM)", ok && WIFEXITED(status) && WEXITSTATUS(status) == 0, "policy");
+
+    /* (43단계 점검) 밖에서 본 /proc/PID/fd/N과 exe는 진짜 경로예요. */
+    p = fork();
+    if (p == 0) {
+        if (chroot(R) != 0 || chdir("/") != 0)
+            _exit(2);
+        int f = open("/lib/apk/db/installed", O_RDONLY);
+        if (f < 0 || dup2(f, 7) != 7)
+            _exit(3);
+        char *argv[] = {"busybox", "sleep", "3", NULL};
+        char *envp[] = {NULL};
+        execve("/bin/busybox", argv, envp);
+        _exit(4);
+    }
+    char want_exe[128], fdl[160], exel[160];
+    snprintf(want_exe, sizeof want_exe, "%s/bin/busybox", R);
+    fdl[0] = exel[0] = 0;
+    for (int i = 0; i < 50; i++) {
+        usleep(50000);
+        snprintf(path, sizeof path, "/proc/%d/exe", p);
+        n = readlink(path, exel, sizeof exel - 1);
+        exel[n > 0 ? n : 0] = 0;
+        if (strcmp(exel, want_exe) == 0)
+            break;
+    }
+    snprintf(path, sizeof path, "/proc/%d/fd/7", p);
+    n = readlink(path, fdl, sizeof fdl - 1);
+    fdl[n > 0 ? n : 0] = 0;
+    result("from outside, /proc/PID/fd/N shows the real path of a chrooted process's file",
+           strcmp(fdl, R "/lib/apk/db/installed") == 0, fdl);
+    result("from outside, /proc/PID/exe shows the real path", strcmp(exel, want_exe) == 0, exel);
+    kill(p, SIGKILL);
+    waitpid(p, &status, 0);
+    umount2(R "/proc", 0);
+
+    /* (43단계 점검) 알파인 패키지는 모두 동적 링크예요. 새 루트 안의 musl 로더로 동적 프로그램이 돌아요. */
+    if (access("/bin/cdynamic", X_OK) == 0 && access("/lib/ld-musl-x86_64.so.1", R_OK) == 0) {
+        ok = copy_file("/lib/ld-musl-x86_64.so.1", root_fd, "lib/ld-musl-x86_64.so.1") == 0 &&
+             copy_file("/bin/cdynamic", root_fd, "bin/cdynamic") == 0;
+        p = fork();
+        if (p == 0) {
+            if (chroot(R) != 0 || chdir("/") != 0)
+                _exit(120);
+            int o = open("/tmp/dyn.out", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            dup2(o, 1);
+            char *argv[] = {"cdynamic", NULL};
+            char *envp[] = {NULL};
+            execve("/bin/cdynamic", argv, envp);
+            _exit(121);
+        }
+        waitpid(p, &status, 0);
+        buf[0] = 0;
+        ok = ok && WIFEXITED(status) && WEXITSTATUS(status) == 0 && read_file(R "/tmp/dyn.out", buf, sizeof buf) > 0 &&
+             strstr(buf, "dynamic linking works") != NULL;
+        result("a dynamically linked program runs inside the chroot with the root's own /lib/ld-musl-x86_64.so.1", ok, buf);
+    } else {
+        printf("skip dynamic program inside chroot: /bin/cdynamic or the musl loader is not in this image\n");
+    }
 
     /* 설치 스크립트: fchdir(root_fd); chroot("."); execve(스크립트) — 스크립트는 새 루트의 /bin/sh로 돌아요. */
     ok = write_at(root_fd, "var/cache/misc/busybox.post-install",

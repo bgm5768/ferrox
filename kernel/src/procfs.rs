@@ -338,7 +338,22 @@ fn state_char(t: &crate::task::Task) -> char {
     }
 }
 
-/// fd 하나가 가리키는 것(readlink /proc/pid/fd/N)
+/// (43단계) 진짜 경로를 읽는 프로세스의 루트 안 경로로 보여 줘요. 루트 밖이면 진짜 경로 그대로예요
+/// (리눅스도 루트 밖은 그대로 보여 줘요). 경로가 아닌 것(pipe:[..])은 그대로.
+fn shown(real: String) -> String {
+    if real.starts_with('/') {
+        crate::vfs::view_path(&real).unwrap_or(real)
+    } else {
+        real
+    }
+}
+
+/// describe_fd를 읽는 프로세스의 루트 안 경로로(감사 기록용)
+pub fn describe_fd_view(f: &crate::task::OpenFile) -> String {
+    shown(describe_fd(f))
+}
+
+/// fd 하나가 가리키는 것(readlink /proc/pid/fd/N). 파일·디렉터리는 진짜 경로예요(정책 검사도 이걸 써요).
 pub fn describe_fd(f: &crate::task::OpenFile) -> String {
     use crate::task::Handle;
     match &f.handle {
@@ -723,29 +738,20 @@ pub fn readlink(id: ProcId) -> Result<String, SysError> {
         K_SELF => Ok(crate::scheduler::current_tgid().to_string()),
         K_THREAD_SELF => Ok(format!("{}/task/{}", crate::scheduler::current_tgid(), crate::scheduler::current_id())),
         K_MOUNTS => Ok(String::from("self/mounts")),
-        K_PEXE => Ok(gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?.exe),
-        // (43단계) chroot한 프로세스의 cwd·root: 진짜 루트에서 보는 사람에게는 진짜 경로로 보여요.
-        // 읽는 쪽이 chroot 안이면 root는 "/", cwd는 그 프로세스가 아는 그대로예요(밖의 경로를 알려 주지 않아요).
+        K_PEXE => Ok(shown(gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?.exe)),
+        // (43단계) chroot한 프로세스의 cwd·root: 커널은 진짜 경로로 기억해요. 읽는 쪽의 루트 안 경로로 보여 줘요
+        // (밖에서 보면 진짜 경로, 같은 루트 안에서 보면 "/"부터).
         K_PCWD | K_PROOT => {
             let info = gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?;
-            let outside = crate::vfs::cred().root.is_none();
-            let root = match (&info.cred.root, outside) {
-                (Some(r), true) => r.path.clone(),
-                _ => String::from("/"),
-            };
             if id.kind == K_PROOT {
-                Ok(root)
-            } else if root == "/" {
-                Ok(info.cwd)
-            } else if info.cwd == "/" {
-                Ok(root)
+                Ok(shown(info.cred.root.as_ref().map(|r| r.path.clone()).unwrap_or_else(|| String::from("/"))))
             } else {
-                Ok(format!("{}{}", root, info.cwd))
+                Ok(shown(info.cwd))
             }
         }
         K_PFDN => {
             let info = gather(id.pid as u64, id.arg == 1, true).ok_or(SysError::NotFound)?;
-            info.fds.into_iter().find(|(n, _)| *n == id.arg as usize).map(|(_, s)| s).ok_or(SysError::NotFound)
+            info.fds.into_iter().find(|(n, _)| *n == id.arg as usize).map(|(_, s)| shown(s)).ok_or(SysError::NotFound)
         }
         _ => Err(SysError::Invalid),
     }

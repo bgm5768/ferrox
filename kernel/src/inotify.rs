@@ -311,6 +311,22 @@ pub fn in_parent(path: &str, mask: u32) {
     child(dir, &name, mask, is_dir);
 }
 
+/// (43단계) 열린 파일이 기억하는 진짜 경로로 알려요(닫기, 쓰기). chroot한 프로세스가 닫아도 맞는 디렉터리를 찾아요.
+pub fn in_parent_real(real: &str, mask: u32) {
+    if !active() || real.is_empty() || !real.starts_with('/') {
+        return;
+    }
+    let trimmed = real.trim_end_matches('/');
+    let Some(i) = trimmed.rfind('/') else { return };
+    let (dir, name) = (if i == 0 { "/" } else { &trimmed[..i] }, &trimmed[i + 1..]);
+    if name.is_empty() {
+        return;
+    }
+    let Ok(d) = crate::vfs::walk_real(dir, true) else { return };
+    let is_dir = crate::vfs::lookup_in(d.id, name).and_then(crate::vfs::is_dir).unwrap_or(false);
+    child(d.id, name, mask, is_dir);
+}
+
 /// rename: 옮기기 전 디렉터리에 MOVED_FROM, 옮긴 디렉터리에 MOVED_TO(같은 cookie), 대상에 MOVE_SELF.
 pub fn moved(from_dir: FileId, from: &str, to_dir: FileId, to: &str, id: FileId) {
     if !active() {
