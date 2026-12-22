@@ -1,9 +1,9 @@
-//! (42단계) kernel/src/xz.rs를 호스트에서 시험하는 작은 프로그램. tools/test_xz.py가 컴파일하고 불러요.
+//! (42단계) kernel/xz/src/xz.rs를 호스트에서 시험하는 작은 프로그램. tools/test_xz.py가 컴파일하고 불러요.
 //!     xztest IN.xz OUT     풀어서 OUT에 써요. 실패하면 "ERR 이유"를 찍고 끝 코드 1
 //!     xztest --bench IN.xz 여러 번 풀어 MB/s를 찍어요
 extern crate alloc;
 
-#[path = "../../kernel/src/xz.rs"]
+#[path = "../../kernel/xz/src/xz.rs"]
 #[allow(dead_code)]
 mod xz;
 

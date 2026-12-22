@@ -121,27 +121,52 @@ pub fn send_nmi_all_but_self() {
     }
 }
 
-/// 0번 CPU의 PIT 타이머(10 ms 틱)로 로컬 APIC 타이머의 빠르기를 재요.
+/// 0번 CPU의 PIT로 로컬 APIC 타이머와 TSC의 빠르기를 재요.
+/// (44단계) 예전에는 PIT 틱(10 ms) 5번 = 50 ms를 기다렸어요. 이제 PIT 채널 0의 카운터를 직접 읽어(latch)
+/// 10 ms만 재요. 틱 인터럽트가 늦게 오는 만큼의 오차(TCG에서 수십 µs)도 없어져서 더 정확해요.
+/// 채널 0은 모드 3(사각파)이라 카운터가 PIT 똑딱임마다 2씩 줄고, 반 주기(divisor/2 똑딱임)마다 다시 차요.
 pub fn calibrate() {
-    let ticks = || crate::interrupts::TICKS.load(Ordering::Relaxed);
-    let wait = |t: u64| {
-        while ticks() < t {
-            unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+    const PIT_HZ: u64 = 1_193_182;
+    const WINDOW_US: u64 = 10_000;
+    let divisor = (PIT_HZ / crate::pic::TIMER_HZ as u64) as u32;
+    let read_pit = || -> u32 {
+        unsafe {
+            crate::port::outb(0x43, 0x00); // 채널 0 값 붙잡기(latch)
+            let lo = crate::port::inb(0x40) as u32;
+            let hi = crate::port::inb(0x40) as u32;
+            lo | hi << 8
         }
     };
     write(REG_TIMER_DIVIDE, 0x3); // 16으로 나눠요
     write(REG_LVT_TIMER, MASKED);
-    let start = ticks() + 1;
-    wait(start);
+    // 인터럽트가 끼면 읽기 사이가 벌어져요. 재는 동안만 막아요(10 ms, 틱 하나는 늦게 와도 돼요).
+    let flags: u64;
+    unsafe { core::arch::asm!("pushfq; pop {}; cli", out(reg) flags, options(nomem)) };
     write(REG_TIMER_INIT, u32::MAX);
+    let apic_start = read(REG_TIMER_CURRENT);
     let tsc_start = crate::net::rdtsc();
-    wait(start + 5);
-    let used = u32::MAX - read(REG_TIMER_CURRENT);
+    let mut last = read_pit();
+    // 지난 PIT 똑딱임(반 단위). 카운터 값은 2씩 줄어서, 값 1 = 똑딱임 반이에요.
+    let mut halves: u64 = 0;
+    let want = WINDOW_US * PIT_HZ * 2 / 1_000_000;
+    while halves < want {
+        let now = read_pit();
+        // 줄었으면 그만큼, 다시 찼으면(값이 커짐) 0까지 남은 만큼 + 새로 찬 값에서 줄어든 만큼
+        halves += if now <= last { (last - now) as u64 } else { (last + divisor - now) as u64 };
+        last = now;
+    }
     let tsc_cycles = crate::net::rdtsc() - tsc_start;
+    let used = apic_start - read(REG_TIMER_CURRENT);
     write(REG_TIMER_INIT, 0);
-    COUNT_PER_TICK.store((used / 5).max(1000), Ordering::Relaxed);
-    // (22단계) TSC 빠르기도 같은 50 ms 동안 함께 재요. 예전에는 net::calibrate_tsc가 50 ms를 따로 기다렸어요.
-    crate::net::set_tsc_per_us(tsc_cycles / 50_000);
+    if flags & (1 << 9) != 0 {
+        unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+    }
+    // 실제로 지난 시간(µs) = 똑딱임 반 / 2 / PIT_HZ
+    let us = halves * 1_000_000 / (2 * PIT_HZ);
+    let us = us.max(1);
+    // 10 ms 틱 하나에 APIC 타이머가 세는 값
+    COUNT_PER_TICK.store(((used as u64 * 10_000 / us) as u32).max(1000), Ordering::Relaxed);
+    crate::net::set_tsc_per_us(tsc_cycles / us);
 }
 
 /// (25단계) PIT 없이: TSC 빠르기(사이클/µs)를 알 때 로컬 APIC 타이머가 10 ms에 몇을 세는지 TSC로 재요.

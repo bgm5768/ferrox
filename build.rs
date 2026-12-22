@@ -84,7 +84,7 @@ fn main() {
     // 빌드할 때마다 바뀌는 폴더라, 넣으면 매번 처음부터 다시 빌드해요.)
     for path in [
         "user/src", "user/Cargo.toml", "user/link.ld", "user/build.rs", "user/.cargo",
-        "kernel/src", "kernel/Cargo.toml", "kernel/x86_64-my_os.json", "kernel/.cargo",
+        "kernel/src", "kernel/xz", "kernel/Cargo.toml", "kernel/x86_64-my_os.json", "kernel/.cargo",
         "rootfs", "c",
     ] {
         println!("cargo:rerun-if-changed={}", path);
@@ -403,7 +403,7 @@ fn main() {
     };
 
     // --- (42단계) xz로 압축한 램디스크 ---------------------------------------------
-    // 커널은 첫 바이트가 xz 표시(FD 37 7A 58 5A 00)면 램디스크를 풀어서 써요(kernel/src/xz.rs, LZMA2만).
+    // 커널은 첫 바이트가 xz 표시(FD 37 7A 58 5A 00)면 램디스크를 풀어서 써요(kernel/xz/src/xz.rs, LZMA2만).
     // 핵심판은 언제나 만들어요(약 1.4초). 전체판(약 36초)은 release 빌드나 MYOS_INITRD_XZ=1일 때만 만들어요.
     // 내용(FNV-1a)이 같으면 전에 만든 파일을 그대로 써요(옆의 .src 파일에 적어 둬요).
     // MYOS_INITRD_XZ=1이면 부팅 디스크 이미지(bios, uefi)와 실행기(-initrd)도 압축한 램디스크를 써요.

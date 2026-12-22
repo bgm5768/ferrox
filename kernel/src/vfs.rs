@@ -296,7 +296,8 @@ pub fn probe_disks(pci: &[crate::pci::Device]) -> usize {
     {
         match AtaDisk::probe(bus, slave) {
             Ok(disk) => found.push((String::from(name), devno, Disk::ata(disk, place))),
-            Err(e) => crate::serial_println!("[disk] {} 자리: {:?}", place, e),
+            // (44단계) 없는 자리는 ferrox.verbose=1일 때만 알려요.
+            Err(e) => if crate::pvh::cmdline_flag("ferrox.verbose") { crate::serial_println!("[disk] {} 자리: {:?}", place, e) },
         }
     }
     let mut g = DISK.lock();
