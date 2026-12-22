@@ -311,6 +311,17 @@ pub fn deny(op: &str, what: &str, policy: &str, id: u64) {
     push(s);
 }
 
+/// (51단계) 다른 모듈이 만든 줄 하나. fields는 field()로 만든 `,"key":"값"` 조각들(없으면 빈 글).
+pub fn event(ev: &str, fields: &str, ret: i64) {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut s = head(ev);
+    s.push_str(fields);
+    let _ = write!(s, ",\"ret\":{}", ret);
+    push(s);
+}
+
 /// (38단계) 정책을 붙였어요(layers가 Some) 또는 정책 글이 틀렸어요(error).
 pub fn policy_applied(layers: Option<&alloc::sync::Arc<crate::policy::Layers>>, error: &str) {
     if !READY.load(Ordering::Acquire) {

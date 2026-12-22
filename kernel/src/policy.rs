@@ -14,6 +14,7 @@
 //!   connect udp 10.0.2.0/24:*        주소 범위(CIDR)와 포트 범위(10-20), 아무 곳(*)
 //!   listen tcp 8080                  그 포트에 bind/listen(포트 0으로 묶는 것은 언제나 돼요)
 //!   dns 10.0.2.3                     이 DNS 서버에 묻는 것을 허락하고, 그 답으로 도메인 규칙의 주소를 배워요
+//!   require signed                   (51단계) 서명된 프로그램만 실행해요(signed.rs). VM 전체는 꺼져 있어도 이 세션은 지켜요
 //!
 //! 경로 규칙은 그 경로와 그 아래 전부예요(/usr는 /usr/bin/ls도). 커널은 심볼릭 링크와 ..을 모두 푼 진짜 경로로 봐요.
 //! 그래서 /tmp/x -> /etc/shadow 같은 링크로 돌아갈 수 없어요.
@@ -125,6 +126,8 @@ pub struct Policy {
     connect: Vec<NetRule>,
     listen: Vec<(Proto, u16, u16)>,
     dns: Vec<(Addr, u16)>,
+    /// (51단계) require signed
+    signed: bool,
     learned: IrqLock<Vec<Learned>>,
     pub denied: AtomicU64,
     /// 붙인 프로세스와 사용자
@@ -188,6 +191,21 @@ fn deny(layers: &Layers, who: &Policy, op: &str, what: &str) -> SysError {
     crate::audit::deny(op, what, &who.name, who.id);
     crate::serial_println_limited!("[policy] 정책 {}(세션 {})이 막았어요: {} {}", who.name, who.id, op, what);
     SysError::Access
+}
+
+/// (51단계) 서명된 프로그램만 실행하라는 정책이 하나라도 쌓여 있나요?
+pub fn requires_signed() -> bool {
+    active() && current().is_some_and(|l| l.list.iter().any(|p| p.signed))
+}
+
+/// (51단계) 그 규칙이 막은 것을 정책의 "막은 횟수"에도 더해요. 기록 줄은 signed.rs가 남겨요.
+pub fn count_unsigned() {
+    if let Some(l) = current() {
+        for p in l.list.iter().filter(|p| p.signed) {
+            p.denied.fetch_add(1, Ordering::Relaxed);
+        }
+        DENIED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// 정책이 있으면 op를 막았다고 적고 EPERM(관리 일), 없으면 Ok.
@@ -747,6 +765,7 @@ fn parse(text: &str, id: u64) -> Result<Policy, String> {
         connect: Vec::new(),
         listen: Vec::new(),
         dns: Vec::new(),
+        signed: false,
         learned: IrqLock::new(Vec::new()),
         denied: AtomicU64::new(0),
         by_pid: 0,
@@ -833,9 +852,13 @@ fn parse(text: &str, id: u64) -> Result<Policy, String> {
                     p.dns.push((ip, port));
                 }
             }
+            "require" => match args {
+                ["signed"] => p.signed = true,
+                _ => return Err(err(String::from("require takes one word: signed"))),
+            },
             other => {
                 return Err(err(alloc::format!(
-                    "unknown rule '{}' (use name, read, write, exec, connect, listen, dns)",
+                    "unknown rule '{}' (use name, read, write, exec, connect, listen, dns, require)",
                     other
                 )))
             }
@@ -961,6 +984,9 @@ pub fn text_of(layers: &Option<Arc<Layers>>) -> String {
         }
         for (a, pt) in p.dns.iter() {
             let _ = writeln!(s, "dns {}:{}", addr_text(a), pt);
+        }
+        if p.signed {
+            s.push_str("require signed\n");
         }
     }
     s

@@ -67,6 +67,7 @@ const K_AUDIT_STATUS: u16 = 21;
 const K_CONSOLE: u16 = 22;
 /// (38단계) 정책 숫자(모든 세션)
 const K_POLICY_STATUS: u16 = 23;
+const K_SIGNED: u16 = 24;
 // /proc/net
 const K_NET_DEV: u16 = 30;
 const K_NET_ROUTE: u16 = 31;
@@ -143,6 +144,7 @@ const TOP: &[(u16, &str, u32)] = &[
     (K_AUDIT_STATUS, "audit_status", S_IFREG | 0o444),
     (K_CONSOLE, "console", S_IFREG | 0o400),
     (K_POLICY_STATUS, "policy_status", S_IFREG | 0o444),
+    (K_SIGNED, "signed", S_IFREG | 0o644),
 ];
 
 const NET: &[(u16, &str, u32)] = &[
@@ -764,6 +766,7 @@ pub fn write(id: ProcId, bytes: &[u8]) -> Result<usize, SysError> {
             }
             crate::policy::apply(bytes)
         }
+        K_SIGNED => crate::signed::command(bytes),
         // (33단계) oom_score_adj: -1000 ~ 1000. 낮추기(덜 끝내지게)는 root만, 남의 프로세스는 root만.
         K_POOMADJ => {
             let text = core::str::from_utf8(bytes).map_err(|_| SysError::Invalid)?.trim();
@@ -858,6 +861,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         K_AUDIT => return Ok(crate::audit::read_all()),
         K_AUDIT_STATUS => s.push_str(&crate::audit::status_text()),
         K_POLICY_STATUS => s.push_str(&crate::policy::status_text()),
+        K_SIGNED => s.push_str(&crate::signed::status_text()),
         K_SYSVIPC_SHM => s = crate::sysvipc::proc_text("shm"),
         K_SYSVIPC_SEM => s = crate::sysvipc::proc_text("sem"),
         K_SYSVIPC_MSG => s = crate::sysvipc::proc_text("msg"),

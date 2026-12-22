@@ -65,6 +65,11 @@ fn has_pages(cache: &BTreeMap<(usize, u64), u64>, ino: usize) -> bool {
     cache.range((ino, 0)..=(ino, u64::MAX)).next().is_some()
 }
 
+/// (51단계) MAP_SHARED로 붙인 적이 있는 파일인가요? 그런 파일은 커널 몰래(메모리에 바로) 바뀔 수 있어요.
+pub fn has(ino: usize) -> bool {
+    has_pages(&CACHE.lock(), ino)
+}
+
 /// read(): 파일에서 읽은 buf(파일의 offset부터) 위에, 표에 든 페이지 내용을 덮어요.
 pub fn overlay_read(ino: usize, offset: usize, buf: &mut [u8]) {
     if buf.is_empty() {

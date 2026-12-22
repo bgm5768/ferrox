@@ -629,6 +629,10 @@ fn remove(args: &str) -> Res<()> {
             }
         }
         remove_empty_dirs(&m.files);
+        // (51단계) 커널도 이 패키지의 지문을 잊게 해요(복사해 둔 파일도 더는 안 돌게). 목록이 없던 패키지면 거절이 정상이에요.
+        if m.files.iter().any(|f| is_signed_list(f)) {
+            let _ = write_once(PROC_SIGNED, &format!("unload {}\n", name));
+        }
         ulib::remove(&format!("{}/{}", DB, name)).map_err(|e| format!("{}/{}: {}", DB, name, e))?;
         let _ = ulib::sync();
         println!("removed {} {} ({})", m.name, m.version, plural(gone, "file"));

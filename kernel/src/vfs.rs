@@ -1163,6 +1163,28 @@ pub fn list(path: &str) -> Result<Vec<ListEntry>, SysError> {
     Ok(out)
 }
 
+/// (51단계) 부팅 램디스크에서 온 뒤로 한 번도 안 바뀐 파일인가요?
+pub fn is_image(id: FileId) -> bool {
+    matches!(id, FileId::Ram(i) if ram(|r| Ok(r.is_image(i))).unwrap_or(false))
+}
+
+/// (51단계) 쓸 수 있는 MAP_SHARED로 붙였어요. 이제 커널을 거치지 않고 내용이 바뀔 수 있어요.
+pub fn mapped_writable(ino: usize) {
+    let _ = ram(|r| {
+        r.not_image(ino);
+        Ok(())
+    });
+    crate::signed::changed(FileId::Ram(ino));
+}
+
+/// (51단계) 루트(/)가 장치째 읽기 전용인 디스크면 그 칸 번호
+pub fn read_only_root() -> Option<u8> {
+    match root_id() {
+        FileId::Disk(s, _) if DISK.lock().get(s as usize).is_some_and(|d| d.raw_ro) => Some(s),
+        _ => None,
+    }
+}
+
 /// 파일 전체를 읽어 와요(프로그램을 실행할 때 ELF를 읽으려고).
 pub fn read_all(path: &str) -> Result<Vec<u8>, SysError> {
     let id = lookup(path)?;
@@ -1399,6 +1421,7 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
         FileId::Ram(i) => {
             let n = ram(|r| r.write(i, offset, bytes))?;
             crate::shm::write_through(i, offset, &bytes[..n]);
+            crate::signed::changed(id);
             Ok(n)
         }
         FileId::Disk(s, i) => {
@@ -1406,6 +1429,8 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
             let mut done = 0;
             while done < bytes.len() {
                 let end = (done + DISK_CHUNK).min(bytes.len());
+                // (51단계) 조각마다 불러요. 조각 사이에 다른 프로세스가 이 파일을 읽어 지문을 기억해 뒀을 수 있어요.
+                crate::signed::changed(id);
                 let n = match disk(s, |d| d.write(i, (offset + done) as u64, &bytes[done..end])) {
                     Ok(n) => n,
                     Err(e) if done == 0 => return Err(e),
@@ -1426,7 +1451,7 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
 
 /// 시스템 호출은 인터럽트가 꺼진 채로 돌아요. 큰 디스크 일을 하는 동안 조각 사이에 잠깐 켜서
 /// 키 입력과 타이머가 밀리지 않게 해요(`sti; nop; cli`의 nop 자리에서 밀린 인터럽트가 처리돼요).
-fn let_interrupts_in() {
+pub(crate) fn let_interrupts_in() {
     if !crate::lock::interrupts_enabled() {
         unsafe { core::arch::asm!("sti", "nop", "cli", options(nomem, nostack)) };
     }
@@ -1441,6 +1466,7 @@ pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
 }
 
 fn set_size_inner(id: FileId, len: u64) -> Result<(), SysError> {
+    crate::signed::changed(id);
     match id {
         FileId::Ram(i) => {
             ram(|r| r.set_size(i, len as usize))?;

@@ -308,7 +308,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
     // (19단계) 실행 권한(x 비트)과 setuid/setgid. 스크립트는 스크립트 파일의 비트를 봐요.
     let cred = crate::linuxfs::exec_cred(&resolved)?;
     let exe = vfs::canonical(&resolved).unwrap_or(resolved.clone());
-    let mut file = vfs::read_all(&resolved)?;
+    // (51단계) 읽으면서 서명된 프로그램인지도 봐요. 확인한 바이트를 그대로 올려서, 그 사이에 파일을 바꿔도 소용없어요.
+    let mut file = crate::signed::read_exec(&resolved, "exec")?;
     // (11단계) "#!"로 시작하는 스크립트: 첫 줄에 적힌 해석기를 대신 실행하고 스크립트 경로를 인자로 줘요.
     //   #!/bin/lua          ->  /bin/lua 스크립트경로 인자들...
     // 한 번만 풀어요(해석기가 또 스크립트면 거절).
@@ -333,7 +334,7 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         // (38단계) 스크립트의 해석기(#!/bin/sh)도 exec 규칙 안이어야 해요.
         crate::policy::check_exec(&resolved, None)?;
         crate::linuxfs::exec_cred(&resolved)?;
-        file = vfs::read_all(&resolved)?;
+        file = crate::signed::read_exec(&resolved, "interp")?;
         if file.starts_with(b"#!") {
             return Err(SysError::BadExec);
         }
@@ -564,8 +565,9 @@ fn load_interp(l4: u64, main: &mut Elf, path: &str) -> Result<(), SysError> {
     let interp = main.interp.clone().ok_or(SysError::BadExec)?;
     // (38단계) 동적 로더도 실행하는 코드예요.
     crate::policy::check_exec(&interp, None)?;
-    let data = match vfs::read_all(&interp) {
+    let data = match crate::signed::read_exec(&interp, "interp") {
         Ok(d) => d,
+        Err(SysError::Access) => return Err(SysError::Access),
         Err(e) => {
             // 화면과 시리얼 둘 다에 알려요(셸의 "not found"만으로는 무엇이 없는지 알 수 없으니까요).
             let text = alloc::format!("{}: dynamically linked, but its loader {} is missing\n", path, interp);

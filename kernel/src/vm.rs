@@ -27,6 +27,9 @@ pub enum Kind {
     Mmap,
     /// (27단계) MAP_SHARED: 붙일 페이지는 mmap할 때 다 붙여요. 여기서 폴트가 나면(파일 끝 뒤) 진짜 잘못이에요.
     Shared,
+    /// (51단계) 쓰기로 열지 않은 파일의 MAP_SHARED(SHM_RDONLY도). Shared와 같은데 mprotect로 쓰기를 켤 수 없어요.
+    /// 켜지면 읽을 수만 있는 파일(남의 파일, 램디스크의 프로그램)의 내용을 누구나 바꿀 수 있어요.
+    SharedRo,
 }
 
 /// 구역 하나: [start, end) 범위, 붙일 때 쓸 페이지 권한.
@@ -168,7 +171,7 @@ fn fault_in_locked(address: u64, write: bool, exec: bool) -> Fault {
         Some((user.l4, r.flags, r.kind))
     });
     let Some((l4, flags, kind)) = found else { return Fault::No };
-    if kind == Kind::Shared || flags == 0 || (write && flags & WRITABLE == 0) || (exec && flags & NO_EXECUTE != 0) {
+    if matches!(kind, Kind::Shared | Kind::SharedRo) || flags == 0 || (write && flags & WRITABLE == 0) || (exec && flags & NO_EXECUTE != 0) {
         return Fault::No;
     }
     if memory::translate(l4, page).is_some() {

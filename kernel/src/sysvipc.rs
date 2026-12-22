@@ -327,7 +327,7 @@ pub fn shmat(id: u64, addr: u64, flags: u64) -> SysResult {
     if at != 0 {
         mflags |= if flags & SHM_REMAP != 0 { 0x10 } else { 0x10_0000 };
     }
-    let got = crate::linux::mmap_file(at, size, prot, mflags, Some(FileId::Ram(ino)), 0).map_err(|e| if e == SysError::Exists { SysError::Invalid } else { e })?;
+    let got = crate::linux::mmap_file(at, size, prot, mflags, Some(FileId::Ram(ino)), 0, prot & 2 != 0, None).map_err(|e| if e == SysError::Exists { SysError::Invalid } else { e })?;
     let me = scheduler::current_tgid();
     let mut t = SHMS.lock();
     if let Some(s) = t.get(id) {

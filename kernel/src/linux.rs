@@ -1745,6 +1745,8 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
         let path = if anonymous { None } else { Some(crate::procfs::describe_fd(&*syscall::file(fd)?)) };
         crate::policy::check_map_exec(path.as_deref())?;
     }
+    // MAP_SHARED를 나중에 mprotect로 쓰기 가능하게 바꿔도 되나요? 파일이면 쓰기로 연 것만요.
+    let mut may_write = true;
     let file = if anonymous {
         None
     } else {
@@ -1759,16 +1761,25 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
                         return Err(SysError::Access);
                     }
                 }
+                may_write = writable;
                 Some(file)
             }
             _ => return Err(SysError::NoDevice),
         }
     };
-    mmap_file(addr, len, prot, flags, file, offset)
+    // (51단계) 서명된 프로그램만 실행: 실행할 메모리는 믿는 파일에서만 올려요. 확인한 바이트를 받아서 그대로 붙여요.
+    let checked = if prot & 4 != 0 && crate::signed::watching() {
+        let path = if anonymous { alloc::string::String::new() } else { crate::procfs::describe_fd(&*syscall::file(fd)?) };
+        crate::signed::check_map(file, &path, shared, offset, vm::page_up(len))?
+    } else {
+        None
+    };
+    mmap_file(addr, len, prot, flags, file, offset, may_write, checked)
 }
 
 /// (34단계) mmap의 몸통. file이 None이면 익명. SysV shmat도 이걸 불러요(숨은 램디스크 파일을 MAP_SHARED로).
-pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64) -> SysResult {
+/// (51단계) may_write가 false면 MAP_SHARED를 나중에도 쓰기로 못 바꿔요. checked는 파일 대신 붙일 바이트(offset부터)예요.
+pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::FileId>, offset: u64, may_write: bool, checked: Option<Vec<u8>>) -> SysResult {
     let len = vm::page_up(len);
     let shared = flags & MAP_SHARED != 0;
     let anonymous = file.is_none();
@@ -1780,7 +1791,11 @@ pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option
     let shared_kind = shared && (anonymous || shm_ino.is_some());
     crate::security::check_wx(prot, "mmap")?;
     let page_flags = vm::prot_to_flags(prot);
-    let kind = if shared_kind { Kind::Shared } else { Kind::Mmap };
+    let kind = match (shared_kind, may_write) {
+        (true, true) => Kind::Shared,
+        (true, false) => Kind::SharedRo,
+        _ => Kind::Mmap,
+    };
     let region = |start: u64| Region { start, end: start + len, flags: page_flags, kind };
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
     // (33단계) RLIMIT_AS / RLIMIT_DATA
@@ -1812,6 +1827,9 @@ pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option
         })
         .ok_or(SysError::NoMemory)?
     };
+    if let (Some(ino), true) = (shm_ino, may_write) {
+        vfs::mapped_writable(ino);
+    }
     if shared_kind {
         // PROT_NONE도 프레임은 붙여 둬요(USER 비트 없이). 나중에 mprotect로 열면 같은 프레임이 보여요.
         let map_flags = if page_flags == 0 { memory::NO_EXECUTE } else { page_flags } | memory::SHARED_MAP;
@@ -1847,7 +1865,10 @@ pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option
     }
     if let Some(file) = file {
         // 파일 내용을 지금 복사해 넣어요. 페이지를 붙일 땐 쓰기 가능으로 붙였다가 끝나고 원래 권한으로 바꿔요.
-        let size = vfs::size(file)? as u64;
+        let size = match &checked {
+            Some(bytes) => offset + bytes.len() as u64,
+            None => vfs::size(file)? as u64,
+        };
         let mut page = start;
         let mut added = 0;
         while page < start + len {
@@ -1855,7 +1876,16 @@ pub(crate) fn mmap_file(addr: u64, len: u64, prot: u64, flags: u64, file: Option
             if page_flags != 0 && file_at < size {
                 let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
                 let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
-                vfs::read(file, file_at as usize, buf)?;
+                match &checked {
+                    Some(bytes) => {
+                        let part = &bytes[(page - start) as usize..];
+                        let n = part.len().min(buf.len());
+                        buf[..n].copy_from_slice(&part[..n]);
+                    }
+                    None => {
+                        vfs::read(file, file_at as usize, buf)?;
+                    }
+                }
                 memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
                 added += 1;
             }
@@ -1890,7 +1920,8 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     }
     crate::security::check_wx(prot, "mprotect")?;
     // (38단계) 정책 안: 실행할 수 없던 곳을 실행할 수 있게 바꾸지 못해요(쓴 내용을 코드로 만드는 길).
-    if prot & 4 != 0 && crate::policy::active() {
+    // (51단계) 서명된 프로그램만 실행할 때도 같아요.
+    if prot & 4 != 0 && (crate::policy::active() || crate::signed::watching()) {
         let ok = scheduler::with_current(|t| {
             let mm = t.user.as_ref().unwrap().mm();
             let mut covered = addr;
@@ -1905,7 +1936,17 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
             covered >= end
         });
         if !ok {
-            return Err(crate::policy::deny_new_exec(addr));
+            if crate::policy::active() {
+                return Err(crate::policy::deny_new_exec(addr));
+            }
+            crate::signed::check_new_exec(addr)?;
+        }
+    }
+    // (51단계) 읽기로만 연 파일의 MAP_SHARED는 쓰기로 못 바꿔요(리눅스도 EACCES).
+    if prot & 2 != 0 {
+        let read_only = scheduler::with_current(|t| t.user.as_ref().unwrap().mm().regions.iter().any(|r| r.kind == Kind::SharedRo && r.start < end && r.end > addr));
+        if read_only {
+            return Err(SysError::Access);
         }
     }
     let flags = vm::prot_to_flags(prot);
