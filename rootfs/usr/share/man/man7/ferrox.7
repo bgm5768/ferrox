@@ -582,6 +582,10 @@ on the kernel command line the
 .B secrets
 service fetches the variables (OPENAI_API_KEY, OPENAI_BASE_URL, git
 settings, ...) into /run/ferrox/secrets.env and login shells read them.
+Other shells (cron, ssh host command) run: eval "$(secrets env)"
+.PP
+The tokens change every time the proxy starts and end after 24 hours. Then
+run, as root, the secrets connect line that the proxy prints when it starts.
 .PP
 .EX
 secrets                              services and variable names

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """52단계: 비밀키를 VM 밖에 두는 프록시 (호스트에서 도는 프로그램, Python 표준 라이브러리만)
 
-진짜 API 키는 이 프로그램만 알아요. VM은 켤 때마다 새로 만드는 "대역 토큰"(fxs_...)과 이 프록시의 주소만 받아요.
+진짜 API 키는 이 프로그램만 알아요. VM은 이 프로그램이 켜질 때마다 새로 만드는 "대역 토큰"(fxs_...)과 이 프록시의 주소만 받아요.
 VM 안 프로그램이 대역 토큰으로 부르면, 확인하고 진짜 키로 바꿔서 설정에 적힌 곳(upstream)에만 보내요.
 
     python3 tools/secret_proxy.py serve [--config FILE] [--port 8787] [--host 127.0.0.1] [--log FILE] [--ttl HOURS]
@@ -15,9 +15,7 @@ VM 안 프로그램이 대역 토큰으로 부르면, 확인하고 진짜 키로
     service github-git
       preset github-git
       secret file:~/.config/my_os/github-token
-      allow POST */git-receive-pack          # 같은 종류의 줄을 적으면 preset의 그 종류 줄은 모두 바뀌어요
-      allow GET */info/refs
-      allow POST */git-upload-pack
+      allow+ POST */git-receive-pack         # allow+는 preset에 더해요. 그냥 allow를 적으면 preset의 allow는 모두 빠져요
       rate 60/min
 
 자세한 이야기: docs/stages/stage-52.md
@@ -28,6 +26,7 @@ import base64
 import hmac
 import html
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -53,7 +52,8 @@ BODY_BUDGET = 256 * 1024 * 1024     # 지금 받고 있는 본문을 모두 더�
 MAX_CONNECTIONS = 64
 DEFAULT_PORT = {"https": 443, "http": 80}
 CONNECT_TIMEOUT = 30
-CLIENT_TIMEOUT = 60                 # 손님이 이만큼 아무것도 안 보내면 끊어요
+HEAD_TIMEOUT = 10                   # 요청의 머리는 처음부터 끝까지 이 안에 와야 해요. 말 없는 손님이 자리를 다 차지하지 못하게요
+CLIENT_TIMEOUT = 60                 # 그 뒤로는 손님이 이만큼 아무것도 안 보내면 끊어요
 UPSTREAM_TIMEOUT = 600              # 모델이 오래 생각하는 답을 기다려요
 LOG_LIMIT = 16 * 1024 * 1024        # 넘으면 FILE.1로 옮겨요. VM이 요청을 쏟아부어 호스트 디스크를 채우지 못하게요
 
@@ -94,7 +94,7 @@ PRESETS = {
         env GITHUB_API_URL=${url}
         env GITHUB_TOKEN=${token}
     """,
-    # 받기(clone, fetch)만 돼요. 올리기(push)는 allow POST */git-receive-pack 을 직접 적어요.
+    # 받기(clone, fetch)만 돼요. 올리기(push)는 allow+ POST */git-receive-pack 을 더해요.
     "github-git": """
         upstream https://github.com
         auth basic x-access-token
@@ -132,6 +132,10 @@ DROP_RESPONSE = {
     "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "content-encoding",
     "set-cookie", "set-cookie2", "alt-svc", "strict-transport-security",
 }
+
+
+# 토큰이 안 맞을 때 VM 안의 사람이 할 일. 프록시를 다시 켜면 토큰과 세션이 모두 바뀌어요.
+RECONNECT = "run 'secrets connect HOST:PORT NEW-SESSION' as root in the VM (the proxy prints this line when it starts)"
 
 
 class ConfigError(Exception):
@@ -236,7 +240,7 @@ def apply_line(svc, word, rest, line):
             svc.auth = ("basic", parts[1])
         else:
             raise ConfigError("line %d: auth must be 'bearer', 'header NAME' or 'basic USER'" % line)
-    elif word == "allow":
+    elif word in ("allow", "allow+"):
         parts = rest.split()
         if len(parts) != 2 or not re.match(r"(\*|[A-Z]+(,[A-Z]+)*)\Z", parts[0]) or parts[1][0] not in "/*":
             raise ConfigError("line %d: allow must look like 'allow GET,POST /v1/*'" % line)
@@ -267,7 +271,7 @@ def apply_line(svc, word, rest, line):
             raise ConfigError("line %d: body must look like '32M' (at most %dM)" % (line, BODY_BUDGET >> 20))
         svc.body = size
     else:
-        raise ConfigError("line %d: unknown word (use preset, upstream, secret, auth, allow, env, git, rate, body)" % line)
+        raise ConfigError("line %d: unknown word (use preset, upstream, secret, auth, allow, allow+, env, git, rate, body)" % line)
 
 
 def config_lines(text, first=1):
@@ -301,7 +305,7 @@ def parse_config(text):
             if word == "preset":
                 if rest not in PRESETS:
                     raise ConfigError("line %d: unknown preset (there are: %s)" % (number, ", ".join(sorted(PRESETS))))
-                # 직접 적은 종류의 줄은 preset 것 대신 써요. 그래야 allow를 더 좁게도 적을 수 있어요.
+                # 직접 적은 종류의 줄은 preset 것 대신 써요. 그래야 allow를 더 좁게도 적을 수 있어요. allow+는 대신하지 않고 더해요.
                 for _, w, r in config_lines(PRESETS[rest]):
                     if w not in own:
                         apply_line(svc, w, r, number)
@@ -397,11 +401,10 @@ class Scrubber:
         self.tail = b""
         self.cost = 0
         # 이 컴퓨터에서 가장 오래 걸리는 글(키의 첫 글자나 끝 글자만 가득한 글)로 재고, 그 두 배를 채워요.
+        # 글마다 다섯 번 재서 가장 짧은 것을 봐요. 다른 일에 밀린 시간까지 세면 켜져 있는 내내 느려요.
         for byte in set(f[0] for f in self.forms) | set(f[-1] for f in self.forms):
             data = bytes([byte]) * 65536
-            started = time.perf_counter()
-            self._where(data)
-            self.cost = max(self.cost, 2 * (time.perf_counter() - started) / len(data))
+            self.cost = max(self.cost, 2 * min(self._seconds(data) for _ in range(5)) / len(data))
 
     def fresh(self):
         copy = object.__new__(Scrubber)
@@ -410,6 +413,11 @@ class Scrubber:
 
     def _where(self, data):
         return dict((f, data.find(f)) for f in self.forms)
+
+    def _seconds(self, data):
+        started = time.perf_counter()
+        self._where(data)
+        return time.perf_counter() - started
 
     def _fill_time(self, started, size):
         left = started + 0.0001 + size * self.cost - time.perf_counter()
@@ -562,6 +570,32 @@ def check_host(req):
 # 서버
 # ---------------------------------------------------------------------------------------------------------------
 
+class Incoming(io.RawIOBase):
+    """손님이 보내는 바이트. until이 있으면 그때까지만 기다려요(한 글자씩 천천히 보내도 늘어나지 않아요)."""
+
+    def __init__(self, sock):
+        self.sock, self.until = sock, time.monotonic() + HEAD_TIMEOUT
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.until is None:
+            return self.sock.recv_into(buffer)
+        try:
+            self.sock.settimeout(max(self.until - time.monotonic(), 0.001))
+            return self.sock.recv_into(buffer)
+        except socket.timeout:
+            raise Refuse(408, "the request took too long to arrive", "slow")
+        finally:
+            self.sock.settimeout(CLIENT_TIMEOUT)
+
+
+def error_body(message):
+    """OpenAI, Anthropic SDK가 error.message를 보여 줘서 같은 모양으로 적어요."""
+    return (json.dumps({"error": {"type": "ferrox_secret_proxy", "message": "secret proxy: " + message}}) + "\n").encode()
+
+
 class Handler(socketserver.BaseRequestHandler):
     """연결 하나에 요청 하나만 받고 끊어요. 남은 바이트가 다음 요청으로 읽힐 일이 없어요."""
 
@@ -569,17 +603,24 @@ class Handler(socketserver.BaseRequestHandler):
         self.started = time.time()
         self.sent = 0                   # 손님에게 보낸 본문 크기
         self.status = 0                 # 손님에게 보낸 상태 번호(아직이면 0)
+        self.patience = 1               # 답한 뒤에 손님의 남은 바이트를 기다려 줄 시간(초)
         sock = self.request
         sock.settimeout(CLIENT_TIMEOUT)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.reader = sock.makefile("rb")
+        incoming = Incoming(sock)
+        self.reader = io.BufferedReader(incoming)
         self.req = Request()
         note = {}
         try:
+            if another_user(sock):      # 머리를 읽기 전에 봐요. 남이 말 없는 연결로 자리를 차지하지 못하게요
+                raise Refuse(403, "this connection comes from another user of this computer", "user")
             self.req = read_head(self.reader)
+            incoming.until = None
             self.answer()
         except Refuse as e:
             note = {"leak": True} if e.kind == "leak" else {"error": e.kind}
+            if e.kind == "body":
+                self.patience = 10      # 너무 큰 본문을 천천히 보내던 손님은 다 보낸 다음에야 413을 읽어요
             self.refuse(e)
         except (OSError, http.client.HTTPException) as e:     # 손님이 끊었거나 너무 느려요
             note = {"error": type(e).__name__}
@@ -596,8 +637,8 @@ class Handler(socketserver.BaseRequestHandler):
         try:
             self.reader.close()
             self.request.shutdown(socket.SHUT_WR)
-            deadline = time.time() + 1
-            while time.time() < deadline and select.select([self.request], [], [], 0.2)[0]:
+            deadline = time.time() + self.patience
+            while time.time() < deadline and select.select([self.request], [], [], self.patience / 5)[0]:
                 if not self.request.recv(65536):
                     break
         except (OSError, ValueError):
@@ -618,10 +659,8 @@ class Handler(socketserver.BaseRequestHandler):
     def refuse(self, e):
         if self.status:
             return                      # 이미 답하던 중이에요. 마지막 조각 없이 끊어서 덜 온 것을 알게 해요
-        # OpenAI, Anthropic SDK가 error.message를 보여 줘서 같은 모양으로 적어요. 요청의 글은 되비추지 않아요.
-        body = json.dumps({"error": {"type": "ferrox_secret_proxy", "message": "secret proxy: " + e.message}}) + "\n"
         try:
-            self.simple(e.status, body.encode(), "application/json", e.headers)
+            self.simple(e.status, error_body(e.message), "application/json", e.headers)     # 요청의 글은 되비추지 않아요
         except OSError:
             pass
 
@@ -629,8 +668,6 @@ class Handler(socketserver.BaseRequestHandler):
 
     def answer(self):
         req, server = self.req, self.server
-        if another_user(self.request):
-            raise Refuse(403, "this connection comes from another user of this computer", "user")
         host = check_host(req)
         # 브라우저가 붙이는 표시예요. 이 프록시를 부르는 브라우저는 없으니, 호스트의 웹 페이지가 몰래 부른 것이에요.
         if req.all("origin") or req.all("sec-fetch-site"):
@@ -669,16 +706,16 @@ class Handler(socketserver.BaseRequestHandler):
         """VM이 부팅 때 대역 토큰을 받아 가는 곳"""
         given = self.req.all("x-ferrox-session")
         if self.req.method != "GET" or len(given) != 1 or not same(given[0], self.server.session):
-            raise Refuse(401, "wrong or missing session", "session")
+            raise Refuse(401, "wrong or missing session. every start of the proxy makes a new one; use the line it printed", "session")
         if self.server.expired():
-            raise Refuse(401, "the session has expired, restart the proxy", "expired")
+            raise Refuse(401, "the session has expired. restart the proxy on the host, then " + RECONNECT, "expired")
         self.simple(200, self.server.env_text(host).encode(), "text/plain; charset=us-ascii")
 
     def check_token(self, svc):
         given = []
         for value in self.req.all("authorization"):
             kind, _, rest = value.partition(" ")
-            if kind.lower() == "bearer":
+            if kind.lower() in ("bearer", "token"):         # PyGithub, Octokit은 "token ..."으로 보내요
                 given.append(rest.strip())
             elif kind.lower() == "basic":
                 try:
@@ -690,9 +727,9 @@ class Handler(socketserver.BaseRequestHandler):
         if any([same(value, svc.token) for value in given]):
             if not self.server.expired():
                 return
-            raise Refuse(401, "the token has expired, restart the proxy", "expired")
+            raise Refuse(401, "the token has expired. restart the proxy on the host, then " + RECONNECT, "expired")
         ask = [("WWW-Authenticate", 'Basic realm="ferrox secret proxy"')] if svc.auth[0] == "basic" else []
-        raise Refuse(401, "wrong or missing token for this service", "token", ask)
+        raise Refuse(401, "wrong or missing token for this service. if the proxy was restarted, " + RECONNECT, "token", ask)
 
     def check_rate(self, svc):
         if svc.rate is None:
@@ -794,16 +831,21 @@ class Handler(socketserver.BaseRequestHandler):
             if low in ("location", "link"):
                 value = self.local_url(svc, host, low, value)
             headers.append((key, value))
-        headers = list(zip([k for k, _ in headers], scrub.texts([v for _, v in headers])))
+        # 답 머리 전체를 걸러요.
+        names, values = scrub.texts([k for k, _ in headers]), scrub.texts([v for _, v in headers])
+        headers = [(k, v) for k, v in zip(names, values) if HEADER_NAME.match(k)]
         if req.method == "HEAD" or resp.status in (204, 304):
             return self.head(resp.status, headers)
         chunked = req.http11            # 1.0 손님은 조각을 몰라서, 끊기는 것이 끝이에요
         self.head(resp.status, headers + ([("Transfer-Encoding", "chunked")] if chunked else []))
         stream = scrub.fresh()
+        # 받은 크기는 직접 세요. 3.11.8, 3.12.2보다 옛 파이썬의 read1()은 resp.length를 줄이지 않아요.
+        want, got = resp.length, 0
         while True:
-            data = resp.read1(65536)    # 온 만큼 바로 받아요(SSE)
+            data = resp.read1(65536 if want is None else min(65536, want - got))        # 온 만큼 바로 받아요(SSE)
+            got += len(data)
             out = stream.feed(data, final=not data)
-            if not data and resp.length not in (None, 0):
+            if not data and want is not None and got < want:
                 raise http.client.IncompleteRead(b"")       # 끝까지 오지 않았어요. 마지막 조각을 보내지 않고 끊어요
             if out:
                 self.request.sendall(b"%x\r\n%s\r\n" % (len(out), out) if chunked else out)
@@ -869,6 +911,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.lock = threading.Lock()
         self.log_lock = threading.Lock()
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self.leaving = deque()          # 자리가 없어 돌려보내는 연결: (닫을 때, 소켓)
         self.buffered = 0
         self.tls = ssl.create_default_context()        # 인증서와 이름을 언제나 확인해요. 끄는 옵션은 없어요
         table = {}
@@ -945,10 +988,29 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     # -- 연결 수 한도 --------------------------------------------------------------------------------------------
 
     def process_request(self, request, client_address):
-        if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        socketserver.ThreadingMixIn.process_request(self, request, client_address)
+        if self.slots.acquire(blocking=False):
+            socketserver.ThreadingMixIn.process_request(self, request, client_address)
+        else:
+            self.turn_away(request)
+
+    def turn_away(self, request):
+        """자리가 없다고 답해요. 손님을 맞는 고리 안이라 기다리면 안 돼요: 답은 커널에 맡기기만 하고 스레드도 안 띄워요.
+        바로 닫으면 손님이 답을 못 받을 수 있어서(RST), 닫는 것은 1초 뒤에 service_actions가 해요."""
+        started, body = time.time(), error_body("too many connections at once (at most %d). try again in a moment" % MAX_CONNECTIONS)
+        try:
+            request.setblocking(False)
+            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+                            b"Retry-After: 1\r\nConnection: close\r\n\r\n%s" % (len(body), body))
+            request.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        self.leaving.append((time.monotonic() + 1, request))
+        self.log(Request(), 503, len(body), started, {"error": "connections"})
+
+    def service_actions(self):
+        """serve_forever가 연결마다, 그리고 0.5초마다 불러요."""
+        while self.leaving and (self.leaving[0][0] < time.monotonic() or len(self.leaving) > MAX_CONNECTIONS):
+            self.shutdown_request(self.leaving.popleft()[1])
 
     def process_request_thread(self, request, client_address):
         try:
@@ -982,6 +1044,15 @@ def show(services):
         print("  the VM gets: %s" % (", ".join(names) or "nothing"))
 
 
+def vm_address(server):
+    """VM이 부를 주소. 10.0.2.2는 QEMU 사용자 네트워크에서 본 이 컴퓨터(127.0.0.1)예요. 다른 주소에서 들으면 그 주소로 불러야 해요."""
+    host, port = server.server_address[:2]
+    ip = ipaddress.ip_address(host.partition("%")[0])
+    if ip.is_loopback or ip.is_unspecified:
+        ip = "10.0.2.2"
+    return ("[%s]:%d" if ":" in str(ip) else "%s:%d") % (ip, port)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Keeps real API keys outside the Ferrox VM.")
     sub = parser.add_subparsers(dest="command")
@@ -995,6 +1066,9 @@ def main():
     serve.add_argument("--log", help="append one JSON line per request to this file (default: stderr)")
     serve.add_argument("--ttl", type=float, default=24, help="hours until the stand-in tokens expire (default 24, 0 = never)")
     args = parser.parse_args()
+    if args.command == "serve" and not 0 <= args.port <= 65535:
+        print("secret_proxy: --port must be between 0 and 65535", file=sys.stderr)
+        return 2
     try:
         services = load_config(args.config)
     except ConfigError as e:
@@ -1010,14 +1084,14 @@ def main():
     try:
         server = Server((args.host, args.port), services, args.log and os.path.expanduser(args.log), args.ttl)
     except OSError as e:
-        print("secret_proxy: cannot start: %s" % e.strerror, file=sys.stderr)
+        print("secret_proxy: cannot start: %s%s" % (e.filename + ": " if e.filename else "", e.strerror), file=sys.stderr)
         return 1
-    port = server.server_address[1]
-    print("secret proxy on %s port %d: %s" % (args.host, port, ", ".join(server.services)))
+    where = vm_address(server)
+    print("secret proxy on %s port %d: %s" % (args.host, server.server_address[1], ", ".join(server.services)))
     print("start the VM with (microvm, pvh):")
-    print("  MYOS_APPEND='ferrox.secrets=10.0.2.2:%d,%s'" % (port, server.session))
+    print("  MYOS_APPEND='ferrox.secrets=%s,%s'" % (where, server.session))
     print("or inside a running VM, as root:")
-    print("  secrets connect 10.0.2.2:%d %s" % (port, server.session), flush=True)
+    print("  secrets connect %s %s" % (where, server.session), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
