@@ -64,14 +64,19 @@ Every program the command started is part of it.
 .PP
 With no arguments
 .B undo
-takes back the last command that changed something. Repeat it to go
-further back. With
+takes back the last command of this shell that changed something. Repeat it
+to go further back. With
 .I ID
-it takes back that command; the numbers are in
+it takes back that command, also one of another shell or session (what an
+agent did, for example); the numbers are in
 .BR "undo list" .
 .PP
 Login shells record by themselves (see FILES): each line typed at the
-prompt is one command. Anywhere else, use
+prompt is one command, also in a shell started inside it (bash, su). A
+program that asks for
+.B undo
+while it is itself inside the command that made the changes (a script, a
+Python prompt) is refused: leave it first. Anywhere else, use
 .B undo run
 or
 .BR "undo on" .
@@ -158,7 +163,8 @@ and
 .B \-s
 is strict: when the history is full, a change that would destroy old data
 fails with ENOSPC (\(dqNo space left on device\(dq) and the data stays.
-Without it the oldest history is dropped and the command goes on.
+Without it the oldest history is dropped and the command goes on. The strict
+history of normal users together gets at most a quarter of the limit.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -225,7 +231,20 @@ undo each -- python3 agent.py
 Only files are undone. What left the machine (a network connection, a
 mail) or went to a device cannot come back;
 .B undo
-lists such things as \(dqnot undoable\(dq.
+lists such things as \(dqnot undoable\(dq. The same goes for a changed clock or
+host name, and for a message to a service: what crond, svc or another
+program outside the command does later is not part of it.
+.PP
+One command that alone needs more than 7/8 of the limit is not kept. The
+kernel says so on the terminal, and older history stays.
+.PP
+A directory on which a file system is mounted now is not taken away; unmount
+it first.
+.PP
+.B ssh host command
+is not a login shell and is not recorded; use
+.B undo run
+there.
 .PP
 The history is in the kernel's memory: it is gone after a reboot. The files
 themselves are safe on a disk.

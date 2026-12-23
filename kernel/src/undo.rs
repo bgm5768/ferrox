@@ -1471,6 +1471,10 @@ pub fn tag(h: &Option<Arc<Handle>>) -> Option<u64> {
 /// 프로그램 실행: 명령의 이름은 처음 실행한 프로그램의 인자예요(커널이 본 그대로).
 pub fn on_exec(argv: &[Vec<u8>]) {
     let Some(h) = current() else { return };
+    // `rm x; undo`의 undo는 되돌릴 명령의 이름이 아니에요.
+    if argv.first().is_some_and(|a| a.rsplit(|&b| b == b'/').next() == Some(b"undo")) {
+        return;
+    }
     if !h.recorder && h.labeled.swap(true, Relaxed) {
         return;
     }
@@ -1540,6 +1544,9 @@ pub fn outside(text: &str) {
 pub fn audited(ev: &str, fields: &str) {
     if !matches!(ev, "connect" | "sendto" | "accept" | "mount" | "umount" | "format") || current().is_none() {
         return;
+    }
+    if fields.contains("\"proto\":\"unix\"") {
+        return; // socket_note가 상대까지 보고 적어요.
     }
     let get = |key: &str| {
         let k = format!("\"{}\":\"", key);
