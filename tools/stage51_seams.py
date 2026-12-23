@@ -2,7 +2,7 @@
 
 파일 내용을 바꾸는 새 길(sendfile, splice, fallocate, copy_file_range, 이름 맞바꾸기)로 고친 이미지 프로그램은
 막혀야 하고, 실행 메모리를 얻는 새 길(mremap, madvise, memfd 봉인 ...)도 막혀야 해요.
-인자로 파일을 주면 그 파일을 고치면서 붙여 보는 경주만 해요(packages VM).
+인자로 파일을 주면 그 파일을 고치면서 붙여 보는 경주만(packages VM), raise면 모드를 올린 뒤의 mremap만(log VM) 해요.
 한 줄에 하나씩 "이름 rc=0|1 자세한 것"을 찍어요(0 = 바라던 대로). tools/stage51_tests.py가 봐요.
 """
 import ctypes, errno, os, shutil, subprocess, sys, threading
@@ -25,7 +25,9 @@ def mm(size, prot, flags, fd=-1):
 
 def runs(path):
     try:
-        subprocess.run([path], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        p = subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p.kill()  # 실행이 되는지만 봐요. 안 되면 Popen이 바로 알려 줘요.
+        p.wait()
         return True
     except OSError as e:
         return False if e.errno == errno.EACCES else e
@@ -73,8 +75,16 @@ def race(path):
     show("race", got and not bad and got + refused == 400, "mapped", got, "refused", refused, "wrong", bad)
 
 
+def raise_mode():
+    """log에서는 익명 실행 메모리를 받을 수 있어요. enforce로 올린 뒤에는 그걸 늘리는 것도 안 돼요."""
+    p = mm(4096, RX, PRIVATE | ANON)
+    with open("/proc/signed", "w") as f:
+        f.write("enforce\n")
+    show("raise", p > 0 and sc(25, p, 4096, 8192, 1, 0) == NO and mm(4096, RX, PRIVATE | ANON) == NO, p)
+
+
 if len(sys.argv) > 1:
-    race(sys.argv[1])
+    raise_mode() if sys.argv[1] == "raise" else race(sys.argv[1])
     sys.exit()
 
 long = ctypes.c_long
@@ -105,7 +115,7 @@ show("mremap-grow", code > 0 and sc(25, code, 8192, 16384, 1, 0) < 0)
 show("mremap-over", sc(25, data, 4096, 4096, 3, code) == code and sc(10, code, 4096, RX) == NO)
 code, data = mm(8192, RX, PRIVATE, lib), mm(8192, RW, PRIVATE | ANON)
 show("madvise", all(sc(28, code, 8192, a) in (0, -errno.EINVAL) for a in (4, 8, 9)) and ctypes.string_at(code, 4) == b"\x7fELF")
-show("pkey_mprotect", sc(329, data, 4096, RX, -1) < 0)
+show("pkey_mprotect", sc(329, data, 4096, RX, -1) == NO)
 show("own-memory", sc(311, os.getpid(), ctypes.byref((long * 2)(data, 4)), 1, ctypes.byref((long * 2)(code, 4)), 1, 0) == -errno.EFAULT
      and ctypes.string_at(code, 4) == b"\x7fELF")
 fd = os.memfd_create("m51", os.MFD_ALLOW_SEALING)

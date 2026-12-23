@@ -727,6 +727,7 @@ fn parse_siginfo(b: &[u8]) -> (u64, SigInfo) {
 /// (51단계) 서명된 프로그램만 도는 곳에서도 안 돼요(코드를 고쳐 넣는 길이에요).
 fn may_modify(tid: u64) -> Result<(), SysError> {
     crate::policy::deny_admin("ptrace-write")?;
+    stopped(tid, |_| Ok(()))?; // 멈춰 둔 내 대상일 때만 묻고 적어요(아니면 ESRCH, 고친 적 없는 일을 적지 않아요).
     crate::signed::check_modify(tid, "ptrace")
 }
 
@@ -882,6 +883,7 @@ fn sys_ptrace(request: u64, pid: i64, addr: u64, data: u64) -> SysResult {
         SETFPREGS => {
             let mut b = [0u8; 512];
             b.copy_from_slice(crate::syscall::user_bytes(data, 512)?);
+            may_modify(tid)?;
             set_fpu(tid, &b)
         }
         GETREGSET | SETREGSET => regset(tid, addr, data, request == SETREGSET),
@@ -936,8 +938,8 @@ fn check_options(data: u64) -> Result<(), SysError> {
     if data & OPT_SUSPEND_SECCOMP as u64 != 0 { Err(SysError::Perm) } else { Ok(()) }
 }
 
+/// 부르기 전에 may_modify로 물어봐요.
 fn set_fpu(tid: u64, b: &[u8; 512]) -> SysResult {
-    may_modify(tid)?;
     if !fpu_ok(b) {
         return Err(SysError::Invalid);
     }

@@ -38,13 +38,14 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 60 | kstack | 커널 스택 모음 | `kstack.rs` |
 | 61 | shm | (27단계) MAP_SHARED로 붙인 램디스크 파일 페이지 표 (inode, 페이지) → 프레임 | `shm.rs` |
 | 62 | cow-shared | copy-on-write로 나눠 쓰는 페이지의 사용 수 | `memory.rs` |
-| 64 | frames | 물리 메모리 프레임 할당 | `memory.rs` |
 | 70 | nic-tx | e1000 보내기 링(빈 칸, 꼬리) | `e1000.rs` |
 | 71 | nic-rx | e1000 받기 링 | `e1000.rs` |
 | 70 | vnet-tx | (18단계) virtio-net 보내기 대기열 하나(대기열마다 락 하나) | `virtio_net.rs` |
 | 71 | vnet-rx | (18단계) virtio-net 받기 대기열 하나(대기열마다 락 하나) | `virtio_net.rs` |
 | 80 | signed | (51단계) 서명된 파일 목록, 공개 키, 파일 지문(락 셋, 서로 겹쳐 잡지 않아요) | `signed.rs` |
 | 90 | heap | 커널 힙(`Vec`, `Box`)의 큰 빈 조각 목록. (18단계) 2 KiB 이하는 CPU별 바구니에서 락 없이 나가요(9절) | `allocator.rs` |
+| 92 | heap-big | (40단계) 큰 조각(64 KiB 이상)의 자리 | `allocator.rs` |
+| 95 | frames | 물리 메모리 프레임 할당. (40단계) 힙이 모자라면 힙 락을 쥔 채 받아서 힙보다 안쪽이에요 | `memory.rs` |
 
 규칙 몇 가지:
 

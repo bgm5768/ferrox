@@ -279,7 +279,7 @@ rm -rf /tmp/m51
 
         out = m.run("sandbox -S -n c51 -r / -x / -w /tmp -- csecure signed", 60) or ""
         check("signed (51): csecure signed inside 'sandbox -S': no new code from anonymous, written or shared memory, a memfd or a copy", csecure_ok(out, "signed"), out)
-        out = m.run("sandbox -S -n t51 -r / -x / -w /tmp -- sleep 300 & sp=$!; sleep 1; cptrace @signed $sp; kill -9 $sp; cptrace text", 60) or ""
+        out = m.run("sandbox -S -n t51 -r / -x / -w /tmp -- sleep 300 & sp=$!; for i in $(seq 100); do grep -q ^sleep /proc/$sp/cmdline && break; sleep 0.1; done; cptrace @signed $sp; kill -9 $sp; cptrace text", 60) or ""
         check("signed (51): a process inside 'sandbox -S' cannot be changed with ptrace from outside either (only looked at); other processes still can",
               ptrace_ok(out) == 2, out)
         out = m.run("su user -c 'csecure sharedro; csecure sharedro /bin/busybox'", 60) or ""
@@ -333,7 +333,7 @@ cat /proc/signed
         out = m.run("csecure signed", 60) or ""
         check("%s: csecure signed: no new code from anonymous, written or shared memory, a memfd or a copy in /tmp" % name, csecure_ok(out, "signed"), out)
 
-        out = m.run("cptrace @signed 0; cptrace seize strace attach; grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 20", 90) or ""
+        out = m.run("cptrace @signed 0; cptrace strace attach; grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 20", 90) or ""
         check("%s: ptrace and process_vm_writev can look at another process but not change its memory or registers; what strace needs still works" % name,
               ptrace_ok(out) == 2 and bool(unsigned_lines(out, how="ptrace", mode="enforce", ret=-13)) and bool(unsigned_lines(out, how="process_vm_writev", ret=-13)), out)
 
@@ -380,6 +380,7 @@ cat /proc/signed
 def log_vm(check):
     name = "signed (51, log)"
     www = Folder("log")
+    www.path("seams.py", seams())
     m = machine("log", "ferrox.signed=log")
     try:
         if not m.boot(180):
@@ -394,6 +395,8 @@ def log_vm(check):
         got = m.run("cptrace text; grep '\"ev\":\"unsigned\"' /proc/audit | tail -n 5", 60) or ""
         check("%s: writing into another process's code with ptrace works and is written down as how=ptrace with ret 0" % name,
               ptrace_ok(got) == 1 and bool(unsigned_lines(got, how="ptrace", mode="log", ret=0)), got)
+        got = m.run("a=$(grep -c '\"how\":\"ptrace\"' /proc/audit); su user -c \"python3 -c 'import ctypes; l = ctypes.CDLL(None, use_errno=True); print(\\\"poke\\\", l.ptrace(5, 1, 0, 0), ctypes.get_errno())'\"; b=$(grep -c '\"how\":\"ptrace\"' /proc/audit); test $a = $b && echo same51", 60) or ""
+        check("%s: a ptrace write to a process that one does not trace is only an error (ESRCH), not a line in the log" % name, "poke -1 3" in got and "same51" in got, got)
         # 여기서 모두 돌아야, enforce에서 막힌 까닭이 서명이라고 말할 수 있어요.
         check("%s: everything that enforce refuses does run here (copies, script, loader, LD_PRELOAD, dlopen, ctypes callbacks, tmpfs over /bin, changed programs)" % name,
               r.ran("copy", "script", "preload", "dlopen", "callback", "over-bin") and r.ran("dynamic", text="dynamic linking works") and "dynamic linking works" in r["loader"][1]
@@ -402,6 +405,7 @@ def log_vm(check):
         check("%s: each of them is an \"unsigned\" audit line with mode log and ret 0; would_deny counts, denied stays 0" % name,
               not lost and not unsigned_lines(out, ret=-13) and number(st, "would_deny") >= 8 and number(st, "denied") == 0, (lost, out))
         out = www.run(m, "u51.sh", """cp /bin/busybox /tmp/c51/sleep; /tmp/c51/sleep 1000 & P=$!; sleep 1
+wget -qO /tmp/seams.py %sseams.py; python3 /tmp/seams.py raise
 w up enforce
 t running kill -0 $P
 t new-one /tmp/c51/sleep 0
@@ -409,12 +413,13 @@ t copy /tmp/c51/echo ran51
 t image busybox echo ran51
 w down log
 grep '^mode:' /proc/signed
-""")
+""" % www.url)
         r = Results(out)
         check("%s: root raises it to enforce while running: the copy that just ran is refused, and there is no way back" % name,
               r["up"][0] == 0 and r.refused("copy") and r.ran("image") and r["down"][0] > 0 and "write error: " in r["down"][1] and status(out).get("mode") == ["enforce"], out)
         check("%s: a program that was already running when the mode went up keeps running (a known limit), but it cannot be started again" % name,
               r["running"][0] == 0 and r.refused("new-one"), out)
+        check("%s: code memory made before that can be neither made anew nor enlarged (mremap) afterwards" % name, r["raise"][0] == 0, out)
     finally:
         m.quit()
         www.close()

@@ -1862,7 +1862,7 @@ def stage30_main(m, check):
           bool(audit_find(audit_lines(out), ev="open", path="/etc/audit30", uid=1000, ret=-13))
           and "ermission denied" in out, out)
     out = m.run("grep '^lines' /proc/audit_status; echo off > /proc/audit; echo rc=$?; chmod 666 /proc/audit;"
-                " ls -l /proc/audit; /bin/true still-on-30; grep '^lines' /proc/audit_status; tail -n 12 /proc/audit")  # syslogd도 사이에 적어요 or ""
+                " ls -l /proc/audit; /bin/true still-on-30; grep '^lines' /proc/audit_status; tail -n 12 /proc/audit") or ""  # syslogd도 사이에 적어요
     counts = [int(n) for n in re.findall(r"^lines\s+(\d+)", out, re.M)]
     check("audit log: even root cannot turn it off (writing /proc/audit fails, chmod fails, lines keep coming)",
           "rc=0" not in out and "-r--------" in out and len(counts) == 2 and counts[1] > counts[0]

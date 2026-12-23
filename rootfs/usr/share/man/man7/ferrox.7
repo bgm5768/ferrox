@@ -340,6 +340,9 @@ a JIT does not work. A copy of /bin/ls in /tmp does not run; a hard link
 or a bind mount of it does. A refusal is EACCES and an
 .B ev
 \(dqunsigned\(dq line in the audit log.
+Writing another process's memory or registers (ptrace, process_vm_writev)
+is refused too, so a debugger cannot set breakpoints; looking (strace)
+works.
 .PP
 Packages built and signed with tools/pkgtool.py carry their list in
 .BR share/signed/NAME.signed ;

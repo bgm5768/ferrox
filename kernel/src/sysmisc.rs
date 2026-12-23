@@ -745,7 +745,7 @@ fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, target: u64) -> SysR
             if crate::policy::active() {
                 return Err(crate::policy::deny_new_exec(old));
             }
-            crate::signed::check_new_exec(old)?;
+            crate::signed::check_new_exec("mremap", old)?;
         }
         if !vm::within_limits(new_len - old_len, r.flags & WRITABLE != 0, None) {
             return Err(SysError::NoMemory);

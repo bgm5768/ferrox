@@ -27,7 +27,7 @@
 //!   명령줄 ferrox.signed=enforce, 램디스크의 /etc/ferrox/signed.conf 첫 낱말, root가 /proc/signed에 쓰기,
 //!   또는 정책 줄 `require signed`(그 세션만).
 //!
-//! 확인하는 자리
+//! 확인하는 자리(다른 프로세스를 고치는 ptrace·process_vm_writev는 check_modify, mremap으로 늘리는 것은 check_new_exec)
 //!   - execve: 실행 파일, #! 스크립트, 그 해석기, 동적 로더
 //!   - mmap(PROT_EXEC): 파일은 확인한 바이트를 그대로 붙여요(확인한 뒤에 파일을 바꿔도 소용없게).
 //!     익명 메모리와 MAP_SHARED는 언제나 거절이에요.
@@ -355,10 +355,10 @@ pub fn check_map(file: Option<FileId>, path: &str, shared: bool, offset: u64, le
 }
 
 /// mprotect로 실행할 수 없던 곳을 실행할 수 있게 바꾸려고 해요.
-pub fn check_new_exec(addr: u64) -> Result<(), SysError> {
+pub fn check_new_exec(op: &str, addr: u64) -> Result<(), SysError> {
     match scope() {
         Scope::Off => Ok(()),
-        s => refuse(s, "memory", &format!("(mprotect {:#x})", addr), None),
+        s => refuse(s, "memory", &format!("({} {:#x})", op, addr), None),
     }
 }
 

@@ -1991,7 +1991,7 @@ pub(crate) fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
             if crate::policy::active() {
                 return Err(crate::policy::deny_new_exec(addr));
             }
-            crate::signed::check_new_exec(addr)?;
+            crate::signed::check_new_exec("mprotect", addr)?;
         }
     }
     // (48단계) 쓸 수 없는 번호로 붙인 MAP_SHARED는 쓰기를 못 켜요(켜면 읽기만 되는 파일이 고쳐져요).

@@ -76,7 +76,7 @@ root@ferrox:~# grep '"ev":"unsigned"' /proc/audit | tail -n 1
 
 ## 커널이 확인하는 자리
 
-실행할 코드가 메모리에 들어오는 길마다 확인해요. 하나라도 열려 있으면 나머지가 소용없어요. 막으면 언제나 `EACCES`("Permission denied")예요.
+실행할 코드가 메모리에 들어오는 길마다 확인해요. 하나라도 열려 있으면 나머지가 소용없어요. 막으면 언제나 `EACCES`("Permission denied")예요(정책 안에서 다른 프로세스를 고치려 하면 정책이 먼저 `EPERM`으로 막아요).
 
 | 길 | 어떻게 하나요 | 기록의 `how` |
 |---|---|---|
@@ -86,6 +86,7 @@ root@ferrox:~# grep '"ev":"unsigned"' /proc/audit | tail -n 1
 | 공유 라이브러리, `LD_PRELOAD`, `dlopen`, `ld-musl... 프로그램` | 모두 끝에는 파일을 `mmap(PROT_EXEC)`로 붙여야 해요. 그때 그 파일 전체를 봐요. 확인한 바로 그 바이트를 붙여서, 확인한 뒤에 파일을 바꿔도 소용없어요 | `mmap` |
 | 익명 메모리를 실행 가능하게 | 언제나 막아요 | `memory` |
 | `mprotect`로 실행을 새로 켜기(쓰고 나서 실행하는 JIT) | 언제나 막아요. 믿는 파일에서 온 코드도 한 번 쓰기로 바꾸면 다시 실행으로 못 돌려요 | `memory` |
+| `mremap`으로 실행 메모리를 늘리기(48단계) | 막아요. 옮기기만 하는 것은 돼요 | `memory` |
 | `MAP_SHARED`와 `PROT_EXEC`를 함께 | 언제나 막아요. 확인한 뒤에도 내용이 바뀔 수 있어요 | `shared` |
 | 다른 프로세스를 고치기(48단계의 `ptrace` 쓰기, `process_vm_writev`) | 막아요. `ptrace`는 읽기만 되는 코드에도 쓸 수 있어서, 믿는 프로그램 안에 아무 코드나 넣는 길이 돼요. 보기만 하는 것(`strace`)은 돼요. 고치는 쪽이 밖에 있어도 대상이 `require signed` 정책 안이면 막아요 | `ptrace`, `process_vm_writev` |
 | `memfd_create`로 만든 이름 없는 파일 | 보통 파일과 똑같이 봐요. 목록에 없으니 실행도 붙이기도 안 돼요 | `mmap` |
@@ -245,7 +246,7 @@ QEMU TCG(KVM 없음).
 
 ## 시험
 
-`tools/stage51_tests.py`가 microvm 여섯 가지를 나란히 켜고(시험 48개), 큰 시험 VM 안에서도 정책 세션으로 봐요(13개).
+`tools/stage51_tests.py`가 microvm 여섯 가지를 나란히 켜고(시험 50개), 큰 시험 VM 안에서도 정책 세션으로 봐요(13개).
 
 - **`enforce`(전체판)**: 로그인, `su`, ssh, 서비스 일곱 개가 하나도 막히지 않고 켜져요. 복사한 busybox와 동적 프로그램, 새 `#!` 스크립트, 동적 로더 손으로 부르기, `LD_PRELOAD`, Python의 `dlopen`과 `ctypes` 콜백, `/bin` 위의 tmpfs, 한 바이트 붙인 프로그램과 그 하드 링크, 잘라 낸 프로그램, 공유 매핑으로 쓴 프로그램, 해석기가 바뀐 스크립트가 모두 막혀요. 바인드 마운트, 하드 링크, 이미지의 스크립트(`pip`), `sh 스크립트`는 돼요. 막은 일마다 `unsigned` 기록이 있고 지문이 파일과 같아요. `off`나 `log`로 내릴 수 없어요.
 - **`log`(전체판)**: 같은 스크립트를 그대로 돌리면 모두 돌아요. 그래서 위에서 막힌 까닭이 서명 때문이라고 말할 수 있어요. 기록에는 `ret` 0으로 남고, 그 자리에서 `enforce`로 올리면 막혀요. 그때 이미 돌던 프로그램은 계속 돌아요.
@@ -260,9 +261,9 @@ QEMU TCG(KVM 없음).
 | 실행 | 결과 |
 |---|---|
 | `python3 tools/test_signed_list.py` | 24/24 |
-| `python3 tools/stage51_tests.py` | 43/43 |
-| 전체 시험(`tools/run_tests.py pvh`, 52단계와 함께) | 451/451 |
-| 핵심판(`tools/run_tests.py core pvh`) | 40/40 |
+| `python3 tools/stage51_tests.py`, 48단계와 합치기 전 | 43/43 |
+| 전체 시험(`tools/run_tests.py pvh`), 48단계와 합치기 전 | 451/451 |
+| 핵심판(`tools/run_tests.py core pvh`), 48단계와 합치기 전 | 40/40 |
 
 `bios`와 `uefi` 전체 시험은 이 가지에서 돌리지 않았어요. KVM도 없어서 못 해 봤고, 알파인 패키지는 같은 모양으로 지어낸 `.apk`로만 해 봤어요.
 
