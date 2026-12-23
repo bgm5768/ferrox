@@ -2,10 +2,34 @@
 
 # 50단계: 명령 단위 되돌리기
 
+> **작업 중(WIP)이에요.** 기능과 시연은 돼요. 전체 시험은 아직 끝까지 돌리지 못했고, 부팅 시간도 아직 안 쟀어요. main에는 아직 없고 `stage50-undo` 브랜치에만 있어요.
+
 [로드맵](../ROADMAP.md)의 C 묶음에서 에이전트 OS의 가장 큰 약속 하나를 먼저 만들었어요. **일을 맡겼다가 실수하면, 그 명령 하나만 취소해요.** 커널이 명령마다 "바뀌기 전에 어땠나"를 붙잡아 두고, `undo` 한 번에 모두 제자리로 돌려놓아요. 가상 머신 통째 스냅샷과 달리 그 사이에 다른 프로그램이 한 일은 그대로 남아요.
 
 ```
-@@DEMO@@
+root@ferrox:~# rm -rf project
+root@ferrox:~# ls project
+ls: project: No such file or directory
+
+# take it back
+root@ferrox:~# undo
+undid command 8: rm -rf project
+  5 names restored
+    restored  /root/project/docs/notes.txt
+    restored  /root/project/docs
+    restored  /root/project/data.txt
+    restored  /root/project/app.py
+    restored  /root/project
+root@ferrox:~# ls -R project
+project:
+app.py    data.txt  docs
+
+project/docs:
+notes.txt
+root@ferrox:~# sha256sum project/*.* project/docs/*
+b80792336156c7b0f7fe02eeef24610d2d52a10d1810397744471d1dc5738180  project/app.py
+23f90f8b2c3a4b5f3b5e156339994afd5c2718b378aca6f0e17111f80a70d4ec  project/data.txt
+86bb148f5efa8cf0adcb109d9b33fcc64cac65c26dbddc910e655dee05ad3bde  project/docs/notes.txt
 ```
 
 컴퓨터에 QEMU가 있으면 `python3 tools/undo_demo.py` 한 줄로 위 장면을 직접 볼 수 있어요. OS 안에서는 `undo demo`예요.
@@ -58,7 +82,13 @@
 - 네트워크 접속과 보내기, 명령 밖 프로세스에 보낸 시그널, 마운트, 시계·호스트 이름 바꾸기, 유닉스 소켓으로 서비스에 부탁한 일을 명령마다 적고, 되돌릴 때 "되돌릴 수 없어요"로 보여 줘요.
 
 ```
-@@OUTSIDE@@
+root@ferrox:~# undo run -- sh -c 'echo draft > /tmp/mail; wget -q -O /tmp/page http://10.0.2.2:9/ ; sleep 100 & kill $!; hostname ferrox'
+wget: can't connect to remote host (10.0.2.2): Connection refused
+root@ferrox:~# undo
+undid command 5: sh -c echo draft > /tmp/mail; wget -q -O /tmp/page http://10.0.2.2:9/ ; sleep 100 & kill $!; hostname ferrox
+  1 name removed
+    removed   /tmp/mail
+  not undoable: host name set
 ```
 
 - 30단계 기록과 이어져요. 기록 중인 프로세스가 남긴 `/proc/audit` 줄마다 `"cmd":번호`가 붙고, 되돌리기 자체도 `"ev":"undo"` 줄로 남아요. 자리가 없어서 버린 기록도 `drop`, `lost`로 남아요.
@@ -92,11 +122,33 @@
 
 ## 잰 숫자
 
-@@NUMBERS@@
+QEMU microvm, KVM 없음, 디스크 루트, CPU 2개. 한 폴더에 빈 파일 1,000개예요. 한 번씩만 쟀어요.
+
+| | 고치기 전, 기록 끔 | 고친 뒤, 기록 끔 | 고친 뒤, 기록 켬 |
+|---|---|---|---|
+| 만들기 | 21.5초 | 5.2초 | 4.5초 |
+| `rm -rf` | 19.0초 | 1.7초 | 2.8초 |
+| `undo` | | | 0.02초 |
+
+- "고치기 전"을 잴 때는 다른 시험도 함께 돌고 있었어요.
+- 램디스크 루트에서 파일 2,000개: 만들기 0.48 → 0.72초, `rm -rf` 0.36 → 0.41초, `undo` 0.05초(끔 → 켬, 디렉터리 찾기를 고치기 전 커널).
+- `undo` 프로그램은 42,160바이트, 커널은 43,849줄이에요.
+- **아직 안 잰 것:** 41단계와 견준 부팅 시간, 램디스크 크기, 기록이 쥐는 메모리.
 
 ## 시험
 
-@@TESTS@@
+새 시험은 `tools/stage50_tests.py`예요. 램디스크 루트, 디스크 루트, 핵심판에서 microvm을 켜고 돌려요. 파일 시스템 부품은 `tools/fs-host-test`가 이 컴퓨터에서 따로 시험해요.
+
+| 실행 | 결과 |
+|---|---|
+| 전체판 PVH 전체 시험(커밋 fdee107) | 258개까지 실패 없이 가다가 끊김. **끝까지 돌린 적 없음** |
+| 50단계 시험, 디스크 루트(커밋 f13696d) | 79/81. 실패 둘은 고쳤지만 전체를 다시 돌리지 않음 |
+| 50단계 시험, 램디스크 루트(커밋 f13696d) | 82/84. 하나는 고쳤고, 하나는 도중에 VM이 끊긴 것. 다시 돌리지 않음 |
+| 50단계 시험, 핵심판(처음 만든 커널) | 2/3. 실패(폴더 시각)는 고쳤지만 다시 돌리지 않음 |
+| 파일 시스템 부품(호스트) | 디스크 300만 번, 램디스크 150만 번, 전원 끊기 시험 통과(커밋 f13696d) |
+| `tools/undo_demo.py` 핵심판, 전체판 디스크 루트 | 둘 다 통과 |
+
+마지막 커널(커밋 e27fbe2)로는 전체 시험을 32개까지 통과한 데서 멈췄어요. 시연은 그 바로 앞 커널(명령 이름 표시만 달라요)로 돌렸어요. BIOS와 UEFI는 안 돌렸어요.
 
 ### 비평가와 해커 점검
 
@@ -111,6 +163,7 @@
 
 ## 아직 안 되는 것
 
+- 확장 속성(48단계)을 바꾼 것은 아직 못 되돌려요. 48단계의 `fallocate`, 이름 맞바꾸기(`renameat2`), `ptrace`와도 아직 안 맞췄어요. 합칠 때 되돌리기 고리를 넣어야 해요.
 - 기록은 커널 메모리에 있어서 **껐다 켜면 사라져요.** 파일은 마지막 모습으로 남아요.
 - 파일만 되돌려요. 보낸 메일, 한 접속, 준 시그널은 못 돌려요. 적어 두기만 해요.
 - crond, svd, sshd 같은 바깥 프로그램이 **나중에** 대신 한 일은 그 명령의 기록에 없어요. 부탁했다는 것만 남아요.
