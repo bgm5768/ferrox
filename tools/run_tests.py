@@ -201,7 +201,7 @@ class Machine:
                 time.sleep(1)
         body = self.output()[body_start: body_start + m.start()].replace("\r", "")
         # (28단계) 프로세스가 끝날 때 나오는 커널 메시지가 줄 한가운데에 끼면("1[sched] #42 sh 정리...\n23") 그것만 빼요.
-        body = re.sub(r"(?<=[^\n])\[(?:sched|proc|pty)\] [^\n]*\n", "", body)
+        body = re.sub(r"(?<=[^\n])\[(?:sched|proc|pty|tcp)\] [^\n]*\n", "", body)
         lines = [l for l in body.split("\n") if not re.match(r"^\[[a-z]+\]", l)]
         # 셸이 친 명령을 되돌려 찍었다면(stty echo 상태) 첫 줄은 빼요.
         if lines and lines[0].strip().endswith(command.strip()):
