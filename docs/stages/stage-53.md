@@ -26,7 +26,22 @@
 | `tools/hostctl_test.py`(날것의 규약) | 227/227 |
 | `sdk/python/tests`(QEMU 없이) | 109개 통과, 1개는 속도 재기용이라 건너뜀 |
 
-모두 KVM 없이 QEMU(TCG)로 돌렸어요. 진짜 Firecracker, KVM, 호스트 커널의 `AF_VSOCK`(`VM.connect(cid=)`)은 아직 못 해 봤어요. 48~52단계와 합친 판의 전체 시험은 [50단계 기록](stage-50.md#시험)에 있어요.
+모두 KVM 없이 QEMU(TCG)로 돌렸어요. 진짜 Firecracker, KVM, 호스트 커널의 `AF_VSOCK`(`VM.connect(cid=)`)은 아직 못 해 봤어요. 48~52단계와 합쳤을 때의 전체 시험은 [50단계 기록](stage-50.md#시험)에 있어요.
+
+### 43~46단계까지 모두 합친 판
+
+main에 올린 판이에요. 2026-12-24, QEMU, KVM 없음.
+
+| 실행 | 결과 |
+|---|---|
+| `tools/run_tests.py bios`, `uefi`, `pvh` | 906/906, 906/906, 897/897 |
+| `tools/run_tests.py core` bios, uefi, pvh | 76/76씩 |
+| `tools/vsock_tests.py --image test` | 132/132 |
+| `tools/test_secret_proxy.py` | 77/77 |
+| `sdk/python/tests` | 109개 통과(1개 건너뜀) |
+| `tools/hostctl_test.py` | 226/227. 프로세스 100개가 48 KB짜리 줄을 한꺼번에 쏟는 시험에서, 이 느린 컴퓨터는 기록을 다 따라 읽지 못했어요. 빠진 줄은 빠졌다고 적혀요. 합치기 전 판도 같아요 |
+
+합친 뒤 사용자처럼 써 보고 고친 것은 [46단계 기록](stage-46.md#모두-합친-판을-써-보고-고친-것)에 있어요.
 
 ## 규약(처음 정한 약속)
 

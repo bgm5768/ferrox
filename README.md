@@ -14,7 +14,7 @@
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Boots with UEFI, BIOS and PVH" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="508 automated tests" src="https://img.shields.io/badge/tests-508%20automated-2ea44f">
+  <img alt="845 automated tests" src="https://img.shields.io/badge/tests-845%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
@@ -44,14 +44,16 @@ $ cargo run          # builds the OS and boots it in QEMU with 4 CPUs
 | 💾 **Your files stay** | `/disk` is a real on-disk file system. What you write there is still there after a reboot, with no backup lists to maintain. |
 | 🔁 **Services that come back** | The service manager `svd` starts your servers at boot, restarts them if they crash (1, 2, 4 … 30 s backoff) and keeps their logs in `/var/log`. Control it with `svc`. |
 | ⚡ **Built for many cores** | SMP with per-CPU run queues and work stealing, per-connection TCP locks, and virtio-net with one receive queue and MSI-X interrupt per CPU. A built-in lock-order checker reports 0 violations under load. |
-| ✅ **Tested at every step** | 508 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS, UEFI and PVH, with 4 CPUs and 1 CPU, and in a QEMU microvm. |
+| ↩️ **Undo the last command** | The kernel records what every command changes in files. `undo` brings back a deleted folder or an overwritten file, and `undo redo` repeats it (stage 50). |
+| 🔑 **Your keys stay outside** | The VM only ever holds stand-in tokens. A proxy on your computer adds the real API key, and only to the requests you allowed (stage 52). |
+| ✅ **Tested at every step** | 845 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS, UEFI and PVH, with 4 CPUs and 1 CPU, and in a QEMU microvm. |
 
 ## At a glance
 
 | | |
 |---|---|
 | Kernel | about 30,000 lines of Rust |
-| Two editions | core: root file system 2.54 MB, 2.61 MB to download (kernel + xz initrd), ISO 3.65 MB; full: 42.72 MB, xz initrd 17.50 MB, ISO 20.20 MB ([how they compare with Tiny Core](docs/stages/stage-39.md), [stage 45](docs/stages/stage-45.md)) |
+| Two editions | core: root file system 2.58 MB, 3.28 MB to download (kernel + xz initrd), ISO 4.33 MB; full: 42.80 MB, xz initrd 17.51 MB, ISO 20.88 MB ([how they compare with Tiny Core](docs/stages/stage-39.md), [stage 53](docs/stages/stage-53.md)) |
 | Memory | runs in 256 MB |
 | Programs included | bash, sudo, nano, man (mandoc), ssh, scp and sftp (dropbear), curl, OpenSSL, git, Python 3.12 with pip, GNU coreutils, BusyBox (about 400 commands), 25 native Rust tools, 30 C programs, Lua, pigz |
 | Network | own TCP/IP stack, virtio-net (multi-queue) and e1000 drivers |
@@ -219,9 +221,9 @@ Ferrox is a learning and hobby project, not a Linux replacement yet.
 - **Page faults still take the big kernel lock,** so fork-heavy servers do not scale with CPUs yet.
 - Benchmarks were measured in QEMU without KVM. Real hardware will differ.
 
-Next on the [roadmap](docs/ROADMAP.md): measuring Linux compatibility (stage 46), trying a real Alpine `apk`, a side-by-side race with Tiny Core under KVM, then per-command undo, running only signed programs, secrets kept outside the VM and a host SDK (stages 50–53).
+Next on the [roadmap](docs/ROADMAP.md): trying a real Alpine `apk`, booting Tiny Core's own packages, a side-by-side race with Tiny Core under KVM, and performance.
 
-## Built in 45 stages
+## Built in 51 stages
 
 Every stage is one commit, so you can watch an OS grow from nothing. Click a commit to see the full source at that point (or `git checkout <commit>`). Detailed notes for each stage are in Korean in [docs/stages](docs/stages/README.md).
 
@@ -272,6 +274,12 @@ Every stage is one commit, so you can watch an OS grow from nothing. Click a com
 | 43 | [`d6440d7`](https://github.com/bgm5768/ferrox/tree/d6440d7769a9366a9b17e29abc2e92158d16a97d) | `chroot`, whole-file locks (`flock`), and the system calls Alpine's `apk` makes; the kernel remembers real paths. Not yet tried with a real `apk` | [stage 43](docs/stages/stage-43.md) |
 | 44 | [`970010b`](https://github.com/bgm5768/ferrox/tree/970010b5a2ea53d317f17620cb8ac727689f4fc3) | Faster boot: self tests only on request, a shorter timer calibration, DHCP in the background, a faster xz decoder; the clock no longer falls behind during disk writes | [stage 44](docs/stages/stage-44.md) |
 | 45 | [`ea0c7ea`](https://github.com/bgm5768/ferrox/tree/ea0c7ea65680e6010bcb32ca22568202a06d5fed) | Less duplication: one shared OpenSSL, libcurl and zlib; processes share the pages of the same library; full image 50.6 MB to 42.7 MB; running out of memory ends only the program that used it | [stage 45](docs/stages/stage-45.md) |
+| 46 | [`4d8fddd`](https://github.com/bgm5768/ferrox/tree/4d8fdddd05c61eec617fb65aa951ea1cab9fc9d7) | Measuring Linux compatibility: 48 of 50 unmodified Ubuntu 24.04 programs give the same output as on Linux, a table of every system call ([SYSCALLS.md](docs/SYSCALLS.md)); fixes for threads in glibc programs, gdb, limits and permissions, big folders, 1,024 processes | [stage 46](docs/stages/stage-46.md) |
+| 48 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | More of Linux: `seccomp`, mount and IPC namespaces, `ptrace` (strace, gdb), POSIX timers and message queues, `pidfd`, extended attributes | [stage 48](docs/stages/stage-48.md) |
+| 50 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Undo for the last command: the kernel records what each command changed in files, `undo` puts it back, `undo redo` does it again | [stage 50](docs/stages/stage-50.md) |
+| 51 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Run only signed programs: `off`, `log` or `enforce`, set for the whole VM or for one job (`sandbox -S`); unsigned machine code cannot run by any route | [stage 51](docs/stages/stage-51.md) |
+| 52 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Secrets stay on the host: a proxy on your computer puts the real API key into allowed requests, the VM only sees stand-in tokens | [stage 52](docs/stages/stage-52.md) |
+| 53 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Control the VM from the host over vsock: a Python SDK and the `ferrox` command run programs, copy files and undo, without a network | [stage 53](docs/stages/stage-53.md) |
 
 More reading (Korean): [locking design](docs/LOCKING.md) · [roadmap](docs/ROADMAP.md)
 

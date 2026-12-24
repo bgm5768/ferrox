@@ -14,7 +14,7 @@
   <img alt="Escrito en Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Arranca con UEFI y BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="508 pruebas automáticas" src="https://img.shields.io/badge/tests-508%20automated-2ea44f">
+  <img alt="845 pruebas automáticas" src="https://img.shields.io/badge/tests-845%20automated-2ea44f">
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Estado: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
@@ -44,14 +44,16 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 | 💾 **Tus archivos se quedan** | `/disk` es un sistema de archivos real en disco. Lo que escribes ahí sigue ahí después de reiniciar, sin listas de copias de seguridad que mantener. |
 | 🔁 **Servicios que vuelven** | El gestor de servicios `svd` arranca tus servidores al iniciar, los reinicia si fallan (esperas de 1, 2, 4 … 30 s) y guarda sus registros en `/var/log`. Se controla con `svc`. |
 | ⚡ **Pensado para muchos núcleos** | SMP con colas de ejecución por CPU y robo de trabajo, bloqueos por conexión TCP y virtio-net con una cola de recepción e interrupción MSI-X por CPU. Un verificador del orden de bloqueos integrado informa de 0 infracciones bajo carga. |
-| ✅ **Probado en cada etapa** | 508 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS, UEFI y PVH, con 4 CPU y con 1 CPU, y en una microvm de QEMU. |
+| ↩️ **Deshaz la última orden** | El núcleo anota lo que cada orden cambia en los archivos. `undo` devuelve una carpeta borrada o un archivo sobrescrito y `undo redo` lo repite (etapa 50). |
+| 🔑 **Tus claves se quedan fuera** | En la VM solo hay fichas sustitutas. La clave real la añade un proxy en tu equipo, y solo a las peticiones que permitiste (etapa 52). |
+| ✅ **Probado en cada etapa** | 845 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS, UEFI y PVH, con 4 CPU y con 1 CPU, y en una microvm de QEMU. |
 
 ## De un vistazo
 
 | | |
 |---|---|
 | Núcleo | unas 30.000 líneas de Rust |
-| Dos ediciones | core: raíz de 2,54 MB, 2,61 MB para descargar (núcleo + initrd xz), ISO de 3,65 MB; completa: 42,72 MB, initrd xz de 17,50 MB, ISO de 20,20 MB ([comparación con Tiny Core](docs/stages/stage-39.md), [etapa 45](docs/stages/stage-45.md)) |
+| Dos ediciones | core: raíz de 2,58 MB, 3,28 MB para descargar (núcleo + initrd xz), ISO de 4,33 MB; completa: 42,80 MB, initrd xz de 17,51 MB, ISO de 20,88 MB ([comparación con Tiny Core](docs/stages/stage-39.md), [etapa 53](docs/stages/stage-53.md)) |
 | Memoria | funciona con 256 MB |
 | Programas incluidos | bash, sudo, nano, man (mandoc), OpenSSL, git, Python 3.12 con pip, GNU coreutils, BusyBox (unas 400 órdenes), 25 herramientas nativas en Rust, 30 programas en C, Lua, pigz |
 | Red | pila TCP/IP propia, controladores virtio-net (multicola) y e1000 |
@@ -219,9 +221,9 @@ Ferrox es un proyecto personal para aprender; todavía no sustituye a Linux.
 - **Los fallos de página siguen tomando el gran bloqueo del núcleo,** así que los servidores que hacen muchos fork aún no escalan con más CPU.
 - Las mediciones se hicieron en QEMU sin KVM. En hardware real los números serán distintos.
 
-Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): medir la compatibilidad con Linux (etapa 46), probar un `apk` de Alpine de verdad, una comparación lado a lado con Tiny Core en KVM, y después deshacer orden por orden, ejecutar solo programas firmados, secretos fuera de la VM y un SDK para el anfitrión (etapas 50–53).
+Lo siguiente en la [hoja de ruta](docs/ROADMAP.md): probar un `apk` de Alpine de verdad, arrancar los paquetes de Tiny Core tal cual, una comparación lado a lado con Tiny Core en KVM, y el rendimiento.
 
-## Construido en 45 etapas
+## Construido en 51 etapas
 
 Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo desde cero. Haz clic en un commit para ver todo el código en ese momento (o usa `git checkout <commit>`). Las notas detalladas de cada etapa están en coreano en [docs/stages](docs/stages/README.md).
 
@@ -272,6 +274,12 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 43 | [`d6440d7`](https://github.com/bgm5768/ferrox/tree/d6440d7769a9366a9b17e29abc2e92158d16a97d) | `chroot`, bloqueos de archivo completo (`flock`) y las llamadas al sistema que usa `apk` de Alpine; el núcleo recuerda las rutas reales. Aún no se ha probado con un `apk` de verdad | [etapa 43](docs/stages/stage-43.md) |
 | 44 | [`970010b`](https://github.com/bgm5768/ferrox/tree/970010b5a2ea53d317f17620cb8ac727689f4fc3) | Arranque más rápido: autopruebas solo si se piden, calibración del temporizador más corta, DHCP en segundo plano, un descompresor xz más rápido; el reloj ya no se atrasa al escribir en el disco | [etapa 44](docs/stages/stage-44.md) |
 | 45 | [`ea0c7ea`](https://github.com/bgm5768/ferrox/tree/ea0c7ea65680e6010bcb32ca22568202a06d5fed) | Menos duplicados: un solo OpenSSL, libcurl y zlib; los procesos comparten las páginas de una misma biblioteca; imagen completa de 50,6 MB a 42,7 MB; si se agota la memoria solo termina el programa que la gastó | [etapa 45](docs/stages/stage-45.md) |
+| 46 | [`4d8fddd`](https://github.com/bgm5768/ferrox/tree/4d8fdddd05c61eec617fb65aa951ea1cab9fc9d7) | Medir la compatibilidad con Linux: 48 de 50 programas de Ubuntu 24.04 sin modificar dan el mismo resultado que en Linux, tabla de todas las llamadas al sistema ([SYSCALLS.md](docs/SYSCALLS.md)); arreglos en hilos de programas glibc, gdb, límites y permisos, carpetas grandes, 1.024 procesos | [etapa 46](docs/stages/stage-46.md) |
+| 48 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Más de Linux: `seccomp`, espacios de nombres de montaje e IPC, `ptrace` (strace, gdb), temporizadores y colas de mensajes POSIX, `pidfd`, atributos extendidos | [etapa 48](docs/stages/stage-48.md) |
+| 50 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Deshacer la última orden: el núcleo anota lo que cada orden cambió en los archivos, `undo` lo devuelve y `undo redo` lo repite | [etapa 50](docs/stages/stage-50.md) |
+| 51 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Ejecutar solo programas firmados: `off`, `log` o `enforce`, para toda la VM o para un solo trabajo (`sandbox -S`); el código máquina sin firmar no se ejecuta por ninguna vía | [etapa 51](docs/stages/stage-51.md) |
+| 52 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Los secretos se quedan en el anfitrión: un proxy en tu equipo pone la clave real en las peticiones permitidas y la VM solo ve fichas sustitutas | [etapa 52](docs/stages/stage-52.md) |
+| 53 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Controlar la VM desde el anfitrión por vsock: un SDK de Python y la orden `ferrox` ejecutan programas, copian archivos y deshacen, sin red | [etapa 53](docs/stages/stage-53.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 

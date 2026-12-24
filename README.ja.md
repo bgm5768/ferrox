@@ -14,7 +14,7 @@
   <img alt="Rust で記述" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI と BIOS で起動" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="自動テスト 508 件" src="https://img.shields.io/badge/tests-508%20automated-2ea44f">
+  <img alt="自動テスト 845 件" src="https://img.shields.io/badge/tests-845%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状態: 実験的" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
@@ -44,14 +44,16 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 | 💾 **ファイルが残る** | `/disk` は本物のディスク上のファイルシステムです。書いたファイルは再起動後もそのまま残り、バックアップ対象のリストを管理する必要はありません。 |
 | 🔁 **落ちても戻るサービス** | サービスマネージャー `svd` が起動時にサーバーを立ち上げ、落ちたら 1、2、4 … 30 秒の間隔で再起動し、ログを `/var/log` に残します。操作は `svc` で行います。 |
 | ⚡ **マルチコア向け設計** | CPU ごとの実行キューとワークスティーリング、TCP 接続ごとのロック、CPU ごとに受信キューと MSI-X 割り込みを割り当てる virtio-net。組み込みのロック順序チェッカーは負荷の下でも違反 0 件です。 |
-| ✅ **段階ごとに自動テスト** | 508 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
+| ↩️ **直前のコマンドを取り消せる** | コマンドごとのファイル変更をカーネルが記録します。`undo` で消したフォルダーや上書きしたファイルが戻り、`undo redo` でやり直せます（段階 50）。 |
+| 🔑 **秘密鍵は VM の外に** | VM にあるのは代わりのトークンだけです。本物の API キーは手元の PC のプロキシが、許可したリクエストにだけ入れます（段階 52）。 |
+| ✅ **段階ごとに自動テスト** | 845 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
 
 ## ひと目で
 
 | | |
 |---|---|
 | カーネル | Rust で約 3 万行 |
-| 2 つのエディション | コア版: ルートファイルシステム 2.54 MB、ダウンロード（カーネル + xz の initrd）2.61 MB、ISO 3.65 MB。フル版: 42.72 MB、xz の initrd 17.50 MB、ISO 20.20 MB ([Tiny Core との比較](docs/stages/stage-39.md)、[段階 45](docs/stages/stage-45.md)) |
+| 2 つのエディション | コア版: ルートファイルシステム 2.58 MB、ダウンロード（カーネル + xz の initrd）3.28 MB、ISO 4.33 MB。フル版: 42.80 MB、xz の initrd 17.51 MB、ISO 20.88 MB ([Tiny Core との比較](docs/stages/stage-39.md)、[段階 53](docs/stages/stage-53.md)) |
 | メモリ | 256 MB で動作 |
 | 同梱プログラム | bash、sudo、nano、man (mandoc)、OpenSSL、git、Python 3.12 と pip、GNU coreutils、BusyBox (約 400 コマンド)、Rust 製ツール 25 個、C プログラム 30 個、Lua、pigz |
 | ネットワーク | 自作の TCP/IP スタック、virtio-net (マルチキュー) と e1000 ドライバー |
@@ -219,9 +221,9 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 - **ページフォールトはまだ巨大カーネルロックの下で処理します。** そのため fork を多用するサーバーは CPU を増やしてもあまり速くなりません。
 - 性能の数字は KVM なしの QEMU で測りました。実機では異なります。
 
-[ロードマップ](docs/ROADMAP.md) の次の予定: Linux 互換性の測定（段階 46）、本物の Alpine `apk` で試す、KVM 上で Tiny Core と並べて測る、その後 コマンド単位の取り消し・署名されたプログラムだけの実行・VM の外の秘密鍵・ホスト SDK（段階 50〜53）。
+[ロードマップ](docs/ROADMAP.md) の次の予定: 本物の Alpine `apk` で試す、Tiny Core をそのまま起動、KVM 上で Tiny Core と並べて測る、性能。
 
-## 45 段階で作った OS
+## 51 段階で作った OS
 
 1 コミットが 1 段階なので、何もないところから OS が育つ様子をそのまま追えます。コミットをクリックするとその時点のソース全体が見られます (`git checkout <コミット>` でも可)。各段階の詳しい解説は [docs/stages](docs/stages/README.md) にあります (韓国語)。
 
@@ -272,6 +274,12 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 43 | [`d6440d7`](https://github.com/bgm5768/ferrox/tree/d6440d7769a9366a9b17e29abc2e92158d16a97d) | `chroot`、ファイル全体のロック（`flock`）、Alpine の `apk` が使うシステムコール、カーネルが実パスで記憶。本物の `apk` ではまだ試していません | [段階 43](docs/stages/stage-43.md) |
 | 44 | [`970010b`](https://github.com/bgm5768/ferrox/tree/970010b5a2ea53d317f17620cb8ac727689f4fc3) | 起動の高速化：自己テストは求められたときだけ、短いタイマー較正、バックグラウンドの DHCP、速くなった xz 展開。ディスク書き込み中も時計が遅れない | [段階 44](docs/stages/stage-44.md) |
 | 45 | [`ea0c7ea`](https://github.com/bgm5768/ferrox/tree/ea0c7ea65680e6010bcb32ca22568202a06d5fed) | 重複の削減：OpenSSL・libcurl・zlib を 1 組に、同じライブラリのページをプロセス間で共有、フル版 50.6 MB → 42.7 MB、メモリが尽きたら使いすぎたプログラムだけを終了 | [段階 45](docs/stages/stage-45.md) |
+| 46 | [`4d8fddd`](https://github.com/bgm5768/ferrox/tree/4d8fdddd05c61eec617fb65aa951ea1cab9fc9d7) | Linux 互換性の測定：Ubuntu 24.04 のプログラム 50 個を無改造で動かし、48 個が Linux と同じ結果。全システムコールの表（[SYSCALLS.md](docs/SYSCALLS.md)）。glibc プログラムのスレッド、gdb、制限と権限、大きなフォルダー、1,024 タスクを修正 | [段階 46](docs/stages/stage-46.md) |
+| 48 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Linux 機能の追加：`seccomp`、マウント・IPC 名前空間、`ptrace`（strace、gdb）、POSIX タイマーとメッセージキュー、`pidfd`、拡張属性 | [段階 48](docs/stages/stage-48.md) |
+| 50 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 直前のコマンドの取り消し：コマンドごとのファイル変更をカーネルが記録し、`undo` で戻し、`undo redo` でやり直す | [段階 50](docs/stages/stage-50.md) |
+| 51 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 署名されたプログラムだけを実行：`off`・`log`・`enforce` を VM 全体または 1 つの作業（`sandbox -S`）に設定。署名のない機械語はどの経路でも実行できない | [段階 51](docs/stages/stage-51.md) |
+| 52 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 秘密鍵はホストに：手元の PC のプロキシが許可したリクエストにだけ本物の API キーを入れ、VM には代わりのトークンだけが見える | [段階 52](docs/stages/stage-52.md) |
+| 53 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | vsock でホストから VM を操作：Python SDK と `ferrox` コマンドでプログラム実行、ファイル転送、取り消し。ネットワークなしでも動く | [段階 53](docs/stages/stage-53.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 

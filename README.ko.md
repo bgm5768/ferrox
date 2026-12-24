@@ -14,7 +14,7 @@
   <img alt="Rust로 작성" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI와 BIOS 부팅" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="자동 테스트 508개" src="https://img.shields.io/badge/tests-508%20automated-2ea44f">
+  <img alt="자동 테스트 845개" src="https://img.shields.io/badge/tests-845%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="상태: 실험 중" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
@@ -44,14 +44,16 @@ $ cargo run          # OS를 빌드해서 QEMU에서 CPU 4개로 켜요
 | 💾 **파일이 그대로 남아요** | `/disk`는 진짜 디스크 파일 시스템이에요. 거기 쓴 파일은 재부팅해도 그대로 있고, 백업 목록을 따로 챙길 필요가 없어요. |
 | 🔁 **죽어도 다시 살아나는 서비스** | 서비스 관리자 `svd`가 부팅 때 서버를 띄우고, 죽으면 1, 2, 4 … 30초 간격으로 다시 띄우고, 로그를 `/var/log`에 남겨요. `svc`로 다뤄요. |
 | ⚡ **여러 CPU에 맞게** | CPU별 실행 대기열과 작업 훔치기, TCP 연결마다 따로인 락, CPU마다 받기 대기열과 MSI-X 인터럽트를 나눠 주는 virtio-net. 락 순서 검사기가 부하 속에서도 위반 0개를 보여 줘요. |
-| ✅ **단계마다 자동 시험** | 자동 테스트 508개가 OS를 직접 켜서 셸 명령과 키 입력부터 패키지, 네트워크, 스레드까지 확인해요. BIOS·UEFI·PVH, CPU 4개와 1개, QEMU microvm에서 모두 돌려요. |
+| ↩️ **방금 한 명령을 되돌려요** | 명령마다 파일에서 바꾼 것을 커널이 적어 둬요. `undo`로 지운 폴더나 덮어쓴 파일이 돌아오고, `undo redo`로 다시 해요(50단계). |
+| 🔑 **비밀키는 VM 밖에** | VM에는 대역 토큰만 있어요. 진짜 API 키는 내 컴퓨터의 프록시가, 허락한 요청에만 넣어요(52단계). |
+| ✅ **단계마다 자동 시험** | 자동 테스트 845개가 OS를 직접 켜서 셸 명령과 키 입력부터 패키지, 네트워크, 스레드까지 확인해요. BIOS·UEFI·PVH, CPU 4개와 1개, QEMU microvm에서 모두 돌려요. |
 
 ## 한눈에 보기
 
 | | |
 |---|---|
 | 커널 | Rust 약 3만 줄 |
-| 두 가지 이미지 | 핵심판: 루트 파일 2.54 MB, 내려받는 파일(커널 + xz 램디스크) 2.61 MB, ISO 3.65 MB. 전체판: 42.72 MB, xz 램디스크 17.50 MB, ISO 20.20 MB([Tiny Core와 비교](docs/stages/stage-39.md), [45단계](docs/stages/stage-45.md)) |
+| 두 가지 이미지 | 핵심판: 루트 파일 2.58 MB, 내려받는 파일(커널 + xz 램디스크) 3.28 MB, ISO 4.33 MB. 전체판: 42.80 MB, xz 램디스크 17.51 MB, ISO 20.88 MB([Tiny Core와 비교](docs/stages/stage-39.md), [53단계](docs/stages/stage-53.md)) |
 | 메모리 | 256 MB에서 돌아요 |
 | 들어 있는 프로그램 | bash, sudo, nano, man(mandoc), OpenSSL, git, Python 3.12와 pip, GNU coreutils, BusyBox(명령 400개쯤), Rust로 만든 도구 25개, C 프로그램 30개, Lua, pigz |
 | 네트워크 | 직접 만든 TCP/IP 스택, virtio-net(여러 대기열)과 e1000 드라이버 |
@@ -219,9 +221,9 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 - **페이지 폴트는 아직 큰 커널 잠금 아래에서 처리해요.** 그래서 fork를 많이 하는 서버는 CPU를 늘려도 잘 빨라지지 않아요.
 - 성능 숫자는 KVM 없는 QEMU에서 쟀어요. 진짜 하드웨어에서는 다를 거예요.
 
-[로드맵](docs/ROADMAP.md)의 다음 차례: 리눅스 호환 재기(46단계), 진짜 알파인 `apk`로 해 보기, KVM에서 Tiny Core와 나란히 재기, 그다음 에이전트를 위한 명령 단위 되돌리기·서명된 프로그램만 실행·VM 밖 비밀키·호스트 SDK(50~53단계).
+[로드맵](docs/ROADMAP.md)의 다음 차례: 진짜 알파인 `apk`로 해 보기, Tiny Core 그대로 켜기, KVM에서 Tiny Core와 나란히 재기, 성능.
 
-## 45단계로 만든 OS
+## 51단계로 만든 OS
 
 커밋 하나가 한 단계라서, 아무것도 없는 데서 OS가 자라는 과정을 그대로 볼 수 있어요. 커밋을 누르면 그때의 전체 코드가 보여요(`git checkout 커밋`으로도 돼요). 단계마다 자세한 설명은 [docs/stages](docs/stages/README.md)에 있어요.
 
@@ -272,6 +274,12 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 43 | [`d6440d7`](https://github.com/bgm5768/ferrox/tree/d6440d7769a9366a9b17e29abc2e92158d16a97d) | `chroot`, 파일 통째 잠금(`flock`), 알파인 `apk`가 쓰는 시스템 호출, 커널이 진짜 경로로 기억하기. 진짜 `apk`로는 아직 못 해 봤어요 | [43단계](docs/stages/stage-43.md) |
 | 44 | [`970010b`](https://github.com/bgm5768/ferrox/tree/970010b5a2ea53d317f17620cb8ac727689f4fc3) | 빠른 부팅: 자가 시험은 달라고 할 때만, 짧아진 타이머 재기, 뒤에서 하는 DHCP, 빨라진 xz 풀기. 디스크에 쓰는 동안 시계가 느려지지 않아요 | [44단계](docs/stages/stage-44.md) |
 | 45 | [`ea0c7ea`](https://github.com/bgm5768/ferrox/tree/ea0c7ea65680e6010bcb32ca22568202a06d5fed) | 중복 없애기: OpenSSL·libcurl·zlib을 한 벌로, 같은 라이브러리의 페이지를 프로세스끼리 나눠 쓰기, 전체판 50.6 MB → 42.7 MB, 메모리가 바닥나면 많이 쓴 프로그램만 끝내기 | [45단계](docs/stages/stage-45.md) |
+| 46 | [`4d8fddd`](https://github.com/bgm5768/ferrox/tree/4d8fdddd05c61eec617fb65aa951ea1cab9fc9d7) | 리눅스 호환 재기: 우분투 24.04 프로그램 50개를 고치지 않고 돌려 48개가 리눅스와 같은 답, 시스템 호출 전체 표([SYSCALLS.md](docs/SYSCALLS.md)). glibc 프로그램의 스레드, gdb, 한도와 권한, 큰 폴더, 태스크 1,024개를 고쳤어요 | [46단계](docs/stages/stage-46.md) |
+| 48 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 리눅스 기능 더하기: `seccomp`, 마운트·IPC 이름 공간, `ptrace`(strace, gdb), POSIX 타이머와 메시지 큐, `pidfd`, 확장 속성 | [48단계](docs/stages/stage-48.md) |
+| 50 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 방금 한 명령 되돌리기: 명령마다 파일에서 바꾼 것을 커널이 적어 두고, `undo`로 되돌리고 `undo redo`로 다시 해요 | [50단계](docs/stages/stage-50.md) |
+| 51 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 서명된 프로그램만 실행: `off`·`log`·`enforce`를 VM 전체나 작업 하나(`sandbox -S`)에 걸어요. 서명 없는 기계어는 어느 길로도 못 돌아요 | [51단계](docs/stages/stage-51.md) |
+| 52 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 비밀키는 호스트에: 내 컴퓨터의 프록시가 허락한 요청에만 진짜 API 키를 넣고, VM은 대역 토큰만 봐요 | [52단계](docs/stages/stage-52.md) |
+| 53 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 호스트에서 vsock으로 VM 다루기: 파이썬 SDK와 `ferrox` 명령으로 프로그램 돌리기, 파일 옮기기, 되돌리기. 네트워크가 없어도 돼요 | [53단계](docs/stages/stage-53.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

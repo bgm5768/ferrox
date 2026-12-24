@@ -8,6 +8,12 @@ Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 53 | [호스트에서 vsock으로 VM 다루기(파이썬 SDK, `ferrox` 명령)](stage-53.md) | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) |
+| 52 | [비밀키는 호스트의 프록시에, VM에는 대역 토큰만](stage-52.md) | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) |
+| 51 | [서명된 프로그램만 실행](stage-51.md) | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) |
+| 50 | [명령 단위 되돌리기(`undo`)](stage-50.md) | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) |
+| 48 | [리눅스 기능 더하기(seccomp, 이름 공간, ptrace, POSIX 타이머, 확장 속성)](stage-48.md) | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) |
+| 46 | [리눅스 호환 재기(프로그램 50개, 시스템 호출 표)](stage-46.md) | [`4d8fddd`](https://github.com/bgm5768/ferrox/tree/4d8fdddd05c61eec617fb65aa951ea1cab9fc9d7) |
 | 45 | [중복 없애기(공유 OpenSSL·libcurl·zlib, 라이브러리 페이지 나눠 쓰기)](stage-45.md) | [`ea0c7ea`](https://github.com/bgm5768/ferrox/tree/ea0c7ea65680e6010bcb32ca22568202a06d5fed) |
 | 44 | [빠른 부팅(자가 시험·타이머 재기·DHCP 기다리기 줄이기, xz 풀기 빠르게)](stage-44.md) | [`970010b`](https://github.com/bgm5768/ferrox/tree/970010b5a2ea53d317f17620cb8ac727689f4fc3) |
 | 43 | [chroot·flock, 알파인 apk가 쓰는 시스템 호출](stage-43.md) | [`d6440d7`](https://github.com/bgm5768/ferrox/tree/d6440d7769a9366a9b17e29abc2e92158d16a97d) |

@@ -14,7 +14,7 @@
   <img alt="使用 Rust 编写" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="支持 UEFI 和 BIOS 启动" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="508 项自动化测试" src="https://img.shields.io/badge/tests-508%20automated-2ea44f">
+  <img alt="845 项自动化测试" src="https://img.shields.io/badge/tests-845%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状态：实验性" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
@@ -44,14 +44,16 @@ $ cargo run          # 构建系统并在 QEMU 中以 4 个 CPU 启动
 | 💾 **文件不会丢** | `/disk` 是真正的磁盘文件系统。写在那里的文件重启后依然存在，无需维护备份清单。 |
 | 🔁 **崩溃后自动恢复的服务** | 服务管理器 `svd` 在启动时拉起服务器，崩溃后按 1、2、4 … 30 秒的间隔重启，并把日志保存在 `/var/log`。用 `svc` 命令管理。 |
 | ⚡ **为多核而设计** | 每个 CPU 独立的运行队列和工作窃取、按 TCP 连接划分的锁，以及为每个 CPU 分配接收队列和 MSI-X 中断的 virtio-net。内置的锁顺序检查器在负载下报告 0 次违规。 |
-| ✅ **每个阶段都有自动化测试** | 508 项自动化测试会真正启动系统，从 shell 命令和按键到软件包、网络和线程逐一检查，覆盖 BIOS、UEFI 和 PVH、4 个 CPU 和 1 个 CPU，以及 QEMU microvm。 |
+| ↩️ **撤销上一条命令** | 内核记录每条命令对文件的改动。`undo` 可以找回删除的文件夹或被覆盖的文件，`undo redo` 可以重做（阶段 50）。 |
+| 🔑 **密钥留在虚拟机之外** | 虚拟机里只有替代令牌。真正的 API 密钥由你电脑上的代理加入，而且只加到你允许的请求里（阶段 52）。 |
+| ✅ **每个阶段都有自动化测试** | 845 项自动化测试会真正启动系统，从 shell 命令和按键到软件包、网络和线程逐一检查，覆盖 BIOS、UEFI 和 PVH、4 个 CPU 和 1 个 CPU，以及 QEMU microvm。 |
 
 ## 一览
 
 | | |
 |---|---|
 | 内核 | 约 3.0 万行 Rust |
-| 两种版本 | 核心版：根文件系统 2.54 MB，下载文件（内核 + xz 压缩的 initrd）2.61 MB，ISO 3.65 MB；完整版：42.72 MB，xz 压缩的 initrd 17.50 MB，ISO 20.20 MB（[与 Tiny Core 的比较](docs/stages/stage-39.md)，[阶段 45](docs/stages/stage-45.md)） |
+| 两种版本 | 核心版：根文件系统 2.58 MB，下载文件（内核 + xz 压缩的 initrd）3.28 MB，ISO 4.33 MB；完整版：42.80 MB，xz 压缩的 initrd 17.51 MB，ISO 20.88 MB（[与 Tiny Core 的比较](docs/stages/stage-39.md)，[阶段 53](docs/stages/stage-53.md)） |
 | 内存 | 256 MB 即可运行 |
 | 自带程序 | bash、sudo、nano、man（mandoc）、OpenSSL、git、Python 3.12 及 pip、GNU coreutils、BusyBox（约 400 个命令）、25 个 Rust 原生工具、30 个 C 程序、Lua、pigz |
 | 网络 | 自研 TCP/IP 协议栈，virtio-net（多队列）和 e1000 驱动 |
@@ -219,9 +221,9 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 - **缺页异常仍在大内核锁下处理，** 所以大量 fork 的服务器增加 CPU 后提升不大。
 - 性能数据是在无 KVM 的 QEMU 中测得的，真实硬件上会有所不同。
 
-[路线图](docs/ROADMAP.md) 的下一步：测量 Linux 兼容性（阶段 46），用真正的 Alpine `apk` 试一试，在 KVM 上与 Tiny Core 并排比较，然后是按命令撤销、只运行签名过的程序、把密钥放在 VM 之外，以及主机 SDK（阶段 50–53）。
+[路线图](docs/ROADMAP.md) 的下一步：用真正的 Alpine `apk` 试一试，直接启动 Tiny Core 的软件包，在 KVM 上与 Tiny Core 并排比较，以及性能。
 
-## 分 45 个阶段构建
+## 分 51 个阶段构建
 
 每个阶段对应一次提交，可以看到一个操作系统如何从零长大。点击提交即可查看当时的完整源码（也可以用 `git checkout <提交>`）。每个阶段的详细说明在 [docs/stages](docs/stages/README.md)（韩语）。
 
@@ -272,6 +274,12 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 43 | [`d6440d7`](https://github.com/bgm5768/ferrox/tree/d6440d7769a9366a9b17e29abc2e92158d16a97d) | `chroot`、整文件锁（`flock`）、Alpine 的 `apk` 所用的系统调用，内核按真实路径记录。尚未用真正的 `apk` 试过 | [阶段 43](docs/stages/stage-43.md) |
 | 44 | [`970010b`](https://github.com/bgm5768/ferrox/tree/970010b5a2ea53d317f17620cb8ac727689f4fc3) | 更快的启动：自检只在要求时运行，更短的定时器校准，后台 DHCP，更快的 xz 解压；写磁盘时时钟不再变慢 | [阶段 44](docs/stages/stage-44.md) |
 | 45 | [`ea0c7ea`](https://github.com/bgm5768/ferrox/tree/ea0c7ea65680e6010bcb32ca22568202a06d5fed) | 去除重复：OpenSSL、libcurl、zlib 只保留一份，进程之间共享同一个库的内存页，完整版 50.6 MB → 42.7 MB；内存耗尽时只结束占用过多的程序 | [阶段 45](docs/stages/stage-45.md) |
+| 46 | [`4d8fddd`](https://github.com/bgm5768/ferrox/tree/4d8fdddd05c61eec617fb65aa951ea1cab9fc9d7) | 测量 Linux 兼容性：不加修改地运行 50 个 Ubuntu 24.04 程序，48 个结果与 Linux 相同；全部系统调用一览表（[SYSCALLS.md](docs/SYSCALLS.md)）；修复 glibc 程序的线程、gdb、限制与权限、大目录，支持 1,024 个任务 | [阶段 46](docs/stages/stage-46.md) |
+| 48 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 更多 Linux 功能：`seccomp`、挂载与 IPC 命名空间、`ptrace`（strace、gdb）、POSIX 定时器与消息队列、`pidfd`、扩展属性 | [阶段 48](docs/stages/stage-48.md) |
+| 50 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 撤销上一条命令：内核记录每条命令对文件的改动，`undo` 恢复，`undo redo` 重做 | [阶段 50](docs/stages/stage-50.md) |
+| 51 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 只运行已签名的程序：`off`、`log` 或 `enforce`，可用于整个虚拟机或单个任务（`sandbox -S`）；未签名的机器码无论走哪条路都无法运行 | [阶段 51](docs/stages/stage-51.md) |
+| 52 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 密钥留在宿主机：你电脑上的代理只在允许的请求中放入真正的 API 密钥，虚拟机只看到替代令牌 | [阶段 52](docs/stages/stage-52.md) |
+| 53 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 通过 vsock 从宿主机控制虚拟机：Python SDK 和 `ferrox` 命令可运行程序、复制文件、撤销，不需要网络 | [阶段 53](docs/stages/stage-53.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 
