@@ -2,7 +2,7 @@
 name: python
 version: 3.12.3
 description: Python 3.12 with its standard library and pip
-depends: ca-certs
+depends: ca-certs, libs
 file: bin/python3 <- ../../c/ports/bin/python3
 file: bin/python <- python.sh
 file: bin/python3.12 <- python.sh

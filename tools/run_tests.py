@@ -1515,8 +1515,8 @@ def stage21_tls_tests(m, check):
     check("tls: Ferrox's curl refuses a certificate it doesn't trust (exit code 60)", "rc=60" in out, out)
     out = m.run("grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt; curl -V | head -1") or ""
     n = re.search(r"^(\d+)", out.strip())
-    check("tls: the Mozilla root certificate bundle is there and curl uses mbedTLS",
-          n is not None and int(n.group(1)) >= 100 and "mbedTLS" in out, out)
+    check("tls: the Mozilla root certificate bundle is there and curl uses the shared OpenSSL (45)",
+          n is not None and int(n.group(1)) >= 100 and "OpenSSL/3.5.5" in out, out)
 
     if shutil.which("openssl"):
         ca, scrt, skey = made_ca
@@ -3210,18 +3210,19 @@ def core_main(mode):
         print("        (core, %s: %s)" % (mode, " ".join(out.split())))
         stage42_main(m, check)
         stage42_user(m, check)
+        stage43_main(m, check)
 
         # ---- 패키지로 받기 ----
         m.run("pkg repo 10.0.2.2 %d" % ports["ports"])
         out = m.run("pkg update") or ""
-        check("core pkg: the ports repository has 9 signed packages", "9 packages available" in out and "signature ok" in out, out)
+        check("core pkg: the ports repository has 10 signed packages", "10 packages available" in out and "signature ok" in out, out)
         out = m.run("pkg search") or ""
-        check("core pkg: pkg search lists python, git, curl, openssl, bash, nano, lua, pigz, ca-certs",
-              all(n in out for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs")), out)
+        check("core pkg: pkg search lists python, git, curl, openssl, bash, nano, lua, pigz, ca-certs, libs",
+              all(n in out for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs", "libs")), out)
         out = m.run("pkg install python", timeout=600) or ""
-        check("core pkg: pkg install python pulls in ca-certs first, checks SHA-256 and signatures",
-              bool(re.search(r"will install 2 package\(s\)[^:]*: ca-certs \S+ python 3\.12\.3", out)) and "done." in out
-              and out.count("sha256 ok") == 2, out)
+        check("core pkg: pkg install python pulls in ca-certs and libs (shared OpenSSL) first, checks SHA-256 and signatures",
+              bool(re.search(r"will install 3 package\(s\)[^:]*: ca-certs \S+ libs \S+ python 3\.12\.3", out)) and "done." in out
+              and out.count("sha256 ok") == 3, out)
         out = m.run("python3 -c \"import sys, json, sqlite3, ssl, hashlib, ctypes; print(sys.prefix, json.dumps(sum(range(10))), "
                     "ssl.OPENSSL_VERSION.split()[1], hashlib.sha256(b'ferrox').hexdigest()[:8])\"", timeout=120) or ""
         want = "/disk 45 3.5.5 " + __import__("hashlib").sha256(b"ferrox").hexdigest()[:8]
@@ -3246,8 +3247,8 @@ def core_main(mode):
               "OpenSSL 3.5.5" in out and "\n9\n" in out and "bash 5" in out and "1024.0" in out and "\n1000\n" in out
               and "nano, version 9.3" in out, out)
         out = m.run("pkg list") or ""
-        check("core pkg: pkg list shows the 9 packages",
-              all(re.search(r"\b%s\s+\d" % n, out) for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs")), out)
+        check("core pkg: pkg list shows the 10 packages",
+              all(re.search(r"\b%s\s+\d" % n, out) for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs", "libs")), out)
         m.run("sync")
     finally:
         m.quit()
@@ -3587,6 +3588,7 @@ def main():
         stage42_main(m, check)
         stage42_user(m, check)
         secfix_main(m, check)
+        stage43_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)

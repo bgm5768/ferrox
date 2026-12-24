@@ -1,10 +1,13 @@
-# git 2.43.0. https는 git-remote-http(libcurl + mbedTLS)가 해요. git은 PATH(/disk/bin)에서 git-remote-https를 찾아요.
+# git 2.43.0. (45단계) https 도우미(git-remote-http)는 git과 합쳤어요: "git remote-https ..."로 부르면
+# git이 lib/git-remote-curl.so를 불러요. libcurl, OpenSSL, zlib은 libs 패키지에서 같이 써요.
+# git은 PATH(/disk/bin)에서 git-remote-https를 찾아요.
 name: git
 version: 2.43.0
-description: git version control, with https (git-remote-http)
-depends: ca-certs
+description: git version control, with https
+depends: ca-certs, libs
 file: bin/git <- ../../c/ports/bin/git
-file: bin/git-remote-http <- ../../c/ports/bin/git-remote-http
+file: lib/git-remote-curl.so <- ../../c/ports/bin/lib/git-remote-curl.so
+file: bin/git-remote-http <- remote-http.sh
 file: bin/git-remote-https <- remote-https.sh
 file: bin/git-upload-pack <- upload-pack.sh
 file: bin/git-receive-pack <- receive-pack.sh
