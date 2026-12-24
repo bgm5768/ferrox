@@ -2373,7 +2373,7 @@ def stage38_main(m, check, host_port=None):
     put_file(m, "/tmp/dns38.py", STAGE38_DNS)
     put_file(m, "/tmp/ask38.py", STAGE38_ASK)
     out = m.run("python3 /tmp/dns38.py & sleep 2; sandbox -n d38 -r / -x / -d 127.0.0.1:5353 -c 'tcp:*.allowed.test:8081' -- sh -c"
-                " 'python3 /tmp/ask38.py; grep learned /proc/self/policy'; kill %1", timeout=60) or ""
+                " 'python3 /tmp/ask38.py; grep learned /proc/self/policy'; kill %1; wait", timeout=60) or ""
     check("policy: a name rule (*.allowed.test) opens only after the trusted DNS server answers that name",
           "before38 errno13" in out and "other38 127.0.0.1 errno13" in out and "allowed38 127.0.0.1 connected" in out
           and "learned www.allowed.test=127.0.0.1" in out, out)
