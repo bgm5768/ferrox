@@ -28,6 +28,9 @@ static PICKING: AtomicBool = AtomicBool::new(false);
 const WAIT_TICKS: u64 = 300;
 /// 이만큼 다시 해 봐도 프레임이 안 나오면 포기하고 지금 프로세스를 끝내요(10 ms × 1000 = 10초).
 const GIVE_UP: u32 = 1000;
+/// 페이지 하나를 붙이는 데 드는 프레임 수(페이지와 페이지 테이블 셋). 이만큼도 안 남았으면 모자란 거예요.
+/// 0개일 때만 모자란다고 보면, 한두 개 남은 채로 붙이기에 자꾸 실패하는 쪽이 쉬지도 않고 1000번을 다 써 버려서 애먼 프로세스가 끝나요.
+const NEED: usize = 4;
 
 struct Candidate {
     tgid: u64,
@@ -111,10 +114,10 @@ pub fn out_of_memory(tries: u32) {
     let waiting = (v != 0 && scheduler::tgid_present(v) && now.saturating_sub(VICTIM_AT.load(Ordering::Relaxed)) < WAIT_TICKS)
         || list.iter().any(|c| c.dying)
         || scheduler::unreaped_user();
-    // 확인하는 사이에 메모리가 돌아왔으면 다시 해 봐요.
-    if waiting || crate::memory::free_frames() > 0 {
+    // 확인하는 사이에 메모리가 돌아왔으면 다시 해 봐요. 그래도 안 되면 쉬었다가 해요(tries가 기다린 시간이 되게).
+    if waiting || crate::memory::free_frames() >= NEED {
         PICKING.store(false, Ordering::Release);
-        if waiting {
+        if waiting || tries > 0 {
             scheduler::sleep(1);
         }
         return;
@@ -128,8 +131,9 @@ pub fn out_of_memory(tries: u32) {
     // list에 없을 수 있어요. 그러면 엉뚱한 셸을 끝내요. 지금 다시 골라도 같은 프로세스일 때만 끝내요.
     let victim = pick(&list);
     let list = candidates();
-    if pick(&list) != victim || list.iter().any(|c| c.dying) || crate::memory::free_frames() > 0 {
+    if pick(&list) != victim || list.iter().any(|c| c.dying) || crate::memory::free_frames() >= NEED {
         PICKING.store(false, Ordering::Release);
+        scheduler::sleep(1);
         return;
     }
     let victim = victim.unwrap_or(me);
