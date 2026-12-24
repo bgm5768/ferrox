@@ -501,6 +501,9 @@ pub fn send(u: &Arc<Unix>, data: &[u8], fds: Vec<Fd>, flags: u64, nonblock: bool
     let mut fds = Some(fds);
     loop {
         let r = wait_on(target.id, nonblock && done == 0, || {
+            if let Err(e) = syscall::still_user(&data[done..], false) {
+                return Some(Err(e));
+            }
             let mut t = target.st.lock();
             if t.closed || t.shut_rd {
                 return Some(Err(SysError::Pipe));
@@ -558,6 +561,9 @@ pub fn recv(u: &Arc<Unix>, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
     let mut got = Received { n: 0, full: 0, fds: Vec::new(), from: Vec::new(), cred: None, truncated: false };
     loop {
         let r = wait_on(u.id, nonblock || got.n > 0, || {
+            if let Err(e) = syscall::still_user(buf, true) {
+                return Some(Err(e));
+            }
             let mut s = u.st.lock();
             let passcred = s.passcred;
             if s.rx.is_empty() {

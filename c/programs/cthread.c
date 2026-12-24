@@ -8,6 +8,7 @@
  * 리눅스(내 컴퓨터)에서 돌려도 똑같이 나와요. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -18,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -484,6 +487,76 @@ static void test_cancel_fork(void) {
 }
 
 /* ---- 따로 부르는 것들 ---- */
+/* ---- 기다리는 read의 버퍼를 다른 스레드가 건드리기 ----
+ * 스레드가 read에서 자는 동안 다른 스레드가 fork하면 버퍼는 자식과 나눠 쓰는 페이지가 되고, munmap하면 없어져요.
+ * 깨어난 read는 자기 것으로 복사해 받거나(자식 것은 그대로), EFAULT를 돌려줘야 해요. */
+struct waiting { int fd; char *buf; ssize_t n; int err; atomic_int started; };
+static void *read_fn(void *arg) {
+    struct waiting *w = arg;
+    w->started = 1;
+    w->n = read(w->fd, w->buf, 8);
+    w->err = errno;
+    return NULL;
+}
+
+static int stream_pair(int kind, int fd[2]) { /* fd[0]에서 읽고 fd[1]에 써요 */
+    if (kind == 0) return pipe(fd);
+    if (kind == 1) return socketpair(AF_UNIX, SOCK_STREAM, 0, fd);
+    if (kind == 2) return (fd[0] = fd[1] = eventfd(0, 0)) < 0 ? -1 : 0;
+    if (kind == 3) {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t len = sizeof a;
+        int l = socket(AF_INET, SOCK_STREAM, 0);
+        if (l < 0 || bind(l, (void *)&a, sizeof a) || listen(l, 1) || getsockname(l, (void *)&a, &len)) return -1;
+        fd[1] = socket(AF_INET, SOCK_STREAM, 0);
+        int r = connect(fd[1], (void *)&a, sizeof a);
+        fd[0] = accept(l, NULL, NULL);
+        close(l);
+        return r < 0 || fd[0] < 0 ? -1 : 0;
+    }
+    /* 가상 터미널의 주인 쪽에서 읽고, 하인 쪽에 써요 */
+    fd[0] = posix_openpt(O_RDWR | O_NOCTTY);
+    if (fd[0] < 0 || grantpt(fd[0]) || unlockpt(fd[0])) return -1;
+    fd[1] = open(ptsname(fd[0]), O_RDWR | O_NOCTTY);
+    return fd[1] < 0 ? -1 : 0;
+}
+
+static void test_waiting_buffer(void) {
+    static const char *name[] = {"pipe", "socketpair", "eventfd", "TCP socket", "terminal"};
+    for (int kind = 0; kind < 5; kind++) {
+        for (int unmap = 0; unmap < 2; unmap++) {
+            int fd[2], st = 0;
+            char what[128];
+            const char *msg = kind == 2 ? "\1\0\0\0\0\0\0\0" : "wake up!";
+            snprintf(what, sizeof what, unmap ? "%s: munmap of the buffer of a waiting read: EFAULT" : "%s: fork while a read waits: the parent gets the data, the child's copy stays", name[kind]);
+            char *buf = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (buf == MAP_FAILED || stream_pair(kind, fd)) { check(0, what); continue; }
+            memset(buf, 'x', 8);
+            struct waiting w = {.fd = fd[0], .buf = buf};
+            pthread_t t;
+            pthread_create(&t, NULL, read_fn, &w);
+            while (!w.started) sched_yield();
+            usleep(50000);
+            pid_t child = 0;
+            if (unmap) munmap(buf, 4096);
+            else if ((child = fork()) == 0) {
+                usleep(150000);
+                _exit(memcmp(buf, "xxxxxxxx", 8) ? 1 : 0);
+            }
+            int wrote = write(fd[1], msg, 8) == 8;
+            pthread_join(t, NULL);
+            if (unmap) check(wrote && w.n == -1 && w.err == EFAULT, what);
+            else {
+                waitpid(child, &st, 0);
+                check(wrote && w.n == 8 && memcmp(buf, msg, 8) == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0, what);
+                munmap(buf, 4096);
+            }
+            close(fd[0]);
+            if (fd[1] != fd[0]) close(fd[1]);
+        }
+    }
+}
+
 static void *exit_fn(void *arg) {
     (void)arg;
     usleep(100000);
@@ -560,6 +633,7 @@ int main(int argc, char **argv) {
     test_alloc();
     test_signals();
     test_cancel_fork();
+    test_waiting_buffer();
     if (failed)
         printf("cthread: %d of %d checks FAILED\n", failed, checks);
     else

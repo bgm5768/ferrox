@@ -408,6 +408,17 @@ pub(crate) fn user_bytes_mut<'a>(ptr: u64, len: u64) -> Result<&'a mut [u8], Sys
     Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
 }
 
+/// 기다렸다가 깨어난 다음, 들고 있던 사용자 버퍼에 다시 손대기 전에 불러요. 자는 동안은 큰 커널 잠금을 놓으니,
+/// 같은 주소 공간의 다른 스레드가 fork로 그 페이지를 나눠 쓰기로 바꾸거나 munmap으로 떼었을 수 있어요.
+/// 그 스레드가 벌써 끝났을 수도 있어서, 지금 스레드가 하나뿐이어도 봐요. 커널 안의 버퍼면 아무것도 안 해요.
+pub(crate) fn still_user(buf: &[u8], write: bool) -> Result<(), SysError> {
+    let at = buf.as_ptr() as u64;
+    if buf.is_empty() || at >= USER_END {
+        return Ok(());
+    }
+    check_user(at, buf.len() as u64, write)
+}
+
 fn user_str<'a>(ptr: u64, len: u64) -> Result<&'a str, SysError> {
     if len > 256 {
         return Err(SysError::Invalid);
@@ -494,7 +505,10 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
         }
         Handle::Anon(_) => {
             drop(open);
-            anon_io(fd, |a| a.try_write(bytes))
+            anon_io(fd, |a| {
+                still_user(bytes, false)?;
+                a.try_write(bytes)
+            })
         }
         // (12단계) 리눅스식 소켓
         Handle::Socket(sock) => {
@@ -506,7 +520,10 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
         Handle::Tcp { conn } => {
             let mut done = 0;
             while done < bytes.len() {
-                done += net::wait_cond_mask(u64::MAX, net::key_bit(conn.id), || tcp::send(&conn, &bytes[done..]))?;
+                done += net::wait_cond_mask(u64::MAX, net::key_bit(conn.id), || match still_user(&bytes[done..], false) {
+                    Ok(()) => tcp::send(&conn, &bytes[done..]),
+                    Err(e) => Some(Err(e)),
+                })?;
             }
             Ok(done as u64)
         }
@@ -560,7 +577,10 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
         // (34단계) timerfd, signalfd, inotify
         Handle::Anon(_) => {
             drop(open);
-            anon_io(fd, |a| a.try_read(buf))
+            anon_io(fd, |a| {
+                still_user(buf, true)?;
+                a.try_read(buf)
+            })
         }
         Handle::Dir { .. } => Err(SysError::IsDir),
         Handle::Null => Ok(0),
@@ -570,12 +590,17 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             crate::socket::recv(&sock, buf, 0, nonblock).map(|r| r.0)
         }
         // (6단계) TCP: 데이터가 올 때까지 기다려요. 상대가 끊으면 0(파일 끝처럼).
-        Handle::Tcp { conn } => net::wait_cond_mask(u64::MAX, net::key_bit(conn.id), || tcp::recv(&conn, buf)).map(|n| n as u64),
+        Handle::Tcp { conn } => net::wait_cond_mask(u64::MAX, net::key_bit(conn.id), || match still_user(buf, true) {
+            Ok(()) => tcp::recv(&conn, buf),
+            Err(e) => Some(Err(e)),
+        })
+        .map(|n| n as u64),
         // (6단계) UDP를 read로 읽으면 다음 데이터그램의 내용만 줘요(보낸 곳은 버려요).
-        Handle::Udp { id } => net::wait_until(u64::MAX, |stack| udp::take(stack, id)).map(|d| {
+        Handle::Udp { id } => net::wait_until(u64::MAX, |stack| udp::take(stack, id)).and_then(|d| {
+            still_user(buf, true)?;
             let n = d.data.len().min(buf.len());
             buf[..n].copy_from_slice(&d.data[..n]);
-            n as u64
+            Ok(n as u64)
         }),
     }
 }
@@ -1057,6 +1082,7 @@ pub(crate) fn pipe_read(fd: u64, buf: &mut [u8]) -> SysResult {
             _ if nonblocking(fd) => return Err(SysError::Again),
             _ => scheduler::wait_for_pipe(id, seq),
         }
+        still_user(buf, true)?;
     }
 }
 
@@ -1080,6 +1106,7 @@ pub(crate) fn eventfd_read(fd: u64, buf: &mut [u8]) -> SysResult {
             _ if nonblocking(fd) => return Err(SysError::Again),
             _ => scheduler::wait_for_pipe(id, seq),
         }
+        still_user(buf, true)?;
     }
 }
 
@@ -1140,7 +1167,12 @@ pub(crate) fn pipe_write(fd: u64, bytes: &[u8]) -> SysResult {
             Progress::WouldBlock if scheduler::signal_pending() || nonblocking(fd) => {
                 return if done > 0 { Ok(done as u64) } else if nonblocking(fd) { Err(SysError::Again) } else { Err(SysError::Interrupted) };
             }
-            Progress::WouldBlock => scheduler::wait_for_pipe(id, seq),
+            Progress::WouldBlock => {
+                scheduler::wait_for_pipe(id, seq);
+                if let Err(e) = still_user(&bytes[done..], false) {
+                    return if done > 0 { Ok(done as u64) } else { Err(e) };
+                }
+            }
             Progress::Broken => {
                 // (12단계) SIGPIPE를 보내요. 기본 동작이면 여기서 끝나고(돌아오지 않아요),
                 // 무시하거나 처리 함수가 있으면 EPIPE 오류를 받아요(처리 함수는 돌아갈 때 불려요).
@@ -1558,6 +1590,7 @@ fn sys_ping(ip: u64, seq: u64, timeout_ms: u64, out: u64) -> SysResult {
     }
     match result? {
         net::icmp::PingResult::Reply { rtt_us, ttl, bytes } => {
+            still_user(buf, true)?;
             let reply = PingReply { rtt_us, ttl: ttl as u32, bytes: bytes as u32 };
             unsafe { (buf.as_mut_ptr() as *mut PingReply).write_unaligned(reply) };
             Ok(0)
@@ -1608,9 +1641,11 @@ fn sys_udp_recv(fd: u64, ptr: u64, len: u64, timeout_ms: u64, from_out: u64) -> 
         check_user(from_out, 8, true)?;
     }
     let d = net::wait_until(net::deadline_from_ms(timeout_ms), |s| udp::take(s, id))?;
+    still_user(buf, true)?;
     let n = d.data.len().min(buf.len());
     buf[..n].copy_from_slice(&d.data[..n]);
     if from_out != 0 {
+        check_user(from_out, 8, true)?;
         let addr = ((wire::ip_to_u32(wire::v4_of(&d.from).unwrap_or(wire::ZERO_IP)) as u64) << 16) | d.from_port as u64;
         unsafe { (from_out as *mut u64).write_unaligned(addr) };
     }

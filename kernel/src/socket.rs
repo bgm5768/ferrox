@@ -808,7 +808,10 @@ pub fn send(sock: &Socket, bytes: &[u8], flags: u64, nonblock: bool, to: Option<
             }
             let mut done = 0;
             while done < bytes.len() {
-                match twait(nonblock, timeout, conn.id, || tcp::send(&conn, &bytes[done..])) {
+                match twait(nonblock, timeout, conn.id, || match syscall::still_user(&bytes[done..], false) {
+                    Ok(()) => tcp::send(&conn, &bytes[done..]),
+                    Err(e) => Some(Err(e)),
+                }) {
                     Ok(n) => done += n,
                     Err(_) if done > 0 => break,
                     Err(SysError::NotConnected | SysError::Pipe) => return broken(nosignal),
@@ -851,6 +854,7 @@ fn recv_hop(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
                 let (from, data) = wait(nonblock, timeout, |s| net::icmp::raw_take(s, id, peek).map(Ok))?;
                 (wire::mapped(from), 0, data)
             };
+            syscall::still_user(buf, true)?;
             let n = data.len().min(buf.len());
             buf[..n].copy_from_slice(&data[..n]);
             let len = if flags & MSG_TRUNC != 0 { data.len() } else { n };
@@ -865,6 +869,7 @@ fn recv_hop(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
                     if peek { i.nl_queue.front().cloned() } else { i.nl_queue.pop_front() }
                 };
                 if let Some(data) = got {
+                    syscall::still_user(buf, true)?;
                     let n = data.len().min(buf.len());
                     buf[..n].copy_from_slice(&data[..n]);
                     let len = if flags & MSG_TRUNC != 0 { data.len() } else { n };
@@ -897,6 +902,7 @@ fn recv_hop(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
                         continue;
                     }
                 }
+                syscall::still_user(buf, true)?;
                 let n = d.data.len().min(buf.len());
                 buf[..n].copy_from_slice(&d.data[..n]);
                 let len = if flags & MSG_TRUNC != 0 { d.data.len() } else { n };
@@ -928,7 +934,11 @@ fn recv_hop(sock: &Socket, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
             }
             let mut done = 0;
             loop {
-                let r = twait(nonblock, timeout, conn.id, || if peek { tcp::peek(&conn, &mut buf[done..]) } else { tcp::recv(&conn, &mut buf[done..]) });
+                let r = twait(nonblock, timeout, conn.id, || match syscall::still_user(&buf[done..], true) {
+                    Ok(()) if peek => tcp::peek(&conn, &mut buf[done..]),
+                    Ok(()) => tcp::recv(&conn, &mut buf[done..]),
+                    Err(e) => Some(Err(e)),
+                });
                 match r {
                     Ok(0) => break,
                     Ok(n) => {

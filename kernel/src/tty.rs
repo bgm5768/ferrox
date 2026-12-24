@@ -347,6 +347,7 @@ impl Terminal {
                     return Err(SysError::Interrupted);
                 }
                 scheduler::sleep(1);
+                crate::syscall::still_user(buf, true)?;
                 continue;
             }
             if scheduler::signal_pending() {
@@ -359,6 +360,7 @@ impl Terminal {
             }
             // 자는 사이에 뒤쪽으로 밀려났을 수도 있어요.
             self.job_check(scheduler::SIGTTIN)?;
+            crate::syscall::still_user(buf, true)?;
         }
     }
 
@@ -443,6 +445,7 @@ impl Terminal {
                 return Err(if nonblock { SysError::Again } else { SysError::Interrupted });
             }
             scheduler::wait_for_pipe(self.id, seq);
+            crate::syscall::still_user(data, false)?;
         }
         Ok(bytes.len() as u64)
     }
@@ -478,6 +481,7 @@ impl Terminal {
                 return Err(SysError::Interrupted);
             }
             scheduler::wait_for_pipe(self.id, seq);
+            crate::syscall::still_user(buf, true)?;
         }
     }
 
