@@ -947,8 +947,9 @@ pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
         2 => {
             s.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
             let mut n = 0;
-            for (id, port, _) in tcp::listeners().into_iter().filter(|l| l.2 == tcp::Fam::V4) {
-                let _ = writeln!(s, "{:4}: 00000000:{:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {}", n, port, id);
+            for (id, port, _, lip) in tcp::listeners().into_iter().filter(|l| l.2 == tcp::Fam::V4) {
+                let lip = hex_ip(wire::v4_of(&lip).unwrap_or(ZERO_IP));
+                let _ = writeln!(s, "{:4}: {}:{:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {}", n, lip, port, id);
                 n += 1;
             }
             for (lip, lp, rip, rp, st, rx, id) in tcp_conn_lines(false) {
@@ -963,10 +964,11 @@ pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
         }
         3 => {
             s.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
-            let list: alloc::vec::Vec<(u32, u16, u64)> =
-                with_stack(|st| st.udp.sockets.iter().filter(|x| x.fam == tcp::Fam::V4).map(|x| (x.id, x.port, x.dropped)).collect()).unwrap_or_default();
-            for (n, (id, port, dropped)) in list.into_iter().enumerate() {
-                let _ = writeln!(s, "{:4}: 00000000:{:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 {} 2 0000000000000000 {}", n, port, id, dropped);
+            let list: alloc::vec::Vec<(u32, u16, u64, wire::Addr)> =
+                with_stack(|st| st.udp.sockets.iter().filter(|x| x.fam == tcp::Fam::V4).map(|x| (x.id, x.port, x.dropped, x.addr)).collect()).unwrap_or_default();
+            for (n, (id, port, dropped, lip)) in list.into_iter().enumerate() {
+                let lip = hex_ip(wire::v4_of(&lip).unwrap_or(ZERO_IP));
+                let _ = writeln!(s, "{:4}: {}:{:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 {} 2 0000000000000000 {}", n, lip, port, id, dropped);
             }
         }
         4 => {
@@ -986,8 +988,8 @@ pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
             s.push_str("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
             let z = hex_ip6(&wire::V6_ANY);
             let mut n = 0;
-            for (id, port, _) in tcp::listeners().into_iter().filter(|l| l.2 != tcp::Fam::V4) {
-                let _ = writeln!(s, "{:4}: {}:{:04X} {}:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {}", n, z, port, z, id);
+            for (id, port, _, lip) in tcp::listeners().into_iter().filter(|l| l.2 != tcp::Fam::V4) {
+                let _ = writeln!(s, "{:4}: {}:{:04X} {}:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {}", n, hex_ip6(&lip), port, z, id);
                 n += 1;
             }
             for (lip, lp, rip, rp, st, rx, id) in tcp_conn_lines(true) {
@@ -1002,16 +1004,16 @@ pub fn proc_text(kind: u16, s: &mut alloc::string::String) {
         7 | 9 => {
             s.push_str("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
             let z = hex_ip6(&wire::V6_ANY);
-            let list: alloc::vec::Vec<(u32, u16)> = with_stack(|st| {
+            let list: alloc::vec::Vec<(u32, u16, wire::Addr)> = with_stack(|st| {
                 if kind == 7 {
-                    st.udp.sockets.iter().filter(|x| x.fam != tcp::Fam::V4).map(|x| (x.id, x.port)).collect()
+                    st.udp.sockets.iter().filter(|x| x.fam != tcp::Fam::V4).map(|x| (x.id, x.port, x.addr)).collect()
                 } else {
-                    st.icmp.raw6.iter().map(|r| (r.id, 58)).collect()
+                    st.icmp.raw6.iter().map(|r| (r.id, 58, wire::V6_ANY)).collect()
                 }
             })
             .unwrap_or_default();
-            for (n, (id, port)) in list.into_iter().enumerate() {
-                let _ = writeln!(s, "{:4}: {}:{:04X} {}:0000 07 00000000:00000000 00:00000000 00000000     0        0 {} 2 0000000000000000 0", n, z, port, z, id);
+            for (n, (id, port, lip)) in list.into_iter().enumerate() {
+                let _ = writeln!(s, "{:4}: {}:{:04X} {}:0000 07 00000000:00000000 00:00000000 00000000     0        0 {} 2 0000000000000000 0", n, hex_ip6(&lip), port, z, id);
             }
         }
         // (35단계) /proc/net/if_inet6, /proc/net/ipv6_route

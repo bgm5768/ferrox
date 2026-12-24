@@ -171,6 +171,11 @@ pub fn is_unspecified(a: &Addr) -> bool {
     *a == V6_ANY || *a == mapped(ZERO_IP)
 }
 
+/// (42단계) bound에 묶은 소켓이 dst로 온 것을 받나요? 주소 없이 묶었으면(0.0.0.0, ::) 다 받아요.
+pub fn bound_to(bound: &Addr, dst: &Addr) -> bool {
+    is_unspecified(bound) || bound == dst
+}
+
 pub fn is_multicast6(a: &Ip6) -> bool {
     a[0] == 0xff
 }

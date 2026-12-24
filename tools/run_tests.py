@@ -2300,7 +2300,9 @@ def stage38_main(m, check, host_port=None):
     check("policy: the sandboxed web and www services still answer", "hello from my_os" in out and out.strip().endswith("1"), out)
     m.run("echo top > /root/s38; chmod 600 /root/s38; ln -sf /root/s38 /tmp/l38; rm -f /tmp/h38 /tmp/w38")
     out = m.run("sandbox -n t38 -r /etc -x /bin -x /usr/bin -x /lib -w /tmp -- /bin/sh -c 'cat /etc/hostname; echo w > /tmp/w38 && cat /tmp/w38;"
-                " echo x > /etc/x38; ls /root; cat /tmp/l38; ln /root/s38 /tmp/h38; cat /proc/self/policy'; tail -n 30 /proc/audit") or ""
+                " echo x > /etc/x38; ls /root; cat /tmp/l38; ln /root/s38 /tmp/h38; cat /proc/self/policy';"
+                # (42단계) 기록은 필요한 줄만 파일에 모았다가 찍어요. 길게 찍으면 커널 메시지가 줄 가운데에 끼어 못 읽을 때가 있었어요.
+                " grep t38 /proc/audit > /tmp/a38; sleep 1; cat /tmp/a38") or ""
     lines = audit_lines(out)
     check("policy: allowed reads and writes work; writing outside, reading /root, a symlink and a hard link to a root-only file are refused",
           "ferrox\nw\n" in out and "can't create /etc/x38: Permission denied" in out and "cannot open directory '/root': Permission denied" in out
@@ -2902,6 +2904,44 @@ def stage42_main(m, check):
               words[1:3] == ["0", "0"], out)
 
 
+def stage42_user(m, check):
+    """(42단계) 사용자처럼 써 보다가 찾아서 고친 것들."""
+    full = "full" in (m.run("cat /etc/ferrox/edition") or "")
+    out = m.run("cd /tmp; echo A > ua; echo B > ub; cp ua ub && cat ub; echo C > ua; mv ua ub && cat ub; "
+                "ln -sf /etc/passwd ub && readlink ub; rm -f ub; cd /") or ""
+    check("user (42): cp, mv and ln -sf replace an existing file", out.split() == ["A", "C", "/etc/passwd"], out)
+    out = m.run("echo x > /tmp/uf; mv /tmp/uf /tmp/un/ 2>/dev/null || echo mv-refused; ls /tmp/uf; touch /tmp/unew/ 2>/dev/null; "
+                "ls /tmp/un /tmp/unew 2>/dev/null | wc -l; mkdir /tmp/ud; mv /tmp/ud /tmp/ue/ && ls -d /tmp/ue; rm -rf /tmp/uf /tmp/ue") or ""
+    check("user (42): a trailing slash means a directory (mv file new/ and touch new/ are refused, mv dir new/ works)",
+          out.split() == ["mv-refused", "/tmp/uf", "0", "/tmp/ue"], out)
+    out = m.run("httpd -f -p 127.0.0.1:9042 -h /www & sleep 1; wget -q -O - http://127.0.0.1:9042/ | grep -c Hello; "
+                "wget -q -T 5 -O - http://10.0.2.15:9042/ 2>&1 | head -n 1; netstat -ltn | grep 9042; kill $!; wait 2>/dev/null") or ""
+    check("user (42): a server bound to 127.0.0.1 answers there and refuses connections to the eth0 address",
+          "\n1\n" in "\n" + out and "refused" in out and "127.0.0.1:9042" in out, out)
+    if full:
+        out = m.run("python3 -c \"import socket as s; a=s.socket(2,2); a.bind(('127.0.0.1',0)); p=a.getsockname()[1]; a.settimeout(1); b=s.socket(2,2); "
+                    "b.sendto(b'far',('10.0.2.15',p)); b.sendto(b'near',('127.0.0.1',p)); print(a.recv(9))\"", 60) or ""
+        check("user (42): the same for UDP", "b'near'" in out, out)
+    out = m.run("su user -c 'svc stop cron; svc | grep ^cron'; svc restart cron; sleep 3; svc | grep ^cron") or ""
+    check("user (42): svc lets everyone look but only root stop or restart services",
+          "error: only root may do that" in out and "ok: restarting cron" in out and len(re.findall(r"^cron\s+running", out, re.M)) == 2, out)
+    out = m.run("echo q | cat /dev/stdin; echo q | { [ -p /dev/stdin ] && echo pipe; }; echo abc | wc -c /dev/stdin; echo to-err 2>&1 >/dev/stderr") or ""
+    check("user (42): /dev/stdin and /dev/stderr work when they are pipes",
+          out.split() == ["q", "pipe", "4", "/dev/stdin", "to-err"], out)
+    if full:
+        out = m.run("bash -c 'diff <(seq 3) <(seq 4); cat <(echo sub)'") or ""
+        check("user (42): bash process substitution: diff <(seq 3) <(seq 4)", "+4" in out.split() and out.split()[-1:] == ["sub"] and "No such" not in out, out)
+    out = m.run("exec 3>/tmp/uf; echo hi >&3; cat /proc/self/fd/3; exec 3</tmp/uf; cat /dev/fd/3 /dev/fd/3; rm /tmp/uf; cat /proc/self/fd/3; exec 3<&-; "
+                "echo hello > /tmp/uf; exec 3<>/tmp/uf; echo x > /proc/self/fd/3; exec 3>&-; cat /tmp/uf; "
+                "chmod 444 /tmp/uf; su user -c 'exec 3</tmp/uf; echo bad > /proc/self/fd/3' 2>/dev/null; cat /tmp/uf; rm -f /tmp/uf") or ""
+    check("user (42): opening /proc/self/fd/N opens the file afresh (own position, own permissions, O_TRUNC, deleted files)",
+          out.split() == ["hi", "hi", "hi", "hi", "x", "x"], out)
+    out = m.run(". /etc/os-release; echo $ID $VERSION_ID; uname -r | cut -d. -f1; head -n 1 /etc/issue; echo \"$PS1\"") or ""
+    want = out.split("\n")
+    check("user (42): /etc/os-release matches uname, the login screen shows the running version, the prompt follows su",
+          len(want) > 3 and want[0] == "ferrox " + want[1] and want[2].startswith("Ferrox \\r") and want[3].endswith("\\$ "), out)
+
+
 def stage42_tests(check, profiles):
     """(42단계) xz로 압축한 램디스크를 커널이 풀어요(microvm), PC용 ISO가 BIOS와 UEFI로 켜져요."""
     r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "test_xz.py")], cwd=ROOT,
@@ -3142,6 +3182,7 @@ def core_main(mode):
         out = m.run("free -m | head -n 2") or ""
         print("        (core, %s: %s)" % (mode, " ".join(out.split())))
         stage42_main(m, check)
+        stage42_user(m, check)
 
         # ---- 패키지로 받기 ----
         m.run("pkg repo 10.0.2.2 %d" % ports["ports"])
@@ -3517,6 +3558,7 @@ def main():
         stage38_main(m, check, ports.get("repo"))
         stage41_main(m, check)
         stage42_main(m, check)
+        stage42_user(m, check)
         secfix_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------

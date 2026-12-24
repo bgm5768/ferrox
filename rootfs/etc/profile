@@ -15,12 +15,8 @@ else
     export HISTFILE=$HOME/.ash_history
 fi
 export HISTSIZE=500
-if [ "$(id -u)" = 0 ]; then
-    PS1='\u@\h:\w# '
-else
-    PS1='\u@\h:\w$ '
-fi
-export PS1
+# (42단계) \$는 root면 #, 아니면 $예요. su로 사용자가 바뀌어도 맞아요.
+export PS1='\u@\h:\w\$ '
 alias ll='ls -alF'
 alias la='ls -A'
 alias l='ls -CF'

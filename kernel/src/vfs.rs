@@ -684,6 +684,19 @@ pub fn walk(path: &str, follow_last: bool) -> Result<Walked, SysError> {
 }
 
 pub fn walk_as(path: &str, follow_last: bool, c: &Cred) -> Result<Walked, SysError> {
+    walk_inner(path, follow_last, c, false)
+}
+
+/// (42단계) path를 끝까지 따라가면 /proc/<pid>/fd/<n>인가요? (/dev/stdin, /dev/fd/62, /proc/self/fd/3 ...)
+/// 이 링크는 글자(경로)가 아니라 열린 파일 자체를 가리켜요. 파이프나 이미 지운 파일은 경로가 없으니까요.
+pub fn magic_fd(path: &str) -> Option<(u64, usize)> {
+    match walk_inner(path, true, &cred(), true).ok()?.id {
+        FileId::Proc(p) => crate::procfs::fd_target(p).map(|(pid, _, fd)| (pid, fd)),
+        _ => None,
+    }
+}
+
+fn walk_inner(path: &str, follow_last: bool, c: &Cred, stop_at_fd: bool) -> Result<Walked, SysError> {
     if path.is_empty() {
         return Err(SysError::NotFound);
     }
@@ -721,6 +734,19 @@ pub fn walk_as(path: &str, follow_last: bool, c: &Cred) -> Result<Walked, SysErr
             links += 1;
             if links > MAX_LINKS {
                 return Err(SysError::Loop);
+            }
+            if let FileId::Proc(p) = child {
+                if let Some((pid, _, fd)) = crate::procfs::fd_target(p) {
+                    if stop_at_fd && last {
+                        stack.push(child);
+                        continue;
+                    }
+                    // (42단계) 보통 파일이면 그 파일로 바로 가요. 이름을 바꿨거나 지운 파일도 맞게 찾아요.
+                    if let Some(id) = crate::linuxfs::fd_link_file(pid, fd)? {
+                        stack.push(id);
+                        continue;
+                    }
+                }
             }
             let target = readlink_id(child)?;
             if target.starts_with('/') {

@@ -162,10 +162,22 @@ pub fn handle_meta(h: &Handle) -> Result<Meta, SysError> {
     }
 }
 
+/// 경로의 stat. (42단계) /dev/stdin이나 /dev/fd/62가 파이프·소켓이면 그 열린 번호의 stat이에요.
+fn meta_at(path: &str, follow: bool, c: &vfs::Cred) -> Result<Meta, SysError> {
+    match vfs::walk_as(path, follow, c) {
+        Ok(w) => vfs::meta(w.id),
+        Err(SysError::NotFound) if follow => {
+            let (pid, fd) = vfs::magic_fd(path).ok_or(SysError::NotFound)?;
+            may_borrow(pid)?;
+            handle_meta(&borrow_fd(pid, fd).ok_or(SysError::NotFound)?.handle)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn sys_stat(path: u64, out: u64, follow: bool) -> SysResult {
     let p = path_at(AT_FDCWD, path)?;
-    let id = vfs::walk(&p, follow)?.id;
-    write_user(out, &stat_bytes(&vfs::meta(id)?))?;
+    write_user(out, &stat_bytes(&meta_at(&p, follow, &vfs::cred())?))?;
     Ok(0)
 }
 
@@ -184,8 +196,7 @@ pub fn sys_newfstatat(dirfd: i64, ptr: u64, out: u64, flags: u64) -> SysResult {
         return sys_fstat(dirfd as u64, out);
     }
     let p = path_at(dirfd, ptr)?;
-    let id = vfs::walk(&p, flags & AT_SYMLINK_NOFOLLOW == 0)?.id;
-    write_user(out, &stat_bytes(&vfs::meta(id)?))?;
+    write_user(out, &stat_bytes(&meta_at(&p, flags & AT_SYMLINK_NOFOLLOW == 0, &vfs::cred())?))?;
     Ok(0)
 }
 
@@ -195,7 +206,7 @@ pub fn sys_statx(dirfd: i64, ptr: u64, flags: u64, _mask: u64, out: u64) -> SysR
         if dirfd == AT_FDCWD { vfs::meta(fd_id(dirfd)?)? } else { handle_meta(&syscall::handle(dirfd as u64)?)? }
     } else {
         let p = path_at(dirfd, ptr)?;
-        vfs::meta(vfs::walk(&p, flags & AT_SYMLINK_NOFOLLOW == 0)?.id)?
+        meta_at(&p, flags & AT_SYMLINK_NOFOLLOW == 0, &vfs::cred())?
     };
     let mut b = [0u8; 256];
     b[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
@@ -324,39 +335,70 @@ fn may_borrow(pid: u64) -> Result<(), SysError> {
     Ok(())
 }
 
+/// (42단계) /proc/<pid>/fd/<n> 링크가 보통 파일을 가리키면 그 파일. 다른 것(폴더, 파이프, 장치)이면 None이고,
+/// 그때는 링크의 글자(경로)를 따라가요.
+pub(crate) fn fd_link_file(pid: u64, fd: usize) -> Result<Option<FileId>, SysError> {
+    may_borrow(pid)?;
+    let open = borrow_fd(pid, fd).ok_or(SysError::NotFound)?;
+    let Handle::File { file, .. } = &open.handle else { return Ok(None) };
+    if open.path_only() || (crate::policy::active() && !still_at(&open.path, *file)) {
+        return Ok(None); // 정책은 경로로 검사하니, 경로와 파일이 어긋나면 바로 가지 않아요.
+    }
+    Ok(Some(*file))
+}
+
+/// 그 경로에 아직 그 파일이 있나요?
+fn still_at(path: &str, file: FileId) -> bool {
+    !path.starts_with("/proc/") && vfs::walk(path, true).is_ok_and(|w| w.id == file)
+}
+
 pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
     open_abs(path_at(dirfd, ptr)?, flags, mode)
 }
 
 /// 절대 경로 path를 열어요.
 pub(crate) fn open_abs(path: String, flags: u64, mode: u64) -> SysResult {
+    // /proc/<pid>/fd/<n>과 그리로 가는 링크(/dev/stdin, /dev/fd/62): 그 번호가 가리키는 것을 열어요.
+    // (42단계) 보통 파일과 폴더는 리눅스처럼 처음부터 새로 열어요(읽는 자리도 권한도 따로). 파이프, 소켓, 터미널은 그대로 나눠 가져요.
+    if let Some((pid, fd)) = (flags & O_NOFOLLOW == 0).then(|| vfs::magic_fd(&path)).flatten() {
+        if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+            return Err(SysError::Exists);
+        }
+        // (38단계) 남의 열린 파일을 가져가는 길이에요. 같은 사용자(또는 root)여야 하고, 정책 안이면 같은 세션이어야 해요.
+        may_borrow(pid)?;
+        let open = borrow_fd(pid, fd).ok_or(SysError::NotFound)?;
+        // (48단계) O_PATH 번호는 내용을 볼 권한을 아직 안 물었어요. 그 경로를 처음부터 다시 열어요.
+        if open.path_only() {
+            let p = open.path.clone();
+            drop(open);
+            let magic = vfs::walk(&p, false).is_ok_and(|w| matches!(w.id, FileId::Proc(q) if crate::procfs::fd_target(q).is_some()));
+            return if magic || p.is_empty() { Err(SysError::Loop) } else { open_abs(p, flags, mode) };
+        }
+        if let Handle::File { file, .. } | Handle::Dir { file, .. } = &open.handle {
+            let file = *file;
+            let kind = vfs::meta(file)?.mode & S_IFMT;
+            // 정책 안에서는 경로로 검사하니, 열 때의 경로에 아직 그 파일이 있을 때만 새로 열어요.
+            if (kind == S_IFREG || kind == S_IFDIR) && (!crate::policy::active() || still_at(&open.path, file)) {
+                // open을 끝까지 쥐고 있어서, 지운 파일도 여는 동안 사라지지 않아요.
+                return open_file(open.path.clone(), Some(file), flags, mode);
+            }
+        }
+        let fd = syscall::alloc_fd(open)?;
+        if flags & O_CLOEXEC != 0 {
+            crate::linux::set_cloexec(fd, true);
+        }
+        return Ok(fd);
+    }
+
+    open_file(path, None, flags, mode)
+}
+
+/// 경로를 풀고(known이 있으면 이미 찾은 그 파일로) 권한을 보고 새 번호로 열어요.
+fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysResult {
     let acc = flags & O_ACCMODE;
     let writable = acc == O_WRONLY || acc == O_RDWR;
     let readable = acc != O_WRONLY;
-
-    // /proc/<pid>/fd/<n>: 링크를 따라가지 않고 그 열린 파일을 그대로 나눠 가져요(파이프도 열 수 있어요).
-    if let Ok(w) = vfs::walk(&path, false) {
-        if let FileId::Proc(p) = w.id {
-            if let Some((pid, _, fd)) = crate::procfs::fd_target(p) {
-                // (38단계) 남의 열린 파일을 가져가는 길이에요. 같은 사용자(또는 root)여야 하고, 정책 안이면 같은 세션이어야 해요.
-                may_borrow(pid)?;
-                let open = borrow_fd(pid, fd).ok_or(SysError::NotFound)?;
-                // (48단계) O_PATH 번호는 내용을 볼 권한을 아직 안 물었어요. 그 경로를 처음부터 다시 열어요.
-                if open.path_only() {
-                    let p = open.path.clone();
-                    drop(open);
-                    let magic = vfs::walk(&p, false).is_ok_and(|w| matches!(w.id, FileId::Proc(q) if crate::procfs::fd_target(q).is_some()));
-                    return if magic || p.is_empty() { Err(SysError::Loop) } else { open_abs(p, flags, mode) };
-                }
-                let fd = syscall::alloc_fd(open)?;
-                if flags & O_CLOEXEC != 0 {
-                    crate::linux::set_cloexec(fd, true);
-                }
-                return Ok(fd);
-            }
-        }
-    }
-
+    let slash = path.len() > 1 && path.ends_with('/');
     let follow = flags & O_NOFOLLOW == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0);
     // (38단계) 정책: O_PATH가 아니면 읽기·쓰기를 진짜 경로로 검사해요. 그 경로를 열린 파일에 적어 둬요(mmap 실행 검사).
     let canon = if flags & O_PATH != 0 {
@@ -371,9 +413,10 @@ pub(crate) fn open_abs(path: String, flags: u64, mode: u64) -> SysResult {
     };
     let path = canon.unwrap_or(path);
     let mut created = false;
-    let file = match vfs::walk(&path, follow) {
+    let file = match known.map_or_else(|| vfs::walk(&path, follow), |id| Ok(vfs::Walked { id })) {
         Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(SysError::Exists),
         Ok(w) => w.id,
+        Err(SysError::NotFound) if flags & O_CREAT != 0 && slash => return Err(SysError::IsDir), // (42단계) touch new/
         Err(SysError::NotFound) if flags & O_CREAT != 0 => {
             created = true;
             match vfs::create(path.trim_end_matches('/'), (mode as u32) & 0o7777) {
@@ -388,6 +431,10 @@ pub(crate) fn open_abs(path: String, flags: u64, mode: u64) -> SysResult {
     let m = vfs::meta(file)?;
     if m.is_link() {
         return Err(SysError::Loop); // O_NOFOLLOW인데 링크
+    }
+    // (42단계) O_PATH일 때도 봐요. coreutils의 cp·mv·ln이 "대상이 폴더인가요?"를 O_PATH|O_DIRECTORY로 물어요.
+    if flags & O_DIRECTORY != 0 && !m.is_dir() {
+        return Err(SysError::NotDir);
     }
     if flags & O_PATH != 0 {
         let h = if m.is_dir() { Handle::Dir { file, path: vfs::canonical(&path)? } } else { Handle::File { file, writable: false } };
@@ -406,9 +453,6 @@ pub(crate) fn open_abs(path: String, flags: u64, mode: u64) -> SysResult {
         if !vfs::permitted(&m, &c, want) {
             return Err(SysError::Access);
         }
-    }
-    if flags & O_DIRECTORY != 0 && !m.is_dir() {
-        return Err(SysError::NotDir);
     }
     let handle = match m.mode & S_IFMT {
         S_IFDIR => {
@@ -590,6 +634,10 @@ pub fn sys_renameat(olddir: i64, old: u64, newdir: i64, new: u64, flags: u64) ->
     }
     if flags & !1 != 0 {
         return Err(SysError::Invalid);
+    }
+    // (42단계) 이름 끝의 /는 "폴더예요"라는 뜻이라, 옮기는 것이 폴더가 아니면 안 돼요(mv file new/).
+    if (from.ends_with('/') || to.ends_with('/')) && !vfs::meta(vfs::walk(from.trim_end_matches('/'), false)?.id)?.is_dir() {
+        return Err(SysError::NotDir);
     }
     vfs::rename(from.trim_end_matches('/'), to.trim_end_matches('/')).map(|_| 0)
 }
@@ -783,11 +831,10 @@ pub fn sys_faccessat(dirfd: i64, ptr: u64, mode: u64, flags: u64) -> SysResult {
         c.euid = c.uid;
         c.egid = c.gid;
     }
-    let id = vfs::walk_as(&p, flags & AT_SYMLINK_NOFOLLOW == 0, &c)?.id;
+    let m = meta_at(&p, flags & AT_SYMLINK_NOFOLLOW == 0, &c)?;
     if mode & 7 == 0 {
         return Ok(0);
     }
-    let m = vfs::meta(id)?;
     if vfs::permitted(&m, &c, mode as u32 & 7) { Ok(0) } else { Err(SysError::Access) }
 }
 

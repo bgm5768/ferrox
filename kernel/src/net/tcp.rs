@@ -281,6 +281,8 @@ pub struct ListenCell {
     pub port: u16,
     /// (35단계) 어떤 주소에서 오는 연결을 받나요(IPv4만, IPv6과 IPv4 둘 다, IPv6만)
     pub fam: Fam,
+    /// (42단계) bind한 내 주소. 127.0.0.1에 묶었으면 eth0 주소로 온 연결은 안 받아요(RST).
+    pub addr: Addr,
     q: IrqLock<AcceptQ>,
 }
 
@@ -624,14 +626,14 @@ pub fn error_of(cell: &ConnCell) -> Option<SysError> {
 }
 
 /// (12단계) 포트를 열어 두고 연결을 기다려요(listen). 0이면 빈 포트를 골라요.
-pub fn listen(port: u16, fam: Fam, owner: u64, backlog: usize) -> Result<ListenRef, SysError> {
+pub fn listen(port: u16, fam: Fam, addr: Addr, owner: u64, backlog: usize) -> Result<ListenRef, SysError> {
     let port = if port == 0 { super::with_stack(|s| s.alloc_port()).ok_or(SysError::NoDevice)? } else { port };
     let mut t = TABLE.lock();
     if t.ports.contains_key(&port) || t.listeners.iter().any(|l| l.port == port && l.fam.clashes(fam)) {
         return Err(SysError::AddrInUse);
     }
     let q = AcceptQ { owner, backlog: backlog.clamp(1, 128), ready: VecDeque::new(), accepted_total: 0, closed: false };
-    let l = Arc::new(ListenCell { id: super::alloc_socket_id(), port, fam, q: IrqLock::named(&ACCEPT_CLASS, q) });
+    let l = Arc::new(ListenCell { id: super::alloc_socket_id(), port, fam, addr, q: IrqLock::named(&ACCEPT_CLASS, q) });
     t.listeners.push(l.clone());
     Ok(l)
 }
@@ -745,7 +747,7 @@ pub fn receive(src: Addr, dst: Addr, data: &[u8]) {
             let t = TABLE.lock();
             t.listeners
                 .iter()
-                .filter(|l| l.port == dst_port && l.fam.accepts(&src))
+                .filter(|l| l.port == dst_port && l.fam.accepts(&src) && wire::bound_to(&l.addr, &dst))
                 .min_by_key(|l| l.fam != Fam::V4)
                 .cloned()
         };
@@ -1085,8 +1087,8 @@ pub fn close_orphans() {
 }
 
 /// (19단계) listen 중인 (소켓 번호, 포트) 목록. /proc/net/tcp가 써요.
-pub fn listeners() -> alloc::vec::Vec<(u32, u16, Fam)> {
-    TABLE.lock().listeners.iter().map(|l| (l.id, l.port, l.fam)).collect()
+pub fn listeners() -> alloc::vec::Vec<(u32, u16, Fam, Addr)> {
+    TABLE.lock().listeners.iter().map(|l| (l.id, l.port, l.fam, l.addr)).collect()
 }
 
 /// (35단계) 소켓이 받는 주소 종류

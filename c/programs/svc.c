@@ -1,14 +1,14 @@
 /* 14단계: 서비스 관리자(svd)에게 명령을 보내요.
  *   svc                 (= svc status) 서비스 목록과 상태
  *   svc start 이름  |  svc stop 이름  |  svc restart 이름  |  svc reload (설정 다시 읽기)
- *   svc log 이름        로그(/var/log/이름.log) 끝부분 보기 */
-#include <arpa/inet.h>
-#include <netinet/in.h>
+ *   svc log 이름        로그(/var/log/이름.log) 끝부분 보기
+ * (42단계) start·stop·restart·reload는 root만 할 수 있어요(svd가 보낸 사람을 확인해요). */
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
@@ -44,13 +44,13 @@ int main(int argc, char **argv) {
         cmd[0] = 0;
         for (int i = 1; i < argc; i++) n += snprintf(cmd + n, sizeof cmd - n, "%s%s", i > 1 ? " " : "", argv[i]);
     }
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port = htons(7999);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sendto(s, cmd, strlen(cmd), 0, (struct sockaddr *)&a, sizeof a);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "/run/svd.sock"};
+    if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) {
+        perror("svc: cannot reach svd (is it running?)");
+        return 1;
+    }
+    send(s, cmd, strlen(cmd), MSG_NOSIGNAL);
     struct pollfd p = {.fd = s, .events = POLLIN};
     if (poll(&p, 1, 3000) <= 0) {
         fprintf(stderr, "svc: no answer from svd (is it running?)\n");

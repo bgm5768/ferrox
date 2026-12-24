@@ -42,8 +42,8 @@ static void t_timerfd(void) {
     CHECK("timerfd_create", fd >= 0, "fd %d", fd);
     if (fd < 0) return;
     struct itimerspec its = {{0, 50000000}, {0, 50000000}};
+    long t0 = ms_now(); /* 맞추기 전에 재요. 맞춘 뒤에 재면 그 사이 다른 태스크가 돌았을 때 짧게 나와요. */
     CHECK("timerfd_settime", timerfd_settime(fd, 0, &its, NULL) == 0, "settime");
-    long t0 = ms_now();
     uint64_t n = 0;
     ssize_t r = read(fd, &n, 8);
     long dt = ms_now() - t0;

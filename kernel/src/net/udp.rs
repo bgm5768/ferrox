@@ -28,6 +28,8 @@ pub struct Socket {
     pub port: u16,
     /// (35단계) 어떤 주소에서 온 데이터그램을 받나요
     pub fam: Fam,
+    /// (42단계) bind한 내 주소. 127.0.0.1에 묶었으면 eth0 주소로 온 것은 안 받아요.
+    pub addr: Addr,
     /// 이 소켓을 연 프로세스. 그 프로세스가 끝나면 소켓도 치워요.
     pub owner: u64,
     pub queue: VecDeque<Datagram>,
@@ -60,11 +62,11 @@ impl Udp {
 
 /// 포트를 빌려요. 0이면 빈 임시 포트를 골라 줘요. 커널이 쓰는 68번(DHCP)은 못 빌려요.
 pub fn bind(stack: &mut Stack, port: u16, owner: u64) -> Result<u32, SysError> {
-    bind_fam(stack, port, Fam::V4, owner)
+    bind_fam(stack, port, Fam::V4, wire::V6_ANY, owner)
 }
 
 /// (35단계) 주소 종류까지 정해서 포트를 빌려요(AF_INET6 소켓).
-pub fn bind_fam(stack: &mut Stack, port: u16, fam: Fam, owner: u64) -> Result<u32, SysError> {
+pub fn bind_fam(stack: &mut Stack, port: u16, fam: Fam, addr: Addr, owner: u64) -> Result<u32, SysError> {
     let port = if port == 0 { stack.alloc_port() } else { port };
     if port == dhcp::CLIENT_PORT {
         return Err(SysError::AddrInUse);
@@ -75,7 +77,7 @@ pub fn bind_fam(stack: &mut Stack, port: u16, fam: Fam, owner: u64) -> Result<u3
         return Err(SysError::AddrInUse);
     }
     let id = stack.alloc_socket_id();
-    stack.udp.sockets.push(Socket { id, port, fam, owner, queue: VecDeque::new(), dropped: 0 });
+    stack.udp.sockets.push(Socket { id, port, fam, addr, owner, queue: VecDeque::new(), dropped: 0 });
     Ok(id)
 }
 
@@ -179,7 +181,7 @@ pub fn receive(stack: &mut Stack, src: Addr, dst: Addr, ip_packet: &[u8], data: 
         .udp
         .sockets
         .iter_mut()
-        .filter(|s| s.port == dst_port && s.fam.accepts(&src))
+        .filter(|s| s.port == dst_port && s.fam.accepts(&src) && wire::bound_to(&s.addr, &dst))
         .min_by_key(|s| s.fam != Fam::V4);
     match found {
         Some(socket) => {

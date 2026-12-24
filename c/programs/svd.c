@@ -8,18 +8,17 @@
  *   로그: /var/log/이름.log (프로그램의 표준 출력과 표준 오류), svd 자신은 /var/log/svd.log
  *          64 KiB를 넘으면 이름.log.1로 옮기고 새로 시작해요.
  *   다시 띄우기: 1초, 2초, 4초 ... 최대 30초 기다렸다가. 10초 넘게 잘 돌았으면 다시 1초부터.
- *   조종: 127.0.0.1의 UDP 7999번으로 명령을 받아요(svc 프로그램이 보내요).
+ *   조종: 유닉스 소켓 /run/svd.sock으로 명령을 받아요(svc 프로그램이 보내요).
  *          status | start 이름 | stop 이름 | restart 이름 | reload
+ *          (42단계) 누가 보냈는지 커널에 물어서(SO_PEERCRED) status 말고는 root(또는 svd를 띄운 사용자)만 받아요.
  *   epoll 하나로 조종 소켓을 지켜보고, 0.5초마다 끝난 자식이 있는지 봐요.
  *   (41단계) 커널 명령줄에 ferrox.tz=Asia/Seoul 같은 시간대가 있으면 서비스를 띄우기 전에
  *          /etc/localtime이 /usr/share/zoneinfo/그이름을 가리키게 하고 /etc/timezone에 적어요.
  *
- * 리눅스(내 컴퓨터)에서도 돌아가요: svd -c 설정파일 -l 로그폴더 */
+ * 리눅스(내 컴퓨터)에서도 돌아가요: svd -c 설정파일 -l 로그폴더 -s 소켓경로 */
 #define _GNU_SOURCE
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -28,13 +27,16 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define MAX_SVC 16
 #define MAX_ARGS 16
-#define CONTROL_PORT 7999
+#define CONTROL_PATH "/run/svd.sock"
+#define MAX_CLIENTS 8
+#define CLIENT_SECONDS 3.0   /* 붙어 놓고 말이 없는 손님은 끊어요 */
 #define LOG_LIMIT (64 * 1024)
 
 struct svc {
@@ -54,6 +56,7 @@ struct svc {
 static struct svc svcs[MAX_SVC];
 static int nsvc;
 static const char *log_dir = "/var/log";
+static const char *control_path = CONTROL_PATH;
 static const char *configs[4] = {"/etc/services", "/disk/etc/services"};
 static int nconfigs = 2;
 
@@ -263,12 +266,39 @@ static int status_text(char *out, int cap) {
     return n < cap ? n : cap;
 }
 
-static void control(int sock) {
+/* 조종 소켓에 붙은 손님들 */
+static struct { int fd; double since; } clients[MAX_CLIENTS];
+static int nclients;
+
+static void drop_client(int fd) {
+    for (int i = 0; i < nclients; i++)
+        if (clients[i].fd == fd) clients[i--] = clients[--nclients];
+    close(fd); /* epoll에서도 저절로 빠져요 */
+}
+
+static void greet(int ep, int sock) {
+    int fd = accept4(sock, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0) return;
+    if (nclients == MAX_CLIENTS) { /* 꽉 찼으면 가장 오래된 손님을 보내요 */
+        int old = 0;
+        for (int i = 1; i < nclients; i++)
+            if (clients[i].since < clients[old].since) old = i;
+        drop_client(clients[old].fd);
+    }
+    clients[nclients].fd = fd;
+    clients[nclients++].since = now();
+    struct epoll_event ev = {.events = EPOLLIN, .data.fd = fd};
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+}
+
+/* 명령 하나를 받고 답한 뒤 끊어요. */
+static void control(int fd) {
     char buf[256], reply[2048];
-    struct sockaddr_in from;
-    socklen_t fl = sizeof from;
-    ssize_t got = recvfrom(sock, buf, sizeof buf - 1, 0, (struct sockaddr *)&from, &fl);
+    ssize_t got = recv(fd, buf, sizeof buf - 1, 0);
     if (got <= 0) return;
+    struct ucred who = {.uid = (uid_t)-1};
+    socklen_t wl = sizeof who;
+    int boss = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &wl) == 0 && (who.uid == 0 || who.uid == geteuid());
     buf[got] = 0;
     char *nl = strchr(buf, '\n');
     if (nl) *nl = 0;
@@ -279,6 +309,9 @@ static void control(int sock) {
         n = snprintf(reply, sizeof reply, "error: empty command\n");
     } else if (strcmp(cmd, "status") == 0) {
         n = status_text(reply, sizeof reply);
+    } else if (!boss) {
+        logf_("refused '%s' from uid %d (pid %d)", cmd, (int)who.uid, (int)who.pid);
+        n = snprintf(reply, sizeof reply, "error: only root may do that (try: sudo svc ...)\n");
     } else if (strcmp(cmd, "reload") == 0) {
         load_config();
         for (int i = 0; i < nsvc; i++)
@@ -306,7 +339,7 @@ static void control(int sock) {
     } else {
         n = snprintf(reply, sizeof reply, "error: unknown command %s\n", cmd);
     }
-    sendto(sock, reply, n, 0, (struct sockaddr *)&from, fl);
+    send(fd, reply, n, MSG_NOSIGNAL);
     tick();
 }
 
@@ -354,14 +387,16 @@ static void apply_timezone(void) {
 
 int main(int argc, char **argv) {
     int opt;
-    while ((opt = getopt(argc, argv, "c:l:")) != -1) {
+    while ((opt = getopt(argc, argv, "c:l:s:")) != -1) {
         if (opt == 'c') {
             configs[0] = optarg;
             nconfigs = 1;
         } else if (opt == 'l') {
             log_dir = optarg;
+        } else if (opt == 's') {
+            control_path = optarg;
         } else {
-            fprintf(stderr, "usage: svd [-c config] [-l logdir]\n");
+            fprintf(stderr, "usage: svd [-c config] [-l logdir] [-s socket]\n");
             return 2;
         }
     }
@@ -385,14 +420,18 @@ int main(int argc, char **argv) {
     signal(SIGINT, SIG_IGN);
     if (getuid() == 0) apply_timezone();
 
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port = htons(CONTROL_PORT);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(sock, (struct sockaddr *)&a, sizeof a) < 0) {
-        logf_("cannot listen on 127.0.0.1:%d: %s (is another svd running?)", CONTROL_PORT, strerror(errno));
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", control_path);
+    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (connect(probe, (struct sockaddr *)&a, sizeof a) == 0) {
+        logf_("cannot listen on %s: another svd is running", control_path);
+        return 1;
+    }
+    close(probe);
+    unlink(control_path);
+    int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (bind(sock, (struct sockaddr *)&a, sizeof a) < 0 || chmod(control_path, 0666) < 0 || listen(sock, MAX_CLIENTS) < 0) {
+        logf_("cannot listen on %s: %s", control_path, strerror(errno));
         return 1;
     }
     int ep = epoll_create1(EPOLL_CLOEXEC);
@@ -400,11 +439,20 @@ int main(int argc, char **argv) {
     epoll_ctl(ep, EPOLL_CTL_ADD, sock, &ev);
 
     load_config();
-    logf_("started, %d service(s), control on udp 127.0.0.1:%d", nsvc, CONTROL_PORT);
+    logf_("started, %d service(s), control on %s", nsvc, control_path);
     for (;;) {
         tick();
         struct epoll_event got[4];
         int n = epoll_wait(ep, got, 4, 500);
-        for (int i = 0; i < n; i++) control(sock);
+        for (int i = 0; i < n; i++) {
+            if (got[i].data.fd == sock) {
+                greet(ep, sock);
+                break; /* greet가 손님을 내보냈을 수 있어서, 남은 것은 다음 바퀴에 봐요. */
+            }
+            control(got[i].data.fd);
+            drop_client(got[i].data.fd);
+        }
+        for (int i = nclients - 1; i >= 0; i--)
+            if (now() - clients[i].since > CLIENT_SECONDS) drop_client(clients[i].fd);
     }
 }

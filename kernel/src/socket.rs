@@ -364,7 +364,7 @@ fn ensure_udp(sock: &Socket) -> Result<u32, SysError> {
         return Ok(id);
     }
     let fam = i.fam;
-    let id = stack(|s| udp::bind_fam(s, 0, fam, OWNER))??;
+    let id = stack(|s| udp::bind_fam(s, 0, fam, wire::V6_ANY, OWNER))??;
     i.udp = Some(id);
     i.port = stack(|s| udp::local_port(s, id))?.unwrap_or(0);
     Ok(id)
@@ -530,7 +530,7 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
     match i.kind {
         Kind::Unix => return Err(SysError::OpNotSupp),
         Kind::Dgram => {
-            let id = stack(|s| udp::bind_fam(s, port, fam, OWNER))??;
+            let id = stack(|s| udp::bind_fam(s, port, fam, ip, OWNER))??;
             i.udp = Some(id);
             i.port = stack(|s| udp::local_port(s, id))?.unwrap_or(port);
         }
@@ -577,7 +577,7 @@ pub fn sys_listen(fd: u64, backlog: u64) -> SysResult {
         crate::policy::check_listen(crate::policy::Proto::Tcp, port)?;
         i = sock.inner.lock();
     }
-    let l = tcp::listen(port, i.fam, OWNER, backlog)?;
+    let l = tcp::listen(port, i.fam, i.addr, OWNER, backlog)?;
     let port = l.port;
     i.listener = Some(l);
     i.port = port;
