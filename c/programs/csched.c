@@ -44,6 +44,26 @@ static void work(uint64_t n) {
     sink = x;
 }
 
+/* 짧은 계산을 되풀이하며 "내가 정말 CPU를 받은 시간"을 재요. 한 번 계산하고 시계를 보는 데는 0.1 ms쯤이라,
+ * 두 번 본 시각이 AWAY보다 벌어졌으면 그사이 다른 프로세스가 돌았다는 뜻이에요(시간 조각은 10 ms 단위).
+ * 계산한 양으로 재면 안 돼요: 가상 머신에서는 CPU 하나가 한동안 절반이나 1/3 빠르기로 돌 때가 있어서,
+ * 시간을 똑같이 받은 프로세스끼리도 계산한 양은 몇 배까지 차이 나요. */
+#define STEP 20000
+#define AWAY 0.004
+struct share { double got; uint64_t rounds; };
+static struct share busy_until(double end) {
+    struct share s = {0, 0};
+    double before = now_s();
+    while (before < end) {
+        work(STEP);
+        double now = now_s();
+        if (now - before < AWAY) s.got += now - before;
+        before = now;
+        s.rounds++;
+    }
+    return s;
+}
+
 /* 자식과 주고받기는 파이프로 해요(이 OS는 fork 뒤 MAP_SHARED 익명 메모리를 아직 나눠 쓰지 못해요).
  * "출발" 파이프에서 1바이트를 읽을 때까지 자식은 잠들어 있어요. 그래서 출발도 깨우기 시험이 돼요. */
 static void pipes(int go[2], int res[2]) {
@@ -131,7 +151,7 @@ static void spread(int cpus, int bench) {
         check(many < one * 1.6, "one CPU: a busy process still finishes in about the same time");
 }
 
-/* ---- 2. 공평함: CPU 수의 2배만큼 바쁜 프로세스가 같은 시간 동안 비슷하게 계산해야 해요 ---- */
+/* ---- 2. 공평함: CPU 수의 2배만큼 바쁜 프로세스가 같은 시간 동안 CPU를 비슷하게 받아야 해요 ---- */
 static void fairness(int cpus) {
     int n = cpus * 2;
     if (n > 16) n = 16;
@@ -142,29 +162,27 @@ static void fairness(int cpus) {
         pids[i] = fork();
         if (pids[i] == 0) {
             wait_go(go);
-            /* 모두 같은 1.5초 동안 계산해요(벽시계 기준). 공평하면 세는 수가 비슷해요. */
-            double end = now_s() + 1.5;
-            uint64_t count = 0;
-            while (now_s() < end) {
-                work(20000);
-                count++;
-            }
-            if (write(res[1], &count, sizeof count) != sizeof count) _exit(1);
+            /* 모두 같은 1.5초 동안 계산해요(벽시계 기준). 공평하면 저마다 받은 시간이 비슷해요. */
+            struct share s = busy_until(now_s() + 1.5);
+            if (write(res[1], &s, sizeof s) != sizeof s) _exit(1);
             _exit(0);
         }
     }
     start_all(go, n);
     for (int i = 0; i < n; i++) waitpid(pids[i], NULL, 0);
-    uint64_t lo = UINT64_MAX, hi = 0;
+    double lo = 1e9, hi = 0;
+    uint64_t few = UINT64_MAX, many = 0;
     for (int i = 0; i < n; i++) {
-        uint64_t c;
-        read_full(res[0], &c, sizeof c);
-        if (c < lo) lo = c;
-        if (c > hi) hi = c;
+        struct share s;
+        read_full(res[0], &s, sizeof s);
+        if (s.got < lo) lo = s.got;
+        if (s.got > hi) hi = s.got;
+        if (s.rounds < few) few = s.rounds;
+        if (s.rounds > many) many = s.rounds;
     }
     close(go[0]); close(go[1]); close(res[0]); close(res[1]);
-    printf("  (%d busy processes for 1.5 s: least %llu, most %llu rounds)\n", n, (unsigned long long)lo,
-           (unsigned long long)hi);
+    printf("  (%d busy processes for 1.5 s: CPU time least %.2f s, most %.2f s; least %llu, most %llu rounds)\n", n, lo, hi,
+           (unsigned long long)few, (unsigned long long)many);
     check(lo > 0 && lo * 3 >= hi, "fairness: twice as many busy processes as CPUs all get a fair share");
 }
 
