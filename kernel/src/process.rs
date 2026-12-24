@@ -307,7 +307,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
     crate::policy::check_exec(&resolved, args.argv.first().map(|a| a.as_slice()))?;
     // (19단계) 실행 권한(x 비트)과 setuid/setgid.
     let mut cred = crate::linuxfs::exec_cred(&resolved)?;
-    let exe = vfs::canonical(&resolved).unwrap_or(resolved.clone());
+    // (43단계) 실행 파일도 진짜 경로로 기억해요(/proc/PID/exe를 밖에서 보면 진짜 경로).
+    let exe = vfs::real_path(&vfs::canonical(&resolved).unwrap_or(resolved.clone()));
     let mut file = vfs::read_all(&resolved)?;
     // (11단계) "#!"로 시작하는 스크립트: 첫 줄에 적힌 해석기를 대신 실행하고 스크립트 경로를 인자로 줘요.
     //   #!/bin/lua          ->  /bin/lua 스크립트경로 인자들...

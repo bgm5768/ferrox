@@ -309,7 +309,8 @@ fn audit_before(number: u64, regs: &Registers) -> Option<crate::audit::Pending> 
         (!audit_skip(&p)).then_some(p)
     };
     let fd_path = |fd: u64| -> Option<String> {
-        let p = crate::procfs::describe_fd(&*syscall::file(fd).ok()?);
+        // (43단계) 기록의 경로는 루트 안 기준이에요("root" 칸이 붙어요).
+        let p = crate::procfs::describe_fd_view(&*syscall::file(fd).ok()?);
         (p.starts_with('/') && !audit_skip(&p)).then_some(p)
     };
     let mut f = String::new();
@@ -353,6 +354,11 @@ fn audit_before(number: u64, regs: &Registers) -> Option<crate::audit::Pending> 
         nr::UMOUNT2 => {
             field(&mut f, "path", &lfs::path_at(AT_FDCWD, a).ok()?);
             "umount"
+        }
+        // (43단계) 루트 바꾸기도 적어요. 그 뒤 이 프로세스의 줄에는 "root"가 붙어요(경로가 그 안 기준이라서요).
+        nr::CHROOT => {
+            field(&mut f, "path", &lfs::path_at(AT_FDCWD, a).ok()?);
+            "chroot"
         }
         nr::RMDIR | nr::UNLINK | nr::UNLINKAT => {
             let (dirfd, ptr, flags) = match number {
@@ -567,7 +573,8 @@ fn call(regs: &mut Registers) -> SysResult {
             }
         }
         nr::FCNTL => sys_fcntl(a, b, c),
-        nr::FLOCK => syscall::file(a).map(|_| 0),
+        // (43단계) 진짜 flock: apk가 패키지 목록을 잠가요.
+        nr::FLOCK => crate::flock::sys_flock(a, b),
         nr::GETDENTS64 => lfs::sys_getdents64(a, b, c),
         nr::GETCWD => lfs::sys_getcwd(a, b),
         nr::CHDIR => lfs::sys_chdir(a),
@@ -608,7 +615,8 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::FADVISE64 => Ok(0),
         nr::FALLOCATE => Err(SysError::OpNotSupp),
         nr::SENDFILE => Err(SysError::Invalid), // busybox는 이러면 read/write로 바꿔 복사해요.
-        nr::CHROOT => Err(SysError::Perm),
+        // (43단계) chroot: root만, 정책 밖에서만(linuxfs::sys_chroot)
+        nr::CHROOT => lfs::sys_chroot(a),
         // (32단계) mount, umount2: tmpfs, proc, devtmpfs, bind, 디스크(MyFS), remount ro/rw. root만.
         nr::MOUNT => lfs::sys_mount(a, b, c, d, e),
         nr::UMOUNT2 => lfs::sys_umount2(a, b),
@@ -2293,7 +2301,8 @@ fn sys_execveat(regs: &mut Registers, dirfd: i64, path: u64, argv: u64, envp: u6
         if !matches!(f.handle, Handle::File { .. }) || f.path.is_empty() {
             return Err(SysError::Access);
         }
-        f.path.clone()
+        // (43단계) 열린 파일은 진짜 경로를 기억해요. 루트 밖 파일이면 실행하지 않아요.
+        vfs::view_path(&f.path).ok_or(SysError::Access)?
     } else {
         crate::linuxfs::path_at(dirfd, path)?
     };
@@ -2307,7 +2316,7 @@ fn exec_path(regs: &mut Registers, path: String, argv: u64, envp: u64) -> SysRes
     if argv.is_empty() {
         argv.push(Vec::from(path.as_bytes()));
     }
-    let cwd = scheduler::with_current(|t| t.cwd.clone());
+    let cwd = vfs::cwd();
     let image = process::exec(&cwd, &path, process::Args::from_argv(argv, envp))?;
     syscall::set_new_image(regs, &image);
     crate::sysvipc::exec_dropped(scheduler::current_tgid()); // (34단계) 붙여 둔 SysV 공유 메모리가 떨어져요.

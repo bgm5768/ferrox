@@ -96,6 +96,8 @@ pub mod rank {
     pub const UNIX_NAMES: u8 = 22;
     pub const PIPE: u8 = 25;
     pub const DISK: u8 = 28;
+    /// (43단계) flock 잠금 표. 안에서 힙만 써요.
+    pub const FLOCK: u8 = 29;
     pub const NET: u8 = 30;
     /// (17단계) TCP listen 표와 쓰는 포트 장부
     pub const TCP_LISTEN: u8 = 31;
@@ -134,7 +136,7 @@ pub mod rank {
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 31] {
+pub fn classes() -> [&'static LockClass; 32] {
     [
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
@@ -166,6 +168,7 @@ pub fn classes() -> [&'static LockClass; 31] {
         &crate::fs::FS_CLASS,
         &crate::shm::CACHE_CLASS,
         &crate::eventfd::EVENTFD_CLASS,
+        &crate::flock::FLOCK_CLASS,
         &OTHER,
     ]
 }
