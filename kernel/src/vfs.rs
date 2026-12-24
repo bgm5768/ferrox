@@ -105,6 +105,8 @@ pub struct DirEnt {
     pub ino: u64,
     /// 종류 비트(S_IFDIR 등). 권한 비트는 없어요.
     pub mode: u32,
+    /// 목록에서의 자리표(1부터, 뒤로 갈수록 커요). 다른 이름을 지우거나 더해도 안 바뀌어요. 0이면 readdir이 채워요.
+    pub at: u64,
 }
 
 /// 열린 파일이 가리키는 것
@@ -326,6 +328,8 @@ pub struct Mount {
     /// (48단계) 이 마운트가 보여 주는 tmpfs(그 뿌리 아이노드). bind나 다른 이름 공간의 사본도 같은 값이에요.
     /// 같은 값이 어느 표에도 남지 않을 때 그 tmpfs를 지워요.
     pub sb: Option<usize>,
+    /// (46단계) 이 마운트로 닿은 파일은 setuid·setgid 비트를 보지 않아요.
+    pub nosuid: bool,
 }
 
 /// 처음 마운트 이름 공간의 표
@@ -396,7 +400,7 @@ fn add_mount(at: Option<FileId>, root: FileId, path: &str, fstype: &'static str,
     t.push(Mount { id, parent: if at.is_none() { 1 } else { parent }, at, root, path: String::from(path), fstype, source: String::from(source), ro, tmpfs, bind_root: String::from("/"), sb: match root {
         FileId::Ram(d) if tmpfs => Some(d),
         _ => None,
-    } });
+    }, nosuid: false });
 }
 
 /// 램디스크를 푼 뒤 한 번: 루트(램디스크)와 /proc, /dev를 붙여요.
@@ -449,16 +453,19 @@ fn slot_by_name(name: &str) -> Option<u8> {
 }
 
 /// 칸의 MyFS를 마운트해요(이미 마운트했으면 그대로 써요). 칸의 루트 아이노드를 돌려줘요.
-fn mount_slot(slot: u8, ro: bool) -> Result<(u32, Option<MountInfo>), SysError> {
+fn mount_slot(slot: u8, ro: bool, erase: bool) -> Result<(u32, Option<MountInfo>), SysError> {
     let mut g = DISK.lock();
     let s = g.get_mut(slot as usize).ok_or(SysError::NoDevice)?;
     if let Some(f) = s.fs.as_ref() {
+        if erase {
+            return Err(SysError::Busy);
+        }
         s.mounts += 1;
         return Ok((f.root(), None));
     }
     let raw = s.raw.take().ok_or(SysError::NoDevice)?;
     let read_only_dev = raw.read_only();
-    match DiskFs::mount(raw, ro || read_only_dev) {
+    match DiskFs::mount(raw, ro || read_only_dev, erase) {
         Ok((f, info)) => {
             let root = f.root();
             s.fs = Some(f);
@@ -468,6 +475,9 @@ fn mount_slot(slot: u8, ro: bool) -> Result<(u32, Option<MountInfo>), SysError> 
         }
         Err((e, raw)) => {
             s.raw = raw;
+            if e == SysError::Invalid && !(ro || read_only_dev) {
+                crate::serial_println!("[disk] {}: MyFS도 빈 디스크도 아니라서 건드리지 않았어요(지우고 쓰려면 mount -o format)", s.name);
+            }
             Err(e)
         }
     }
@@ -500,7 +510,7 @@ fn unmount_slot(slot: u8, force: bool) -> Result<(), SysError> {
 /// (MAP_SHARED 공유 메모리와 /run/log 소켓은 램디스크에 있어야 해요).
 pub fn mount_root(dev: &str, ro: bool) -> Result<(String, Option<MountInfo>), SysError> {
     let slot = slot_by_name(dev).ok_or(SysError::NoDevice)?;
-    let (root, info) = mount_slot(slot, ro)?;
+    let (root, info) = mount_slot(slot, ro, false)?;
     let source = alloc::format!("/dev/{}", DISK.lock()[slot as usize].name);
     {
         let mut t = MOUNTS.lock();
@@ -540,13 +550,18 @@ fn boot_lookup(path: &str) -> Result<FileId, SysError> {
     walk_as(path, true, &Cred::root()).map(|w| w.id)
 }
 
-/// 부팅할 때 한 번: 루트로 쓰지 않은 첫 디스크를 /disk에 붙여요(없으면 Err).
-pub fn mount_data_disk() -> Result<(String, u64, MountInfo), SysError> {
-    let slot = {
-        let g = DISK.lock();
-        g.iter().position(|d| d.fs.is_none() && d.raw.is_some()).ok_or(SysError::NotFound)? as u8
-    };
-    let (root, info) = mount_slot(slot, false)?;
+/// 부팅할 때 한 번: 루트로 쓰지 않은 첫 디스크를 /disk에 붙여요(없으면 Err). 다른 것이 든 디스크는 건너뛰고 이름을 foreign에 적어요.
+pub fn mount_data_disk(foreign: &mut Vec<String>) -> Result<(String, u64, MountInfo), SysError> {
+    let free: Vec<(u8, String)> = DISK.lock().iter().enumerate().filter(|(_, d)| d.fs.is_none() && d.raw.is_some()).map(|(i, d)| (i as u8, d.name.clone())).collect();
+    let mut found = Err(SysError::NotFound);
+    for (slot, name) in free {
+        found = mount_slot(slot, false, false).map(|m| (slot, m));
+        match found {
+            Err(SysError::Invalid) => foreign.push(name),
+            _ => break,
+        }
+    }
+    let (slot, (root, info)) = found?;
     let info = info.ok_or(SysError::Busy)?;
     let at = match boot_lookup(MOUNT_POINT) {
         Ok(i) => i,
@@ -591,6 +606,7 @@ pub fn root_id() -> FileId {
 // ---------------------------------------------------------------------------
 
 pub const MS_RDONLY: u64 = 1;
+pub const MS_NOSUID: u64 = 2;
 pub const MS_REMOUNT: u64 = 32;
 pub const MS_BIND: u64 = 4096;
 pub const MS_MOVE: u64 = 8192;
@@ -617,8 +633,27 @@ fn mount_of_path(path: &str) -> Option<Mount> {
         .cloned()
 }
 
+/// (46단계) 이 프로그램은 nosuid 마운트로 닿나요? 어디인지 모르겠으면 그런 마운트가 하나라도 있을 때 그렇다고 봐요.
+pub fn on_nosuid(path: &str) -> bool {
+    if !MOUNTS.lock().iter().any(|m| m.nosuid) {
+        return false;
+    }
+    canonical(path).ok().and_then(|p| mount_of_path(&p)).is_none_or(|m| m.nosuid)
+}
+
 /// mount(2). root만 불러요(linux.rs가 확인). target은 절대 경로.
 pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags: u64, data: &str) -> Result<(), SysError> {
+    let canon = canonical(target)?;
+    mount_inner(source, target, fstype, flags, data)?;
+    // 전파 방식만 바꾸는 부름은 그대로 두고, bind는 원래 마운트의 것을 물려받아요(remount로 바꿔요). 리눅스와 같아요.
+    let keeps = flags & MS_REMOUNT == 0 && (flags & MS_BIND != 0 || flags & MS_PROPAGATION != 0 && fstype.is_none_or(|f| f.is_empty()));
+    if let Some(m) = MOUNTS.lock().iter_mut().rev().find(|m| m.path == canon).filter(|_| !keeps) {
+        m.nosuid = flags & MS_NOSUID != 0;
+    }
+    Ok(())
+}
+
+fn mount_inner(source: Option<&str>, target: &str, fstype: Option<&str>, flags: u64, data: &str) -> Result<(), SysError> {
     let at = lookup(target)?;
     let canon = canonical(target)?;
     let ro = flags & MS_RDONLY != 0 || data.split(',').any(|o| o == "ro");
@@ -668,6 +703,7 @@ pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags:
         if let Some(m) = MOUNTS.lock().last_mut() {
             m.bind_root = if inner.is_empty() { String::from("/") } else { inner };
             m.sb = owner.sb;
+            m.nosuid = owner.nosuid;
         }
         return Ok(());
     }
@@ -716,7 +752,7 @@ pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags:
                     return Err(SysError::Busy);
                 }
             }
-            let (root, _) = mount_slot(slot, ro)?;
+            let (root, _) = mount_slot(slot, ro, data.split(',').any(|o| o == "format"))?;
             let ro = DISK.lock()[slot as usize].ro;
             let name = alloc::format!("/dev/{}", DISK.lock()[slot as usize].name);
             add_mount(Some(at), FileId::Disk(slot, root), &canon, "myfs", &name, ro, false);
@@ -1115,6 +1151,11 @@ pub(crate) fn may_create(dir: FileId, c: &Cred) -> Result<(), SysError> {
     Ok(())
 }
 
+/// 새 이름을 만들 수 있나요? 못 만드는 자리라도 이미 있는 이름이면 EEXIST예요(리눅스와 같아요. busybox mkdir -p는 /home부터 차례로 만들어 봐요).
+fn may_name(dir: FileId, name: &str, c: &Cred) -> Result<(), SysError> {
+    may_create(dir, c).map_err(|e| if lookup_in(dir, name).is_ok() { SysError::Exists } else { e })
+}
+
 /// 새 아이노드의 그룹: 부모 디렉터리에 setgid가 있으면 그 그룹(BSD 규칙), 아니면 내 그룹
 fn new_gid(dir: FileId, c: &Cred) -> u32 {
     match meta(dir) {
@@ -1134,7 +1175,7 @@ pub fn create(path: &str, perm: u32) -> Result<FileId, SysError> {
         }
         crate::policy::check_path(path, false, crate::policy::Access::Write)?;
     }
-    may_create(dir, &c)?;
+    may_name(dir, &name, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
     let u = crate::undo::naming(dir, &name, path)?; // (50단계)
@@ -1160,7 +1201,7 @@ pub fn mkdir(path: &str, perm: u32) -> Result<(), SysError> {
         }
         crate::policy::check_path(path, false, crate::policy::Access::Write)?;
     }
-    may_create(dir, &c)?;
+    may_name(dir, &name, &c)?;
     let gid = new_gid(dir, &c);
     let mut perm = perm & 0o7777 & !c.umask;
     if meta(dir)?.mode & S_ISGID != 0 {
@@ -1190,7 +1231,7 @@ pub fn mkfifo(path: &str, perm: u32) -> Result<(), SysError> {
         }
         crate::policy::check_path(path, false, crate::policy::Access::Write)?;
     }
-    may_create(dir, &c)?;
+    may_name(dir, &name, &c)?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
     let u = crate::undo::naming(dir, &name, path)?; // (50단계)
@@ -1217,7 +1258,7 @@ pub fn mksock(path: &str, perm: u32) -> Result<FileId, SysError> {
         }
         crate::policy::check_path(path, false, crate::policy::Access::Write)?;
     }
-    may_create(dir, &c)?;
+    may_name(dir, &name, &c).map_err(|e| if e == SysError::Exists { SysError::AddrInUse } else { e })?;
     let perm = perm & 0o7777 & !c.umask;
     let gid = new_gid(dir, &c);
     let u = crate::undo::naming(dir, &name, path)?; // (50단계)
@@ -1249,7 +1290,7 @@ pub fn symlink(target: &str, path: &str) -> Result<(), SysError> {
         }
         crate::policy::check_path(path, false, crate::policy::Access::Write)?;
     }
-    may_create(dir, &c)?;
+    may_name(dir, &name, &c)?;
     let gid = new_gid(dir, &c);
     let u = crate::undo::naming(dir, &name, path)?; // (50단계)
     let r = match dir {
@@ -1268,15 +1309,23 @@ pub fn symlink(target: &str, path: &str) -> Result<(), SysError> {
 pub fn link(old: &str, new: &str, follow: bool) -> Result<(), SysError> {
     let c = cred();
     let src = walk(old, follow)?.id;
-    if meta(src)?.is_dir() {
+    let m = meta(src)?;
+    if m.is_dir() {
         return Err(SysError::Perm);
+    }
+    // 남의 파일에는 읽고 쓸 수 있는 보통 파일일 때만 이름을 더 달 수 있어요(리눅스 배포판의 fs.protected_hardlinks와 같아요).
+    if c.euid != 0 && m.uid != c.euid {
+        let special = m.mode & S_ISUID != 0 || m.mode & (S_ISGID | 0o010) == S_ISGID | 0o010;
+        if m.mode & S_IFMT != S_IFREG || special || !permitted(&m, &c, R_OK | W_OK) {
+            return Err(SysError::Perm);
+        }
     }
     let (dir, name) = walk_parent(new)?;
     // (38단계) 정책: 새 이름 자리에 쓰기가 되고, 원본도 쓸 수 있는 파일이어야 해요.
     // (읽기만 되는 /etc/shadow를 쓰기가 되는 /tmp에 하드 링크로 붙여 고치는 길을 막아요.)
     crate::policy::check_path(new, false, crate::policy::Access::Write)?;
     crate::policy::check_path(old, follow, crate::policy::Access::Write)?;
-    may_create(dir, &c)?;
+    may_name(dir, &name, &c)?;
     let u = crate::undo::naming(dir, &name, new)?; // (50단계)
     let r = match (dir, src) {
         (FileId::Ram(d), FileId::Ram(s)) => ram(|r| r.link(d, &name, s)),
@@ -1344,6 +1393,9 @@ pub fn unlink(path: &str) -> Result<(), SysError> {
         _ => Err(SysError::Access),
     };
     u.done(r.is_ok(), false);
+    if r.is_ok() && vm.nlink <= 1 && matches!(vm.mode & S_IFMT, S_IFIFO | S_IFSOCK) {
+        crate::linuxfs::name_gone(victim);
+    }
     if r.is_ok() && crate::inotify::active() {
         // (34단계) 링크 수가 바뀌었어요(ATTRIB). 마지막 이름이었으면 대상이 지워진 것(DELETE_SELF)도.
         crate::inotify::target(victim, crate::inotify::IN_ATTRIB);
@@ -1408,19 +1460,23 @@ pub fn rename(old: &str, new: &str) -> Result<(), SysError> {
     may_create(ndir, &c)?;
     let src = lookup_in(odir, &oname)?;
     sticky_ok(odir, src, &c)?;
+    let mut last_name = None;
     if let Ok(dst) = lookup_in(ndir, &nname) {
         if dst == src {
             return Ok(());
         }
         sticky_ok(ndir, dst, &c)?;
+        last_name = meta(dst).ok().filter(|m| m.nlink <= 1 && matches!(m.mode & S_IFMT, S_IFIFO | S_IFSOCK)).map(|_| dst);
     }
     // 디렉터리를 자기 아래로 옮기면 안 돼요(mv a a/b).
+    let mut moved_dir = None;
     if meta(src)?.is_dir() {
         let o = canonical(old)?;
         let n = canonical(&parent_text(new))?;
         if n == o || n.starts_with(&alloc::format!("{}/", o)) {
             return Err(SysError::Invalid);
         }
+        moved_dir = Some((o, alloc::format!("{}/{}", n.trim_end_matches('/'), nname)));
     }
     let replaced = if crate::inotify::active() { lookup_in(ndir, &nname).ok() } else { None };
     let (u, v) = (crate::undo::naming(odir, &oname, old)?, crate::undo::naming(ndir, &nname, new)?); // (50단계)
@@ -1434,6 +1490,12 @@ pub fn rename(old: &str, new: &str) -> Result<(), SysError> {
     }
     u.done(r.is_ok(), false);
     v.done(r.is_ok(), false);
+    if let Some((o, n)) = moved_dir.filter(|_| r.is_ok()) {
+        crate::scheduler::folder_moved(&real_path(&o), &real_path(&n));
+    }
+    if let Some(gone) = last_name.filter(|_| r.is_ok()) {
+        crate::linuxfs::name_gone(gone);
+    }
     if r.is_ok() && crate::inotify::active() {
         if let Some(old) = replaced {
             crate::inotify::target(old, crate::inotify::IN_DELETE_SELF);
@@ -1499,6 +1561,19 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, SysError> {
         return Err(SysError::IsDir);
     }
     read_part(id, 0, usize::MAX)
+}
+
+/// 파일 전체. initrd를 그대로 가리키는 파일은 복사하지 않아요(그 바이트는 누가 파일을 고쳐도 안 바뀌어요: 고치면 따로 떠요).
+pub fn read_whole(id: FileId) -> Result<alloc::borrow::Cow<'static, [u8]>, SysError> {
+    if is_dir(id)? {
+        return Err(SysError::IsDir);
+    }
+    if let FileId::Ram(i) = id {
+        if let Some(bytes) = ram(|r| Ok(r.static_bytes(i)))? {
+            return Ok(alloc::borrow::Cow::Borrowed(bytes));
+        }
+    }
+    read_part(id, 0, usize::MAX).map(alloc::borrow::Cow::Owned)
 }
 
 /// (51단계) 파일의 [from, to)를 읽어요(파일 끝에서 잘려요). 큰 파일에 커널이 멈추지 않게, 자리가 없으면 ENOMEM이에요.
@@ -1576,6 +1651,10 @@ pub fn readdir(id: FileId) -> Result<Vec<DirEnt>, SysError> {
         FileId::Proc(p) => crate::procfs::readdir(p)?,
         FileId::Dev(d) => dev_readdir(d)?,
     };
+    // /proc의 번호 이름(프로세스, 열린 파일)은 그 번호가 자리표예요: 읽는 사이에 앞의 것이 끝나도 뒤의 것을 안 빠뜨려요.
+    for (i, e) in list.iter_mut().enumerate().filter(|(_, e)| e.at == 0) {
+        e.at = e.name.parse::<u32>().map_or(i as u64 + 1, |n| (1 << 32) + n as u64);
+    }
     // 마운트 자리는 건너간 쪽의 번호로 보여 줘요(ls -i, find).
     // (53단계) 폴더마다 이름을 다시 찾던 것(항목 수의 제곱만큼 걸려요)을 마운트 자리만 보게 바꿨어요. 보통 사용자가
     // /tmp에 폴더 16,000개를 만들고 rm이나 ls를 하면 커널이 몇 분 동안 인터럽트를 끈 채 돌아서, 호스트의 명령도
@@ -1732,6 +1811,9 @@ pub fn read(id: FileId, offset: usize, buf: &mut [u8]) -> Result<usize, SysError
             Ok(done)
         }
         FileId::Proc(p) => {
+            if let Some(space) = crate::procfs::mem_space(p) {
+                return crate::ptrace::mem_read(space, offset as u64, buf); // (46단계)
+            }
             let text = crate::procfs::content(p)?;
             if offset >= text.len() {
                 return Ok(0);
@@ -1750,6 +1832,7 @@ pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError>
     }
     let r = write_inner(id, offset, bytes);
     if matches!(r, Ok(n) if n > 0) && matches!(id, FileId::Ram(_) | FileId::Disk(..)) {
+        drop_set_id(id);
         crate::inotify::target(id, crate::inotify::IN_MODIFY);
     }
     r
@@ -1813,7 +1896,10 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
             }
             Ok(done)
         }
-        FileId::Proc(p) => crate::procfs::write(p, bytes),
+        FileId::Proc(p) => match crate::procfs::mem_space(p) {
+            Some(space) => crate::ptrace::mem_write(space, offset as u64, bytes), // (46단계)
+            None => crate::procfs::write(p, bytes),
+        },
         FileId::Dev(d) => dev_write(d, bytes),
     }
 }
@@ -1826,9 +1912,23 @@ pub(crate) fn let_interrupts_in() {
     }
 }
 
+/// (46단계) root가 아닌 사용자가 내용을 바꾸면 setuid·setgid 비트가 꺼져요(리눅스의 file_remove_privs).
+fn drop_set_id(id: FileId) {
+    if crate::scheduler::with_current(|t| t.cred.euid) == 0 {
+        return;
+    }
+    let Ok(m) = meta(id) else { return };
+    // setgid는 그룹이 실행할 수 있을 때만 권한이에요(아니면 옛 "강제 잠금" 표시).
+    let bits = m.mode & if m.mode & 0o010 != 0 { S_ISUID | S_ISGID } else { S_ISUID };
+    if bits != 0 && m.mode & S_IFMT == S_IFREG {
+        let _ = setattr(id, &SetAttr { mode: Some(m.mode & 0o7777 & !bits), ..Default::default() });
+    }
+}
+
 pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
     let r = set_size_inner(id, len);
     if r.is_ok() {
+        drop_set_id(id);
         crate::inotify::target(id, crate::inotify::IN_MODIFY);
     }
     r
@@ -2046,7 +2146,7 @@ pub fn unmount_all() -> Result<(), SysError> {
 pub fn mounts_text(table: Vec<Mount>) -> String {
     let mut s = String::new();
     for m in table {
-        s.push_str(&alloc::format!("{} {} {} {},relatime 0 0\n", m.source, m.path, m.fstype, if m.ro { "ro" } else { "rw" }));
+        s.push_str(&alloc::format!("{} {} {} {}{},relatime 0 0\n", m.source, m.path, m.fstype, if m.ro { "ro" } else { "rw" }, if m.nosuid { ",nosuid" } else { "" }));
     }
     s
 }
@@ -2230,19 +2330,19 @@ fn dev_readdir(d: u16) -> Result<Vec<DirEnt>, SysError> {
             let mut v: Vec<DirEnt> = DEV_TABLE
                 .iter()
                 .filter(|e| !dev_hidden(e.0))
-                .map(|e| DirEnt { name: String::from(e.1), ino: 1000 + e.0 as u64, mode: e.2 & S_IFMT })
+                .map(|e| DirEnt { name: String::from(e.1), ino: 1000 + e.0 as u64, mode: e.2 & S_IFMT, at: 0 })
                 .collect();
             for (i, d) in DISK.lock().iter().enumerate() {
-                v.push(DirEnt { name: d.name.clone(), ino: 1000 + (DEV_BLK_BASE + i as u16) as u64, mode: S_IFBLK });
+                v.push(DirEnt { name: d.name.clone(), ino: 1000 + (DEV_BLK_BASE + i as u16) as u64, mode: S_IFBLK, at: 0 });
             }
             Ok(v)
         }
         DEV_PTS => {
             let mut v: Vec<DirEnt> = crate::pty::list()
                 .into_iter()
-                .map(|n| DirEnt { name: alloc::format!("{}", n), ino: 3 + n as u64, mode: S_IFCHR })
+                .map(|n| DirEnt { name: alloc::format!("{}", n), ino: 3 + n as u64, mode: S_IFCHR, at: 0 })
                 .collect();
-            v.insert(0, DirEnt { name: String::from("ptmx"), ino: 2, mode: S_IFCHR });
+            v.insert(0, DirEnt { name: String::from("ptmx"), ino: 2, mode: S_IFCHR, at: 0 });
             Ok(v)
         }
         _ => Err(SysError::NotDir),

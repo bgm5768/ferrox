@@ -166,6 +166,8 @@ pub enum SysError {
     NoData = 61,
     Overflow = 75,
     Users = 87,
+    // 46단계: AF_UNIX로 건네는 중인 파일이 너무 많음
+    TooManyRefs = 109,
 }
 
 pub(crate) type SysResult = Result<u64, SysError>;
@@ -269,12 +271,12 @@ extern "C" fn dispatch(regs: &mut Registers) {
         nr::DUP2 => sys_dup2(a, b),
         nr::PIPE => sys_pipe(a),
         nr::SETPGID => sys_setpgid(a, b),
-        // (53단계) 호스트가 시킨 명령은 콘솔의 앞쪽 그룹을 바꿀 수 없어요.
-        nr::SET_FOREGROUND if crate::tty::host_job() => Err(SysError::Perm),
-        nr::SET_FOREGROUND => {
+        // (46단계) 콘솔 세션만, (53단계) 호스트가 시킨 명령은 말고
+        nr::SET_FOREGROUND if crate::tty::host_job() || !crate::tty::owns_console() => Err(SysError::Perm),
+        nr::SET_FOREGROUND => crate::tty::may_front(a).map(|_| {
             scheduler::set_foreground(a);
-            Ok(0)
-        }
+            0
+        }),
         nr::FD_KIND => sys_fd_kind(a),
         nr::SBRK => sys_sbrk(a),
         nr::LOCKSTAT => sys_lockstat(a, b, c),
@@ -470,7 +472,10 @@ pub(crate) fn nonblocking(fd: u64) -> bool {
 }
 
 pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
-    let bytes = user_bytes(ptr, len)?;
+    write_bytes(fd, user_bytes(ptr, len)?)
+}
+
+pub(crate) fn write_bytes(fd: u64, bytes: &[u8]) -> SysResult {
     let open = file(fd)?;
     match open.handle.clone() {
         Handle::Console | Handle::Keyboard => {
@@ -679,7 +684,7 @@ pub(crate) fn alloc_fd_from(open: Fd, min: usize) -> SysResult {
             None => return Err(open),
         };
         table.fds[fd] = Some(open);
-        table.cloexec &= !(1u64 << fd); // (11단계) 새 번호는 "exec 때 닫기" 표시 없이 시작해요.
+        table.set_cloexec(fd, false); // (11단계) 새 번호는 "exec 때 닫기" 표시 없이 시작해요.
         Ok(fd as u64)
     });
     result.map_err(|open| {
@@ -694,8 +699,8 @@ pub(crate) fn sys_close(fd: u64) -> SysResult {
     let closed = scheduler::with_current(|t| {
         let mut table = t.files.lock();
         let taken = table.fds.get_mut(fd as usize).and_then(|slot| slot.take());
-        if taken.is_some() && fd < 64 {
-            table.cloexec &= !(1u64 << fd);
+        if taken.is_some() {
+            table.set_cloexec(fd as usize, false);
         }
         taken.ok_or(SysError::BadFd)
     })?;
@@ -745,6 +750,9 @@ fn sys_chdir(ptr: u64, len: u64) -> SysResult {
 fn sys_getcwd(ptr: u64, len: u64) -> SysResult {
     let buf = user_bytes_mut(ptr, len)?;
     let cwd = crate::vfs::cwd();
+    if matches!(crate::vfs::walk(&cwd, false), Err(SysError::NotFound | SysError::NotDir)) {
+        return Err(SysError::NotFound); // 지금 디렉터리가 지워졌어요.
+    }
     if cwd.len() > buf.len() {
         return Err(SysError::Invalid);
     }
@@ -759,6 +767,7 @@ fn sys_getcwd(ptr: u64, len: u64) -> SysResult {
 fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
     let path = user_str(path_ptr, path_len)?;
     let args = user_str(args_ptr, args_len)?;
+    nproc_room()?;
     let cwd = crate::vfs::cwd();
     process::spawn(&cwd, path, args)
 }
@@ -770,7 +779,9 @@ pub(crate) fn sys_kill(target: i64, sig: u64) -> SysResult {
         return Err(SysError::Invalid);
     }
     let sig = if sig == 0 { scheduler::SIGKILL } else { sig };
-    let (count, me) = scheduler::signal(target, sig)?;
+    // (46단계) 리눅스 방식 kill과 같은 규칙: 보낼 수 있는 상대(같은 사용자, 또는 root)에게만
+    let r = scheduler::signal_user(target, sig)?;
+    let (count, me) = (r.matched, r.current_terminated);
     if sig == scheduler::SIGKILL && target > 0 && count > 0 {
         console::kernel_message(format_args!("process #{} was killed", target));
     }
@@ -800,6 +811,31 @@ fn sys_fork(regs: &Registers) -> SysResult {
     fork_with(regs, None, None)
 }
 
+/// (33단계) RLIMIT_NPROC: root가 아니면 이 사용자의 프로세스(와 스레드) 수를 넘게 만들 수 없어요.
+fn nproc_room() -> Result<(), SysError> {
+    let (uid, euid, nproc) = scheduler::with_current(|t| (t.cred.uid, t.cred.euid, t.rlimits[crate::rlimit::NPROC].cur));
+    if uid != 0 && euid != 0 && nproc != crate::rlimit::INFINITY && scheduler::processes_of(uid) as u64 >= nproc {
+        return Err(SysError::Again);
+    }
+    // (46단계) 프로세스 수백 개가 메모리를 다 쓰기 전에 거절해요. 커널이 일할 몫과 root가 정리하러 들어올 몫을 남겨요.
+    let root = uid == 0 || euid == 0;
+    let floor = if root { 256 } else { 2048 };
+    // 막 끝난 프로세스의 메모리는 조금 뒤에 돌아와요. 0.5초까지는 기다려 봐요.
+    let mut waits = pic::TIMER_HZ as u64 / 2;
+    while memory::free_frames() < floor {
+        if waits == 0 || scheduler::signal_pending() {
+            return Err(SysError::NoMemory);
+        }
+        waits -= 1;
+        scheduler::sleep(1);
+    }
+    // (46단계) 온 기계의 태스크 자리. 메모리가 모자란 것과 달리 EAGAIN이에요(리눅스의 threads-max와 같아요).
+    if !crate::kstack::has_room(root) {
+        return Err(SysError::Again);
+    }
+    Ok(())
+}
+
 /// (11단계) fork의 몸통. 리눅스의 clone(자식 스택을 따로 주는 posix_spawn/vfork 방식)도 이걸 써요.
 /// child_stack이 있으면 자식은 그 스택에서 돌아가고, tls가 있으면 자식의 FS 기준 주소가 그 값이 돼요.
 pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -> SysResult {
@@ -808,11 +844,7 @@ pub fn fork_with(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>) -
 
 /// (48단계) setup(자식, 부모)은 자식이 돌기 전에 스케줄러 락 안에서 한 번 불려요(clone3의 나머지 설정, pidfd.rs).
 pub fn fork_setup(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>, setup: &mut dyn FnMut(&mut crate::task::Task, &crate::task::Task)) -> SysResult {
-    // (33단계) RLIMIT_NPROC: root가 아니면 이 사용자의 프로세스 수를 넘게 만들 수 없어요.
-    let (uid, nproc) = scheduler::with_current(|t| (t.cred.uid, t.rlimits[crate::rlimit::NPROC].cur));
-    if uid != 0 && nproc != crate::rlimit::INFINITY && scheduler::processes_of(uid) as u64 >= nproc {
-        return Err(SysError::Again);
-    }
+    nproc_room()?;
     if tls.is_some_and(|t| t >= USER_END) {
         return Err(SysError::Perm); // (48단계) arch_prctl(ARCH_SET_FS)와 같은 규칙
     }
@@ -901,6 +933,7 @@ pub fn clone_thread(regs: &Registers, flags: u64, stack: u64, ptid: u64, ctid: u
     if tls.is_some_and(|t| t >= USER_END) {
         return Err(SysError::Perm); // (48단계) arch_prctl(ARCH_SET_FS)와 같은 규칙
     }
+    nproc_room()?;
     let mut child_regs = *regs;
     child_regs.rax = 0;
     child_regs.rsp = stack;
@@ -1055,7 +1088,7 @@ pub(crate) fn sys_dup2(old: u64, new: u64) -> SysResult {
         if table.fds.len() <= new as usize {
             table.fds.resize(new as usize + 1, None);
         }
-        table.cloexec &= !(1u64 << new);
+        table.set_cloexec(new as usize, false);
         table.fds[new as usize].replace(open)
     });
     crate::fsmisc::fd_closed(replaced.as_ref()); // (48단계) fcntl 잠금
@@ -1220,14 +1253,34 @@ pub(crate) fn sys_setpgid(pid: u64, pgid: u64) -> SysResult {
     let me = scheduler::current_tgid();
     let pid = if pid == 0 { me } else { pid };
     let pgid = if pgid == 0 { pid } else { pgid };
-    let mut found = false;
+    if pid > i32::MAX as u64 || pgid > i32::MAX as u64 {
+        return Err(SysError::Invalid);
+    }
+    let sid = scheduler::with_current(|t| t.sid);
+    // (46단계) 그룹은 세션 안의 것이에요: 세션 대장은 못 옮기고, 다른 세션의 프로세스나 그룹도 안 돼요(리눅스와 같아요).
+    // 옮길 수 있으면 남의 터미널에서 "앞쪽 작업"인 척할 수 있어요.
+    let mut target = None;
     scheduler::with_each(|t| {
-        if t.tgid == pid && t.is_user() && (t.tgid == me || t.parent == me) {
-            t.pgid = pgid;
-            found = true;
+        if t.is_user() && t.tgid == pid && (t.tgid == me || t.parent == me) {
+            target = Some((t.sid, t.tgid != me && t.x.proc.execed()));
         }
     });
-    if found { Ok(0) } else { Err(SysError::NoProcess) }
+    let (target_sid, execed) = target.ok_or(SysError::NoProcess)?;
+    if target_sid != sid || pid == target_sid {
+        return Err(SysError::Perm);
+    }
+    if execed {
+        return Err(SysError::Access); // 이미 다른 프로그램이 된 자식은 스스로만 옮겨요.
+    }
+    if pgid != pid && scheduler::group_session(pgid) != Some(sid) {
+        return Err(SysError::Perm);
+    }
+    scheduler::with_each(|t| {
+        if t.tgid == pid && t.is_user() {
+            t.pgid = pgid;
+        }
+    });
+    Ok(0)
 }
 
 /// fd_kind(fd): 번호가 무엇을 가리키는지. 0 없음, 1 키보드, 2 화면, 3 파일, 4 파이프, 5 소켓.

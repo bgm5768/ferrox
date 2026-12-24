@@ -28,12 +28,20 @@ const SLOT_SIZE: u64 = 64 * 1024;
 /// 커널 스택을 더 많이 써서, 디버그 빌드에서 16 KiB를 넘기는 일이 생겼어요(더블 폴트가 나요).
 pub const STACK_PAGES: u64 = 8;
 /// 동시에 있을 수 있는 커널 스택(= 태스크) 수
-/// (53단계) 64 → 256. 호스트 명령은 하나에 태스크가 둘(중계하는 커널 태스크와 프로그램)이라, 32개를 한꺼번에
-/// 돌리려면 64칸으로는 모자라요. 스택은 쓸 때만 메모리를 써요.
-const MAX_STACKS: usize = 256;
+/// (46단계) 64 -> 1024. 한 사용자가 프로세스 수십 개만 띄워도 아무도 새 프로그램을 못 켰어요. 칸은 1바이트라 쓰지 않으면 메모리가 안 들어요.
+/// (53단계) 호스트 명령도 하나에 태스크가 둘(중계하는 커널 태스크와 프로그램)씩 들어요.
+const MAX_STACKS: usize = 1024;
 /// (53단계) 사용자 프로그램의 fork·스레드에는 주지 않고 남겨 두는 칸. VM 안의 프로그램이 태스크를 끝없이 만들어도
 /// 호스트는 명령을 보내서(중계 32 + 프로그램 32 + 기록 4 + 여유) 그것들을 끝낼 수 있어요.
 const RESERVED: usize = 72;
+/// (46단계) root 몫으로 남겨 두는 칸: 다른 사용자가 다 써도 root는 들어와서 정리할 수 있어요.
+const ROOT_STACKS: usize = 16;
+
+/// (46단계) 사용자 프로그램이 태스크를 하나 더 만들 칸이 있나요? 호스트 몫은 언제나, root가 아니면 root 몫도 빼고 봐요.
+pub fn has_room(root: bool) -> bool {
+    let need = 1 + RESERVED + if root { 0 } else { ROOT_STACKS };
+    SLOTS.lock().iter().filter(|s| **s != Slot::Used).take(need).count() == need
+}
 
 /// 칸마다 상태를 표시해요.
 #[derive(Clone, Copy, PartialEq)]
@@ -51,11 +59,6 @@ static SLOTS: IrqLock<[Slot; MAX_STACKS]> = IrqLock::named(&KSTACK_CLASS, [Slot:
 /// 부팅 때 한 번: 이 영역의 L4 칸을 미리 만들어 둬요(memory::prepare_kernel_slot 설명 참고).
 pub fn init() -> Result<(), &'static str> {
     memory::prepare_kernel_slot(REGION_START)
-}
-
-/// (53단계) 사용자 프로그램이 태스크를 하나 더 만들어도 되나요?
-pub fn room_for_user() -> bool {
-    SLOTS.lock().iter().filter(|s| **s != Slot::Used).count() > RESERVED
 }
 
 pub struct KernelStack {

@@ -5,17 +5,19 @@
  *           이름   [user=사용자] [policy=정책] 명령 [인자...]          # 뒤는 설명
  *         (38단계) user=는 그 사용자로, policy=는 그 정책(/etc/ferrox/policy/이름.policy) 안에서 띄워요.
  *         둘 다 /bin/sandbox가 해 줘요: sandbox -u 사용자 -f 정책 -- 명령
+ *         (46단계) "ssh 22/tcp"처럼 둘째 칸이 번호/tcp, 번호/udp면 띄우지 않고 지나가요(리눅스 프로그램이 읽는 포트 이름표).
  *   로그: /var/log/이름.log (프로그램의 표준 출력과 표준 오류), svd 자신은 /var/log/svd.log
  *          64 KiB를 넘으면 이름.log.1로 옮기고 새로 시작해요.
  *   다시 띄우기: 1초, 2초, 4초 ... 최대 30초 기다렸다가. 10초 넘게 잘 돌았으면 다시 1초부터.
- *   조종: 유닉스 소켓 /run/svd.sock으로 명령을 받아요(svc 프로그램이 보내요).
- *          status | start 이름 | stop 이름 | restart 이름 | reload
- *          (42단계) 누가 보냈는지 커널에 물어서(SO_PEERCRED) status 말고는 root(또는 svd를 띄운 사용자)만 받아요.
- *   epoll 하나로 조종 소켓을 지켜보고, 0.5초마다 끝난 자식이 있는지 봐요.
+ *   조종: (46단계) AF_UNIX 소켓 /run/svd.sock으로 명령을 받아요(svc 프로그램이 보내요).
+ *          status | list | start 이름 | stop 이름 | restart 이름 | reload
+ *         누가 묻는지는 커널이 알려 줘요(SO_PEERCRED). status와 list는 누구나, 나머지는 root만 돼요.
+ *         정책(sandbox) 안의 프로세스는 root여도 보기만 해요. 리눅스의 systemctl도 보통 사용자에게는 보기만 허락해요.
+ *   epoll 하나로 조종 소켓과 연결들을 지켜보고, 0.5초마다 끝난 자식이 있는지 봐요.
  *   (41단계) 커널 명령줄에 ferrox.tz=Asia/Seoul 같은 시간대가 있으면 서비스를 띄우기 전에
  *          /etc/localtime이 /usr/share/zoneinfo/그이름을 가리키게 하고 /etc/timezone에 적어요.
  *
- * 리눅스(내 컴퓨터)에서도 돌아가요: svd -c 설정파일 -l 로그폴더 -s 소켓경로 */
+ * 리눅스(내 컴퓨터)에서도 돌아가요: svd -c 설정파일 -l 로그폴더 -s 소켓 (svc는 SVD_SOCKET=소켓) */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -36,7 +38,7 @@
 #define MAX_ARGS 16
 #define CONTROL_PATH "/run/svd.sock"
 #define MAX_CLIENTS 8
-#define CLIENT_SECONDS 3.0   /* 붙어 놓고 말이 없는 손님은 끊어요 */
+#define CLIENT_SECONDS 2 /* 연결만 하고 말이 없으면 이만큼 뒤에 끊어요 */
 #define LOG_LIMIT (64 * 1024)
 
 struct svc {
@@ -109,6 +111,8 @@ static void parse_line(char *line) {
     char *rest = strtok(NULL, "\r\n");
     if (!rest) return;
     while (*rest == ' ' || *rest == '\t') rest++;
+    /* (46단계) 리눅스의 /etc/services처럼 "이름 번호/tcp"나 "이름 번호/udp"인 줄은 포트 이름표예요(getservbyname이 읽어요). */
+    if (*rest >= '0' && *rest <= '9' && rest[strspn(rest, "0123456789")] == '/') return;
     struct svc *s = find(name);
     if (!s) {
         if (nsvc == MAX_SVC) return;
@@ -266,59 +270,100 @@ static int status_text(char *out, int cap) {
     return n < cap ? n : cap;
 }
 
-/* 조종 소켓에 붙은 손님들 */
-static struct { int fd; double since; } clients[MAX_CLIENTS];
-static int nclients;
+/* (46단계) 조종 연결 하나. may_change는 연결해 온 때에 정해요. */
+struct client {
+    int fd; /* 0이면 빈 자리(0번은 언제나 /dev/null이에요) */
+    int may_change;
+    double since;
+};
+static struct client clients[MAX_CLIENTS];
 
-static void drop_client(int fd) {
-    for (int i = 0; i < nclients; i++)
-        if (clients[i].fd == fd) clients[i--] = clients[--nclients];
-    close(fd); /* epoll에서도 저절로 빠져요 */
+/* pid의 프로세스가 정책(sandbox) 안에 있나요? 알 수 없으면 있다고 봐요. 리눅스에는 이 파일이 없어서 없다고 봐요. */
+static int in_policy(pid_t pid) {
+    char p[64];
+    if (access("/proc/self/policy", F_OK) < 0) return 0;
+    snprintf(p, sizeof p, "/proc/%d/policy", (int)pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n < 0) return 1;
+    buf[n] = 0;
+    return strncmp(buf, "none", 4) != 0;
 }
 
-static void greet(int ep, int sock) {
-    int fd = accept4(sock, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+static void drop(struct client *c) {
+    close(c->fd); /* 닫으면 epoll에서도 빠져요 */
+    c->fd = 0;
+}
+
+static void new_client(int ep, int sock) {
+    int fd = accept4(sock, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (fd < 0) return;
-    if (nclients == MAX_CLIENTS) { /* 꽉 찼으면 가장 오래된 손님을 보내요 */
-        int old = 0;
-        for (int i = 1; i < nclients; i++)
-            if (clients[i].since < clients[old].since) old = i;
-        drop_client(clients[old].fd);
+    struct ucred who = {0, (uid_t)-1, (gid_t)-1};
+    socklen_t len = sizeof who;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &len) < 0) {
+        close(fd);
+        return;
     }
-    clients[nclients].fd = fd;
-    clients[nclients++].since = now();
+    int may = (who.uid == 0 || who.uid == geteuid()) && !in_policy(who.pid);
+    /* 빈 자리가 없으면 가장 오래된 연결을 끊어요. 보통 사용자의 연결이 root의 자리를 뺏지는 못해요. */
+    struct client *c = NULL;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        struct client *k = &clients[i];
+        if (k->fd == 0) {
+            c = k;
+            break;
+        }
+        if (k->may_change && !may) continue;
+        if (!c || k->may_change < c->may_change || (k->may_change == c->may_change && k->since < c->since)) c = k;
+    }
+    if (!c) {
+        close(fd);
+        return;
+    }
+    if (c->fd) drop(c);
+    c->fd = fd;
+    c->may_change = may;
+    c->since = now();
     struct epoll_event ev = {.events = EPOLLIN, .data.fd = fd};
     epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
 }
 
-/* 명령 하나를 받고 답한 뒤 끊어요. */
-static void control(int fd) {
-    char buf[256], reply[2048];
-    ssize_t got = recv(fd, buf, sizeof buf - 1, 0);
-    if (got <= 0) return;
-    struct ucred who = {.uid = (uid_t)-1};
-    socklen_t wl = sizeof who;
-    int boss = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &wl) == 0 && (who.uid == 0 || who.uid == geteuid());
+/* 연결에서 명령 하나를 읽고, 답하고, 끊어요. */
+static void control(struct client *c) {
+    char buf[256], reply[4096];
+    ssize_t got = recv(c->fd, buf, sizeof buf - 1, 0);
+    if (got <= 0) {
+        drop(c);
+        return;
+    }
     buf[got] = 0;
     char *nl = strchr(buf, '\n');
     if (nl) *nl = 0;
     char *cmd = strtok(buf, " "), *arg = strtok(NULL, " ");
     int n;
     struct svc *s = arg ? find(arg) : NULL;
+    int change = cmd && (strcmp(cmd, "start") == 0 || strcmp(cmd, "stop") == 0 || strcmp(cmd, "restart") == 0);
+    int reload = cmd && strcmp(cmd, "reload") == 0;
     if (!cmd) {
         n = snprintf(reply, sizeof reply, "error: empty command\n");
-    } else if (strcmp(cmd, "status") == 0) {
+    } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "list") == 0) {
         n = status_text(reply, sizeof reply);
-    } else if (!boss) {
-        logf_("refused '%s' from uid %d (pid %d)", cmd, (int)who.uid, (int)who.pid);
-        n = snprintf(reply, sizeof reply, "error: only root may do that (try: sudo svc ...)\n");
-    } else if (strcmp(cmd, "reload") == 0) {
+    } else if (!change && !reload) {
+        n = snprintf(reply, sizeof reply, "error: unknown command %s (try svc help)\n", cmd);
+    } else if (!c->may_change) {
+        n = snprintf(reply, sizeof reply, "error: permission denied: only root can %s services (use sudo)\n", cmd);
+    } else if (reload) {
         load_config();
         for (int i = 0; i < nsvc; i++)
             if (!svcs[i].wanted && svcs[i].pid > 0) kill(svcs[i].pid, SIGTERM);
         n = snprintf(reply, sizeof reply, "ok: reloaded, %d service(s)\n", nsvc);
+    } else if (!arg) {
+        n = snprintf(reply, sizeof reply, "error: which service? svc %s NAME\n", cmd);
     } else if (!s) {
-        n = snprintf(reply, sizeof reply, "error: no service named %s\n", arg ? arg : "(none)");
+        n = snprintf(reply, sizeof reply, "error: no service named %s\n", arg);
     } else if (strcmp(cmd, "stop") == 0) {
         stop(s);
         n = snprintf(reply, sizeof reply, "ok: stopping %s\n", s->name);
@@ -327,7 +372,7 @@ static void control(int fd) {
         s->next_start = 0;
         s->backoff = 1;
         n = snprintf(reply, sizeof reply, s->pid > 0 ? "ok: %s is already running\n" : "ok: starting %s\n", s->name);
-    } else if (strcmp(cmd, "restart") == 0) {
+    } else {
         s->wanted = 1;
         s->next_start = 0;
         s->backoff = 1;
@@ -336,11 +381,41 @@ static void control(int fd) {
             kill(s->pid, SIGTERM);
         }
         n = snprintf(reply, sizeof reply, "ok: restarting %s\n", s->name);
-    } else {
-        n = snprintf(reply, sizeof reply, "error: unknown command %s\n", cmd);
     }
-    send(fd, reply, n, MSG_NOSIGNAL);
+    if (n >= (int)sizeof reply) n = sizeof reply - 1;
+    send(c->fd, reply, n, MSG_NOSIGNAL);
+    drop(c);
     tick();
+}
+
+/* 조종 소켓을 열어요. 파일은 누구나 연결할 수 있게 666이에요(누가 무엇을 할 수 있는지는 위에서 봐요). */
+static int open_control(void) {
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    if (strlen(control_path) >= sizeof a.sun_path) {
+        logf_("%s: name too long", control_path);
+        return -1;
+    }
+    strcpy(a.sun_path, control_path);
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (s < 0) {
+        logf_("socket: %s", strerror(errno));
+        return -1;
+    }
+    /* 이미 받는 svd가 있으면 자리를 뺏지 않아요. 지난번에 남은 파일이면 지우고 새로 만들어요. */
+    if (connect(s, (struct sockaddr *)&a, sizeof a) == 0 || errno == EAGAIN) {
+        logf_("another svd is already listening on %s", control_path);
+        close(s);
+        return -1;
+    }
+    unlink(control_path);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) < 0 || chmod(control_path, 0666) < 0 || listen(s, 16) < 0) {
+        logf_("cannot listen on %s: %s", control_path, strerror(errno));
+        close(s);
+        return -1;
+    }
+    return s;
 }
 
 /* (41단계) 명령줄의 ferrox.tz=이름으로 시간대를 정해요. 이름은 zoneinfo 안의 파일이어야 해요. */
@@ -420,20 +495,8 @@ int main(int argc, char **argv) {
     signal(SIGINT, SIG_IGN);
     if (getuid() == 0) apply_timezone();
 
-    struct sockaddr_un a = {.sun_family = AF_UNIX};
-    snprintf(a.sun_path, sizeof a.sun_path, "%s", control_path);
-    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (connect(probe, (struct sockaddr *)&a, sizeof a) == 0) {
-        logf_("cannot listen on %s: another svd is running", control_path);
-        return 1;
-    }
-    close(probe);
-    unlink(control_path);
-    int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (bind(sock, (struct sockaddr *)&a, sizeof a) < 0 || chmod(control_path, 0666) < 0 || listen(sock, MAX_CLIENTS) < 0) {
-        logf_("cannot listen on %s: %s", control_path, strerror(errno));
-        return 1;
-    }
+    int sock = open_control();
+    if (sock < 0) return 1;
     int ep = epoll_create1(EPOLL_CLOEXEC);
     struct epoll_event ev = {.events = EPOLLIN, .data.fd = sock};
     epoll_ctl(ep, EPOLL_CTL_ADD, sock, &ev);
@@ -442,17 +505,15 @@ int main(int argc, char **argv) {
     logf_("started, %d service(s), control on %s", nsvc, control_path);
     for (;;) {
         tick();
-        struct epoll_event got[4];
-        int n = epoll_wait(ep, got, 4, 500);
-        for (int i = 0; i < n; i++) {
-            if (got[i].data.fd == sock) {
-                greet(ep, sock);
-                break; /* greet가 손님을 내보냈을 수 있어서, 남은 것은 다음 바퀴에 봐요. */
-            }
-            control(got[i].data.fd);
-            drop_client(got[i].data.fd);
-        }
-        for (int i = nclients - 1; i >= 0; i--)
-            if (now() - clients[i].since > CLIENT_SECONDS) drop_client(clients[i].fd);
+        struct epoll_event got[MAX_CLIENTS + 1];
+        int n = epoll_wait(ep, got, MAX_CLIENTS + 1, 500);
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < MAX_CLIENTS; k++)
+                if (got[i].data.fd != sock && clients[k].fd == got[i].data.fd) control(&clients[k]);
+        /* 새 연결은 맨 나중에: 방금 닫은 번호가 다시 쓰여도 앞의 got[]과 섞이지 않아요. */
+        for (int i = 0; i < n; i++)
+            if (got[i].data.fd == sock) new_client(ep, sock);
+        for (int k = 0; k < MAX_CLIENTS; k++)
+            if (clients[k].fd && now() - clients[k].since > CLIENT_SECONDS) drop(&clients[k]);
     }
 }

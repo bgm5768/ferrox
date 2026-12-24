@@ -1,0 +1,66 @@
+#!/bin/sh
+# (46단계) getent: passwd, group, shadow, services, hosts를 이름이나 번호로 찾아요. glibc의 getent와 같은 모양으로 답해요.
+#   getent passwd user   getent group 10   getent services ssh   getent services 443/tcp   getent hosts ferrox
+# 이름을 안 주면 모두 보여 줘요. 끝난 값: 0 찾음, 1 모르는 데이터베이스, 2 없는 이름.
+# hosts는 /etc/hosts에 없으면 DNS에도 물어봐요.
+usage() {
+    echo "usage: getent passwd|group|shadow|services|hosts [KEY...]"
+}
+case "$1" in
+    -h|--help) usage; exit 0 ;;
+    "") usage >&2; exit 1 ;;
+esac
+db=$1
+shift
+
+# 콜론으로 나눈 파일: 첫 칸(이름)이나 셋째 칸(번호)이 같은 첫 줄
+colon() {
+    K="$1" awk -F: -v byid="$2" 'BEGIN { k = ENVIRON["K"] }
+        k == "" ? /./ : ($1 "" == k || (byid && $3 "" == k)) { print; f = 1; if (k != "") exit }
+        END { exit f ? 0 : 2 }' "/etc/$db" 2>/dev/null
+}
+
+# 포트 이름표: "이름 번호/tcp [별명...]". svd의 서비스 줄은 둘째 칸이 번호가 아니라서 지나가요.
+services() {
+    K="$1" awk 'BEGIN { k = ENVIRON["K"]; n = split(k, a, "/"); name = a[1]; proto = n > 1 ? a[2] : "" }
+        { sub(/#.*/, "") }
+        $2 !~ /^[0-9]+\/[a-z]+$/ { next }
+        { split($2, p, "/"); hit = k == "" || p[1] == name && name ~ /^[0-9]+$/
+          for (i = 1; i <= NF; i++) if (i != 2 && $i "" == name) hit = 1
+          if (!hit || (proto != "" && p[2] != proto)) next
+          line = sprintf("%-21s %s", $1, $2)
+          for (i = 3; i <= NF; i++) line = line " " $i
+          print line; f = 1; if (k != "") exit }
+        END { exit f ? 0 : 2 }' /etc/services
+}
+
+hosts() {
+    K="$1" awk 'BEGIN { k = tolower(ENVIRON["K"]) }
+        { sub(/#.*/, "") }
+        NF < 2 { next }
+        { hit = k == ""; for (i = 1; i <= NF; i++) if (tolower($i) == k) hit = 1
+          if (!hit) next
+          line = sprintf("%-15s %s", $1, $2)
+          for (i = 3; i <= NF; i++) line = line " " $i
+          print line; f = 1; if (k != "") exit }
+        END { exit f ? 0 : 2 }' /etc/hosts && return 0
+    case "$1" in ""|-*|*[!A-Za-z0-9._-]*) return 2 ;; esac
+    # nslookup의 답은 "Name:" 줄 뒤에 "Address:" 줄이 와요(맨 앞의 Address는 DNS 서버 것이에요).
+    nslookup "$1" 2>/dev/null | K="$1" awk '/^Name:/ { n = 1; next }
+        n && /^Address/ { printf "%-15s %s\n", $NF, ENVIRON["K"]; f = 1; exit }
+        END { exit f ? 0 : 2 }'
+}
+
+case "$db" in
+    passwd|group) find() { colon "$1" 1; } ;;
+    shadow) find() { colon "$1" ""; } ;;
+    services) find() { services "$1"; } ;;
+    hosts) find() { hosts "$1"; } ;;
+    *) echo "Unknown database: $db" >&2; usage >&2; exit 1 ;;
+esac
+[ $# -eq 0 ] && { find ""; exit; }
+rc=0
+for key; do
+    [ -n "$key" ] && find "$key" || rc=2
+done
+exit $rc

@@ -431,6 +431,16 @@ def fresh(base, name):
     return d
 
 
+def mem_available():
+    return int(re.search(r"^MemAvailable:\s+(\d+)", read("/proc/meminfo"), re.M).group(1)) * 1024
+
+
+def meminfo():
+    """실패했을 때 볼 숫자: 커널 힙(크기와 쓰는 양)과 돌려받을 수 있는 파일 페이지"""
+    keep = ("MemFree:", "MemAvailable:", "Slab:", "SReclaimable:", "VmallocTotal:", "Mapped:")
+    return " ".join(" ".join(l.split()[:2]) for l in open("/proc/meminfo") if l.startswith(keep))
+
+
 def mem_free():
     return int(re.search(r"^MemFree:\s+(\d+)", read("/proc/meminfo"), re.M).group(1)) * 1024
 
@@ -963,6 +973,38 @@ def inside_own(base):
     inside(go, "on")
     rc, out = inside(lambda: list(prog()), "on")
     need(rc == 1 and "nothing to undo in this shell" in out and "undo list" in out, "a new shell does not hear of the others:", rc, out)
+
+
+@scenario("lost-own", "rm of something too big, then undo on the same line: refused, and no older command is undone instead", "main ram")
+def lost_own(base):
+    d = fresh(base, "lost-own")
+    must("echo 1 > first; head -c 3145728 /dev/zero > huge", d)
+
+    def go():
+        sh("rm first", d)
+        rc, out = sh("rm huge; undo; echo rc=$?", d)
+        need("rc=1" in out and "cannot be undone" in out and os.listdir(d) == [], "undo after a change that was too big:", out, os.listdir(d))
+    with_ram_limit(1, lambda: inside(go, "on"))
+
+
+@scenario("cwd-moved", "a process inside a folder follows it when undo or redo moves it", "main disk")
+def cwd_moved(base):
+    d = fresh(base, "cwd-moved")
+    must("mkdir -p a/in b/in", d)
+    os.chdir(d + "/a/in")
+    try:
+        c = K.run("mv a c; mv b a; mkdir a/x; mv a/in a/x/deep", cwd=d)
+        where = [os.getcwd()]
+        undo_ok(c.id)
+        where.append(os.getcwd())
+        write("made-here", "1\n")
+        need(os.path.exists(d + "/a/in/made-here"), "the current folder after undo is another one:", os.listdir(d + "/a/in"))
+        os.unlink("made-here")
+        undo_ok(c.id, "redo")
+        where.append(os.getcwd())
+    finally:
+        os.chdir("/")
+    need(where == [d + "/c/in", d + "/a/in", d + "/c/in"], "the current folder after mv, undo, redo:", where)
 
 
 @scenario("names", "undo list names what the shell itself did by the file it changed")
@@ -1524,6 +1566,22 @@ def sandbox(base):
     inside(go, "each", d)
 
 
+@scenario("policy-run", "undo run inside a sandbox can be undone from the same sandbox, not from one in another shell", "main ram")
+def policy_run(base):
+    d = fresh(base, "policy-run")
+    line = "sandbox -n %s -r / -x / -w %s -- /bin/sh -c '%s'"
+
+    def go():
+        rc, out = sh(line % ("t50a", d, "undo run -- /bin/touch %s/one; undo run -- /bin/touch %s/two; undo; echo rc=$?" % (d, d)))
+        need("rc=0" in out and os.listdir(d) == ["one"], "undo inside the sandbox:", rc, out[-300:], os.listdir(d))
+
+    def other():
+        rc, out = sh(line % ("t50b", d, "undo; echo rc=$?"))
+        need("rc=1" in out and os.listdir(d) == ["one"], "another sandbox undid it:", rc, out[-300:], os.listdir(d))
+    inside(go, "on")
+    inside(other, "on")
+
+
 # ---- 자리(예산) ---------------------------------------------------------------------------------------
 # 램에 붙드는 양을 보는 시험이라 언제나 /tmp에서 해요.
 
@@ -1577,6 +1635,41 @@ def strict_share(base):
         undo_ok(c.id)
         need(all(os.path.getsize(d + "/u/%d" % i) == 200000 for i in range(1, 9)), "after the user's undo")
     with_ram_limit(1, go)
+
+
+@scenario("fair-share", "big deletes by a normal user push out their own history, not root's", "main ram")
+def fair_share(base):
+    d = fresh(base, "fair-share")
+    must("mkdir u; for i in 1 2 3 4 5 6 7 8 9; do head -c 200000 /dev/zero > u/$i; done; head -c 300000 /dev/zero > root; chown -R %d u" % USER, d)
+
+    def go():
+        r = K.run("rm root", cwd=d)
+        ids = [K.run("rm u/%d" % i, cwd=d, uid=USER).id for i in range(1, 10)]
+        n = K.counters()
+        need(n["held_ram"] <= n["limit_ram"], n)
+        undo_ok(r.id)
+        undo_ok(ids[-1])
+        need(sorted(os.listdir(d + "/u")) == ["9"], os.listdir(d + "/u"))
+    with_ram_limit(1, go)
+
+
+@scenario("many-user", "a normal user undoes 6000 new files in seconds, not minutes", "full ram")
+def many_user(base):
+    d = fresh(base, "many-user")
+    os.chmod(d, 0o777)
+
+    def make():
+        for i in range(6000):
+            if i % 300 == 0:
+                os.mkdir("%d" % (i // 300))
+            os.close(os.open("%d/f%d" % (i // 300, i), os.O_WRONLY | os.O_CREAT, 0o644))
+    c = K.run(make, cwd=d, uid=USER)
+    need(c.rc == 0, c)
+    t = time.monotonic()
+    inside(lambda: undo_ok(c.id) and None, None, d, USER)
+    took = time.monotonic() - t
+    need(os.listdir(d) == [], "left behind:", os.listdir(d)[:5])
+    need(took < 40, "undo of 6000 files took %.0f s" % took)
 
 
 @scenario("doors", "writes through a file passed over a socket, by a vfork child and through a mapping held by a child are undone", "main ram")
@@ -1694,7 +1787,7 @@ def memory(base):
     used = start - mem_free()
     need(used > size // 2, "MemFree went down by only", used)
     answered("forget all", *K.request("forget all"))
-    need(wait_until(lambda: start - mem_free() < 3 << 20, 5), "after forget all %d KiB are still missing" % ((start - mem_free()) >> 10))
+    need(wait_until(lambda: start - mem_free() < 3 << 20, 5), "after forget all %d KiB are still missing" % ((start - mem_free()) >> 10), meminfo())
     need(K.counters()["held_ram"] < 256 * 1024, "held_ram is still", K.counters()["held_ram"])
 
 
@@ -1720,7 +1813,7 @@ def flood(base, changes, commands):
     before = snap(d)
     K.run(lambda: flood_body(400), cwd=d)          # 한 번 돌려서 커널이 처음에 잡는 것들을 다 잡게 해요.
     answered("forget all", *K.request("forget all"))
-    start = mem_free()
+    start, free = mem_free(), mem_available()
     first = snap(d)
     c = K.run(lambda: flood_body(changes), cwd=d)
     need(c.rc == 0, c)
@@ -1734,7 +1827,11 @@ def flood(base, changes, commands):
     used = start - mem_free()
     need(used < 8 << 20, "%d more commands took %d KiB" % (commands, used >> 10))
     answered("forget all", *K.request("forget all"))
-    need(wait_until(lambda: start - mem_free() < 3 << 20, 5), "after forget all %d KiB are still missing" % ((start - mem_free()) >> 10))
+    # 커널 힙은 한번 늘면 안 줄고, 빈 자리는 다음 것이 써요. 그래서 새는지는 "사용 가능"으로 보고(3 MiB: 파이썬 자신이 느는 몫),
+    # MemFree는 가장 많이 썼을 때(위의 6 MiB)를 안 넘는지 봐요.
+    need(wait_until(lambda: free - mem_available() < 3 << 20, 5), "after forget all %d KiB are not available again" % ((free - mem_available()) >> 10), meminfo())
+    most = 3 if changes <= 3000 else 6
+    need(wait_until(lambda: start - mem_free() < most << 20, 5), "after forget all %d KiB are still missing" % ((start - mem_free()) >> 10), meminfo())
     need(set(before) == set(snap(d)), "files are missing")
 
 

@@ -108,7 +108,7 @@ impl Disk {
     }
     pub fn mount(d: crate::blockdev::Disk) -> Disk {
         let data = d.data.clone();
-        let (fs, _) = crate::diskfs::DiskFs::mount(d, false).map_err(|e| e.0).expect("mount");
+        let (fs, _) = crate::diskfs::DiskFs::mount(d, false, false).map_err(|e| e.0).expect("mount");
         Disk { fs, data }
     }
 }

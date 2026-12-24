@@ -326,6 +326,15 @@ fn open_fifo(id: FileId, writable: bool) -> Handle {
     }
 }
 
+/// (46단계) 아이노드의 마지막 이름이 사라졌어요. 번호는 다시 쓰이니까, 그 번호로 찾던 파이프와 소켓을 장부에서 빼요.
+/// 이미 열어 둔 쪽은 그대로 쓰고, 같은 번호로 새로 생긴 FIFO·소켓은 자기 것을 새로 받아요.
+pub(crate) fn name_gone(id: FileId) {
+    let key = fifo_key(id);
+    let pipe = FIFOS.lock().remove(&key);
+    drop(pipe);
+    crate::unix::name_gone(key);
+}
+
 /// 다른(또는 이) 프로세스의 열린 파일 하나를 빌려 와요(/proc/<pid>/fd/<n>을 열 때).
 fn borrow_fd(pid: u64, fd: usize) -> Option<crate::task::Fd> {
     let mut found = None;
@@ -345,15 +354,16 @@ fn may_borrow(pid: u64) -> Result<(), SysError> {
     let mut owner = None;
     scheduler::with_each(|t| {
         if owner.is_none() && t.id == pid {
-            owner = Some((t.tgid, t.cred.clone()));
+            owner = Some((t.tgid, t.cred.clone(), t.x.sec.dumpable()));
         }
     });
-    let (tgid, owner) = owner.ok_or(SysError::NotFound)?;
+    let (tgid, owner, dumpable) = owner.ok_or(SysError::NotFound)?;
     if tgid == mine {
         return Ok(());
     }
     // (48단계) 리눅스의 PTRACE_MODE_READ_FSCREDS처럼: 대상의 uid·gid 셋이 모두 나와 같아야 해요(setuid 프로그램은 남이에요).
-    let same = [owner.uid, owner.euid, owner.suid].iter().all(|u| *u == me.euid) && [owner.gid, owner.egid, owner.sgid].iter().all(|g| *g == me.egid);
+    // (46단계) 거기에 dumpable까지: 권한을 내려놓은 프로세스에는 그 전에 열어 둔 파일이 남아 있을 수 있어요.
+    let same = dumpable && [owner.uid, owner.euid, owner.suid].iter().all(|u| *u == me.euid) && [owner.gid, owner.egid, owner.sgid].iter().all(|g| *g == me.egid);
     if me.euid != 0 && !same {
         return Err(SysError::Access);
     }
@@ -483,7 +493,7 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
     }
     if flags & O_PATH != 0 {
         // (43단계) 진짜 경로로 기억해요.
-        let h = if m.is_dir() { Handle::Dir { file, path: vfs::real_path(&vfs::canonical(&path)?) } } else { Handle::File { file, writable: false } };
+        let h = if m.is_dir() { Handle::Dir { file, path: vfs::real_path(&vfs::canonical(&path)?), end: Default::default() } } else { Handle::File { file, writable: false } };
         let open = OpenFile::with_path(h, 0, remembered(&path));
         // (48단계) 권한도 정책도 안 물었으니, 이 번호로는 읽지 못하게 적어 둬요.
         open.flags.store(crate::task::O_PATH, Ordering::Relaxed);
@@ -506,7 +516,7 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
                 return Err(SysError::IsDir);
             }
             // (43단계) 진짜 경로로 기억해요(chroot 안팎에서 같은 디렉터리를 가리키게).
-            Handle::Dir { file, path: vfs::real_path(&vfs::canonical(&path).unwrap_or(path.clone())) }
+            Handle::Dir { file, path: vfs::real_path(&vfs::canonical(&path).unwrap_or(path.clone())), end: Default::default() }
         }
         S_IFIFO => open_fifo(file, writable),
         // (20단계) 소켓 이름은 open으로 열 수 없어요(connect로 이어요).
@@ -520,8 +530,9 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
                 }
                 Some(_) => return Err(SysError::Io),
                 // (53단계) 호스트가 시킨 명령은 제어 터미널이 없어요(리눅스처럼 ENXIO).
-                None if crate::tty::host_job() => return Err(SysError::NxIo),
-                None => Handle::Console,
+                // (46단계) 제어 터미널이 없으면 콘솔 세션만 콘솔이에요. 다른 세션에는 /dev/tty가 없어요(ENXIO, 리눅스와 같아요).
+                None if crate::tty::owns_console() && !crate::tty::host_job() => Handle::Console,
+                None => return Err(SysError::NxIo),
             },
             FileId::Dev(d) if vfs::dev_is_tty(d) => Handle::Console,
             FileId::Dev(vfs::DEV_PTMX) => Handle::PtyMaster(crate::pty::open_master()?),
@@ -544,7 +555,7 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
             if writable && flags & O_TRUNC != 0 && m.mode & S_IFMT == S_IFREG {
                 vfs::set_size(file, 0)?;
             }
-            Handle::File { file, writable }
+            Handle::File { file: crate::procfs::on_open(file, writable)?, writable }
         }
     };
     let open = OpenFile::with_path(handle, 0, remembered(&path));
@@ -581,8 +592,8 @@ pub fn sys_getdents(fd: u64, ptr: u64, len: u64) -> SysResult {
 
 fn dents(fd: u64, ptr: u64, len: u64, old: bool) -> SysResult {
     let open = syscall::file(fd)?;
-    let (dir, path) = match &open.handle {
-        Handle::Dir { file, path } => (*file, path.clone()),
+    let (dir, path, end) = match &open.handle {
+        Handle::Dir { file, path, end } => (*file, path.clone(), end),
         _ => return Err(SysError::NotDir),
     };
     if !open.readable() {
@@ -595,31 +606,39 @@ fn dents(fd: u64, ptr: u64, len: u64, old: bool) -> SysResult {
         None => vfs::walk_real(&fs::resolve(&path, ".."), true),
     };
     let parent = up.ok().and_then(|w| vfs::meta(w.id).ok()).map(|m| m.ino).unwrap_or(me.ino);
-    let mut entries: Vec<(u64, u8, String)> = Vec::new();
-    entries.push((me.ino, 4, String::from(".")));
-    entries.push((parent, 4, String::from("..")));
+    // 자리(d_off)는 "몇 번째"가 아니라 이름마다 안 바뀌는 자리표예요. 몇 번째로 세면 읽으면서 지울 때(find -delete, rm -r)
+    // 뒤의 것이 앞으로 밀려서 건너뛰었어요.
+    let mut entries: Vec<(u64, u8, String, u64)> = alloc::vec![(me.ino, 4, String::from("."), 1), (parent, 4, String::from(".."), 2)];
     for e in vfs::readdir(dir)? {
-        entries.push((e.ino, (e.mode >> 12) as u8, e.name));
+        entries.push((e.ino, (e.mode >> 12) as u8, e.name, e.at + 2));
     }
     let start = open.offset.load(Ordering::Relaxed);
+    // 처음 읽을 때 있던 마지막 자리까지만 줘요. 안 그러면 읽으면서 이름을 바꾸거나 만드는 프로그램(find -exec mv)이
+    // 방금 만든 것을 또 받아서 끝나지 않아요.
+    if start == 0 || end.load(Ordering::Relaxed) == 0 {
+        end.store(entries.iter().map(|e| e.3).max().unwrap_or(0), Ordering::Relaxed);
+    }
+    let last = end.load(Ordering::Relaxed);
     let mut out: Vec<u8> = Vec::new();
     let mut next = start;
-    for (i, (id, kind, name)) in entries.iter().enumerate().skip(start) {
+    let mut more = false;
+    for (id, kind, name, pos) in entries.iter().filter(|e| e.3 > start as u64 && e.3 <= last) {
         let reclen = (19 + name.len() + 1 + 7) & !7;
         if out.len() + reclen > len as usize {
+            more = true;
             break;
         }
         let at = out.len();
         out.resize(at + reclen, 0);
         out[at..at + 8].copy_from_slice(&id.to_le_bytes());
-        out[at + 8..at + 16].copy_from_slice(&((i + 1) as u64).to_le_bytes());
+        out[at + 8..at + 16].copy_from_slice(&pos.to_le_bytes());
         out[at + 16..at + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
         let (kind_at, name_at) = if old { (at + reclen - 1, at + 18) } else { (at + 18, at + 19) };
         out[kind_at] = *kind;
         out[name_at..name_at + name.len()].copy_from_slice(name.as_bytes());
-        next = i + 1;
+        next = *pos as usize;
     }
-    if out.is_empty() && next < entries.len() {
+    if out.is_empty() && more {
         return Err(SysError::Invalid); // 버퍼가 항목 하나도 못 담아요.
     }
     write_user(ptr, &out)?;
@@ -689,6 +708,9 @@ pub fn sys_chroot(ptr: u64) -> SysResult {
 
 pub fn sys_getcwd(ptr: u64, size: u64) -> SysResult {
     let cwd = vfs::cwd();
+    if matches!(vfs::walk(&cwd, false), Err(SysError::NotFound | SysError::NotDir)) {
+        return Err(SysError::NotFound); // 지금 디렉터리가 지워졌어요.
+    }
     if cwd.len() + 1 > size as usize {
         return Err(SysError::Range);
     }
@@ -853,7 +875,7 @@ const UTIME_NOW: u64 = (1 << 30) - 1;
 const UTIME_OMIT: u64 = (1 << 30) - 2;
 
 fn read_u64_at(ptr: u64, off: u64) -> Result<u64, SysError> {
-    crate::linux::read_u64(ptr + off)
+    crate::linux::read_u64(ptr.checked_add(off).ok_or(SysError::Fault)?)
 }
 
 /// utimensat(dirfd, path, times[2], flags). path가 NULL이면 dirfd 자체.
@@ -928,15 +950,32 @@ pub fn sys_umask(mask: u64) -> SysResult {
 
 /// access/faccessat: 진짜 사용자(uid)로 확인해요(AT_EACCESS면 유효 사용자).
 pub fn sys_faccessat(dirfd: i64, ptr: u64, mode: u64, flags: u64) -> SysResult {
+    // (46단계) 모르는 비트는 리눅스처럼 EINVAL
+    if mode as u32 & !7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(SysError::Invalid);
+    }
     let p = path_at(dirfd, ptr)?;
     let mut c = vfs::cred();
     if flags & AT_EACCESS == 0 {
         c.euid = c.uid;
         c.egid = c.gid;
     }
-    let m = meta_at(&p, flags & AT_SYMLINK_NOFOLLOW == 0, &c)?;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let id = match vfs::walk_as(&p, follow, &c) {
+        Ok(w) => w.id,
+        Err(SysError::NotFound) if follow => {
+            let m = meta_at(&p, true, &c)?;
+            return if vfs::permitted(&m, &c, mode as u32 & 7) { Ok(0) } else { Err(SysError::Access) };
+        }
+        Err(e) => return Err(e),
+    };
     if mode & 7 == 0 {
         return Ok(0);
+    }
+    let m = vfs::meta(id)?;
+    // 읽기 전용 디스크의 파일과 폴더에는 못 써요(장치, FIFO, 소켓은 빼고).
+    if mode & 2 != 0 && matches!(m.mode & S_IFMT, S_IFREG | vfs::S_IFDIR | vfs::S_IFLNK) {
+        vfs::writable(id)?;
     }
     if vfs::permitted(&m, &c, mode as u32 & 7) { Ok(0) } else { Err(SysError::Access) }
 }
@@ -973,7 +1012,8 @@ pub fn sys_ftruncate(fd: u64, len: u64) -> SysResult {
             }
             vfs::set_size(file, len).map(|_| 0)
         }
-        Handle::File { .. } => Err(SysError::BadFd),
+        // (46단계) 읽기로만 연 번호는 EINVAL이에요(O_PATH면 EBADF).
+        Handle::File { .. } if syscall::file(fd)?.path_only() => Err(SysError::BadFd),
         _ => Err(SysError::Invalid),
     }
 }
@@ -1147,11 +1187,13 @@ pub fn exec_cred(path: &str) -> Result<Cred, SysError> {
     // (38단계) 정책 안에서는 setuid/setgid 비트를 보지 않아요(nosuid). 정책은 사용자가 바뀌어도 남지만,
     // sudo·su 같은 프로그램이 정책 때문에 반쯤 실패하며 엉뚱한 일을 하지 않게 아예 사용자를 바꾸지 않아요.
     // (48단계) no_new_privs거나 root가 아닌 프로세스가 ptrace로 지켜보고 있어도 안 봐요.
-    let suid = crate::policy::suid_allowed() && crate::compat::suid_allowed();
+    // (46단계) nosuid 마운트로 닿은 파일도 안 봐요.
+    let suid = m.mode & (vfs::S_ISUID | vfs::S_ISGID) != 0 && crate::policy::suid_allowed() && crate::compat::suid_allowed() && !vfs::on_nosuid(path);
     if suid && m.mode & vfs::S_ISUID != 0 {
         c.euid = m.uid;
     }
-    if suid && m.mode & vfs::S_ISGID != 0 {
+    // setgid는 그룹이 실행할 수 있을 때만 권한이에요(아니면 옛 "강제 잠금" 표시).
+    if suid && m.mode & vfs::S_ISGID != 0 && m.mode & 0o010 != 0 {
         c.egid = m.gid;
     }
     c.suid = c.euid;

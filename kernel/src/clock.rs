@@ -262,7 +262,10 @@ pub fn uptime_ns() -> u64 {
     let mut ns = ticks * tick_ns;
     if tsc != 0 {
         let extra = crate::net::tsc_to_us(rdtsc().saturating_sub(tsc)) * 1000;
-        ns += extra.min(tick_ns - 1000);
+        // (46단계) 0번 CPU가 틱을 늦게 받는 동안에도 시간은 가요. 곧 tick()이 놓친 틱을 채우면 이어져요(TickDebt).
+        // TSC 빠르기를 모르거나, tick()이 메우지 않을 만큼 오래 비었으면(VM을 멈춰 두었어요) 틱 하나를 넘지 않아요.
+        let filled = tick_period() != 0 && extra < crate::pitcal::MAX_CATCH_UP * tick_ns;
+        ns += if filled { extra } else { extra.min(tick_ns - 1000) };
     }
     let last = LAST_NS.fetch_max(ns, Ordering::Relaxed);
     ns.max(last)
@@ -318,9 +321,22 @@ pub fn tick_elsewhere() {
     }
 }
 
+/// (46단계) 지금부터 ns만큼 "적어도" 기다리려면 틱 번호가 몇 늘어야 하나요? 지금 틱이 이미 지나간 만큼을 더해 올림해요.
+/// 그냥 올림하면 지금 틱의 남은 몫만 기다려서, 10 ms를 자라고 했는데 4 ms 만에 깼어요. 0은 그대로 0이에요.
+pub fn ticks_for(ns: u64) -> u64 {
+    if ns == 0 {
+        return 0;
+    }
+    let tick_ns = 1_000_000_000 / crate::pic::TIMER_HZ as u64;
+    let gone = uptime_ns().saturating_sub(crate::interrupts::TICKS.load(Ordering::Relaxed) * tick_ns);
+    // 0번 CPU가 틱을 늦게 받는 동안 시계는 여러 틱을 앞서 있을 수 있고, 밀린 틱은 곧 한꺼번에 와요. 그만큼도 더해요.
+    let gone = gone.min(crate::pitcal::MAX_CATCH_UP * tick_ns);
+    ns.saturating_add(gone).div_ceil(tick_ns)
+}
+
 /// 지금 시각(유닉스 시간, 나노초)
 pub fn now_ns() -> u64 {
-    BOOT_EPOCH_NS.load(Ordering::Relaxed) + uptime_ns()
+    BOOT_EPOCH_NS.load(Ordering::Relaxed).saturating_add(uptime_ns())
 }
 
 static TSC_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

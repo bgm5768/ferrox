@@ -130,6 +130,11 @@ const K_PPOLICY_ERROR: u16 = 121;
 /// (48단계) 열린 파일마다 위치·깃발, pidfd면 가리키는 프로세스
 const K_PFDINFO: u16 = 124;
 const K_PFDINFON: u16 = 125;
+/// (46단계) 프로세스의 메모리(그 주소를 파일 위치로)와 보조 벡터. gdb가 여기로 읽고 써요.
+/// 열린 mem은 K_PMEM_OPEN이고, arg가 열 때의 주소 공간 번호(UserInfo::mm_id)예요.
+const K_PMEM: u16 = 126;
+const K_PMEM_OPEN: u16 = 127;
+const K_PAUXV: u16 = 128;
 /// (48단계) /proc/<pid>/ns와 그 아래 링크(K_PNS_LINK + ns::NAMES의 차례), 그리고 링크를 따라간 이름 공간 자체
 const K_PNS: u16 = 130;
 const K_PNS_LINK: u16 = 131;
@@ -220,14 +225,16 @@ const PID: &[(u16, &str, u32)] = &[
     (K_PUNDO, "undo", S_IFREG | 0o644),
     (K_PTASK, "task", S_IFDIR | 0o555),
     (K_PNS, "ns", S_IFDIR | 0o511),
+    (K_PMEM, "mem", S_IFREG | 0o600),
+    (K_PAUXV, "auxv", S_IFREG | 0o400),
 ];
 
 // ---------------------------------------------------------------------------
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "45.0-ferrox";
-pub const VERSION_TEXT: &str = "#45 SMP Ferrox stage 45 (hobby OS in Rust)";
+pub const RELEASE: &str = "53.0-ferrox";
+pub const VERSION_TEXT: &str = "#53 SMP Ferrox stage 53 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -259,6 +266,24 @@ pub fn ns_link(id: ProcId) -> Option<(u64, u32)> {
 pub fn follow_ns(id: crate::vfs::FileId) -> Option<crate::vfs::FileId> {
     let crate::vfs::FileId::Proc(p) = id else { return None };
     ns_link(p).map(|(_, which)| crate::vfs::FileId::Proc(ProcId { kind: K_PNS_FILE + which as u16, ..p }))
+}
+
+/// (46단계) 파일을 열 때(권한 비트는 이미 봤어요): mem과 auxv는 ptrace로 붙을 수 있는 사이여야 해요.
+/// mem이면 지금의 주소 공간에 묶어서 돌려줘요. 나머지는 그대로예요.
+pub fn on_open(id: crate::vfs::FileId, writable: bool) -> Result<crate::vfs::FileId, SysError> {
+    match id {
+        crate::vfs::FileId::Proc(p) if p.kind == K_PMEM => {
+            let arg = crate::ptrace::mem_open(p.pid as u64, writable)?;
+            Ok(crate::vfs::FileId::Proc(ProcId { kind: K_PMEM_OPEN, arg, ..p }))
+        }
+        crate::vfs::FileId::Proc(p) if p.kind == K_PAUXV => crate::ptrace::auxv(p.pid as u64).map(|_| id),
+        _ => Ok(id),
+    }
+}
+
+/// (46단계) 열어 둔 /proc/<pid>/mem이면 그 주소 공간의 번호
+pub fn mem_space(id: ProcId) -> Option<u32> {
+    (id.kind == K_PMEM_OPEN).then_some(id.arg)
 }
 
 fn name_of(b: &[u8; 65]) -> String {
@@ -755,6 +780,8 @@ pub fn lookup(dir: ProcId, name: &str) -> Result<ProcId, SysError> {
 
 pub fn meta(id: ProcId) -> Result<Meta, SysError> {
     let boot = boot_time();
+    // (46단계) 열어 둔 mem의 fstat은 이름으로 본 것과 같아요(pid 칸은 스레드 번호일 수도 있어요).
+    let id = if id.kind == K_PMEM_OPEN && !is_sys(id) { ProcId { kind: K_PMEM, arg: 1, ..id } } else { id };
     if is_sys(id) {
         let mode = crate::sysfs::mode_of(id)?;
         return Ok(Meta {
@@ -783,8 +810,11 @@ pub fn meta(id: ProcId) -> Result<Meta, SysError> {
         // (48단계) dumpable이 아닌 프로세스의 파일은 root 것이에요. 폴더 자체(ps가 봐요)는 그대로 둬요.
         // 단, 자기 자신의 정책과 되돌리기 파일은 자기 것이에요: 커널이 어차피 자기 프로세스의 부탁만 받는데, root에서 보통
         // 사용자로 내려온 프로그램(su, sshd의 자식)이 exec 전에 스스로 정책을 걸거나 되돌리지 못했어요.
-        let own = matches!(id.kind, K_PPOLICY | K_PPOLICY_ERROR | K_PUNDO) && info.tgid == crate::scheduler::current_tgid();
-        if info.ext.undumpable && mode & 0o170000 != S_IFDIR && !own {
+        // (46단계) 누구나 보는 폴더(0555)만 그대로 둬요. fd 같은 폴더는 이름만으로도 여는 파일을 알려 줘요(리눅스의
+        // task_dump_owner와 같아요). 자기 fd 폴더는 언제나 볼 수 있어요(proc_fd_permission): 권한을 내려놓은 프로그램도
+        // /dev/fd와 /proc/self/fd를 써요.
+        let own = matches!(id.kind, K_PPOLICY | K_PPOLICY_ERROR | K_PUNDO | K_PFD) && info.tgid == crate::scheduler::current_tgid();
+        if info.ext.undumpable && mode != S_IFDIR | 0o555 && !own {
             (uid, gid) = (0, 0);
         }
         let ns = boot.sec as u64 * 1_000_000_000 + info.start_ns;
@@ -820,7 +850,7 @@ pub fn readdir(id: ProcId) -> Result<Vec<DirEnt>, SysError> {
     let mut out = Vec::new();
     let push = |out: &mut Vec<DirEnt>, name: String, kind: u16, mode: u32, pid: u32, arg: u32| {
         let ino = ((pid as u64) << 24) | ((kind as u64) << 12) | (arg as u64 & 0xfff);
-        out.push(DirEnt { name, ino: ino + 2, mode: mode & 0o170000 });
+        out.push(DirEnt { name, ino: ino + 2, mode: mode & 0o170000, at: 0 });
     };
     match id.kind {
         K_ROOT => {
@@ -867,9 +897,30 @@ pub fn readdir(id: ProcId) -> Result<Vec<DirEnt>, SysError> {
     Ok(out)
 }
 
+/// (46단계) exe, cwd, fd 링크: 내 프로세스이거나 들여다볼 수 있는(ptrace와 같은 규칙) 프로세스만
+fn may_look(pid: u64) -> Result<(), SysError> {
+    let (me, mine) = (crate::vfs::cred(), crate::scheduler::current_tgid());
+    if me.euid == 0 {
+        return Ok(());
+    }
+    let mut ok = None;
+    crate::scheduler::with_each(|t| {
+        if t.id == pid || t.tgid == pid && ok.is_none() {
+            ok = Some(t.tgid == mine || crate::ptrace::may_access(&me, t));
+        }
+    });
+    match ok {
+        Some(false) => Err(SysError::Access),
+        _ => Ok(()), // 없는 프로세스면 아래에서 ENOENT
+    }
+}
+
 pub fn readlink(id: ProcId) -> Result<String, SysError> {
     if is_sys(id) {
         return crate::sysfs::readlink(id);
+    }
+    if matches!(id.kind, K_PEXE | K_PCWD | K_PROOT | K_PFDN) {
+        may_look(id.pid as u64)?;
     }
     match id.kind {
         K_SELF => Ok(crate::scheduler::current_tgid().to_string()),
@@ -901,7 +952,7 @@ fn fd_info(pid: u64, fd: usize) -> Option<String> {
     crate::scheduler::with_each(|t| {
         if found.is_none() && (t.id == pid || t.tgid == pid) {
             let table = t.files.lock();
-            found = table.fds.get(fd).cloned().flatten().map(|f| (f, table.cloexec >> fd & 1 != 0));
+            found = table.fds.get(fd).cloned().flatten().map(|f| (f, table.cloexec(fd as usize)));
         }
     });
     let (f, cloexec) = found?;
@@ -932,15 +983,22 @@ pub fn write(id: ProcId, bytes: &[u8]) -> Result<usize, SysError> {
         K_PCOMM => {
             let name = crate::seccomp::clean_name(bytes.trim_ascii_end()); // (48단계) 제어 글자는 '?'로
             let pid = id.pid as u64;
+            // (46단계) 내 프로세스의 스레드 이름만 바꿔요(리눅스는 다른 프로세스면 EINVAL).
+            let (mine, mut done) = (crate::scheduler::current_tgid(), false);
             crate::scheduler::with_each(|t| {
-                if t.id == pid {
+                if t.id == pid && t.tgid == mine {
                     t.name = name.clone();
+                    done = true;
                 }
             });
-            Ok(bytes.len())
+            if done { Ok(bytes.len()) } else { Err(SysError::Invalid) }
         }
         // (38단계) 자기 자신에게만 정책을 붙일 수 있어요(남에게 붙이거나 떼는 길은 없어요).
         K_PPOLICY => {
+            // (46단계) setuid 프로그램이 물려받은 번호에 무심코 쓴 글로 정책이 붙지 않게
+            if c.uid != c.euid {
+                return Err(SysError::Perm);
+            }
             let info = gather(id.pid as u64, false, false).ok_or(SysError::NotFound)?;
             if info.tgid != crate::scheduler::current_tgid() {
                 return Err(SysError::Perm);
@@ -1015,7 +1073,12 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
             // (32단계) 마운트 표 그대로: 진짜 부모 번호와 장치 번호(st_dev와 같아요)
             for m in mounts_of(id)? {
                 let dev = crate::vfs::meta(m.root).map(|x| x.dev).unwrap_or(0);
-                let opt = if m.ro { "ro,relatime" } else { "rw,relatime" };
+                let opt = match (m.ro, m.nosuid) {
+                    (true, false) => "ro,relatime",
+                    (false, false) => "rw,relatime",
+                    (true, true) => "ro,nosuid,relatime",
+                    (false, true) => "rw,nosuid,relatime",
+                };
                 let _ = writeln!(s, "{} {} {}:{} {} {} {} - {} {} {}", m.id, m.parent, dev >> 8, dev & 0xff, m.bind_root, m.path, opt, m.fstype, m.source, opt);
             }
         }
@@ -1077,6 +1140,9 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
             let _ = writeln!(s, "{}", VERSION_TEXT);
         }
         K_PIDMAX => s.push_str("32768\n"),
+        // 내용은 vfs가 mem_read로 바로 읽어요(길이는 리눅스처럼 0으로 보여요).
+        K_PMEM | K_PMEM_OPEN => {}
+        K_PAUXV => return crate::ptrace::auxv(id.pid as u64).map(|v| v.to_vec()),
         K_PFDINFON => s = fd_info(id.pid as u64, id.arg as usize).ok_or(SysError::NotFound)?,
         K_PSTAT | K_PSTATUS | K_PSTATM | K_PCMDLINE | K_PCOMM | K_PENVIRON | K_PMAPS | K_PLIMITS | K_POOMADJ | K_POOMSCORE | K_PPOLICY | K_PPOLICY_ERROR | K_PUNDO => {
             let info = gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?;
@@ -1091,7 +1157,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
                 K_PCOMM => {
                     let _ = writeln!(s, "{}", info.name);
                 }
-                K_PMAPS => {}
+                K_PMAPS => pid_maps(&info, id.pid as u64, &mut s)?,
                 K_PLIMITS => crate::rlimit::table(&info.rlimits, &mut s),
                 K_POOMADJ => {
                     let _ = writeln!(s, "{}", info.oom_score_adj);
@@ -1108,6 +1174,71 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         _ => return Err(if mode_of(id)? & 0o170000 == S_IFDIR { SysError::IsDir } else { SysError::Invalid }),
     }
     Ok(s.into_bytes())
+}
+
+/// (46단계) /proc/<pid>/maps. 이름은 [stack], [heap]과 실행 파일만 알아요. mmap으로 올린 파일(공유 라이브러리)은
+/// 내용을 복사해 두고 어느 파일인지는 적어 두지 않아서 이름 없이 보여요.
+fn pid_maps(info: &PInfo, tid: u64, s: &mut String) -> Result<(), SysError> {
+    use crate::memory::{NO_EXECUTE, USER, WRITABLE};
+    use crate::vm::Kind;
+    let list = crate::ptrace::maps(tid)?;
+    // 보조 벡터의 AT_PHDR(3)이 든 이어진 조각들이 실행 파일이에요(나머지 하나는 동적 로더).
+    let auxv = crate::ptrace::auxv(tid)?;
+    let aux = |key: u64| auxv.chunks_exact(16).find(|e| e[0..8] == key.to_le_bytes()).map_or(0, |e| u64::from_le_bytes(e[8..16].try_into().unwrap()));
+    let phdr = aux(3);
+    const GAP: u64 = 0x20_0000; // 조각 사이의 틈은 많아야 2 MiB(정렬)
+    let (mut from, mut to) = (0, 0);
+    for &(start, end, _, _) in list.iter().filter(|r| r.3.is_none()) {
+        if start > to + GAP {
+            if (from..to).contains(&phdr) {
+                break;
+            }
+            from = start;
+        }
+        to = end;
+    }
+    if !(from..to).contains(&phdr) {
+        (from, to) = (0, 0);
+    }
+    // 조각이 파일의 어디에서 왔는지. libffi는 이 값으로 자기 코드를 한 번 더 붙여서, 0이라고 하면 엉뚱한 곳으로 뛰었어요
+    // (파이썬 ctypes의 콜백이 SIGSEGV로 끝났어요).
+    let mut headers = alloc::vec![0u8; if to > from && aux(4) == 56 { aux(5).min(64) as usize * 56 } else { 0 }];
+    let read = !headers.is_empty() && matches!(crate::ptrace::mem_read(crate::scheduler::tracing::space_of(tid)?.0, phdr, &mut headers), Ok(n) if n == headers.len());
+    let q = |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap());
+    // (붙인 곳, 파일 자리, 길이): PT_LOAD만, 페이지로 맞춰서
+    let loads: Vec<(u64, u64, u64)> = headers.chunks_exact(56).filter(|h| read && h[..4] == 1u32.to_le_bytes())
+        .map(|h| (q(h, 16) & !0xfff, q(h, 8) & !0xfff, (q(h, 16) & 0xfff).saturating_add(q(h, 32)))).collect();
+    let bias = loads.first().map_or(0, |l| from.wrapping_sub(l.0));
+    let offset = |start: u64| {
+        let at = start.wrapping_sub(bias);
+        loads.iter().rev().find(|l| at >= l.0 && at - l.0 < l.2).map(|l| l.1 + (at - l.0))
+    };
+    let exe = crate::vfs::walk(&info.exe, true).and_then(|w| crate::vfs::meta(w.id)).ok().map(|m| (m.dev, m.ino));
+    for (start, end, flags, kind) in list {
+        let bit = |on: bool, c: char| if on { c } else { '-' };
+        let shared = kind.is_some_and(Kind::is_shared);
+        let line = s.len();
+        let at = offset(start).filter(|_| kind.is_none() && (from..to).contains(&start));
+        let mine = at.is_some();
+        let (dev, ino) = exe.filter(|_| mine).unwrap_or((0, 0));
+        let _ = write!(s, "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {} ", start, end, bit(flags & USER != 0, 'r'),
+            bit(flags & USER != 0 && flags & WRITABLE != 0, 'w'), bit(flags & USER != 0 && flags & NO_EXECUTE == 0, 'x'),
+            if shared { 's' } else { 'p' }, at.unwrap_or(0), dev >> 8, dev & 0xff, ino);
+        let name = match kind {
+            Some(Kind::Stack) => "[stack]",
+            Some(Kind::Brk) => "[heap]",
+            None if mine => &info.exe,
+            _ => "",
+        };
+        if !name.is_empty() {
+            while s.len() - line < 73 {
+                s.push(' ');
+            }
+            s.push_str(name);
+        }
+        s.push('\n');
+    }
+    Ok(())
 }
 
 fn kb(bytes: u64) -> u64 {
@@ -1306,7 +1437,7 @@ fn pid_status(i: &PInfo, s: &mut String) {
     let _ = writeln!(s, "TracerPid:\t{}", i.ext.tracer);
     let _ = writeln!(s, "Uid:\t{}\t{}\t{}\t{}", c.uid, c.euid, c.suid, c.euid);
     let _ = writeln!(s, "Gid:\t{}\t{}\t{}\t{}", c.gid, c.egid, c.sgid, c.egid);
-    let _ = writeln!(s, "FDSize:\t{}", crate::task::MAX_FILES);
+    let _ = writeln!(s, "FDSize:\t{}", 256);
     let mut groups = String::new();
     for g in &c.groups {
         let _ = write!(groups, "{} ", g);

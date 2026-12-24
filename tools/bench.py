@@ -92,7 +92,7 @@ def run(args, host, ports):
         print("bench: CPU %s개, %s, %s, 동시 연결 %d, %g초씩 %d번" % (
             cpus, args.mode, "tap 대기열 %d개" % args.tap if args.tap else "slirp", args.clients, args.seconds, args.rounds))
         results = {}
-        for name, port, expect in (("web (cepoll, epoll 하나)", ports[0], "hello from my_os"),
+        for name, port, expect in (("web (cepoll, epoll 하나)", ports[0], "hello from Ferrox"),
                                    ("www (busybox httpd, 요청마다 fork)", ports[1], "")):
             rates = []
             for _ in range(args.rounds):

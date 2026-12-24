@@ -74,7 +74,8 @@ impl FileData {
 
 pub enum Kind {
     File(FileData),
-    Dir(Vec<(String, usize)>),
+    /// (이름, 아이노드, 자리표). 자리표는 넣은 순서대로 커지기만 해요: 목록을 읽는 사이에 앞의 것을 지워도 읽던 자리가 안 밀려요.
+    Dir(Vec<(String, usize, u64)>),
     Symlink(String),
     Fifo,
     /// (20단계) AF_UNIX 소켓 이름(bind가 만들어요)
@@ -279,18 +280,34 @@ impl FileSystem {
         self.nodes.get_mut(ino).and_then(|n| n.as_mut()).ok_or(SysError::NotFound)
     }
 
-    fn entries(&self, dir: usize) -> Result<&Vec<(String, usize)>, SysError> {
+    fn entries(&self, dir: usize) -> Result<&Vec<(String, usize, u64)>, SysError> {
         match &self.inode(dir)?.kind {
             Kind::Dir(e) => Ok(e),
             _ => Err(SysError::NotDir),
         }
     }
 
-    fn entries_mut(&mut self, dir: usize) -> Result<&mut Vec<(String, usize)>, SysError> {
+    fn entries_mut(&mut self, dir: usize) -> Result<&mut Vec<(String, usize, u64)>, SysError> {
         match &mut self.inode_mut(dir)?.kind {
             Kind::Dir(e) => Ok(e),
             _ => Err(SysError::NotDir),
         }
+    }
+
+    /// initrd를 그대로 가리키는 파일이면 그 바이트
+    pub fn static_bytes(&self, ino: usize) -> Option<&'static [u8]> {
+        match &self.inode(ino).ok()?.kind {
+            Kind::File(FileData::Static(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// 디렉터리 끝에 이름 하나를 더해요.
+    fn link_in(&mut self, dir: usize, name: &str, ino: usize) -> Result<(), SysError> {
+        let list = self.entries_mut(dir)?;
+        let at = list.last().map_or(1, |e| e.2 + 1);
+        list.push((String::from(name), ino, at));
+        Ok(())
     }
 
     fn add_node(&mut self, node: Inode) -> usize {
@@ -351,10 +368,10 @@ impl FileSystem {
             Ok(e) => e.clone(),
             Err(_) => return,
         };
-        for (name, child) in list {
+        for (name, child, _) in list {
             if matches!(self.inode(child).map(|n| matches!(n.kind, Kind::Dir(_))), Ok(true)) {
                 self.remove_tree(child);
-                let _ = self.entries_mut(dir).map(|e| e.retain(|(n, _)| *n != name));
+                let _ = self.entries_mut(dir).map(|e| e.retain(|x| x.0 != name));
             } else {
                 let _ = self.detach(dir, &name, child);
             }
@@ -367,7 +384,7 @@ impl FileSystem {
 
     /// 디렉터리 dir 안에서 이름 name을 찾아요.
     pub fn lookup(&self, dir: usize, name: &str) -> Result<usize, SysError> {
-        self.entries(dir)?.iter().find(|(n, _)| n == name).map(|(_, i)| *i).ok_or(SysError::NotFound)
+        self.entries(dir)?.iter().find(|e| e.0 == name).map(|e| e.1).ok_or(SysError::NotFound)
     }
 
     /// 새 아이노드를 dir 안에 name으로 걸어요. 이미 있으면 Exists.
@@ -379,7 +396,7 @@ impl FileSystem {
         let is_dir = matches!(node.kind, Kind::Dir(_));
         let ino = self.add_node(node);
         let now = Time::now();
-        self.entries_mut(dir)?.push((String::from(name), ino));
+        self.link_in(dir, name, ino)?;
         let d = self.inode_mut(dir)?;
         d.mtime = now;
         d.ctime = now;
@@ -426,7 +443,7 @@ impl FileSystem {
             return Err(SysError::Exists);
         }
         let now = Time::now();
-        self.entries_mut(dir)?.push((String::from(name), ino));
+        self.link_in(dir, name, ino)?;
         let n = self.inode_mut(ino)?;
         n.nlink += 1;
         n.ctime = now;
@@ -462,7 +479,7 @@ impl FileSystem {
     fn detach(&mut self, dir: usize, name: &str, ino: usize) -> Result<(), SysError> {
         let now = Time::now();
         let is_dir = matches!(self.inode(ino)?.kind, Kind::Dir(_));
-        self.entries_mut(dir)?.retain(|(n, _)| n != name);
+        self.entries_mut(dir)?.retain(|e| e.0 != name);
         let d = self.inode_mut(dir)?;
         d.mtime = now;
         d.ctime = now;
@@ -499,8 +516,8 @@ impl FileSystem {
         }
         let now = Time::now();
         // 옛 자리에서 빼고 새 자리에 넣어요. 링크 수는 그대로(디렉터리면 부모 둘의 ".." 수만 바뀌어요).
-        self.entries_mut(odir)?.retain(|(n, _)| n != oname);
-        self.entries_mut(ndir)?.push((String::from(nname), ino));
+        self.entries_mut(odir)?.retain(|e| e.0 != oname);
+        self.link_in(ndir, nname, ino)?;
         if moving_dir && odir != ndir {
             self.inode_mut(odir)?.nlink -= 1;
             self.inode_mut(ndir)?.nlink += 1;
@@ -831,9 +848,9 @@ impl FileSystem {
     /// 디렉터리 안의 항목들(넣은 순서). "."과 ".."은 vfs가 붙여요.
     pub fn readdir(&self, dir: usize) -> Result<Vec<DirEnt>, SysError> {
         let mut out = Vec::new();
-        for (name, child) in self.entries(dir)? {
+        for (name, child, at) in self.entries(dir)? {
             let mode = self.inode(*child).map(|n| n.type_bits()).unwrap_or(S_IFREG);
-            out.push(DirEnt { name: name.clone(), ino: self.stat_ino(*child), mode });
+            out.push(DirEnt { name: name.clone(), ino: self.stat_ino(*child), mode, at: *at });
         }
         Ok(out)
     }

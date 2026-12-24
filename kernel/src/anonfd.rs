@@ -68,13 +68,25 @@ pub fn ns_to_ticks(ns: u64) -> u64 {
     ns.div_ceil(tick_ns)
 }
 
-/// tick이 되면 id를 기다리는 태스크를 깨워 달라고 적어 둬요. 같은 (tick, id)는 한 번만 적어요.
+/// tick이 되면 id를 기다리는 태스크를 깨워 달라고 적어 둬요. (46단계) 번호마다 한 줄뿐이고 가장 이른 틱을 적어요:
+/// 깬 쪽은 아직 때가 아니면 다시 적고 자요. 그래서 오래 기다리려다 그만둔 부탁이 쌓이지 않아요.
 pub fn wake_at(tick: u64, id: u64) {
+    note(tick, id, false);
+}
+
+/// 줄을 새로 쓰거나(replace) 더 이른 쪽으로 당겨요.
+fn note(tick: u64, id: u64, replace: bool) {
     let mut t = KTIMERS.lock();
-    if !t.iter().any(|&(k, i)| k == tick && i == id) {
-        t.push((tick, id));
+    match t.iter_mut().find(|e| e.1 == id) {
+        Some(e) => e.0 = if replace { tick } else { e.0.min(tick) },
+        None => t.push((tick, id)),
     }
     KNEXT.fetch_min(tick, Ordering::SeqCst);
+}
+
+/// (46단계) 이 번호는 이제 없어요.
+pub fn forget(id: u64) {
+    KTIMERS.lock().retain(|e| e.1 != id);
 }
 
 /// 타이머 인터럽트(CPU 0)가 매 틱 불러요. 시각이 된 것들을 깨워요.
@@ -159,7 +171,7 @@ impl TimerFd {
             let tick = now_tick().saturating_add(ns_to_ticks(st.next.saturating_sub(now)).max(1));
             if st.armed_tick != tick {
                 st.armed_tick = tick;
-                wake_at(tick, self.id);
+                note(tick, self.id, true); // 다음 울림은 하나뿐이에요.
             }
         }
     }
@@ -195,6 +207,12 @@ impl TimerFd {
         self.update(&mut st);
         let left = if st.next == 0 { 0 } else { st.next.saturating_sub(self.now()).max(1) };
         (left, st.interval)
+    }
+}
+
+impl Drop for TimerFd {
+    fn drop(&mut self) {
+        forget(self.id);
     }
 }
 

@@ -11,7 +11,7 @@
 //! 나머지(STACK, CORE, MEMLOCK 등)는 적어 두고 돌려주기만 해요.
 //!
 //! 규칙(리눅스와 같아요): soft는 hard를 넘을 수 없고(EINVAL), hard를 올리는 건 root만 돼요(EPERM).
-//! NOFILE은 fd 표 크기(64)를 넘길 수 없어요(EPERM).
+//! NOFILE은 fd 표 크기(4096)를 넘길 수 없어요(EPERM).
 
 use crate::syscall::SysError;
 use alloc::string::String;
@@ -43,7 +43,9 @@ pub const fn defaults() -> Limits {
     let mut l = [INF; COUNT];
     l[4] = Limit { cur: 0, max: INFINITY }; // RLIMIT_CORE: 코어 파일은 만들지 않아요
     l[STACK] = Limit { cur: crate::process::USER_STACK_SIZE, max: INFINITY };
-    l[NOFILE] = Limit { cur: crate::task::MAX_FILES as u64, max: crate::task::MAX_FILES as u64 };
+    l[NOFILE] = Limit { cur: 1024, max: crate::task::MAX_FILES as u64 }; // (46단계) 리눅스처럼 보통 1024, 올리면 4096
+    // (46단계) root가 아닌 사용자 한 명의 프로세스 수. 온 기계의 자리(kstack.rs)의 절반이에요.
+    l[NPROC] = Limit { cur: 512, max: 512 };
     l[8] = Limit { cur: 8 * 1024 * 1024, max: 8 * 1024 * 1024 }; // RLIMIT_MEMLOCK
     l[12] = Limit { cur: 819_200, max: 819_200 }; // RLIMIT_MSGQUEUE
     l[13] = Limit { cur: 0, max: 0 }; // RLIMIT_NICE
@@ -107,7 +109,9 @@ pub fn prlimit(pid: u64, resource: u64, new: Option<Limit>) -> Result<Limit, Sys
     let (old, owner) = found.ok_or(SysError::NoProcess)?;
     let Some(new) = new else { return Ok(old) };
     // 남의 프로세스는 root이거나 같은 사용자여야 바꿀 수 있어요.
-    if target != me && caller.euid != 0 && (owner.uid != caller.uid || owner.euid != caller.uid) {
+    // (46단계) 리눅스처럼 uid·gid 셋이 모두 같아야 해요(권한을 잠깐 내려놓은 프로그램은 남이에요).
+    let same = [owner.uid, owner.euid, owner.suid].iter().all(|u| *u == caller.uid) && [owner.gid, owner.egid, owner.sgid].iter().all(|g| *g == caller.gid);
+    if target != me && caller.euid != 0 && !same {
         return Err(SysError::Perm);
     }
     // (38단계) 정책 안이면 같은 세션의 프로세스만

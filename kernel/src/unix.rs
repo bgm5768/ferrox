@@ -30,6 +30,8 @@ const AF_UNIX: u16 = 1;
 const RX_LIMIT: usize = 212_992;
 /// 데이터그램 하나의 최대 크기
 const DGRAM_MAX: usize = 65_536;
+/// (46단계) 받는 쪽 줄에 쌓아 둘 수 있는 메시지 수: 빈(0바이트) 메시지도 커널 메모리를 쓰니까요.
+const RX_COUNT: usize = 1024;
 /// 메시지 하나에 실어 보낼 수 있는 파일 번호 수(리눅스 SCM_MAX_FD)
 const MAX_FDS: usize = 253;
 
@@ -63,6 +65,8 @@ struct Msg {
     data: Vec<u8>,
     /// SCM_RIGHTS로 건넨 열린 파일들(받는 쪽이 꺼내면 새 번호를 받아요)
     fds: Vec<Fd>,
+    /// 그 파일들을 보낸 사용자의 몫(메시지가 사라지거나 파일을 꺼내면 돌려줘요)
+    flight: Option<Flight>,
     /// 보낸 소켓의 이름(데이터그램, recvfrom이 돌려줘요)
     from: Vec<u8>,
     cred: Ucred,
@@ -100,6 +104,73 @@ pub struct Unix {
     pub id: u64,
     pub ty: u32,
     st: IrqLock<St>,
+}
+
+/// (46단계) 보냈지만 아직 안 받은 파일 번호 수: (uid, 수). 소켓끼리 서로를 건네면 아무도 못 닫는 고리가 생길 수 있어서,
+/// 사용자마다 한도(RLIMIT_NOFILE)를 둬요. 리눅스도 같은 까닭으로 ETOOMANYREFS를 줘요.
+static FLYING: IrqLock<Vec<(u32, usize)>> = IrqLock::new(Vec::new());
+
+struct Flight {
+    uid: u32,
+    n: usize,
+}
+
+impl Flight {
+    fn new(n: usize) -> Result<Option<Flight>, SysError> {
+        if n == 0 {
+            return Ok(None);
+        }
+        let (uid, root) = scheduler::with_current(|t| (t.cred.uid, t.cred.euid == 0));
+        let limit = crate::rlimit::current(crate::rlimit::NOFILE) as usize;
+        let mut all = FLYING.lock();
+        let i = all.iter().position(|e| e.0 == uid).unwrap_or_else(|| {
+            all.push((uid, 0));
+            all.len() - 1
+        });
+        if all[i].1 > limit && !root {
+            return Err(SysError::TooManyRefs);
+        }
+        all[i].1 += n;
+        Ok(Some(Flight { uid, n }))
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut all = FLYING.lock();
+        if let Some(i) = all.iter().position(|e| e.0 == self.uid) {
+            all[i].1 -= self.n;
+            if all[i].1 == 0 {
+                all.swap_remove(i);
+            }
+        }
+    }
+}
+
+/// (46단계) 닫힌 소켓에 남아 있던 메시지들을 버려요. 메시지 안에 소켓이, 그 소켓 안에 또 소켓이 들어 있을 수 있어서,
+/// 버리는 도중에 또 불리면 줄에 넣기만 하고 돌아가요. 그래서 몇 겹이든 커널 스택을 더 쓰지 않아요.
+fn bury(rx: VecDeque<Msg>) {
+    static GRAVE: IrqLock<(bool, Vec<Msg>)> = IrqLock::new((false, Vec::new()));
+    {
+        let mut g = GRAVE.lock();
+        g.1.extend(rx);
+        if g.0 {
+            return;
+        }
+        g.0 = true;
+    }
+    loop {
+        let next = {
+            let mut g = GRAVE.lock();
+            let m = g.1.pop();
+            g.0 = m.is_some();
+            m
+        };
+        match next {
+            Some(m) => drop(m), // 락 밖에서
+            None => return,
+        }
+    }
 }
 
 /// 이름 장부: 열쇠 → 소켓. 경로 이름은 "P" + 아이노드 열쇠, 추상 이름은 "A" + 이름.
@@ -206,6 +277,14 @@ fn path_key(path: &str) -> Result<Vec<u8>, SysError> {
     let mut k = Vec::from(&b"P"[..]);
     k.extend_from_slice(&crate::linuxfs::fifo_key(id).to_le_bytes());
     Ok(k)
+}
+
+/// (46단계) 소켓 파일의 마지막 이름이 지워졌어요(linuxfs::name_gone).
+pub(crate) fn name_gone(file: u64) {
+    let mut k = Vec::from(&b"P"[..]);
+    k.extend_from_slice(&file.to_le_bytes());
+    let gone = NAMES.lock().remove(&k);
+    drop(gone);
 }
 
 fn abstract_key(name: &[u8]) -> Vec<u8> {
@@ -431,11 +510,11 @@ pub fn accept(u: &Arc<Unix>, nonblock: bool) -> Result<(Arc<Unix>, Vec<u8>), Sys
     }
     let server = wait_on(u.id, nonblock, || {
         let mut s = u.st.lock();
-        if !s.listening {
-            return Some(Err(SysError::Invalid));
+        // (46단계) shutdown 뒤에도 이미 줄 선 연결은 꺼내 줘요.
+        match s.pending.pop_front() {
+            None if !s.listening || s.shut_rd => Some(Err(SysError::Invalid)),
+            server => server.map(Ok),
         }
-        // 듣는 소켓을 shutdown했으면 기다리던 연결만 마저 주고 EINVAL이에요.
-        s.pending.pop_front().map(Ok).or(s.shut_rd.then_some(Err(SysError::Invalid)))
     })?;
     // 자리가 났으니 connect에서 기다리는 쪽을 깨워요.
     wake(u);
@@ -477,6 +556,7 @@ pub fn send(u: &Arc<Unix>, data: &[u8], fds: Vec<Fd>, flags: u64, nonblock: bool
             None => return Err(SysError::NotConnected),
         }
     };
+    let flight = Flight::new(fds.len())?;
     if u.ty == SOCK_DGRAM {
         if data.len() > DGRAM_MAX {
             return Err(SysError::MsgSize);
@@ -487,13 +567,13 @@ pub fn send(u: &Arc<Unix>, data: &[u8], fds: Vec<Fd>, flags: u64, nonblock: bool
             autobind(u);
         }
         let from = u.st.lock().name.clone();
-        let mut msg = Some(Msg { data: data.to_vec(), fds, from, cred });
+        let mut msg = Some(Msg { data: data.to_vec(), fds, flight, from, cred });
         wait_on(target.id, nonblock, || {
             let mut t = target.st.lock();
             if t.closed || t.shut_rd {
                 return Some(Err(SysError::ConnRefused));
             }
-            if t.rx_bytes + data.len() > RX_LIMIT && !t.rx.is_empty() {
+            if t.rx_bytes + data.len() > RX_LIMIT && !t.rx.is_empty() || t.rx.len() >= RX_COUNT {
                 return None;
             }
             t.rx_bytes += data.len();
@@ -507,8 +587,12 @@ pub fn send(u: &Arc<Unix>, data: &[u8], fds: Vec<Fd>, flags: u64, nonblock: bool
     if u.ty == SOCK_SEQPACKET && data.len() > RX_LIMIT {
         return Err(SysError::MsgSize);
     }
+    // (46단계) 스트림에 0바이트를 보내는 건 아무 일도 아니에요. 빈 메시지를 넣으면 받는 쪽이 파일 끝으로 알아요.
+    if data.is_empty() && u.ty == SOCK_STREAM {
+        return if target.st.lock().closed { Err(broken(flags)) } else { Ok(0) };
+    }
     let mut done = 0usize;
-    let mut fds = Some(fds);
+    let (mut fds, mut flight) = (Some(fds), flight);
     loop {
         let r = wait_on(target.id, nonblock && done == 0, || {
             if let Err(e) = syscall::still_user(&data[done..], false) {
@@ -520,13 +604,13 @@ pub fn send(u: &Arc<Unix>, data: &[u8], fds: Vec<Fd>, flags: u64, nonblock: bool
             }
             let room = RX_LIMIT.saturating_sub(t.rx_bytes);
             let need = if u.ty == SOCK_SEQPACKET { data.len() } else { (data.len() - done).min(1) };
-            if room < need && !(t.rx.is_empty() && u.ty == SOCK_SEQPACKET) {
+            if room < need && !(t.rx.is_empty() && u.ty == SOCK_SEQPACKET) || t.rx.len() >= RX_COUNT {
                 return None;
             }
             let take = if u.ty == SOCK_SEQPACKET { data.len() } else { room.min(data.len() - done) };
             let chunk = data[done..done + take].to_vec();
             t.rx_bytes += chunk.len();
-            t.rx.push_back(Msg { data: chunk, fds: fds.take().unwrap_or_default(), from: Vec::new(), cred });
+            t.rx.push_back(Msg { data: chunk, fds: fds.take().unwrap_or_default(), flight: flight.take(), from: Vec::new(), cred });
             Some(Ok(take))
         });
         match r {
@@ -630,6 +714,7 @@ pub fn recv(u: &Arc<Unix>, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
                     buf[got.n..got.n + k].copy_from_slice(&m.data[..k]);
                     got.n += k;
                     got.fds.append(&mut m.fds);
+                    m.flight = None;
                     m.data.drain(..k);
                     let empty = m.data.is_empty();
                     s.rx_bytes -= k;
@@ -647,7 +732,7 @@ pub fn recv(u: &Arc<Unix>, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
             Err(SysError::Again | SysError::Interrupted) if got.n > 0 => break,
             Err(e) => return Err(e),
         }
-        if !peek && u.stream_like() {
+        if !peek {
             // 자리가 났어요: 보내려고 기다리는 쪽을 깨워요.
             wake(u);
         }
@@ -666,6 +751,8 @@ pub fn recv(u: &Arc<Unix>, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
 pub fn shutdown(u: &Arc<Unix>, how: u64) -> SysResult {
     let peer = {
         let mut s = u.st.lock();
+        // (46단계) 이어지지 않은 소켓도 받아 줘요(리눅스와 같아요). listen 소켓이면 그만 기다려요:
+        // accept에서 자던 스레드는 EINVAL로, 새로 거는 connect는 ECONNREFUSED로 돌아가요.
         if how == 0 || how == 2 {
             s.shut_rd = true;
         }
@@ -713,7 +800,7 @@ pub fn close(u: &Arc<Unix>) {
     }
     wake(u);
     // 줄에 남은 메시지(건넨 파일들 포함)는 락 밖에서 버려요.
-    drop(rx);
+    bury(rx);
 }
 
 pub fn getsockname(u: &Arc<Unix>, addr: u64, lenp: u64) -> SysResult {
@@ -767,7 +854,12 @@ pub fn poll_bits(u: &Unix) -> u16 {
         let s = u.st.lock();
         let mut bits = 0;
         if s.listening {
-            return if s.pending.is_empty() { 0 } else { POLLIN };
+            return match (s.pending.is_empty(), s.shut_rd, s.shut_wr) {
+                (true, false, _) => 0,
+                (false, false, _) => POLLIN,
+                (_, true, false) => POLLIN | POLLRDHUP,
+                (_, true, true) => POLLIN | POLLRDHUP | POLLHUP,
+            };
         }
         if !s.rx.is_empty() || s.eof || s.shut_rd {
             bits |= POLLIN;
@@ -788,7 +880,7 @@ pub fn poll_bits(u: &Unix) -> u16 {
     let writable = match peer {
         Some(p) => {
             let ps = p.st.lock();
-            ps.closed || ps.rx_bytes < RX_LIMIT
+            ps.closed || ps.rx_bytes < RX_LIMIT && ps.rx.len() < RX_COUNT
         }
         None => u.ty == SOCK_DGRAM,
     };
@@ -817,7 +909,7 @@ pub fn read_rights(control: u64, len: u64) -> Result<Vec<Fd>, SysError> {
         let clen = u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
         let level = i32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap());
         let ty = i32::from_le_bytes(b[at + 12..at + 16].try_into().unwrap());
-        if clen < 16 || at + clen > b.len() {
+        if clen < 16 || clen > b.len() - at {
             return Err(SysError::Invalid);
         }
         if level == SOL_SOCKET && ty == SCM_RIGHTS {

@@ -166,16 +166,19 @@ pub fn spawn_with(cwd: &str, path: &str, args: Args, setup: impl FnOnce(&mut cra
     let user = built.user_info(l4);
     // (48단계) fork처럼 만든 쪽의 이름 공간·seccomp를 물려줘요. 부팅 때(커널 태스크)는 처음 값이에요.
     let ext = scheduler::with_current(|t| t.x.inherited(false));
+    let Built { cred, cmdline, exe, entry, pages, .. } = built;
     // (53단계) 새 프로세스를 만들고 기록을 적을 때까지 인터럽트를 꺼요: 새 프로세스의 첫 줄보다 "spawn" 줄이 먼저예요.
     let pid = crate::interrupts::without_interrupts(|| {
-        let pid = scheduler::add_user(name, user, |t| {
-            t.x = ext;
-            t.x.sec.exec_creds(&built.cred, &built.cred, true);
-            t.cred = built.cred.clone();
-            t.cred.undo = crate::undo::forked(&built.cred.undo, |_| false); // (50단계) 원자 변수만 써요
-            t.cmdline = built.cmdline.clone();
-            t.exe = built.exe.clone();
+        let pid = scheduler::add_user(name, user, move |t| {
+            let old = core::mem::replace(&mut t.x, ext);
+            t.x.sec.exec_creds(&cred, &cred, true);
+            let undo = crate::undo::forked(&cred.undo, |_| false); // (50단계) 원자 변수만 써요
+            t.cred = cred;
+            t.cred.undo = undo;
+            t.cmdline = cmdline;
+            t.exe = exe;
             setup(t);
+            old
         });
         if let Some(pid) = pid {
             // (30단계) 커널 기록: 새 프로세스 pid가 이 프로그램을 시작했어요.
@@ -185,7 +188,7 @@ pub fn spawn_with(cwd: &str, path: &str, args: Args, setup: impl FnOnce(&mut cra
     });
     match pid {
         Some(pid) => {
-            crate::serial_println_limited!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, resolved, built.entry, built.pages, l4);
+            crate::serial_println_limited!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, resolved, entry, pages, l4);
             Ok(pid)
         }
         None => {
@@ -271,14 +274,14 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         // (11단계) FD_CLOEXEC 번호들을 닫아요(락 밖에서 버려요).
         let mut closed = Vec::new();
         let mut table = t.files.lock();
-        for fd in 0..table.fds.len().min(64) {
-            if table.cloexec & (1 << fd) != 0 {
+        for fd in 0..table.fds.len() {
+            if table.cloexec(fd) {
+                table.set_cloexec(fd, false);
                 if let Some(f) = table.fds[fd].take() {
                     closed.push(f);
                 }
             }
         }
-        table.cloexec = 0;
         drop(table);
         (old, old_mm, closed)
     });
@@ -311,15 +314,23 @@ struct Built {
     arg_len: u64,
     pages: usize,
     brk_start: u64,
+    /// (46단계) /proc/<pid>/auxv에 보일 것
+    auxv: alloc::sync::Arc<[u8]>,
+    /// (46단계) 힙과 mmap 자리도 무작위로 할까요(personality)
+    random: bool,
 }
 
 impl Built {
     fn user_info(&self, l4: u64) -> UserInfo {
         let mut user = UserInfo::new(l4, self.entry, self.stack_pointer, self.arg_ptr, self.arg_len, self.pages);
+        user.auxv = self.auxv.clone();
         {
             let mut mm = user.mm();
             // (14단계) ASLR: brk 힙 시작을 0~32 MiB 무작위로 띄워요.
-            let brk = self.brk_start + crate::security::random_pages(8192);
+            let brk = self.brk_start + if self.random { crate::security::random_pages(8192) } else { 0 };
+            if !self.random {
+                mm.mmap_base = vm::MMAP_BASE;
+            }
             mm.brk_start = brk;
             mm.brk_end = brk;
             mm.regions.push(Region { start: USER_STACK_GUARD + PAGE_SIZE, end: USER_STACK_TOP, flags: USER | WRITABLE | NO_EXECUTE, kind: Kind::Stack });
@@ -375,13 +386,14 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         cmdline.extend_from_slice(a);
         cmdline.push(0);
     }
+    let random = crate::seccomp::randomize(&cred);
     let l4 = memory::new_address_space().ok_or(SysError::NoMemory)?;
     let result = load_elf(l4, &file, &resolved, PIE_BASE).and_then(|mut elf| {
         drop(file);
         if elf.interp.is_some() {
-            load_interp(l4, &mut elf, &resolved)?;
+            load_interp(l4, &mut elf, &resolved, random)?;
         }
-        let (sp, arg_ptr, stack_pages) = setup_stack(l4, &args, &resolved, &elf, &cred)?;
+        let (sp, arg_ptr, stack_pages, auxv) = setup_stack(l4, &args, &resolved, &elf, &cred, random)?;
         Ok(Built {
             path: resolved.clone(),
             cred,
@@ -393,6 +405,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
             arg_len: args.line.len() as u64,
             pages: elf.pages + stack_pages,
             brk_start: elf.brk_start,
+            auxv: auxv.into(),
+            random,
         })
     });
     match result {
@@ -612,7 +626,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
 /// (26단계) 동적 링크 프로그램의 로더(ld.so)를 같은 주소 공간에 올려요.
 /// 로더는 위치 독립(ET_DYN)이어야 하고, 로더가 또 로더를 부르면 거절해요(리눅스와 같아요).
 /// 그다음 일(공유 라이브러리 찾기, mmap으로 올리기, 주소 고치기)은 로더가 사용자 공간에서 해요.
-fn load_interp(l4: u64, main: &mut Elf, path: &str) -> Result<(), SysError> {
+fn load_interp(l4: u64, main: &mut Elf, path: &str, random: bool) -> Result<(), SysError> {
     let interp = main.interp.clone().ok_or(SysError::BadExec)?;
     // (38단계) 동적 로더도 실행하는 코드예요.
     crate::policy::check_exec(&interp, None)?;
@@ -630,7 +644,7 @@ fn load_interp(l4: u64, main: &mut Elf, path: &str) -> Result<(), SysError> {
     if read_u16(&data, 16)? != ET_DYN {
         return Err(SysError::BadExec);
     }
-    let base = INTERP_BASE + crate::security::random_pages(8192);
+    let base = INTERP_BASE + if random { crate::security::random_pages(8192) } else { 0 };
     let loaded = load_elf(l4, &data, &interp, base)?;
     if loaded.interp.is_some() {
         return Err(SysError::BadExec);
@@ -680,7 +694,7 @@ const AT_EXECFN: u64 = 31;
 /// C 프로그램의 _start는 rsp에서 argc를 읽고, 그 위의 배열들을 따라가요.
 /// 우리 OS 프로그램(ulib)은 10단계까지처럼 rdi = 인자 한 줄의 주소, rsi = 길이를 받아요.
 /// 둘 다 같은 스택을 받아서, 커널은 어느 쪽 프로그램인지 구별할 필요가 없어요.
-fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::Cred) -> Result<(u64, u64, usize), SysError> {
+fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::Cred, aslr: bool) -> Result<(u64, u64, usize, Vec<u8>), SysError> {
     let total: usize = args.argv.iter().chain(args.envp.iter()).map(|a| a.len() + 1 + 8).sum::<usize>() + args.line.len() + path.len();
     if total > MAX_ARG_BYTES || args.argv.is_empty() {
         return Err(SysError::TooBig);
@@ -705,7 +719,7 @@ fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::C
     let random_at = place(&random, false);
 
     // (14단계) ASLR: 스택 꼭대기를 0~1 MiB 무작위로 내려요(16바이트 단위).
-    let strings_base = (USER_STACK_TOP - crate::security::random_stack_offset() - strings.len() as u64) & !0xf;
+    let strings_base = (USER_STACK_TOP - if aslr { crate::security::random_stack_offset() } else { 0 } - strings.len() as u64) & !0xf;
     let addr = |at: usize| strings_base + at as u64;
 
     let mut words: Vec<u64> = Vec::new();
@@ -718,6 +732,7 @@ fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::C
     // (26단계) AT_SECURE: setuid/setgid로 권한이 바뀐 프로그램이면 1. 그러면 C 라이브러리와 동적 로더가
     // LD_PRELOAD, LD_LIBRARY_PATH 같은 환경 변수를 믿지 않아요(사용자가 root 프로그램에 자기 라이브러리를 끼우지 못하게).
     let secure = (cred.euid != cred.uid || cred.egid != cred.gid) as u64;
+    let auxv_from = words.len();
     for (k, v) in [
         (AT_PHDR, elf.phdr), (AT_PHENT, elf.phent), (AT_PHNUM, elf.phnum),
         (AT_PAGESZ, PAGE_SIZE), (AT_BASE, elf.interp_base), (AT_FLAGS, 0), (AT_ENTRY, elf.entry),
@@ -728,6 +743,7 @@ fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::C
         words.push(k);
         words.push(v);
     }
+    let auxv = words[auxv_from..].iter().flat_map(|w| w.to_le_bytes()).collect();
     // rsp(argc 자리)가 16의 배수가 되게 해요.
     let mut sp = strings_base - words.len() as u64 * 8;
     if sp % 16 != 0 {
@@ -754,7 +770,7 @@ fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::C
         word_bytes.extend_from_slice(&w.to_le_bytes());
     }
     copy_to_user_space(l4, sp, &word_bytes)?;
-    Ok((sp, addr(line_at), pages))
+    Ok((sp, addr(line_at), pages, auxv))
 }
 
 /// 아직 CR3에 올리지 않은 주소 공간 l4의 address에 bytes를 써요(페이지 경계를 넘어도 돼요).

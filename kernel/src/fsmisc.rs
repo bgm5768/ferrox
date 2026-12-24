@@ -269,14 +269,14 @@ fn pipe_room(fd: u64, nonblock: bool) -> Result<usize, SysError> {
         let seq = scheduler::poll_seq();
         let p = pipe_of(fd, true)?;
         let (_, room, broken, _) = p.poll_state();
-        let (len, id) = (p.len(), p.id);
+        let (free, id) = (p.capacity().saturating_sub(p.len()), p.id);
         drop(p);
         if broken {
             scheduler::signal_self(scheduler::SIGPIPE);
             return Err(SysError::Pipe);
         }
         if room {
-            return Ok(PIPE_SIZE.saturating_sub(len).max(1));
+            return Ok(free.max(1));
         }
         if scheduler::signal_pending() {
             return Err(SysError::Interrupted);
@@ -684,7 +684,7 @@ fn base_of(dirfd: i64) -> Result<String, SysError> {
         return vfs::canonical(&vfs::cwd());
     }
     let open = syscall::file(dirfd as u64)?;
-    let Handle::Dir { file, path } = &open.handle else { return Err(SysError::NotDir) };
+    let Handle::Dir { file, path, .. } = &open.handle else { return Err(SysError::NotDir) };
     // (43단계) 열린 번호는 진짜 경로를 기억해요. chroot했으면 그 루트 안 경로로 풀고, 밖이면 EACCES예요(base_dir와 같아요).
     let real = vfs::canonical(&vfs::view_path(path).ok_or(SysError::Access)?)?;
     if vfs::walk(&real, false)?.id != *file {
@@ -875,6 +875,8 @@ pub fn exchange(old: &str, new: &str) -> Result<(), SysError> {
     u.done(r.is_ok(), false);
     v.done(r.is_ok(), false);
     r?;
+    let (px, py) = (vfs::real_path(&px), vfs::real_path(&py));
+    scheduler::folders_moved(&[(px.clone(), py.clone()), (py, px)]);
     if crate::inotify::active() {
         crate::inotify::moved(a, &an, b, &bn, x);
         crate::inotify::moved(b, &bn, a, &an, y);

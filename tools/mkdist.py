@@ -16,7 +16,10 @@
   SHA256SUMS
 
 microVM에서 켜기: 커널 파일과 램디스크 파일을 그대로 넘겨요. 예) QEMU
-  qemu-system-x86_64 -M microvm -kernel ferrox-VER-vmlinux -initrd ferrox-VER-core-initrd.xz -serial stdio ...
+  qemu-system-x86_64 -M microvm,acpi=off -m 48M -global virtio-mmio.force-legacy=false -nodefaults -no-user-config -display none \\
+    -kernel ferrox-VER-vmlinux -initrd ferrox-VER-core-initrd.xz -append "console=ttyS0 ferrox.quiet=1" -serial stdio
+acpi=off가 없으면 QEMU가 디스크와 네트워크 카드의 자리를 명령줄로 안 알려 줘서 둘 다 안 보여요. 전체판은 -m 128M부터예요.
+ferrox.quiet=1은 커널 메시지가 로그인한 화면에 섞이지 않게 해요.
 """
 
 import hashlib

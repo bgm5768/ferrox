@@ -775,6 +775,159 @@ static void t_users(void) {
     unlink("/tmp/cptrace-suid");
 }
 
+// ---- (46단계) /proc/PID/mem과 auxv ---------------------------------------------------------------
+// 모두 이 시험이 fork한 자식만 봐요.
+
+static volatile long mem_mark = 0x46466d656d;
+
+static int proc_open(long pid, const char *file, int flags) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%ld/%s", pid, file);
+    return open(path, flags);
+}
+// 0 = 셋 다 거절, 아니면 열린 것의 비트(1 읽기, 2 쓰기, 4 auxv). 열리기만 하고 내용을 안 주는 것도 "열림"으로 세요.
+static int u_mem(long pid) {
+    int got = 0;
+    if (proc_open(pid, "mem", O_RDONLY) >= 0 || errno != EACCES) got |= 1;
+    if (proc_open(pid, "mem", O_RDWR) >= 0 || errno != EACCES) got |= 2;
+    if (proc_open(pid, "auxv", O_RDONLY) >= 0 || errno != EACCES) got |= 4;
+    return got;
+}
+static int reads_mark(int fd) {
+    long v = 0;
+    return pread(fd, &v, sizeof v, (off_t)&mem_mark) == sizeof v && v == mem_mark;
+}
+static pid_t sleeper(uid_t uid, int dumpable) {
+    int fds[2];
+    char c;
+    if (pipe(fds)) return -1;
+    pid_t p = fork();
+    if (!p) {
+        if (uid && (setgid(uid) || setuid(uid))) _exit(1);
+        prctl(PR_SET_DUMPABLE, dumpable);
+        if (write(fds[1], "r", 1) != 1) _exit(1);
+        nap(20000);
+        _exit(0);
+    }
+    close(fds[1]);
+    if (read(fds[0], &c, 1) != 1) c = 0;
+    close(fds[0]);
+    return p;
+}
+// 자기 자식은 볼 수 있어요(막는 쪽만 보면 "늘 거절"과 구별이 안 돼요).
+static int u_mem_own(long unused) {
+    long aux[2] = { 0, 0 }, v = 0x4646;
+    pid_t p = sleeper(0, 1);
+    int m = proc_open(p, "mem", O_RDWR), a = proc_open(p, "auxv", O_RDONLY);
+    int r = !reads_mark(m) ? 1 : read(a, aux, sizeof aux) != sizeof aux || !aux[0] ? 2
+        : pwrite(m, &v, sizeof v, (off_t)&mem_mark) != sizeof v || pread(m, aux, sizeof v, (off_t)&mem_mark) != sizeof v || aux[0] != v ? 3 : 0;
+    reap(p);
+    return r;
+}
+// 열어 둔 번호: 그 자식이 setuid 프로그램으로 바뀐 뒤에는 새 내용을 보여 주지 않아요.
+static int u_mem_exec(long unused) {
+    int go[2], up[2];
+    char c, b[256], was[256];
+    if (pipe(go) || pipe(up)) return 80;
+    pid_t p = fork();
+    if (!p) {
+        prctl(PR_SET_DUMPABLE, 1);
+        if (write(up[1], "r", 1) != 1 || read(go[0], &c, 1) != 1) _exit(1);
+        dup2(up[1], 1);
+        execl("/tmp/cptrace-suid", "cptrace-suid", "@hold", (char *)0);
+        _exit(98);
+    }
+    if (read(up[0], &c, 1) != 1) return 81;
+    int m = proc_open(p, "mem", O_RDWR), a = proc_open(p, "auxv", O_RDONLY), r = 0;
+    if (!reads_mark(m) || pread(a, was, sizeof was, 0) != sizeof was) r = 82;
+    unsigned long at = 0;
+    if (write(go[1], "g", 1) != 1 || read(up[0], &at, sizeof at) != sizeof at) r = 83;
+    if (!r) {
+        long v = 0;
+        if (pread(m, &v, sizeof v, (off_t)at) > 0) r |= 1;
+        v = 0x4646;
+        if (pwrite(m, &v, sizeof v, (off_t)at) > 0) r |= 2;
+        // 리눅스는 옛 프로그램의 auxv를 계속 줘요. 새 프로그램의 것(주소가 들어 있어요)만 아니면 돼요.
+        ssize_t n = pread(a, b, sizeof b, 0);
+        if (n > 0 && memcmp(b, was, n)) r |= 4;
+        if (u_mem(p)) r |= 8;
+    }
+    if (write(go[1], "e", 1) != 1) r |= 16;
+    int st = wstat(p);
+    if (r < 80 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0)) r |= 32; // @hold가 자기 표시가 바뀌지 않았다고 답해요.
+    return r;
+}
+// 주소를 고정해 달라고 해도(personality) setuid 프로그램의 스택 자리는 매번 달라요. 결과: 서로 다른 자리 수
+static int u_suid_random(long suid) {
+    unsigned long seen[4];
+    int kinds = 0;
+    for (int i = 0; i < 4; i++) {
+        int fds[2];
+        if (pipe(fds)) return 80;
+        pid_t p = fork();
+        if (!p) {
+            syscall(SYS_personality, 0x0040000);
+            dup2(fds[1], 1);
+            execl(suid ? "/tmp/cptrace-suid" : self_path, "cptrace-suid", "@stack", (char *)0);
+            _exit(98);
+        }
+        close(fds[1]);
+        if (read(fds[0], &seen[i], sizeof seen[i]) != sizeof seen[i]) return 81;
+        close(fds[0]);
+        wstat(p);
+        int fresh = 1;
+        for (int k = 0; k < i; k++) fresh &= seen[k] != seen[i];
+        kinds += fresh;
+    }
+    return kinds;
+}
+static int hold(void) { // setuid로 도는 쪽: 표시의 주소를 알려 주고, 신호를 받으면 그대로인지 봐요.
+    unsigned long at = (unsigned long)&mem_mark;
+    if (geteuid() != 0 || write(1, &at, sizeof at) != sizeof at) return 1;
+    for (int i = 3; i < 64; i++) {
+        struct stat s;
+        char c;
+        if (!fstat(i, &s) && S_ISFIFO(s.st_mode) && (fcntl(i, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+            if (read(i, &c, 1) != 1 || c != 'e') return 2;
+            return mem_mark == 0x46466d656d ? 0 : 3;
+        }
+    }
+    return 4;
+}
+
+static void t_mem(void) {
+    if (getuid() != 0) { printf("skip mem (not root)\n"); return; }
+    int r = as_user(1000, u_mem_own, 0);
+    ck("mem_own_child", r == 0, "%d", r);
+    pid_t open_one = sleeper(1000, 1), shut = sleeper(1000, 0), root = sleeper(0, 1);
+    r = as_user(1001, u_mem, open_one);
+    ck("mem_other_user", r == 0, "opened %d", r);
+    r = as_user(1000, u_mem, open_one);
+    ck("mem_same_user", r == 7, "opened %d", r);
+    r = as_user(1000, u_mem, shut);
+    ck("mem_not_dumpable", r == 0, "opened %d", r);
+    r = as_user(1000, u_mem, root);
+    ck("mem_of_root", r == 0, "opened %d", r);
+    int m = proc_open(shut, "mem", O_RDONLY);
+    ck("mem_root_may", m >= 0 && reads_mark(m), "%d", m);
+    reap(open_one);
+    reap(shut);
+    reap(root);
+    char cmd[300];
+    snprintf(cmd, sizeof cmd, "cp %s /tmp/cptrace-suid && chown 0:0 /tmp/cptrace-suid && chmod 4755 /tmp/cptrace-suid", self_path);
+    if (system(cmd) == 0 && as_user(1000, u_suid, 0) == 0) {
+        r = as_user(1000, u_mem_exec, 0);
+        ck("mem_after_suid_exec", r == 0, "%d", r);
+        r = as_user(1000, u_suid_random, 0);
+        ck("personality_fixed", r == 1, "%d places", r);
+        r = as_user(1000, u_suid_random, 1);
+        ck("suid_still_random", r > 1 && r <= 4, "%d places", r);
+    } else {
+        printf("skip suid mem (no setuid on /tmp)\n");
+    }
+    unlink("/tmp/cptrace-suid");
+}
+
 // ---- 추적자가 끝남, 진짜 부모와 추적자가 다름 ------------------------------------------------------
 
 static int tracer_dies(int options) {
@@ -896,6 +1049,23 @@ static void t_race(void) {
 }
 
 // 스레드를 만드는 중인 프로세스를 SIGKILL: 막 만들어진 스레드가 혼자 남으면 waitpid가 안 돌아와요(추적과 상관없이).
+// (46단계) 멈춤 시그널을 넣고, 멈춘 사이에 또 보내기를 3000번: 추적자가 몇 번을 되풀이해도 커널이 버텨야 해요.
+static void t_restop(void) {
+    pid_t p = fork();
+    if (!p) { pt(PTRACE_TRACEME, 0, 0, 0); raise(SIGSTOP); _exit(9); }
+    int st = wstat(p), n = 0;
+    for (; n < 3000; n++) {
+        kill(p, SIGSTOP);
+        if (pt(PTRACE_CONT, p, 0, 0) || !WIFSTOPPED(st = wstat(p))) break;       // 시그널 멈춤
+        if (pt(PTRACE_CONT, p, 0, SIGSTOP) || !WIFSTOPPED(st = wstat(p))) break; // 단체 멈춤
+    }
+    ck("restop", n == 3000, "stopped after %d rounds, status %x", n, st);
+    pt(PTRACE_CONT, p, 0, 0);
+    st = wstat(p);
+    ck("restop_exit", WIFEXITED(st) && WEXITSTATUS(st) == 9, "status %x", st);
+    if (!WIFEXITED(st)) reap(p);
+}
+
 static void *spin_body(void *a) { c_spin(a); return NULL; }
 static void c_spawns(void *a) {
     for (int i = 0; i < 20; i++) { pthread_t t; pthread_create(&t, NULL, spin_body, NULL); }
@@ -979,14 +1149,19 @@ static const struct test tests[] = {
     { "basic", t_basic }, { "waitid", t_waitid }, { "syscall", t_syscall }, { "text", t_text }, { "signals", t_signals },
     { "kill", t_kill }, { "fork", t_fork }, { "vfork", t_vfork }, { "clone", t_clone }, { "exec", t_exec }, { "seize", t_seize },
     { "strace", t_strace }, { "attach", t_attach }, { "step", t_step }, { "stephandler", t_step_handler }, { "fpu", t_fpu },
-    { "refuse", t_refuse }, { "users", t_users }, { "tracer", t_tracer }, { "vm", t_vm }, { "race", t_race },
-    { "killclone", t_killclone },
+    { "refuse", t_refuse }, { "users", t_users }, { "mem", t_mem }, { "tracer", t_tracer }, { "vm", t_vm }, { "race", t_race },
+    {"restop", t_restop}, { "killclone", t_killclone },
 };
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "@exit")) return atoi(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "@answer")) return answer();
     if (argc > 1 && !strcmp(argv[1], "@euid")) return geteuid() == 0 ? 0 : 1;
+    if (argc > 1 && !strcmp(argv[1], "@hold")) return hold();
+    if (argc > 1 && !strcmp(argv[1], "@stack")) {
+        unsigned long at = (unsigned long)&argc;
+        return write(1, &at, sizeof at) != sizeof at;
+    }
     if (argc > 1 && !strcmp(argv[1], "@traceme")) {
         if (geteuid() != 0) return 40;
         return pt(PTRACE_TRACEME, 0, 0, 0) == -1 && errno == EPERM ? 0 : (raise(SIGSTOP), 41);

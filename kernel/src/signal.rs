@@ -87,17 +87,29 @@ enum Next {
 /// 끝내거나(기본 동작), 처리 함수로 가도록 regs를 바꿔요.
 /// interrupted: 방금 끝난 시스템 호출이 EINTR로 끊겼다면 그 번호(SA_RESTART로 다시 할지 정해요).
 pub fn deliver(regs: &mut Registers, interrupted: Option<u64>) {
-    deliver_inner(regs, interrupted, false)
+    // (46단계) 멈췄다 다시 움직일 때마다 처음부터 다시 봐요. 자기를 다시 부르지 않고 돌아서, 멈춤 시그널이 몇 번을
+    // 되풀이해 와도 커널 스택을 더 쓰지 않아요.
+    let (mut interrupted, mut stopped) = (interrupted, false);
+    while let Again::Yes(left) = deliver_inner(regs, interrupted, stopped) {
+        interrupted = left;
+        stopped = true;
+    }
+}
+
+enum Again {
+    No,
+    /// 멈췄다가 다시 움직였어요. 남은 시그널을 처음부터 다시 봐요(안의 값은 아직 끊긴 채인 시스템 호출).
+    Yes(Option<u64>),
 }
 
 /// stopped: 이번에 멈췄다가 다시 움직였는지. 그러면 처리 함수 없이 끊긴 시스템 호출은 (sleep, poll도) 다시 해요.
-fn deliver_inner(regs: &mut Registers, interrupted: Option<u64>, mut stopped: bool) {
+fn deliver_inner(regs: &mut Registers, interrupted: Option<u64>, mut stopped: bool) -> Again {
     if regs.cs & 3 != 3 {
-        return;
+        return Again::No;
     }
     // (15단계) 대부분은 할 일이 없어요. 락 한 번으로 확인하고, 할 일이 있을 때만 큰 커널 잠금을 잡아요.
     if scheduler::current_quiet() && !stopped {
-        return;
+        return Again::No;
     }
     let gen = scheduler::attention_snapshot();
     let busy = scheduler::with_current(|t| {
@@ -110,7 +122,7 @@ fn deliver_inner(regs: &mut Registers, interrupted: Option<u64>, mut stopped: bo
     });
     if !busy && !stopped {
         scheduler::mark_quiet(gen);
-        return;
+        return Again::No;
     }
     let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_SIGNAL);
     // (13단계) 프로세스 전체가 끝나는 중이면(다른 스레드가 exit_group을 불렀거나 끝내는 시그널) 여기서 끝나요.
@@ -231,8 +243,7 @@ fn deliver_inner(regs: &mut Registers, interrupted: Option<u64>, mut stopped: bo
         Some(Next::Stop(sig)) => {
             // (19단계) 막아 두었다가 푼 멈춤 시그널: 프로세스를 멈추고, 다시 움직이면 나머지를 처리해요.
             scheduler::stop_self(sig);
-            drop(_bkl);
-            deliver_inner(regs, interrupted, true);
+            return Again::Yes(interrupted);
         }
         Some(Next::Terminate(sig)) => {
             crate::serial_println!("[signal] #{} 시그널 {}번 기본 동작으로 끝남", scheduler::current_id(), sig);
@@ -260,6 +271,7 @@ fn deliver_inner(regs: &mut Registers, interrupted: Option<u64>, mut stopped: bo
             }
         }
     }
+    Again::No
 }
 
 // ---- (48단계) siginfo와 실시간 시그널 줄 ---------------------------------------------------

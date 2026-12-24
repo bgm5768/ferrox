@@ -21,4 +21,7 @@ pub fn release_frame(p: u64) -> bool {
     })
 }
 pub fn free_frame(p: u64) { release_frame(p); }
+pub fn share_frames(ps: &[u64]) { for &p in ps { share_frame(p) } }
+pub fn frame_shared(p: u64) -> bool { FRAMES.with(|f| f.borrow().get(&p).is_some_and(|n| *n > 1)) }
+pub fn free_frames() -> usize { 1 << 18 }
 pub fn live_frames() -> usize { FRAMES.with(|f| f.borrow().len()) }

@@ -40,6 +40,7 @@ use crate::audit::field;
 use crate::lock::IrqLock;
 use crate::syscall::SysError;
 use crate::vfs::{self, FileId};
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -280,10 +281,11 @@ fn shown(path: &str) -> String {
 }
 
 /// 실행할 파일(how: "exec")이나 해석기·동적 로더("interp")를 통째로 읽어요. 검사하는 중이면 믿는 파일만 돌려줘요.
-pub fn read_exec(path: &str, how: &str) -> Result<Vec<u8>, SysError> {
+/// initrd에 든 파일은 복사하지 않고 그 자리를 그대로 줘요(안 그러면 10 MB짜리 python3을 켜는 데 잠깐 10 MB가 더 들어요).
+pub fn read_exec(path: &str, how: &str) -> Result<Cow<'static, [u8]>, SysError> {
     let scope = scope();
     if scope == Scope::Off {
-        return vfs::read_all(path);
+        return vfs::read_whole(vfs::lookup(path)?);
     }
     let id = vfs::lookup(path)?;
     if vfs::is_dir(id)? {
@@ -291,7 +293,7 @@ pub fn read_exec(path: &str, how: &str) -> Result<Vec<u8>, SysError> {
     }
     let how_of = |data: &[u8]| if how == "exec" && data.starts_with(b"#!") { "script" } else { how }.to_string();
     if from_host(id) {
-        let data = vfs::read_part(id, 0, usize::MAX)?;
+        let data = vfs::read_whole(id)?;
         // 읽은 뒤에 봐요: 아직 원래 그대로라면 방금 읽은 것도 원래 내용이에요(이 표시는 다시 켜지지 않아요).
         if from_host(id) {
             allow();
@@ -300,7 +302,7 @@ pub fn read_exec(path: &str, how: &str) -> Result<Vec<u8>, SysError> {
     }
     if !matches!(id, FileId::Ram(_) | FileId::Disk(..)) {
         refuse(scope, how, &shown(path), None)?;
-        return vfs::read_all(path);
+        return vfs::read_whole(id);
     }
     let (data, hash) = read_hashed(id)?;
     if listed(&hash) {
@@ -308,7 +310,7 @@ pub fn read_exec(path: &str, how: &str) -> Result<Vec<u8>, SysError> {
     } else {
         refuse(scope, &how_of(&data), &shown(path), Some(&hash))?;
     }
-    Ok(data)
+    Ok(Cow::Owned(data))
 }
 
 /// mmap(PROT_EXEC). file이 None이면 익명 메모리예요. Some(바이트)를 돌려주면 그게 확인한 내용의 [offset, offset+len)이니,

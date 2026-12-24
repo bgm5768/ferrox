@@ -235,6 +235,8 @@ pub struct DiskFs {
     inode_hint: u32,
     cache: BTreeMap<u32, CacheEntry>,
     clock: u64,
+    /// (46단계) 파일이 많은 폴더의 이름표. 폴더의 칸을 고치는 곳(write_dir_slot)에서 함께 고쳐요.
+    names: BTreeMap<u32, DirIndex>,
     /// 열린 파일 수(아이노드마다). 링크 수가 0인데 열려 있으면 닫힐 때 지워요.
     opens: BTreeMap<u32, u32>,
     pub cache_hits: u64,
@@ -254,11 +256,54 @@ fn cache_limit() -> usize {
     (free / 4 / (BLOCK_SIZE + 64)).clamp(CACHE_BLOCKS, CACHE_MAX)
 }
 
+/// (46단계) 폴더 하나의 이름표: 이름으로 칸을 바로 찾아요. 없으면 칸을 처음부터 다 읽어야 해서, 파일 2,000개를 만드는 데 1분이 걸렸어요.
+struct DirIndex {
+    by_name: BTreeMap<Box<[u8]>, (u32, u32)>, // 이름 -> (칸, 아이노드)
+    slots: Vec<Option<Box<[u8]>>>,            // 칸 -> 이름(빈칸은 None)
+    free: usize,                              // 이보다 앞에는 빈칸이 없어요
+    used: u64,
+}
+
+/// 이름표를 만드는 폴더의 가장 작은 칸 수, 이름표들이 담는 이름의 최대 수
+const INDEX_FROM: usize = 32;
+const INDEX_NAMES: usize = 32768;
+
+impl DirIndex {
+    fn set(&mut self, slot: usize, entry: &[u8]) {
+        if self.slots.len() <= slot {
+            self.slots.resize(slot + 1, None);
+        }
+        if let Some(old) = self.slots[slot].take() {
+            // rename은 새 칸을 먼저 쓰고 옛 칸을 지워요. 그 이름이 아직 이 칸을 가리킬 때만 지워요.
+            if self.by_name.get(&old).is_some_and(|e| e.0 as usize == slot) {
+                self.by_name.remove(&old);
+            }
+        }
+        let ino = get_u32(entry, 0);
+        if ino != 0 {
+            let name: Box<[u8]> = entry[6..6 + (entry[4] as usize).min(MAX_NAME)].into();
+            self.by_name.insert(name.clone(), (slot as u32, ino));
+            self.slots[slot] = Some(name);
+        } else {
+            self.free = self.free.min(slot);
+        }
+    }
+
+    /// 가장 앞의 빈칸(없으면 맨 끝 다음)
+    fn free_slot(&mut self) -> usize {
+        while self.slots.get(self.free).is_some_and(|s| s.is_some()) {
+            self.free += 1;
+        }
+        self.free
+    }
+}
+
 impl DiskFs {
     /// 디스크를 마운트해요. 빈 디스크면 포맷하고, 버전 1이면 옮겨 담아요.
+    /// 다른 것이 든 디스크는 건드리지 않고 거절해요(EINVAL). erase면(mount -o format) 그래도 지우고 포맷해요.
     /// (32단계) ro면 디스크에 아무것도 쓰지 않아요: 빈 디스크·옛 버전은 포맷하지 않고 거절해요(EINVAL).
     /// 안 되면 디스크를 돌려줘요(다시 마운트할 수 있게).
-    pub fn mount(disk: Disk, ro: bool) -> Result<(DiskFs, MountInfo), (SysError, Option<Disk>)> {
+    pub fn mount(disk: Disk, ro: bool, erase: bool) -> Result<(DiskFs, MountInfo), (SysError, Option<Disk>)> {
         let disk_blocks = disk.sectors / SECTORS_PER_BLOCK;
         let mut info = MountInfo { formatted: false, was_unclean: false, migrated: None, orphans: 0 };
         let mut first = vec![0u8; BLOCK_SIZE];
@@ -266,12 +311,12 @@ impl DiskFs {
             return Err((e.into(), Some(disk)));
         }
         let sb = match SuperBlock::from_block(&first, disk_blocks) {
-            Some(sb) => sb,
-            None => {
+            Some(sb) if !erase => sb,
+            _ => {
                 if ro {
                     return Err((SysError::Invalid, Some(disk)));
                 }
-                if &first[..8] == MAGIC && get_u32(&first, 8) == 1 {
+                if !erase && &first[..8] == MAGIC && get_u32(&first, 8) == 1 {
                     // 버전 1: 먼저 모두 읽어 둬요.
                     let (files, disk_back) = read_v1(disk).map_err(|e| (e, None))?;
                     let sb = match format(&disk_back) {
@@ -279,6 +324,11 @@ impl DiskFs {
                         Err(e) => return Err((e, Some(disk_back))),
                     };
                     return Self::finish_mount(disk_back, sb, info, Some(files), false);
+                }
+                match if erase { Ok(true) } else { blank(&disk) } {
+                    Ok(true) => {}
+                    Ok(false) => return Err((SysError::Invalid, Some(disk))),
+                    Err(e) => return Err((e, Some(disk))),
                 }
                 info.formatted = true;
                 match format(&disk) {
@@ -295,7 +345,7 @@ impl DiskFs {
         -> Result<(DiskFs, MountInfo), (SysError, Option<Disk>)> {
         let mut fs = DiskFs {
             disk, sb, bitmap: Vec::new(), free_blocks: 0, free_inodes: 0, block_hint: sb.data_start, inode_hint: 2,
-            cache: BTreeMap::new(), clock: 0, opens: BTreeMap::new(), cache_hits: 0, cache_misses: 0,
+            cache: BTreeMap::new(), names: BTreeMap::new(), clock: 0, opens: BTreeMap::new(), cache_hits: 0, cache_misses: 0,
             readahead_blocks: 0, cache_limit: cache_limit(), ro,
         };
         match fs.load(info, old) {
@@ -572,6 +622,7 @@ impl DiskFs {
 
     /// 아이노드와 그 블록을 모두 돌려줘요.
     fn destroy(&mut self, ino: u32) -> Result<(), SysError> {
+        self.names.remove(&ino);
         let mut inode = self.read_inode(ino)?;
         // (50단계) 가리키는 것을 먼저 지우고 비트맵을 나중에 고쳐요. 거꾸로 하다 꺼지면 이미 빈 블록을 가리키는 고아가 남아서
         // 다음 마운트가 실패했어요(EIO).
@@ -848,6 +899,10 @@ impl DiskFs {
         if !inode.is_dir() {
             return Err(SysError::NotDir);
         }
+        if inode.size as usize / DIRENT_SIZE >= INDEX_FROM {
+            let found = self.index(dir, &mut inode)?.by_name.get(name.as_bytes());
+            return found.map(|e| (e.0 as usize, e.1)).ok_or(SysError::NotFound);
+        }
         let found = self.dir_scan(&mut inode, |raw| {
             let len = (raw[4] as usize).min(MAX_NAME);
             get_u32(raw, 0) != 0 && &raw[6..6 + len] == name.as_bytes()
@@ -870,10 +925,39 @@ impl DiskFs {
         Ok(None)
     }
 
+    /// (46단계) 이 폴더의 이름표. 없으면 폴더를 한 번 읽어 만들어요.
+    fn index(&mut self, dir: u32, inode: &mut Inode) -> Result<&mut DirIndex, SysError> {
+        self.clock += 1;
+        if !self.names.contains_key(&dir) {
+            let mut raw = vec![0u8; inode.size as usize];
+            self.read_data(inode, 0, &mut raw)?;
+            let mut index = DirIndex { by_name: BTreeMap::new(), slots: Vec::with_capacity(raw.len() / DIRENT_SIZE), free: usize::MAX, used: 0 };
+            for (slot, e) in raw.chunks_exact(DIRENT_SIZE).enumerate() {
+                index.set(slot, e);
+            }
+            index.free = 0;
+            // 너무 많이 모이면 오래 안 쓴 폴더의 것부터 버려요.
+            while self.names.values().map(|i| i.slots.len()).sum::<usize>() + index.slots.len() > INDEX_NAMES {
+                let Some(oldest) = self.names.iter().min_by_key(|(_, i)| i.used).map(|(d, _)| *d) else { break };
+                self.names.remove(&oldest);
+            }
+            self.names.insert(dir, index);
+        }
+        let index = self.names.get_mut(&dir).unwrap();
+        index.used = self.clock;
+        Ok(index)
+    }
+
     fn write_dir_slot(&mut self, dir: u32, slot: usize, entry: &[u8; DIRENT_SIZE]) -> Result<(), SysError> {
         let mut inode = self.live(dir)?;
         let mtime = Time::now();
-        self.write_data(dir, &mut inode, (slot * DIRENT_SIZE) as u64, entry)?;
+        if let Err(e) = self.write_data(dir, &mut inode, (slot * DIRENT_SIZE) as u64, entry) {
+            self.names.remove(&dir); // 어디까지 썼는지 몰라요. 다음에 디스크에서 다시 읽어요.
+            return Err(e);
+        }
+        if let Some(index) = self.names.get_mut(&dir) {
+            index.set(slot, entry);
+        }
         inode.mtime = mtime;
         Ok(())
     }
@@ -881,13 +965,12 @@ impl DiskFs {
     fn dir_add(&mut self, dir: u32, name: &str, ino: u32, mode: u32) -> Result<(), SysError> {
         let mut inode = self.live(dir)?;
         let end = inode.size as usize / DIRENT_SIZE;
-        let slot = self.dir_scan(&mut inode, |raw| get_u32(raw, 0) == 0)?.map_or(end, |(slot, _)| slot);
-        let mut entry = [0u8; DIRENT_SIZE];
-        put_u32(&mut entry, 0, ino);
-        entry[4] = name.len() as u8;
-        entry[5] = (mode >> 12) as u8; // DT_* = 종류 비트 >> 12
-        entry[6..6 + name.len()].copy_from_slice(name.as_bytes());
-        self.write_dir_slot(dir, slot, &entry)
+        let slot = if end >= INDEX_FROM {
+            self.index(dir, &mut inode)?.free_slot()
+        } else {
+            self.dir_scan(&mut inode, |raw| get_u32(raw, 0) == 0)?.map_or(end, |(slot, _)| slot)
+        };
+        self.write_dir_slot(dir, slot, &dirent(name, ino, mode))
     }
 
     fn check_name(name: &str) -> Result<(), SysError> {
@@ -1025,10 +1108,14 @@ impl DiskFs {
                 (false, false) => self.unlink(ndir, nname)?,
             }
         }
-        // 새 이름을 먼저 넣고 옛 이름을 지워요(도중에 꺼지면 이름이 둘 남을 수는 있어도 잃지는 않아요).
-        self.dir_add(ndir, nname, ino, inode.mode)?;
-        // dir_add가 odir의 칸 배치를 바꾸지 않았으니(같은 디렉터리여도 빈 칸에 넣었을 뿐) oslot은 그대로예요.
-        self.write_dir_slot(odir, oslot, &[0u8; DIRENT_SIZE])?;
+        if odir == ndir {
+            // 같은 폴더 안에서는 제자리에서 이름만 바꿔요. 다른 칸으로 옮기면, 폴더를 훑으며 이름을 바꾸는 프로그램이 같은 파일을 또 만나요.
+            self.write_dir_slot(odir, oslot, &dirent(nname, ino, inode.mode))?;
+        } else {
+            // 새 이름을 먼저 넣고 옛 이름을 지워요(도중에 꺼지면 이름이 둘 남을 수는 있어도 잃지는 않아요).
+            self.dir_add(ndir, nname, ino, inode.mode)?;
+            self.write_dir_slot(odir, oslot, &[0u8; DIRENT_SIZE])?;
+        }
         let moving_dir = inode.is_dir();
         if odir != ndir {
             self.touch_dir(odir, if moving_dir { -1 } else { 0 })?;
@@ -1050,12 +1137,7 @@ impl DiskFs {
         }
         let (mut xi, mut yi) = (self.live(x)?, self.live(y)?);
         for (dir, slot, name, ino, mode) in [(a, aslot, an, y, yi.mode), (b, bslot, bn, x, xi.mode)] {
-            let mut e = [0u8; DIRENT_SIZE];
-            put_u32(&mut e, 0, ino);
-            e[4] = name.len() as u8;
-            e[5] = (mode >> 12) as u8;
-            e[6..6 + name.len()].copy_from_slice(name.as_bytes());
-            self.write_dir_slot(dir, slot, &e)?;
+            self.write_dir_slot(dir, slot, &dirent(name, ino, mode))?;
         }
         let d = if a != b { yi.is_dir() as i32 - xi.is_dir() as i32 } else { 0 };
         self.touch_dir(a, d)?;
@@ -1252,7 +1334,7 @@ impl DiskFs {
         Ok(self
             .dir_entries(dir)?
             .into_iter()
-            .map(|(_, ino, t, name)| DirEnt { name, ino: ino as u64, mode: (t as u32) << 12 })
+            .map(|(slot, ino, t, name)| DirEnt { name, ino: ino as u64, mode: (t as u32) << 12, at: slot as u64 + 1 })
             .collect())
     }
 
@@ -1288,6 +1370,33 @@ impl DiskFs {
             free_inodes: self.free_inodes,
         })
     }
+}
+
+/// 폴더의 칸 하나
+fn dirent(name: &str, ino: u32, mode: u32) -> [u8; DIRENT_SIZE] {
+    let mut e = [0u8; DIRENT_SIZE];
+    put_u32(&mut e, 0, ino);
+    e[4] = name.len() as u8;
+    e[5] = (mode >> 12) as u8; // DT_* = 종류 비트 >> 12
+    e[6..6 + name.len()].copy_from_slice(name.as_bytes());
+    e
+}
+
+/// 빈 디스크인가요? 파일 시스템, 파티션 표, 묶음 파일의 표시는 앞 132 KiB나 맨 끝에 있어요. 거기가 모두 0일 때만 비었다고 봐요.
+fn blank(disk: &Disk) -> Result<bool, SysError> {
+    let blocks = disk.sectors / SECTORS_PER_BLOCK;
+    let mut b = vec![0u8; BLOCK_SIZE];
+    for i in (0..blocks.min(33)).chain(blocks.checked_sub(1)) {
+        disk.read_sectors(i * SECTORS_PER_BLOCK, &mut b)?;
+        if b.iter().any(|&x| x != 0) {
+            return Ok(false);
+        }
+    }
+    let tail = disk.sectors % SECTORS_PER_BLOCK * 512;
+    if tail > 0 {
+        disk.read_sectors(blocks * SECTORS_PER_BLOCK, &mut b[..tail as usize])?;
+    }
+    Ok(b.iter().all(|&x| x == 0))
 }
 
 /// 빈 디스크에 MyFS 버전 2를 새로 만들어요.

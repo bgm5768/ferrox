@@ -56,11 +56,40 @@ pub struct Epoll {
 impl Epoll {
     /// 다른 epoll이 이 epoll을 지켜볼 때(중첩): 준비된 것이 하나라도 있으면 읽을 수 있음
     pub fn any_ready(&self) -> bool {
+        self.ready_at(0) // poll로 맨 바깥 epoll을 볼 때도 ctl이 받아 준 만큼은 들어가요.
+    }
+
+    /// (46단계) level은 epoll_wait가 보는 epoll에서 몇 겹 안쪽인지. 커널 스택에는 끝이 있으니 정한 겹까지만 들어가요(ctl이 그보다 깊게는 안 받아요).
+    fn ready_at(&self, level: usize) -> bool {
+        if level > MAX_NESTS {
+            return false;
+        }
         let snapshot: Vec<(u64, Weak<OpenFile>, u32)> =
             self.items.lock().iter().filter(|i| !i.disarmed).map(|i| (i.fd, i.file.clone(), i.events)).collect();
-        snapshot.iter().any(|(fd, file, events)| still_same(*fd, file) && poll_bits(*fd, *events) != 0)
+        snapshot.iter().any(|(fd, file, events)| {
+            still_same(*fd, file)
+                && match file.upgrade() {
+                    Some(f) => match &f.handle {
+                        Handle::Epoll(inner) => *events & EPOLLIN != 0 && inner.ready_at(level + 1),
+                        _ => poll_bits(*fd, *events) != 0,
+                    },
+                    None => false,
+                }
+        })
+    }
+
+    /// (46단계) 이 epoll에서 안쪽으로 따라가면 other에 닿거나, 너무 깊어지나요? (그러면 ELOOP)
+    fn reaches(&self, other: &Arc<Epoll>, level: usize) -> bool {
+        if core::ptr::eq(self, &**other) || level > MAX_NESTS {
+            return true;
+        }
+        let inner: Vec<Fd> = self.items.lock().iter().filter_map(|i| i.file.upgrade()).collect();
+        inner.iter().any(|f| matches!(&f.handle, Handle::Epoll(e) if e.reaches(other, level + 1)))
     }
 }
+
+/// epoll 안의 epoll은 이만큼까지(리눅스의 EP_MAX_NESTS)
+const MAX_NESTS: usize = 4;
 
 /// 그 번호에 아직 등록할 때의 그 파일이 있는지
 fn still_same(fd: u64, file: &Weak<OpenFile>) -> bool {
@@ -107,6 +136,15 @@ pub fn ctl(epfd: u64, op: u64, fd: u64, event: u64) -> SysResult {
     if fd == epfd {
         return Err(SysError::Invalid);
     }
+    // (46단계) 서로를 지켜보는 고리나 너무 깊은 중첩은 받지 않아요. 같은 epoll의 다른 번호(dup)도 자기 자신이에요.
+    if let Handle::Epoll(inner) = &target.handle {
+        if Arc::ptr_eq(inner, &ep) {
+            return Err(SysError::Invalid);
+        }
+        if op == CTL_ADD && inner.reaches(&ep, 1) {
+            return Err(SysError::Loop);
+        }
+    }
     if matches!(target.handle, Handle::File { .. } | Handle::Dir { .. }) {
         // 리눅스도 보통 파일은 epoll에 못 넣어요(EPERM): 늘 준비돼 있으니까요.
         return Err(SysError::Perm);
@@ -147,10 +185,12 @@ pub fn ctl(epfd: u64, op: u64, fd: u64, event: u64) -> SysResult {
 
 /// epoll_wait(epfd, events, maxevents, timeout ms)
 pub fn wait(epfd: u64, out: u64, max: u64, timeout_ms: i64, sigmask: u64) -> SysResult {
-    if max == 0 || max > 4096 {
+    // (46단계) 큰 max도 받아요(redis는 파일 한도 + 100을 줘요). 한 번에는 4096개까지 담아요.
+    if max as i32 <= 0 {
         return Err(SysError::Invalid);
     }
     let ep = epoll_of(epfd)?;
+    let max = (max as u32 as u64).min(4096);
     syscall::check_user(out, max * 12, true)?;
     if sigmask != 0 {
         crate::linux::swap_mask_for_wait_pub(sigmask)?;
@@ -158,7 +198,7 @@ pub fn wait(epfd: u64, out: u64, max: u64, timeout_ms: i64, sigmask: u64) -> Sys
     let deadline = if timeout_ms < 0 {
         u64::MAX
     } else {
-        crate::linux::now_tick_pub().saturating_add((timeout_ms as u64 * crate::pic::TIMER_HZ as u64).div_ceil(1000))
+        crate::linux::now_tick_pub().saturating_add(crate::clock::ticks_for((timeout_ms as u64).saturating_mul(1_000_000)))
     };
     loop {
         let seq = scheduler::poll_seq();

@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 pub struct LockClass { pub name: &'static str, pub rank: u8 }
 impl LockClass { pub const fn new(name: &'static str, rank: u8) -> LockClass { LockClass { name, rank } } }
 pub static OTHER: LockClass = LockClass::new("other", 0);
-pub mod rank { pub const DISK: u8 = 28; pub const SHM: u8 = 61; }
+pub mod rank { pub const DISK: u8 = 28; pub const SHM_CURSOR: u8 = 60; pub const SHM: u8 = 61; }
 thread_local! { static HELD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
 pub struct IrqLock<T> { class: &'static LockClass, m: Mutex<T> }
 pub struct Guard<'a, T> { rank: u8, g: Option<MutexGuard<'a, T>> }

@@ -58,6 +58,8 @@ pub struct State {
     pub subreaper: bool,
     slack: u64,
     slack_default: u64,
+    /// (46단계) personality: 0이거나 ADDR_NO_RANDOMIZE
+    persona: u32,
 }
 
 impl State {
@@ -72,6 +74,7 @@ impl State {
             subreaper: false,
             slack: SLACK_DEFAULT,
             slack_default: SLACK_DEFAULT,
+            persona: 0,
         }
     }
 
@@ -87,6 +90,7 @@ impl State {
             subreaper: thread && self.subreaper,
             slack: self.slack,
             slack_default: self.slack,
+            persona: self.persona,
         }
     }
 
@@ -99,6 +103,9 @@ impl State {
         self.dumpable = readable && new.euid == new.uid && new.egid == new.gid;
         if new.euid != old.uid || new.egid != old.gid {
             self.pdeathsig = 0;
+        }
+        if changes_who(old, new) {
+            self.persona &= !ADDR_NO_RANDOMIZE;
         }
         self.creds_changed(old, new);
     }
@@ -143,6 +150,17 @@ impl State {
             ..Default::default()
         }
     }
+}
+
+/// (46단계) exec가 setuid·setgid 비트로 다른 권한을 얻나요?
+fn changes_who(old: &Cred, new: &Cred) -> bool {
+    old.euid != new.euid || old.egid != new.egid || new.euid != new.uid || new.egid != new.gid
+}
+
+/// (46단계) 새 프로그램의 자리를 무작위로 정할까요? personality(ADDR_NO_RANDOMIZE)로 껐으면 안 해요(gdb가 켜서, 실행할
+/// 때마다 주소가 같아요). 권한이 바뀌는 프로그램은 부른 쪽이 뭐라고 했든 언제나 무작위예요.
+pub fn randomize(new: &Cred) -> bool {
+    scheduler::with_current(|t| t.x.sec.persona & ADDR_NO_RANDOMIZE == 0 || changes_who(&t.cred, new))
 }
 
 /// no_new_privs면 setuid 프로그램이 권한을 얻지 못해요.
@@ -957,12 +975,23 @@ fn sys_capset(hdr: u64, data: u64) -> SysResult {
     if want.map(|w| w & CAP_ALL) == [e, p, 0] { Ok(0) } else { Err(SysError::Perm) }
 }
 
-/// 묻기(0xffffffff)와 보통 리눅스(0)만. ADDR_NO_RANDOMIZE(주소 무작위 끄기) 같은 건 해 주지 않으니 거절해요.
+/// 리눅스 personality의 "주소 무작위 끄기"
+const ADDR_NO_RANDOMIZE: u32 = 0x4_0000;
+
+/// 묻기(0xffffffff), 보통 리눅스(0), 그리고 (46단계) 다음 exec부터 주소 무작위 끄기. 돌려주는 값은 옛 값이에요.
+/// 다른 것(32비트 흉내, READ_IMPLIES_EXEC 등)은 해 주지 않으니 거절해요.
 fn sys_personality(want: u64) -> SysResult {
-    match want as u32 {
-        0 | 0xffff_ffff => Ok(0),
-        _ => Err(SysError::Invalid),
+    let want = want as u32;
+    if want != u32::MAX && want & !ADDR_NO_RANDOMIZE != 0 {
+        return Err(SysError::Invalid);
     }
+    Ok(scheduler::with_current(|t| {
+        let old = t.x.sec.persona;
+        if want != u32::MAX {
+            t.x.sec.persona = want;
+        }
+        old as u64
+    }))
 }
 
 /// 우리 번호면 Some(결과), 아니면 None

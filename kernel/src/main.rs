@@ -357,7 +357,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             Err(e) => panic!("cannot mount root {}: {:?}", dev, e),
         }
     }
-    match vfs::mount_data_disk() {
+    let mut foreign = alloc::vec::Vec::new();
+    let data_disk = vfs::mount_data_disk(&mut foreign);
+    for name in &foreign {
+        println!("[!!] /dev/{} holds something that is not MyFS, so it was left alone.", name);
+        println!("     to erase it and use it: mount -o format /dev/{} /disk", name);
+        serial_println!("[!!] /dev/{} holds something that is not MyFS, so it was left alone", name);
+    }
+    match data_disk {
         Ok((model, bytes, info)) => {
             ok_fmt(format_args!("disk found: {}, {} KiB", model, bytes / 1024));
             if info.formatted {
@@ -538,11 +545,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             Ok(pid) => {
                 scheduler::with_each(|t| {
                     if t.id == pid {
-                        t.pgid = pid;
-                        t.sid = pid;
                         t.cwd = alloc::string::String::from(home);
                     }
                 });
+                tty::CONSOLE_SID.store(pid, core::sync::atomic::Ordering::SeqCst);
                 scheduler::set_foreground(pid);
                 let code = scheduler::wait(pid).unwrap_or(0);
                 scheduler::set_foreground(0);
@@ -552,7 +558,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 }
                 WRITER.lock().set_color(Color::LightGray, Color::Black);
             }
-            Err(e) => panic!("cannot start {}: {:?}", path, e),
+            // (46단계) 프로세스나 메모리가 잠깐 모자랄 수 있어요. 멈추지 않고 1초 뒤에 다시 해 봐요.
+            Err(e) => {
+                serial_println!("[kernel] cannot start {}: {:?}, trying again", path, e);
+                scheduler::sleep(pic::TIMER_HZ as u64);
+            }
         }
     }
 }

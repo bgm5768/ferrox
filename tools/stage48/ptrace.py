@@ -12,9 +12,11 @@ GROUPS = [
     ("step stephandler fpu", "ptrace: single-stepping (also over syscalls, fork and into handlers) and FPU registers"),
     ("refuse", "ptrace refuses: itself, strangers, kernel addresses, ring 0 segments, bad rip/fs_base/eflags/MXCSR"),
     ("users", "ptrace refuses other users' processes; setuid programs get no privilege while a user traces them"),
+    ("mem", "/proc/PID/mem and auxv: refused for other users, non-dumpable and root processes; an old descriptor shows nothing after a setuid exec; setuid programs stay randomized"),
     ("tracer", "ptrace: a dying tracer lets its tracees run on (or kills them with EXITKILL)"),
     ("vm", "process_vm_readv/writev: many pieces, partial copies, read-only and kernel addresses refused"),
     ("race", "ptrace on 2+ CPUs: SIGKILL against 40 stopping tracees, 1000 syscall stops, 100 attach/detach"),
+    ("restop", "ptrace: 3000 stop signals injected one after another into the same stop do not use up the kernel stack"),
     ("killclone", "kill -9 while a process is creating threads leaves no thread behind (500 times)"),
 ]
 

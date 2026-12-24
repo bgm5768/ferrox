@@ -582,6 +582,8 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
 }
 
 pub fn sys_listen(fd: u64, backlog: u64) -> SysResult {
+    // (46단계) 음수는 리눅스처럼 "되는 만큼 많이"예요(listen(fd, -1)을 쓰는 프로그램이 있어요).
+    let backlog = (backlog as u32).min(i32::MAX as u32) as u64;
     let sock = socket_of(fd)?;
     if let Some(u) = ux(&sock) {
         return crate::unix::listen(&u, backlog);
@@ -1091,6 +1093,9 @@ fn iov_parts(iov: u64, count: u64) -> Result<Vec<(u64, u64)>, SysError> {
     for k in 0..count {
         let base = crate::linux::read_u64(iov + k * 16)?;
         let len = crate::linux::read_u64(iov + k * 16 + 8)?;
+        if len > i64::MAX as u64 {
+            return Err(SysError::Invalid); // (46단계) 리눅스처럼 음수 길이는 EINVAL
+        }
         parts.push((base, len));
     }
     Ok(parts)
@@ -1101,10 +1106,19 @@ pub fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> SysResult {
     let sock = socket_of(fd)?;
     let (name, namelen, iov, iovlen) = read_msghdr(msg)?;
     let mut data = Vec::new();
+    // (46단계) 스트림은 한 번에 보낼 만큼만 모으고 보낸 수를 돌려줘요(send와 같아요). 데이터그램은 자를 수 없어 EMSGSIZE예요.
+    let stream = match ux(&sock) {
+        Some(u) => u.ty == crate::unix::SOCK_STREAM,
+        None => sock.kind() == Kind::Stream,
+    };
     for (base, len) in iov_parts(iov, iovlen)? {
-        data.extend_from_slice(syscall::user_bytes(base, len)?);
-        if data.len() as u64 > syscall::MAX_IO {
+        let room = syscall::MAX_IO - data.len() as u64;
+        if len > room && !stream {
             return Err(SysError::MsgSize);
+        }
+        data.extend_from_slice(syscall::user_bytes(base, len.min(room))?);
+        if len >= room && stream {
+            break;
         }
     }
     if let Some(u) = ux(&sock) {
@@ -1228,6 +1242,8 @@ pub fn sys_shutdown(fd: u64, how: u64) -> SysResult {
     if i.kind == Kind::Stream && i.tcp.is_none() {
         return Err(SysError::NotConnected);
     }
+    // (46단계) 상대를 정하지 않은 UDP: 리눅스처럼 표시는 하고 ENOTCONN이라고 답해요.
+    let done = if i.kind == Kind::Dgram && i.peer.is_none() { Err(SysError::NotConnected) } else { Ok(0) };
     if how == 0 || how == 2 {
         i.shut_rd = true;
     }
@@ -1244,7 +1260,7 @@ pub fn sys_shutdown(fd: u64, how: u64) -> SysResult {
     drop(i);
     net::kick();
     net::wake_users();
-    Ok(0)
+    done
 }
 
 /// (내 주소, 내 포트, 상대 주소, 상대 포트). 상대가 없으면 None.

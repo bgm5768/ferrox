@@ -216,6 +216,11 @@ fn fault_in_locked(address: u64, write: bool, exec: bool) -> Fault {
     Fault::Mapped
 }
 
+/// (46단계) fault_in과 같지만 프레임이 모자라면 기다리지 않고 false
+pub fn fault_in_now(address: u64, write: bool) -> bool {
+    matches!(crate::interrupts::without_interrupts(|| fault_in_locked(address, write, false)), Fault::Mapped)
+}
+
 /// (33단계) fork 뒤 나눠 쓰는(copy-on-write) 페이지에 쓰기: 복사본을 만들어 갈아타요. 그런 페이지가 아니면 false.
 /// 복사본 프레임이 모자라면 fault_in처럼 oom.rs에게 맡기고 다시 해 봐요.
 pub fn break_cow(l4: u64, address: u64) -> bool {

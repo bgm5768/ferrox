@@ -1120,6 +1120,104 @@ fn write_all(mm: &tracing::MmRef, addr: u64, data: &[u8], force: bool) -> Result
     Ok(())
 }
 
+// ---- /proc/<pid>/mem, /proc/<pid>/auxv ------------------------------------------------------
+
+/// (46단계) mem을 열어요: ptrace로 붙을 수 있는 사이여야 하고, 지금의 주소 공간 번호에 묶여요.
+/// 남의 것을 쓰려고 여는 일은 process_vm_writev처럼 정책이 막고 커널 기록에 남아요.
+pub fn mem_open(tid: u64, writable: bool) -> Result<u32, SysError> {
+    let r = tracing::space_of(tid);
+    if !writable || matches!(r, Ok((_, true))) {
+        return r.map(|v| v.0);
+    }
+    let r = r.and_then(|v| crate::policy::deny_admin("proc-mem-write").map(|_| v.0));
+    let mut fields = alloc::string::String::new();
+    crate::audit::field(&mut fields, "op", "mem-open-write");
+    let _ = core::fmt::Write::write_fmt(&mut fields, format_args!(",\"target\":{}", tid));
+    crate::audit::finish(crate::audit::Pending { ev: "ptrace", fields, post: crate::audit::Post::Nothing }, &r.map(|_| 0));
+    r
+}
+
+pub fn auxv(tid: u64) -> Result<alloc::sync::Arc<[u8]>, SysError> {
+    tracing::auxv(tid)
+}
+
+/// /proc/<pid>/maps: (시작, 끝, 권한 비트, 이름표). 들여다봐도 되는 프로세스만(주소가 드러나면 ASLR이 소용없어요).
+/// 구역 표(regions)에는 스택, 힙, mmap만 있고 exec가 올린 프로그램 조각은 없어서, 구역 밖에 붙은 페이지를
+/// 페이지 표에서 찾아 함께 보여요.
+pub fn maps(tid: u64) -> Result<alloc::vec::Vec<(u64, u64, u64, Option<crate::vm::Kind>)>, SysError> {
+    let Some((mm, ..)) = tracing::space(tracing::space_of(tid)?.0)? else { return Ok(alloc::vec::Vec::new()) };
+    let mut out: alloc::vec::Vec<_> = mm.with_mm(|m| m.regions.iter().map(|r| (r.start, r.end, r.flags, Some(r.kind))).collect());
+    out.sort_unstable_by_key(|r| r.0);
+    let known = out.len();
+    let (mut i, mut page) = (0, USER_START);
+    let mut run: Option<(u64, u64, u64)> = None;
+    while page < USER_END {
+        while i < known && out[i].1 <= page {
+            i += 1;
+        }
+        let hole = memory::skip_hole(mm.l4, page);
+        let next = if i < known && out[i].0 <= page { out[i].1 } else { hole };
+        if next > page {
+            page = next;
+            continue;
+        }
+        if let Some((_, bits)) = memory::user_entry(mm.l4, page) {
+            // 나눠 쓰는 중(COW)이면 지금은 읽기 전용으로 붙어 있어도 쓸 수 있는 곳이에요.
+            let writable = if bits & memory::COPY_ON_WRITE != 0 { WRITABLE } else { bits & WRITABLE };
+            let flags = bits & (USER | memory::NO_EXECUTE) | writable;
+            match &mut run {
+                Some(r) if r.1 == page && r.2 == flags => r.1 = page + PAGE_SIZE,
+                _ => {
+                    out.extend(run.take().map(|r| (r.0, r.1, r.2, None)));
+                    run = Some((page, page + PAGE_SIZE, flags));
+                }
+            }
+        }
+        page += PAGE_SIZE;
+    }
+    out.extend(run.map(|r| (r.0, r.1, r.2, None)));
+    out.sort_unstable_by_key(|r| r.0);
+    Ok(out)
+}
+
+/// 파일 위치 = 주소. 읽을 수 있는 데까지만 읽고, 한 바이트도 못 읽으면 EIO. 주소 공간이 사라졌으면 0(파일 끝).
+/// 페이지 권한을 넘어서는 일(PROT_NONE 읽기, 읽기 전용에 쓰기)은 내가 지켜보고 있는 대상에게만 돼요
+/// (리눅스의 CONFIG_PROC_MEM_FORCE_PTRACE와 같아요). 자기 코드를 이 길로 고쳐 W^X를 넘지 못해요.
+pub fn mem_read(space: u32, addr: u64, out: &mut [u8]) -> Result<usize, SysError> {
+    let Some((mm, _, _, force)) = tracing::space(space)? else { return Ok(0) };
+    let mut done = 0;
+    while done < out.len() {
+        let at = addr.saturating_add(done as u64);
+        let n = in_page(at).min(out.len() - done);
+        if read_page(&mm, at, &mut out[done..done + n], force).is_err() {
+            break;
+        }
+        done += n;
+    }
+    if done == 0 && !out.is_empty() { Err(SysError::Io) } else { Ok(done) }
+}
+
+pub fn mem_write(space: u32, addr: u64, data: &[u8]) -> Result<usize, SysError> {
+    let Some((mm, own, others, force)) = tracing::space(space)? else { return Ok(0) };
+    if !own {
+        crate::policy::deny_admin("proc-mem-write")?;
+        for tid in others {
+            crate::signed::check_modify(tid, "/proc/pid/mem")?; // (51단계) ptrace의 쓰기와 같은 길이에요
+        }
+    }
+    let mut done = 0;
+    while done < data.len() {
+        let at = addr.saturating_add(done as u64);
+        let n = in_page(at).min(data.len() - done);
+        match write_page(&mm, at, &data[done..done + n], force) {
+            Ok(()) => done += n,
+            Err(SysError::NoMemory) if done == 0 => return Err(SysError::NoMemory),
+            Err(_) => break,
+        }
+    }
+    if done == 0 && !data.is_empty() { Err(SysError::Io) } else { Ok(done) }
+}
+
 /// iovec 목록을 커널로 가져와요. 길이의 합이 ssize_t를 넘으면 EINVAL.
 fn iovecs(ptr: u64, count: u64) -> Result<alloc::vec::Vec<(u64, u64)>, SysError> {
     if count > 1024 {

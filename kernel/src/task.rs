@@ -108,6 +108,15 @@ pub struct UserInfo {
     /// arch_prctl로 정하고, 스케줄러가 전환할 때마다 CPU(MSR)에 넣어 줘요.
     /// (13단계) 스레드마다 달라요(clone의 CLONE_SETTLS). 그래서 이것만은 Mm이 아니라 여기 있어요.
     pub fs_base: u64,
+    /// (46단계) 주소 공간마다 다른 번호. 열어 둔 /proc/<pid>/mem이 exec 뒤의 새 프로그램을 보지 않게 이걸로 견줘요.
+    pub mm_id: u32,
+    /// (46단계) 스택에 적어 준 보조 벡터 그대로(/proc/<pid>/auxv)
+    pub auxv: Arc<[u8]>,
+}
+
+fn new_mm_id() -> u32 {
+    static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 impl UserInfo {
@@ -124,6 +133,8 @@ impl UserInfo {
                 mmap_base: crate::security::random_mmap_base(),
             })),
             fs_base: 0,
+            mm_id: new_mm_id(),
+            auxv: Arc::new([]),
         }
     }
 
@@ -132,12 +143,12 @@ impl UserInfo {
         let m = self.mm.lock();
         let copy = Mm { pages: m.pages, heap_end: m.heap_end, regions: m.regions.clone(), brk_start: m.brk_start, brk_end: m.brk_end, mmap_base: m.mmap_base };
         drop(m);
-        UserInfo { l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, mm: Arc::new(SpinLock::named(&MM_CLASS, copy)), fs_base: self.fs_base }
+        UserInfo { l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, mm: Arc::new(SpinLock::named(&MM_CLASS, copy)), fs_base: self.fs_base, mm_id: new_mm_id(), auxv: self.auxv.clone() }
     }
 
     /// (13단계) 같은 프로세스의 새 스레드: 주소 공간과 장부를 그대로 함께 써요. FS 기준 주소만 따로예요.
     pub fn thread(&self, fs_base: u64) -> UserInfo {
-        UserInfo { l4: self.l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, mm: self.mm.clone(), fs_base }
+        UserInfo { l4: self.l4, entry: 0, stack_pointer: 0, arg_ptr: 0, arg_len: 0, mm: self.mm.clone(), fs_base, mm_id: self.mm_id, auxv: self.auxv.clone() }
     }
 
     /// 장부를 잠깐 빌려요.
@@ -264,8 +275,9 @@ pub enum Handle {
     PipeRead(Arc<Pipe>),
     PipeWrite(Arc<Pipe>),
     /// (11단계) 열어 둔 디렉터리. 리눅스 프로그램은 open(디렉터리) 뒤 getdents64로 목록을 읽어요(readdir).
-    /// path는 정리된 절대 경로. 목록을 어디까지 읽었는지는 OpenFile의 offset(항목 번호)이에요.
-    Dir { file: crate::vfs::FileId, path: String },
+    /// path는 정리된 절대 경로. 목록을 어디까지 읽었는지는 OpenFile의 offset(항목의 자리표)이에요.
+    /// end는 처음부터 읽기 시작할 때 있던 마지막 자리표(0 = 아직 안 읽음). 그 뒤에 생긴 것은 이번에는 안 줘요.
+    Dir { file: crate::vfs::FileId, path: String, end: Arc<core::sync::atomic::AtomicU64> },
     /// (11단계) /dev/null: 읽으면 언제나 파일 끝, 쓰면 다 버려요.
     Null,
     /// (12단계) 리눅스식 소켓(socket()으로 만든 것). TCP 연결, listen 소켓, UDP 소켓 모두 이거예요.
@@ -314,14 +326,32 @@ pub type Fd = Arc<OpenFile>;
 pub struct FdTable {
     /// 번호가 곧 이 Vec의 위치예요. (8단계) 칸마다 열린 파일을 가리키는 Arc.
     pub fds: Vec<Option<Fd>>,
-    /// (11단계) "exec 때 닫기"(FD_CLOEXEC) 표시. 비트 n = 번호 n (0..64)
-    pub cloexec: u64,
+    /// (11단계) "exec 때 닫기"(FD_CLOEXEC) 표시. (46단계) 번호 n은 n / 64번째 칸의 비트 n % 64
+    cloexec: Vec<u64>,
+}
+
+impl FdTable {
+    pub fn cloexec(&self, fd: usize) -> bool {
+        self.cloexec.get(fd / 64).is_some_and(|w| w >> (fd % 64) & 1 != 0)
+    }
+
+    pub fn set_cloexec(&mut self, fd: usize, on: bool) {
+        let (word, bit) = (fd / 64, 1u64 << (fd % 64));
+        if on && fd < MAX_FILES {
+            if self.cloexec.len() <= word {
+                self.cloexec.resize(word + 1, 0);
+            }
+            self.cloexec[word] |= bit;
+        } else if let Some(w) = self.cloexec.get_mut(word) {
+            *w &= !bit;
+        }
+    }
 }
 
 pub type Files = Arc<SpinLock<FdTable>>;
 
 pub fn new_files(fds: Vec<Option<Fd>>) -> Files {
-    Arc::new(SpinLock::named(&FD_CLASS, FdTable { fds, cloexec: 0 }))
+    Arc::new(SpinLock::named(&FD_CLASS, FdTable { fds, cloexec: Vec::new() }))
 }
 
 impl OpenFile {
@@ -399,8 +429,9 @@ impl Drop for OpenFile {
 }
 
 /// 한 프로세스가 동시에 열 수 있는 파일 수
-/// (11단계) 16 -> 64. C 프로그램은 파일을 더 많이 열기도 해요. (cloexec 비트 표가 u64라 64까지예요.)
-pub const MAX_FILES: usize = 64;
+/// (11단계) 16 -> 64. C 프로그램은 파일을 더 많이 열기도 해요. 
+/// (46단계) 64 -> 4096. 처음에는 1024까지만 줘요(RLIMIT_NOFILE).
+pub const MAX_FILES: usize = 4096;
 
 pub struct Task {
     pub id: u64,

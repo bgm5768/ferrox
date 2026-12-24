@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-22 "Ferrox 45" "Ferrox Manual"
+.TH FERROX 7 2026-12-24 "Ferrox 53" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -149,6 +149,9 @@ and installs wheels into the same folder, which is on the RAM disk; its
 settings are in
 .BR /etc/pip.conf .
 Packages that must compile C code do not build (there is no C compiler).
+.B python3 -m venv DIR
+makes a virtual environment with its own pip, without the internet; then
+.BR ". DIR/bin/activate" .
 .B openssl
 (3.5) makes keys and certificates, checks servers with s_client and
 reads
@@ -456,7 +459,7 @@ does:
 .PP
 .EX
 ulimit -v 60000      address space in KiB (ENOMEM, Python MemoryError)
-ulimit -n 10         open files (EMFILE), at most 64
+ulimit -n 10         open files (EMFILE), 1024 by default, at most 4096
 ulimit -f 1          file size in 512-byte blocks (SIGXFSZ)
 ulimit -S -t 1       CPU seconds (SIGXCPU, then SIGKILL at the hard limit)
 ulimit -u 5          processes of a user other than root (EAGAIN)
@@ -590,6 +593,12 @@ copies each new kernel log line (what dmesg shows) into it as kern.*;
 runs the crontabs in /var/spool/cron/crontabs once a minute. Edit root's
 with
 .BR "crontab -e" .
+.PP
+The kernel also prints its log lines on the console, between what you type.
+.B dmesg -n 1
+(as root) keeps them off the console,
+.B dmesg -n 7
+brings them back; dmesg and /var/log/messages show them either way.
 .PP
 The full edition has the IANA time zone database in /usr/share/zoneinfo
 (the core edition only UTC). /etc/localtime points to UTC unless
@@ -728,7 +737,10 @@ kernel lock statistics.
 memory and copy-on-write counters.
 .TP
 .B svc
-the service manager's services (svd starts them at boot).
+the service manager's services (svd starts them at boot). Anyone can look
+(svc, svc log NAME); only root can start, stop, restart and reload, so use
+sudo svc restart NAME. A process inside a policy can only look.
+svc help shows all commands.
 .TP
 .B pkg
 the signed package manager.

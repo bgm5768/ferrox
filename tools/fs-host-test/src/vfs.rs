@@ -23,7 +23,7 @@ pub struct Meta { pub mode: u32, pub uid: u32, pub gid: u32, pub nlink: u32, pub
 pub struct SetAttr { pub size: Option<u64>, pub mode: Option<u32>, pub uid: Option<u32>, pub gid: Option<u32>,
     pub atime: Option<Time>, pub mtime: Option<Time> }
 #[derive(Clone, Debug)]
-pub struct DirEnt { pub name: String, pub ino: u64, pub mode: u32 }
+pub struct DirEnt { pub name: String, pub ino: u64, pub mode: u32, pub at: u64 }
 pub fn read_ram_raw(ino: usize, offset: usize, buf: &mut [u8]) -> Result<usize, crate::syscall::SysError> {
     crate::fs::FS.lock().as_mut().unwrap().read(ino, offset, buf)
 }

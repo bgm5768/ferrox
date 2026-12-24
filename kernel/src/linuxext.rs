@@ -309,6 +309,7 @@ fn inotify_add_watch(fd: u64, path: u64, mask: u64) -> SysResult {
     // fd부터 확인(리눅스와 같은 순서: 잘못된 fd면 경로를 보기 전에 EBADF/EINVAL)
     anon(fd)?;
     let path = crate::linuxfs::path_at(-100, path)?;
+    crate::policy::check_path(&path, mask & IN_DONT_FOLLOW == 0, crate::policy::Access::Read)?; // (46단계) 이름과 바뀜을 알려 주니 읽기예요.
     let id = if mask & IN_DONT_FOLLOW != 0 { vfs::lookup_nofollow(&path)? } else { vfs::lookup(&path)? };
     let m = vfs::meta(id)?;
     if mask & IN_ONLYDIR != 0 && !m.is_dir() {

@@ -45,7 +45,7 @@ loadtest: http://127.0.0.1:5581/, 16 clients, 10.9 s: 15012 ok (1380 requests/s)
 - **잠금**: 커널 안은 **큰 커널 잠금(BKL)** 하나로 지켜요(리눅스 2.0이 처음 SMP를 넣을 때와 같은 방식). 사용자 코드는 CPU 여러 개에서 **진짜로 동시에** 돌고, 커널에 들어올 때(시스템 호출, 인터럽트, 예외)만 잠금을 잡아요. 같은 CPU가 여러 겹 잡을 수 있고, 태스크를 바꿀 때는 쥔 채로 넘겨요.
 - **TLB 맞추기(shootdown)**: 한 CPU가 페이지 매핑을 지우거나 바꾸면(munmap, mprotect, copy-on-write, fork), 같은 주소 공간을 쓰는 다른 CPU에게 IPI로 "그 주소 기억을 지워"라고 하고 끝날 때까지 기다려요. 끝난 태스크의 커널 스택은 리눅스의 vmalloc처럼 모아서 한 번에 비워요.
 - **epoll** (`kernel/src/epoll.rs`): `epoll_create1`, `epoll_ctl`(ADD/MOD/DEL), `epoll_wait`, `epoll_pwait`. 수준 트리거, `EPOLLET`, `EPOLLONESHOT`, `EPOLLHUP`/`EPOLLRDHUP`, 닫힌 파일은 저절로 빠지기, epoll 안의 epoll, 시그널이 오면 `EINTR`. 파이프, TCP/UDP 소켓, 키보드에 쓸 수 있어요.
-- **서비스 관리자** (`c/programs/svd.c`, `svc.c`, `rootfs/etc/services`): 부팅이 끝나면 커널이 `/bin/svd`를 띄워요. svd는 `/etc/services`와 `/disk/etc/services`(재부팅해도 남는 내 서비스)에 적힌 서버를 띄우고, 끝나면 1초, 2초, 4초 … 최대 30초 뒤에 다시 띄워요(10초 넘게 잘 돌았으면 다시 1초부터). 서비스의 출력은 `/var/log/이름.log`에 쌓이고 64 KiB가 넘으면 `.1`로 돌려요. svd는 epoll 하나로 조종 소켓(UDP 127.0.0.1:7999)을 지켜봐요.
+- **서비스 관리자** (`c/programs/svd.c`, `svc.c`, `rootfs/etc/services`): 부팅이 끝나면 커널이 `/bin/svd`를 띄워요. svd는 `/etc/services`와 `/disk/etc/services`(재부팅해도 남는 내 서비스)에 적힌 서버를 띄우고, 끝나면 1초, 2초, 4초 … 최대 30초 뒤에 다시 띄워요(10초 넘게 잘 돌았으면 다시 1초부터). 서비스의 출력은 `/var/log/이름.log`에 쌓이고 64 KiB가 넘으면 `.1`로 돌려요. svd는 epoll 하나로 조종 소켓(처음에는 UDP 127.0.0.1:7999, 46단계부터는 `/run/svd.sock`)을 지켜봐요. (46단계) 상태 보기는 누구나, 켜고 끄기는 root만 돼요.
 - **보안 하드닝** (`kernel/src/security.rs`):
   - **W^X**: `mmap`/`mprotect`가 쓰기와 실행을 한꺼번에 달라고 하면 `EACCES`로 거절해요. 쓰기와 실행이 함께 켜진 구역이 있는 프로그램 파일은 실행하지 않아요. 리눅스는 기본으로 허락하고 SELinux나 PaX를 켜야 이렇게 막아요. "먼저 쓰고, 그다음 읽기+실행으로 바꾸기"(JIT가 하는 방식)는 돼요.
   - **ASLR**: 프로그램마다 스택 꼭대기(0~1 MiB), brk 힙 시작(0~32 MiB), mmap 시작(0~64 GiB)을 무작위로 정해요.

@@ -305,6 +305,10 @@ impl Terminal {
         if ignored {
             return Err(SysError::Io);
         }
+        // (46단계) 고아 그룹은 멈춰도 다시 움직여 줄 셸이 없어요. 멈추지 않고 바로 거절해요(리눅스의 EIO).
+        if scheduler::my_group_orphaned() {
+            return Err(if sig == scheduler::SIGTTOU { SysError::NotTty } else { SysError::Io });
+        }
         let _ = scheduler::signal(-(me as i64), sig);
         Err(SysError::Interrupted)
     }
@@ -413,7 +417,11 @@ impl Terminal {
     /// (20단계) pty는 주인 쪽 버퍼에 자리가 날 때까지 기다리며 다 넣어요. 주인 쪽이 닫혔으면 EIO.
     pub fn user_write(&self, bytes: &[u8], nonblock: bool) -> SysResult {
         if self.lflag.load(Ordering::Relaxed) & TOSTOP != 0 {
-            self.job_check(scheduler::SIGTTOU)?;
+            match self.job_check(scheduler::SIGTTOU) {
+                Ok(()) | Err(SysError::Io) => {} // 무시하면 그냥 써요.
+                Err(SysError::NotTty) => return Err(SysError::Io),
+                Err(e) => return Err(e),
+            }
         }
         if self.is_console() {
             self.write(bytes);
@@ -528,6 +536,7 @@ impl Terminal {
         // 뒤쪽 작업이 터미널 설정을 바꾸려 하면 SIGTTOU(무시하면 그냥 바꿔요).
         match self.job_check(scheduler::SIGTTOU) {
             Ok(()) | Err(SysError::Io) => {}
+            Err(SysError::NotTty) => return Err(SysError::Io), // (46단계) 고아 그룹
             Err(e) => return Err(e),
         }
         self.set_termios_raw(t, flush);
@@ -885,6 +894,37 @@ pub fn signal_foreground(sig: u64) -> bool {
 // ---------------------------------------------------------------------------
 // (20단계) 제어 터미널
 // ---------------------------------------------------------------------------
+
+/// (46단계) 콘솔을 제어 터미널로 가진 세션(콘솔의 로그인 셸). 0이면 아직 없어요.
+pub static CONSOLE_SID: AtomicU64 = AtomicU64::new(0);
+
+/// (46단계) 지금 프로세스가 콘솔 세션의 것인가요? root는 어느 세션에서든 콘솔을 다룰 수 있어요.
+pub fn owns_console() -> bool {
+    let sid = CONSOLE_SID.load(Ordering::SeqCst);
+    scheduler::with_current(|t| t.cred.euid == 0 || (sid != 0 && t.sid == sid))
+}
+
+/// (46단계) 이 그룹을 터미널의 앞쪽에 세워도 되나요? 있는 그룹이고(ESRCH), 내 세션의 것이어야 해요(EPERM).
+pub fn may_front(pgid: u64) -> Result<(), SysError> {
+    match scheduler::group_session(pgid) {
+        None => Err(SysError::NoProcess),
+        Some(sid) if sid == scheduler::with_current(|t| t.sid) => Ok(()),
+        Some(_) => Err(SysError::Perm),
+    }
+}
+
+/// 콘솔에 TIOCSCTTY: root인 세션 대장이 부르면(getty, cttyhack) 콘솔이 그 세션의 것이 돼요.
+pub fn console_sctty() -> Result<(), SysError> {
+    if !owns_console() {
+        return Err(SysError::Perm);
+    }
+    let me = scheduler::current_tgid();
+    if scheduler::with_current(|t| t.sid) == me {
+        CONSOLE_SID.store(me, Ordering::SeqCst);
+    }
+    scheduler::with_group(|x| x.ctty = None);
+    Ok(())
+}
 
 /// 이 터미널을 지금 프로세스(세션 대장)의 제어 터미널로 삼아요. 앞쪽 그룹은 대장의 그룹이 돼요.
 pub fn set_ctty(t: &alloc::sync::Arc<Terminal>) {

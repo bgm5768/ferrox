@@ -77,6 +77,8 @@ pub struct Session {
     /// root(정책 없음)가 시작했나요. 보통 사용자의 기록은 다른 사람의 자리를 못 차지하게 덜 지켜 줘요.
     by_root: bool,
     single: bool,
+    /// 시작한 쪽의 정책(38단계). 같은 정책 안(이나 더 안쪽)에서 한 것은 그 정책 안의 다른 셸도 되돌릴 수 있어요.
+    policy: Option<Arc<crate::policy::Layers>>,
     epoch: AtomicU64,
     /// 이번 차례에 누가 뭔가 했나요(터미널을 읽을 때마다 차례를 넘기지 않게)
     dirty: AtomicBool,
@@ -182,7 +184,7 @@ fn promote(h: &Arc<Handle>) {
     let mut outer = h.session.outer.clone();
     outer.push(h.session.id);
     let s = Arc::new(Session {
-        id, outer, sealed: false, strict: h.session.strict, by_root: h.session.by_root, single: false,
+        id, outer, sealed: false, strict: h.session.strict, by_root: h.session.by_root, single: false, policy: vfs::cred().policy,
         epoch: AtomicU64::new(1), dirty: AtomicBool::new(false), reaped: AtomicBool::new(false), tty: AtomicBool::new(true), made: AtomicU64::new(0), live: AtomicUsize::new(0),
     });
     if let Some(paths) = st.ignore.get(&h.session.id).map(|ig| ig.paths.clone()) {
@@ -786,12 +788,14 @@ fn evictable(c: &Cmd, me: u64, session: Option<u64>, live: &BTreeSet<u64>, store
 }
 
 /// 버릴 것 하나: 내 세션 → 끝난 세션 → 봉하지 않은 세션 순서로 가장 오래된 것
-fn victim(st: &State, me: u64, session: Option<u64>, live: &BTreeSet<u64>, store: usize) -> Option<u64> {
-    let ok = |c: &&Cmd| evictable(c, me, session, live, store);
+/// 보통 사용자(uid)면 자기 것을 먼저 버리고, 남의 것은 others일 때만 버려요.
+fn victim(st: &State, me: u64, session: Option<u64>, live: &BTreeSet<u64>, store: usize, uid: u32, others: bool) -> Option<u64> {
+    let ok = |c: &&Cmd| evictable(c, me, session, live, store) && (uid == 0 || others || c.uid == uid);
     st.cmds
         .values()
         .filter(ok)
-        .find(|c| Some(c.session.id) == session)
+        .find(|c| Some(c.session.id) == session && (uid == 0 || c.uid == uid))
+        .or_else(|| st.cmds.values().filter(ok).find(|c| uid != 0 && c.uid == uid))
         .or_else(|| st.cmds.values().filter(ok).find(|c| c.session.live.load(Relaxed) == 0))
         .or_else(|| st.cmds.values().find(ok))
         .map(|c| c.id)
@@ -810,12 +814,20 @@ fn make_room(st: &mut State, me: u64, store: usize, need: u64, pinned: bool) -> 
     }
     let live = live_cmds();
     let session = st.cmds.get(&me).map(|c| c.session.id);
-    let can: u64 = st.cmds.values().filter(|c| evictable(c, me, session, &live, store)).map(|c| c.held[store]).sum();
+    // 보통 사용자는 자기 기록이 한도의 4분의 1을 안 넘을 때만 남의 기록을 밀어낼 수 있어요. 안 그러면 큰 파일 몇 개를
+    // 지웠다 만드는 것만으로 다른 사람(root)의 되돌리기를 없앨 수 있어요.
+    let uid = st.cmds.get(&me).map(|c| c.uid).unwrap_or_else(|| if me == u64::MAX { 0 } else { vfs::cred().uid });
+    let held = |mine: bool, gone: bool| -> u64 {
+        st.cmds.values().filter(|c| (c.uid == uid) == mine && (!gone || evictable(c, me, session, &live, store))).map(|c| c.held[store]).sum()
+    };
+    let (own, own_can) = (held(true, false), held(true, true));
+    let share = uid == 0 || own - own_can + need <= max / 4;
+    let can = own_can + if share { held(false, true) } else { 0 };
     if st.held[store] - can.min(st.held[store]) + need > max {
         return false;
     }
     while st.held[store] + need > max {
-        match victim(st, me, session, &live, store) {
+        match victim(st, me, session, &live, store, uid, share) {
             Some(v) => drop_old(st, v),
             None => return false,
         }
@@ -1317,7 +1329,7 @@ fn before_data(id: FileId, what: Touch) -> Result<(), SysError> {
         let store = store_of(n);
         while r == Err(SysError::NoSpace) && !strict {
             let live = live_cmds();
-            let Some(v) = victim(st, who, Some(c.session.id), &live, store) else { break };
+            let Some(v) = victim(st, who, Some(c.session.id), &live, store, c.uid, c.uid == 0) else { break };
             drop_old(st, v);
             r = keep_data(st, &mut c, n, what);
         }
@@ -1493,7 +1505,9 @@ pub fn reclaim(id: Option<FileId>) -> bool {
     let h = current();
     with(|st| {
         let live = live_cmds();
-        match victim(st, u64::MAX, h.as_ref().map(|h| h.session.id), &live, store) {
+        // 파일 쓸 자리 때문이면 보통 사용자는 자기 기록만 버려요. 메모리가 모자랄 때(id가 없어요)는 누구의 것이든요.
+        let uid = vfs::cred().uid;
+        match victim(st, u64::MAX, h.as_ref().map(|h| h.session.id), &live, store, uid, id.is_none()) {
             Some(v) => {
                 drop_old(st, v);
                 true
@@ -1903,6 +1917,7 @@ fn throw_away(st: &mut State, c: &mut Cmd, shelf: Shelf) {
 /// 지금 상태와 적어 둔 상태를 맞바꿔요. 도중에 안 되면 한 일을 거꾸로 되돌려 놓아요.
 fn swap(st: &mut State, c: &mut Cmd) -> Result<Vec<String>, SysError> {
     let steps = plan(c);
+    let dirs = dirs_at(c, &steps);
     let mut lines = Vec::new();
     // 지금의 권한·시각은 이름을 옮기기 전에 봐 둬요(옮기면 디렉터리 시각이 바뀌어요).
     let now: Vec<(Node, Meta)> = c.nodes.iter().filter(|(_, r)| r.attr.is_some() || r.is_dir).filter_map(|(n, _)| fs_meta(*n).ok().map(|m| (*n, m))).collect();
@@ -2008,6 +2023,12 @@ fn swap(st: &mut State, c: &mut Cmd) -> Result<Vec<String>, SysError> {
     for s in &steps {
         c.names.get_mut(&(s.0, s.1.clone())).unwrap().before = s.2;
     }
+    // 옮겨진 폴더 안에 있던 프로세스의 지금 디렉터리도 따라가요(이름 바꾸기와 같아요).
+    if !dirs.is_empty() {
+        let now: BTreeMap<Node, String> = dirs_at(c, &plan(c)).into_iter().collect();
+        let list: Vec<(String, String)> = dirs.into_iter().filter_map(|(n, old)| now.get(&n).map(|new| (old, new.clone()))).collect();
+        scheduler::folders_moved(&list);
+    }
     // 다른 명령의 "나중에 바꾼 쪽" 표시를 뒤집어요: 되돌렸으면 지워지고, 다시 했으면 생겨요.
     let id = c.id;
     for (d, name) in c.names.keys() {
@@ -2053,18 +2074,20 @@ fn swap(st: &mut State, c: &mut Cmd) -> Result<Vec<String>, SysError> {
 }
 
 /// 이 명령이 옮긴 디렉터리를 따라, 적어 둔 경로를 지금 경로로 바꿔요.
-fn path_now(c: &Cmd, steps: &[Step], path: &str) -> String {
+fn path_now(moved: &BTreeMap<&str, String>, path: &str) -> String {
     let mut p = String::from(path);
     for _ in 0..4 {
-        let mut next = None;
-        for s in steps {
-            let Some(cur) = s.2 else { continue };
-            let Some(r) = c.nodes.get(&cur).filter(|r| r.is_dir) else { continue };
-            let new = join(&c.nodes[&s.0].path, &s.1);
-            if new != r.path && !r.path.is_empty() && (p == r.path || p.starts_with(&format!("{}/", r.path))) {
-                next = Some(format!("{}{}", new, &p[r.path.len()..]));
+        // 안쪽 폴더부터 바깥으로 가며 옮긴 폴더를 찾아요.
+        let mut at = if moved.is_empty() { 0 } else { p.len() };
+        let next = loop {
+            if at == 0 {
+                break None;
             }
-        }
+            if let Some(new) = moved.get(&p[..at]) {
+                break Some(format!("{}{}", new, &p[at..]));
+            }
+            at = p[..at].rfind('/').unwrap_or(0);
+        };
         match next {
             Some(n) if n != p => p = n,
             _ => break,
@@ -2073,11 +2096,36 @@ fn path_now(c: &Cmd, steps: &[Step], path: &str) -> String {
     p
 }
 
+/// 이 명령이 옮긴 디렉터리들: 적어 둔 경로 -> 지금 경로. 되돌리기 한 번에 한 번만 만들어요(칸마다 모든 칸을 다시 보면
+/// 파일 수천 개를 되돌리는 데 몇 분이 걸려요).
+fn moved_dirs<'a>(c: &'a Cmd, steps: &[Step]) -> BTreeMap<&'a str, String> {
+    let mut m = BTreeMap::new();
+    for s in steps {
+        let Some(r) = s.2.and_then(|cur| c.nodes.get(&cur)).filter(|r| r.is_dir && !r.path.is_empty()) else { continue };
+        let new = join(&c.nodes[&s.0].path, &s.1);
+        if new != r.path {
+            m.insert(r.path.as_str(), new);
+        }
+    }
+    m
+}
+
+/// 이 칸들에서 자리를 옮기는 디렉터리: (아이노드, 지금 경로)
+fn dirs_at(c: &Cmd, steps: &[Step]) -> Vec<(Node, String)> {
+    let back: BTreeSet<Node> = steps.iter().filter_map(|s| s.3).collect();
+    let moved = moved_dirs(c, steps);
+    steps
+        .iter()
+        .filter_map(|s| s.2.filter(|n| back.contains(n) && c.nodes.get(n).map_or_else(|| is_dir_node(id_of(*n)), |r| r.is_dir)).map(|n| (n, s)))
+        .map(|(n, s)| (n, path_now(&moved, &join(&path_now(&moved, &c.nodes[&s.0].path), &s.1))))
+        .collect()
+}
+
 /// 이 사람이 이 명령을 되돌려도 되나요?
 /// - 봉한 기록 안이면 자기 세션(과 그 안쪽) 것만
 /// - root(정책 없음)면 무엇이든
 /// - 보통 사용자는 자기가 한 것만, 그것도 지금 그 자리에 쓸 수 있을 때만(그 사이 권한을 잃었으면 안 돼요)
-/// - 정책 안이면 자기 세션 것만, 정책이 쓰기를 허락하는 경로만
+/// - 정책 안이면 자기 세션이나 같은 정책 안에서 한 것만, 정책이 쓰기를 허락하는 경로만
 fn may_undo(c: &Cmd, who: &Cred, h: &Option<Arc<Handle>>) -> Result<(), String> {
     if !visible(c, who, h) {
         return Err(format!("command {} is not yours", c.id));
@@ -2091,11 +2139,12 @@ fn may_undo(c: &Cmd, who: &Cred, h: &Option<Arc<Handle>>) -> Result<(), String> 
     let steps = plan(c);
     let attached: BTreeSet<Node> = steps.iter().filter_map(|s| s.3).collect();
     let made = |n: &Node| c.nodes.get(n).is_some_and(|r| r.created);
+    let moved = moved_dirs(c, &steps);
     let mut seen = BTreeSet::new();
     let may = |n: Node, want: u32| fs_meta(n).is_ok_and(|m| vfs::permitted(&m, who, want));
     // 지금 살아 있는 폴더는 적어 둔 경로로 지금도 닿아야 해요(남이 옮겼거나 막았으면 안 돼요).
     let mut place = |n: Node, path: &str| -> Result<String, String> {
-        let p = path_now(c, &steps, path);
+        let p = path_now(&moved, path);
         if seen.insert(n) && alive(n) && !attached.contains(&n) && !made(&n) {
             match vfs::walk_as(&p, false, who) {
                 Ok(w) if node_of(w.id) == Some(n) => {}
@@ -2137,7 +2186,7 @@ fn visible(c: &Cmd, who: &Cred, h: &Option<Arc<Handle>>) -> bool {
     let in_mine = |h: &Arc<Handle>| c.session.id == h.session.id || c.session.outer.contains(&h.session.id);
     match h {
         Some(h) if h.session.sealed => in_mine(h) && (who.euid == 0 || c.uid == who.euid || c.uid == who.uid),
-        _ if who.policy.is_some() => h.as_ref().is_some_and(in_mine) && (who.euid == 0 || c.uid == who.uid),
+        _ if who.policy.is_some() => (h.as_ref().is_some_and(in_mine) || crate::policy::in_scope(&who.policy, &c.session.policy)) && (who.euid == 0 || c.uid == who.uid),
         _ => who.euid == 0 || c.uid == who.uid,
     }
 }
@@ -2310,7 +2359,8 @@ fn step_out(st: &mut State, a: &Asker) {
         return;
     }
     let own = h.cmd.load(Relaxed);
-    if !st.cmds.get(&own).is_some_and(|c| c.changed()) {
+    // 너무 커서 포기한 명령(`rm 큰것; undo`)에서도 떠나요. 안 그러면 그 명령을 건너뛰고 엉뚱한 옛 명령을 되돌려요.
+    if !st.cmds.get(&own).is_some_and(|c| c.changed() || c.lost.is_some()) {
         return;
     }
     let pgid = scheduler::with_current(|t| t.pgid);
@@ -2358,6 +2408,9 @@ fn pick(st: &mut State, a: &Asker, word: &str, redo: bool) -> Result<u64, Fail> 
     }
     if let Some(f) = inside_own(st, a) {
         return Err(f);
+    }
+    if let Some((id, why)) = st.cmds.get(&own).filter(|c| visible(c, &a.who, &a.h)).and_then(|c| c.lost.map(|w| (c.id, w))) {
+        return Err(Fail::Lost(format!("command {} cannot be undone: {}", id, why)));
     }
     let live = live_cmds();
     let found = st
@@ -2505,7 +2558,7 @@ fn serve(st: &mut State, a: &Asker, words: &[&str]) -> Result<String, Fail> {
             });
             let s = Arc::new(Session {
                 id, outer: outer.unwrap_or_default(), sealed: *mode != "on", strict: strict || a.h.as_ref().is_some_and(|h| h.session.strict),
-                by_root: a.who.euid == 0 && a.who.policy.is_none() || !strict && a.h.as_ref().is_some_and(|h| h.session.strict && h.session.by_root), single: *mode == "run",
+                by_root: a.who.euid == 0 && a.who.policy.is_none() || !strict && a.h.as_ref().is_some_and(|h| h.session.strict && h.session.by_root), single: *mode == "run", policy: a.who.policy.clone(),
                 epoch: AtomicU64::new(1), dirty: AtomicBool::new(false), reaped: AtomicBool::new(false), tty: AtomicBool::new(false), made: AtomicU64::new(0), live: AtomicUsize::new(0),
             });
             let h = Handle::new(s, *mode != "run", 2);

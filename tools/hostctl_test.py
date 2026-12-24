@@ -219,7 +219,8 @@ def meminfo(vm):
     """(힙 KiB, 프레임, 태스크). 프레임 수는 mem을 띄운 프로세스 때문에 흔들려서 여러 번 재고 가장 작은 것을 봐요."""
     got = []
     for _ in range(8):
-        t = vm.run(["mem"]).out.decode(); got.append([int(re.search(x + r"\s+(\d+)", t)[1]) for x in ("kernel heap", "RAM frames", "tasks")])
+        t = vm.run("mem; cat /proc/meminfo").out.decode(); now = [int(re.search(x + r"\s+(\d+)", t)[1]) for x in ("kernel heap", "RAM frames", "tasks")]
+        now[0] -= int(re.search(r"Shmem:\s+(\d+)", t)[1]); got.append(now)     # 램디스크 파일(커지는 /var/log)은 빼요
     return tuple(min(c) for c in zip(*got))
 @group
 def t_leak(vm):

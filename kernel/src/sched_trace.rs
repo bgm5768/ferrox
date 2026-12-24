@@ -356,6 +356,11 @@ fn notify_exit(s: &mut Scheduler, tracer: u64, tid: u64, uid: u32, code: i64) {
     notify_tracer(s, tracer, tid, uid, c, st);
 }
 
+/// (46단계) 추적자가 아직 안 가져가서 부모에게 알리기를 미룬 프로세스들
+pub(super) fn held_exits(s: &Scheduler) -> impl Iterator<Item = &Died> {
+    s.trace_exits.iter().filter_map(|e| e.real.as_ref())
+}
+
 /// 프로세스가 끝났어요(finish): 지켜보던 추적자가 진짜 부모가 아니면 추적자에게 먼저 알리고, 진짜 부모에게 알리는 일은
 /// 추적자가 가져갈 때까지 미뤄요(None). 추적자가 곧 부모면 그대로 돌려줘요(부모에게 한 번만 알리면 돼요).
 /// 부모가 hostctl이면 둘 다에게 바로 알려요.
@@ -518,6 +523,58 @@ pub fn access_mm(tid: u64) -> Result<(MmRef, bool), SysError> {
 pub fn policy_of(tid: u64) -> Option<alloc::sync::Arc<crate::policy::Layers>> {
     let guard = SCHED.lock();
     guard.as_ref().unwrap().tasks.iter().find(|t| t.id == tid).and_then(|t| t.cred.policy.clone())
+}
+
+/// (46단계) /proc/<pid>/auxv: 보조 벡터의 복사본
+pub fn auxv(tid: u64) -> Result<alloc::sync::Arc<[u8]>, SysError> {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut().unwrap();
+    let me = me_mut(s);
+    let (my_tgid, cred) = (me.tgid, me.cred.clone());
+    let t = s.tasks.iter().find(|t| t.id == tid && t.state != State::Finished).ok_or(SysError::NoProcess)?;
+    if t.tgid != my_tgid && !crate::ptrace::may_access(&cred, t) {
+        return Err(SysError::Access);
+    }
+    t.user.as_ref().map(|u| u.auxv.clone()).ok_or(SysError::Access)
+}
+
+/// (46단계) 그 태스크의 주소 공간 번호(들여다봐도 될 때만)와, 나 자신의 프로세스인가요
+pub fn space_of(tid: u64) -> Result<(u32, bool), SysError> {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut().unwrap();
+    let me = me_mut(s);
+    let (my_tgid, cred) = (me.tgid, me.cred.clone());
+    let t = s.tasks.iter().find(|t| t.id == tid && t.state != State::Finished).ok_or(SysError::NoProcess)?;
+    let own = t.tgid == my_tgid;
+    if !own && !crate::ptrace::may_access(&cred, t) {
+        return Err(SysError::Access);
+    }
+    t.user.as_ref().map(|u| (u.mm_id, own)).ok_or(SysError::Access)
+}
+
+/// (46단계) 번호가 space인 주소 공간. 쓰는 프로세스가 다 끝났거나 exec로 바뀌었으면 Ok(None).
+/// 열 때 물었어도 다시 물어요: 그 공간을 쓰는 모두를 들여다봐도 되는 사이여야 해요.
+/// 돌려주는 값: (주소 공간, 나 자신의 것인가요, 그 공간을 쓰는 남의 프로세스들, 내가 ptrace로 지켜보고 있나요)
+pub fn space(space: u32) -> Result<Option<(MmRef, bool, Vec<u64>, bool)>, SysError> {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut().unwrap();
+    let me = me_mut(s);
+    let (my_tgid, cred) = (me.tgid, me.cred.clone());
+    let (mut found, mut own, mut others, mut traced) = (None, false, Vec::new(), false);
+    for t in s.tasks.iter().filter(|t| t.state != State::Finished && t.user.as_ref().is_some_and(|u| u.mm_id == space)) {
+        if t.tgid == my_tgid {
+            own = true;
+        } else if !crate::ptrace::may_access(&cred, t) {
+            return Err(SysError::Access);
+        } else if others.last() != Some(&t.tgid) {
+            others.push(t.tgid);
+        }
+        traced |= t.x.trace.tracer != 0 && t.x.trace.tracer == my_tgid;
+        if found.is_none() {
+            found = MmRef::of(t);
+        }
+    }
+    Ok(found.map(|m| (m, own, others, traced)))
 }
 
 /// 감사 기록용: 태스크 이름

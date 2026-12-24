@@ -272,7 +272,7 @@ static int serve_worker(int ls, int id, int life) {
             }
             served++;
             char body[128];
-            int bl = snprintf(body, sizeof body, "hello from my_os epoll server, request %ld (worker %d)\n", served, id);
+            int bl = snprintf(body, sizeof body, "hello from Ferrox epoll server, request %ld (worker %d)\n", served, id);
             char resp[256];
             int rl = snprintf(resp, sizeof resp,
                               "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",

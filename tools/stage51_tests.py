@@ -205,7 +205,7 @@ def services_up(m, names):
         if all(re.search(r"^%s\s+running" % n, out, re.M) for n in names):
             break
         time.sleep(1)
-    return all(re.search(r"^%s\s+running" % n, out, re.M) for n in names) and "hello from my_os" in out and out.strip().endswith("1"), out
+    return all(re.search(r"^%s\s+running" % n, out, re.M) for n in names) and "hello from Ferrox" in out and out.strip().endswith("1"), out
 
 
 def unsigned_lines(out, **want):
@@ -357,8 +357,10 @@ cat /proc/signed
         check("%s: LD_PRELOAD and Python's dlopen cannot bring in a copied library; the image's library loads" % name,
               r.ran("preload", text="not there") and r["dlopen"][0] == 1 and "ran51" not in r["dlopen"][1] and "ermission denied" in r["dlopen"][1]
               and r.ran("preload-image", "dlopen-image"), out)
-        check("%s: Python's ctypes callbacks fail with MemoryError: libffi writes new code (into a memfd, a temporary file or fresh memory) and none of these may run" % name,
-              r["callback"][0] == 1 and "MemoryError" in r["callback"][1], out)
+        # 콜백은 새 코드가 필요 없어요: libffi가 python3 파일 안의 정해진 코드를 한 번 더 붙이고, 어디로 갈지는 옆의 자료 페이지에 적어요.
+        # (46단계 전에는 /proc/self/maps의 파일 자리가 틀려서 이 길이 막히고 MemoryError가 났어요. 새 코드를 쓰는 다른 길은 위의 검사들이 막힌 것을 확인해요.)
+        check("%s: Python's ctypes callbacks work, because libffi maps code of the trusted python3 file again instead of writing new code" % name,
+              r.ran("callback"), out)
         check("%s: a tmpfs mounted over /bin does not make its files trusted" % name, r.refused("over-bin"), out)
         check("%s: a bind mount and hard links of image programs, and the image's own scripts (pip), still run" % name,
               r.ran("bind", "hardlink-busybox") and r.ran("hardlink", text="Hello from C!") and r.ran("image-script", text="pip 24.0"), out)
@@ -505,13 +507,13 @@ def make_lists(www):
 
 
 def make_repo():
-    """핵심판이 받을 서명된 저장소: calc, banner(우리 Rust 프로그램), python과 ca-certs"""
+    """핵심판이 받을 서명된 저장소: calc, banner(우리 Rust 프로그램), python과 그것이 쓰는 ca-certs, libs"""
     from run_tests import ROOT, tool
     repo = os.path.join(ROOT, "target", "test-repo51")
     shutil.rmtree(repo, ignore_errors=True)
     signed = ["--out", repo, "--serial", "51000", "--key", "test-main"]
     tool("build", "packages/calc", "packages/banner", *signed)
-    tool("ports", "python", "ca-certs", *signed)
+    tool("ports", "python", "ca-certs", "libs", *signed)
     return repo
 
 
@@ -539,13 +541,13 @@ def packages_vm(check):
         got = "done." in out and "warning" not in out
         out += m.run("%s; python --version; calc '6*7'; cat /proc/signed; grep '\"ev\":\"signed-list\"' /proc/audit" % python, 120) or ""
         st = status(out)
-        lists = [x for p in ("python 3.12.3", "calc 1.0.0", "banner 1.0.0") for x in st.get("list", []) if re.fullmatch(re.escape(p) + r" serial=51000 files=[1-9]\d* key=" + key, x)]
+        lists = [x for p in ("libs 3.5.5", "python 3.12.3", "calc 1.0.0", "banner 1.0.0") for x in st.get("list", []) if re.fullmatch(re.escape(p) + r"[.\d]* serial=51000 files=[1-9]\d* key=" + key, x)]
         check("%s: pkg install python calc banner from a signed repository: no warning, and all three run (python3, the 'python' script, calc)" % name,
               got and "42 py51" in out and "Python 3.12.3" in out and re.search(r"^42$", out, re.M) is not None, out)
         from run_tests import audit_find, audit_lines
         loaded = [l.get("name") for l in audit_find(audit_lines(out), ev="signed-list", ret=0, serial=51000)]
-        check("%s: /proc/signed shows their three lists and the audit log has a signed-list line for each" % name,
-              len(lists) == 3 and {"python", "calc", "banner"} <= set(loaded), out)
+        check("%s: /proc/signed shows their lists (and the one of libs, which python needs) and the audit log has a signed-list line for each" % name,
+              len(lists) == 4 and {"libs", "python", "calc", "banner"} <= set(loaded), out)
 
         out = www.run(m, "p51.sh", """cp /disk/bin/calc /tmp/keep51
 printf x >> /disk/bin/calc; t tampered /disk/bin/calc 6*7
@@ -653,7 +655,7 @@ w nothing 'unload nothing51'
         out = (m.run("%s; calc '6*7'; ls %s; cat /proc/signed" % (python, LISTED), 120) or "") if up else m.output()[-2000:]
         st = status(out)
         check("%s: after a reboot the kernel reads the lists on /disk by itself: python3 and calc run, a list loaded by hand is gone" % name,
-              off and up and "42 py51" in out and re.search(r"^42$", out, re.M) is not None and number(st, "lists") == 3
+              off and up and "42 py51" in out and re.search(r"^42$", out, re.M) is not None and number(st, "lists") == 4
               and not any(x.startswith("apk.") for x in st.get("list", [])), out)
     finally:
         m.quit()

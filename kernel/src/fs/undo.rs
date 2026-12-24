@@ -13,7 +13,6 @@ use super::{FileData, FileSystem, Kind, RAM_MARGIN, ROOT};
 use crate::syscall::SysError;
 use crate::vfs::Time;
 use alloc::collections::BTreeMap;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 const BLOCK: usize = 4096;
@@ -101,7 +100,7 @@ impl FileSystem {
             return Err(SysError::NotEmpty);
         }
         let now = Time::now();
-        self.entries_mut(dir)?.retain(|(n, _)| n != name);
+        self.entries_mut(dir)?.retain(|e| e.0 != name);
         let d = self.inode_mut(dir)?;
         d.mtime = now;
         d.ctime = now;
@@ -121,11 +120,11 @@ impl FileSystem {
         if ino == ROOT || ino == dir {
             return Err(SysError::Invalid);
         }
-        if self.entries(dir)?.iter().any(|(n, _)| n == name) {
+        if self.entries(dir)?.iter().any(|e| e.0 == name) {
             return Err(SysError::Exists);
         }
         let now = Time::now();
-        self.entries_mut(dir)?.push((String::from(name), ino));
+        self.link_in(dir, name, ino)?;
         let d = self.inode_mut(dir)?;
         d.mtime = now;
         d.ctime = now;

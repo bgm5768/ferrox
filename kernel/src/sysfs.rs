@@ -290,11 +290,11 @@ pub fn readdir(dir: ProcId) -> Result<Vec<DirEnt>, SysError> {
     }
     let mut out = Vec::new();
     for e in NODES.iter().filter(|e| e.1 == dir.kind) {
-        out.push(DirEnt { name: String::from(e.2), ino: ino(id(e.0, dir.arg)), mode: e.3 & 0o170000 });
+        out.push(DirEnt { name: String::from(e.2), ino: ino(id(e.0, dir.arg)), mode: e.3 & 0o170000, at: 0 });
     }
     for (name, p) in dynamic(dir) {
         let mode = mode_of(p).unwrap_or(DIR);
-        out.push(DirEnt { name, ino: ino(p), mode: mode & 0o170000 });
+        out.push(DirEnt { name, ino: ino(p), mode: mode & 0o170000, at: 0 });
     }
     Ok(out)
 }

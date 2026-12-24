@@ -127,6 +127,46 @@ static double run_parallel(int n, uint64_t iters, int *cpus) {
     return t;
 }
 
+/* CPU 수만큼의 바쁜 프로세스가 1.2초 도는 동안, 서로 다른 CPU 몇 개에 앉아 있나요? 1밀리초마다 어느 CPU에 있었는지 적어 두고 견줘요.
+   노는 CPU를 두고 한 CPU에 몰리면 1에 가까워요. 걸린 시간이나 받은 시간으로 재면, 호스트가 가상 CPU를 잠깐 멈출 때도 안 퍼진 것처럼 보여요. */
+#define SPREAD_MS 1200
+static double used_cpus(int cpus) {
+    static unsigned char at[64][SPREAD_MS];
+    pid_t pids[64];
+    int go[2], res[2], sum = 0, n = 0;
+    if (cpus > 64) cpus = 64;
+    pipes(go, res);
+    double start = now_s() + 0.1;
+    for (int i = 0; i < cpus; i++) {
+        pids[i] = fork();
+        if (pids[i] == 0) {
+            wait_go(go);
+            unsigned char me[1 + SPREAD_MS] = {i};   /* 0은 "아직 몰라요" */
+            for (int done = 0; done < SPREAD_MS;) {
+                work(STEP);
+                int cpu = sched_getcpu() + 1, now = (now_s() - start) * 1000;
+                while (done < SPREAD_MS && done <= now) me[1 + done++] = cpu;
+            }
+            if (write(res[1], me, sizeof me) != sizeof me) _exit(1);
+            _exit(0);
+        }
+    }
+    start_all(go, cpus);
+    for (int i = 0; i < cpus; i++) {
+        unsigned char me[1 + SPREAD_MS];
+        read_full(res[0], me, sizeof me);
+        memcpy(at[me[0] % 64], me + 1, SPREAD_MS);
+    }
+    for (int i = 0; i < cpus; i++) waitpid(pids[i], NULL, 0);
+    close(go[0]); close(go[1]); close(res[0]); close(res[1]);
+    for (int ms = 100; ms < SPREAD_MS; ms++, n++) {   /* 처음 0.1초는 자리를 찾는 때라 빼요 */
+        char seen[256] = {0};
+        for (int i = 0; i < cpus; i++) if (at[i][ms] && !seen[at[i][ms]]++) sum++;
+    }
+    printf("  (%d busy processes for 1.2 s: on %.2f different CPUs on average)\n", cpus, (double)sum / n);
+    return (double)sum / n;
+}
+
 static void spread(int cpus, int bench) {
     int where[64];
     for (int i = 0; i < 64; i++) where[i] = -1;
@@ -146,7 +186,7 @@ static void spread(int cpus, int bench) {
     printf("  (%d busy processes: %.2f s, one alone: %.2f s, %.2fx, finished on %d different CPU(s))\n",
            cpus, many, one, speedup, distinct);
     if (cpus >= 2)
-        check(speedup >= cpus * 0.6, "busy processes spread over the CPUs (work per second grows with CPUs)");
+        check(used_cpus(cpus) >= cpus * 0.6, "busy processes spread over the CPUs (they sit on different CPUs)");
     else
         check(many < one * 1.6, "one CPU: a busy process still finishes in about the same time");
 }

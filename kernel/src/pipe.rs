@@ -4,12 +4,13 @@
 //! grep의 표준 입력(0번)을 읽는 쪽에 이어요. ls는 그냥 화면에 쓰듯 write(1)을 하고,
 //! grep은 그냥 키보드에서 읽듯 read(0)을 해요. 두 프로그램은 서로의 존재를 몰라요.
 //!
-//!   ls ──write(1)──▶ [ 파이프 버퍼 4 KiB (원형 큐) ] ──read(0)──▶ grep
+//!   ls ──write(1)──▶ [ 파이프 버퍼 64 KiB (원형 큐) ] ──read(0)──▶ grep
 //!
 //! 규칙 (유닉스와 같아요)
 //!   - 읽기: 버퍼에 바이트가 있으면 있는 만큼(최대 요청한 만큼) 바로 돌려줘요.
 //!           비어 있으면 잠들어요. 단, 쓰는 쪽이 모두 닫혔으면 0을 돌려줘요 = 파일 끝(EOF).
 //!   - 쓰기: 자리가 있는 만큼 넣고, 다 못 넣었으면 자리가 날 때까지 잠들었다가 이어서 넣어요.
+//!           4096바이트(PIPE_BUF)까지는 한꺼번에 들어가요(다른 프로세스의 글과 섞이지 않아요).
 //!           읽는 쪽이 모두 닫혔으면 아무도 읽지 않을 데이터라 쓴 프로세스를 끝내요(SIGPIPE).
 //!           그래서 `counter | head`처럼 끝없이 쓰는 프로그램도 head가 끝나면 같이 끝나요.
 //!
@@ -24,11 +25,22 @@
 
 use crate::lock::IrqLock;
 use crate::scheduler;
+use crate::syscall::SysError;
 use alloc::collections::VecDeque;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// 파이프 버퍼 크기. 리눅스는 64 KiB지만 작게 해도 잘 돌아요(작으면 잠들고 깨는 게 더 자주 보여요).
+/// 가장 작은 버퍼, 한 번에 섞이지 않게 넣는 크기(PIPE_BUF), 커널이 파이프에서 한 번에 옮기는 양
 pub const PIPE_SIZE: usize = 4096;
+/// 보통의 버퍼 크기. 리눅스와 같아요: bash는 긴 here-document를 읽을 프로그램을 켜기 전에 파이프에 다 넣어 봐서, 작으면 거기서 영영 멈춰요.
+/// 자리는 글이 쌓이는 만큼만 잡고, 다 읽으면 놓아요.
+pub const PIPE_MAX: usize = 65536;
+
+/// 지금 있는 파이프 수. 많으면(메모리 1 MiB에 하나꼴 넘게) 새 파이프는 작은 버퍼로 만들어요(커널 메모리를 파이프로 다 채우지 못하게).
+static PIPES: AtomicUsize = AtomicUsize::new(0);
+
+fn many() -> bool {
+    PIPES.load(Ordering::Relaxed) as u64 > (crate::memory::frame_stats().1 >> 20).max(16)
+}
 
 pub static PIPE_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("pipe", crate::lock::rank::PIPE);
 
@@ -42,7 +54,15 @@ pub fn new_wait_id() -> u64 {
 pub struct Pipe {
     /// 기다리기/깨우기에 쓰는 번호
     pub id: u64,
+    /// 버퍼 크기(fcntl F_GETPIPE_SZ/F_SETPIPE_SZ)
+    size: AtomicU32,
     inner: IrqLock<Inner>,
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        PIPES.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Inner {
@@ -66,9 +86,36 @@ pub enum Progress {
 }
 
 impl Pipe {
+    fn sized() -> AtomicU32 {
+        let small = many();
+        PIPES.fetch_add(1, Ordering::Relaxed);
+        AtomicU32::new(if small { PIPE_SIZE } else { PIPE_MAX } as u32)
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.size.load(Ordering::Relaxed) as usize
+    }
+
+    /// F_SETPIPE_SZ: 4 KiB의 2의 거듭제곱 배로 올려 잡고, 정한 크기를 돌려줘요. 64 KiB보다 크게는 EPERM, 쌓인 글보다 작게는 EBUSY예요.
+    pub fn set_capacity(&self, want: u64) -> Result<usize, SysError> {
+        if want > PIPE_MAX as u64 || (want > self.capacity() as u64 && many()) {
+            return Err(SysError::Perm);
+        }
+        let size = (want as usize).max(PIPE_SIZE).next_power_of_two();
+        let p = self.inner.lock();
+        if p.buffer.len() > size {
+            return Err(SysError::Busy);
+        }
+        self.size.store(size as u32, Ordering::Relaxed);
+        drop(p);
+        scheduler::wake_pipe_waiters(self.id);
+        Ok(size)
+    }
+
     pub fn new() -> Pipe {
         Pipe {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            size: Self::sized(),
             inner: IrqLock::named(&PIPE_CLASS, Inner { buffer: VecDeque::with_capacity(PIPE_SIZE), readers: 1, writers: 1, had_writer: true, had_reader: true }),
         }
     }
@@ -77,6 +124,7 @@ impl Pipe {
     pub fn new_fifo() -> Pipe {
         Pipe {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            size: Self::sized(),
             inner: IrqLock::named(&PIPE_CLASS, Inner { buffer: VecDeque::with_capacity(PIPE_SIZE), readers: 0, writers: 0, had_writer: false, had_reader: false }),
         }
     }
@@ -114,6 +162,9 @@ impl Pipe {
             for (dst, src) in buf.iter_mut().zip(p.buffer.drain(..n)) {
                 *dst = src;
             }
+            if p.buffer.is_empty() && p.buffer.capacity() > 2 * PIPE_SIZE {
+                p.buffer.shrink_to(PIPE_SIZE);
+            }
             n
         };
         // 자리가 생겼으니 쓰려고 기다리던 쪽을 깨워요.
@@ -131,11 +182,18 @@ impl Pipe {
             if p.readers == 0 {
                 return Progress::Broken;
             }
-            let room = PIPE_SIZE.saturating_sub(p.buffer.len()); // (48단계) unread로 잠깐 넘칠 수 있어요.
-            if room == 0 {
+            let room = self.capacity().saturating_sub(p.buffer.len()); // (48단계) unread로 잠깐 넘칠 수 있어요.
+            if room == 0 || (room < bytes.len() && bytes.len() <= PIPE_SIZE) {
                 return Progress::WouldBlock;
             }
-            let n = room.min(bytes.len());
+            let mut n = room.min(bytes.len());
+            if p.buffer.try_reserve(n).is_err() {
+                // 커널 메모리가 모자라요. 잡아 둔 자리(적어도 4 KiB)에 들어가는 만큼만 넣고, 없으면 읽어 가기를 기다려요.
+                n = n.min(p.buffer.capacity() - p.buffer.len());
+                if n == 0 {
+                    return Progress::WouldBlock;
+                }
+            }
             p.buffer.extend(&bytes[..n]);
             n
         };
@@ -171,10 +229,10 @@ impl Pipe {
         Progress::Done(n)
     }
 
-    /// (12단계) poll/select용: (읽을 게 있나/파일 끝, 쓸 자리가 있나, 읽는 쪽이 닫혔나, 쓰는 쪽이 닫혔나)
+    /// (12단계) poll/select용: (읽을 게 있나/파일 끝, PIPE_BUF만큼 쓸 자리가 있나, 읽는 쪽이 닫혔나, 쓰는 쪽이 닫혔나)
     pub fn poll_state(&self) -> (bool, bool, bool, bool) {
         let p = self.inner.lock();
-        (!p.buffer.is_empty(), p.buffer.len() < PIPE_SIZE, p.had_reader && p.readers == 0, p.had_writer && p.writers == 0)
+        (!p.buffer.is_empty(), p.buffer.len() + PIPE_SIZE <= self.capacity(), p.had_reader && p.readers == 0, p.had_writer && p.writers == 0)
     }
 
     /// (12단계) 지금 쌓여 있는 바이트 수(FIONREAD)

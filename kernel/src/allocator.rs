@@ -45,6 +45,9 @@ pub struct ListHeap {
     used: u64,
     pub live: usize,         // 아직 안 돌아온 할당 개수
     pub total_allocs: usize, // 지금까지 할당한 횟수
+    /// (46단계) 돌아온 조각을 크기 반마다 모아 두는 곳(아래 "같은 크기끼리 모아 두기"를 보세요)
+    kept: [*mut FreeBlock; CLASSES],
+    kept_blocks: usize,
 }
 
 // 날 포인터가 들어 있어도, 락 안에서만 만지니 여러 곳에서 써도 괜찮아요.
@@ -55,7 +58,7 @@ pub struct Locked(IrqLock<ListHeap>);
 pub static HEAP_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("heap", crate::lock::rank::HEAP);
 #[global_allocator]
 pub static ALLOCATOR: Locked =
-    Locked(IrqLock::named(&HEAP_CLASS, ListHeap { head: null_mut(), size: 0, used: 0, live: 0, total_allocs: 0 }));
+    Locked(IrqLock::named(&HEAP_CLASS, ListHeap { head: null_mut(), size: 0, used: 0, live: 0, total_allocs: 0, kept: [null_mut(); CLASSES], kept_blocks: 0 }));
 
 static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -107,7 +110,7 @@ pub struct Stats {
 
 pub fn stats() -> Stats {
     let heap = ALLOCATOR.0.lock();
-    let (mut free_blocks, mut largest_free) = (0, 0);
+    let (mut free_blocks, mut largest_free) = (heap.kept_blocks, 0);
     let mut block = heap.head;
     while !block.is_null() {
         unsafe {
@@ -208,6 +211,14 @@ impl ListHeap {
         if !p.is_null() {
             return p;
         }
+        // (46단계) 모아 둔 조각을 목록에 돌려주면 이웃과 붙어 자리가 날 수 있어요.
+        if self.kept_blocks > 0 {
+            unsafe { self.give_back_kept() };
+            let p = unsafe { self.take(size, align) };
+            if !p.is_null() {
+                return p;
+            }
+        }
         // 끝의 빈 조각과 붙을 수 있게, 정렬 몫까지 넉넉히 늘려요.
         if !self.grow(size + align) {
             return null_mut();
@@ -248,6 +259,118 @@ impl ListHeap {
             null_mut() // 들어갈 자리가 없어요
         }
     }
+
+    // -----------------------------------------------------------------------
+    // (46단계) 같은 크기끼리 모아 두기
+    //
+    // 빈 조각 목록은 주소 순서라, 하나 돌려줄 때마다 앞에서부터 자리를 찾아 걸어가요. 디스크 캐시처럼 4 KiB 조각이
+    // 수천 개 오가면 목록이 길어져서, 큰 프로그램(ffmpeg, cmake)이 돌수록 점점 느려졌어요. 그래서 자주 쓰는
+    // 크기는 돌아온 조각을 크기마다 따로 쌓아 두고 그대로 다시 줘요(걷지 않아요). 다른 크기의 자리가 모자라면
+    // 그때 한꺼번에 주소 순서로 줄을 세워 목록에 합치고, 이웃끼리 붙여요. 그래도 모자랄 때만 힙을 늘려요.
+    // -----------------------------------------------------------------------
+
+    /// 크기 반의 조각 하나를 받아 둬요.
+    unsafe fn keep(&mut self, addr: u64, class: usize) {
+        let block = addr as *mut FreeBlock;
+        unsafe { block.write(FreeBlock { size: class_size(class), next: self.kept[class] }) };
+        self.kept[class] = block;
+        self.kept_blocks += 1;
+    }
+
+    /// 모아 둔 조각 하나를 꺼내요. 없으면 null.
+    unsafe fn take_kept(&mut self, class: usize) -> *mut u8 {
+        let block = self.kept[class];
+        if !block.is_null() {
+            self.kept[class] = unsafe { (*block).next };
+            self.kept_blocks -= 1;
+        }
+        block as *mut u8
+    }
+
+    /// 크기 반의 조각 하나: 모아 둔 것부터, 없으면 여러 개 몫을 한 번에 잘라 나머지를 모아 둬요.
+    unsafe fn take_class(&mut self, class: usize) -> *mut u8 {
+        unsafe {
+            let p = self.take_kept(class);
+            if !p.is_null() {
+                return p;
+            }
+            let size = class_size(class);
+            let n = refill(class) as u64;
+            let p = self.take(size * n, UNIT);
+            if p.is_null() {
+                return self.take_or_grow(size, UNIT);
+            }
+            for i in (1..n).rev() {
+                self.keep(p as u64 + i * size, class);
+            }
+            p
+        }
+    }
+
+    /// 모아 둔 조각을 모두 빈 조각 목록에 돌려줘요.
+    unsafe fn give_back_kept(&mut self) {
+        // 병합 정렬: runs[i]에는 줄 선 조각 2^i개가 있거나 비어 있어요(재귀도, 따로 쓰는 메모리도 없어요).
+        let mut runs: [*mut FreeBlock; 40] = [null_mut(); 40];
+        unsafe {
+            for class in 0..CLASSES {
+                let mut block = core::mem::replace(&mut self.kept[class], null_mut());
+                while !block.is_null() {
+                    let next = (*block).next;
+                    (*block).next = null_mut();
+                    let mut run = block;
+                    let mut i = 0;
+                    while !runs[i].is_null() {
+                        run = merge_by_addr(core::mem::replace(&mut runs[i], null_mut()), run);
+                        i += 1;
+                    }
+                    runs[i] = run;
+                    block = next;
+                }
+            }
+            self.kept_blocks = 0;
+            let mut all = self.head;
+            for run in runs {
+                all = merge_by_addr(all, run);
+            }
+            self.head = all;
+            // 딱 붙은 이웃을 합쳐요.
+            let mut block = all;
+            while !block.is_null() {
+                let next = (*block).next;
+                if !next.is_null() && block as u64 + (*block).size == next as u64 {
+                    (*block).size += (*next).size;
+                    (*block).next = (*next).next;
+                } else {
+                    block = next;
+                }
+            }
+        }
+    }
+}
+
+/// 주소 순서로 줄 선 두 목록을 하나로 합쳐요.
+unsafe fn merge_by_addr(mut a: *mut FreeBlock, mut b: *mut FreeBlock) -> *mut FreeBlock {
+    let mut head: *mut FreeBlock = null_mut();
+    let mut tail: *mut FreeBlock = null_mut();
+    unsafe {
+        while !a.is_null() && !b.is_null() {
+            let first = if (a as u64) < (b as u64) { &mut a } else { &mut b };
+            let block = *first;
+            *first = (*block).next;
+            if tail.is_null() {
+                head = block;
+            } else {
+                (*tail).next = block;
+            }
+            tail = block;
+        }
+        let rest = if a.is_null() { b } else { a };
+        if tail.is_null() {
+            return rest;
+        }
+        (*tail).next = rest;
+    }
+    head
 }
 
 // ---------------------------------------------------------------------------
@@ -267,10 +390,19 @@ use crate::smp::MAX_CPUS;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-const CLASSES: usize = 8; // 16 B .. 2 KiB
+const CLASSES: usize = 9; // 16 B .. 2 KiB, 그리고 (46단계) 딱 4 KiB(디스크 캐시 블록, 페이지 크기 버퍼)
+const PAGE_CLASS: usize = CLASSES - 1;
 const SMALLEST_SHIFT: u32 = 4;
-const REFILL: usize = 16;
-const CACHE_MAX: usize = 64;
+
+/// 바구니가 비었을 때 한꺼번에 받아 오는 개수
+const fn refill(class: usize) -> usize {
+    if class == PAGE_CLASS { 8 } else { 16 }
+}
+
+/// 바구니에 담아 두는 최대 개수(4 KiB 조각은 CPU마다 64 KiB까지만)
+const fn cache_max(class: usize) -> usize {
+    if class == PAGE_CLASS { 16 } else { 64 }
+}
 
 struct Node {
     next: *mut Node,
@@ -311,12 +443,13 @@ pub fn cached_bytes() -> u64 {
     CACHED_BYTES.load(Ordering::Relaxed)
 }
 
-/// 바구니 번호. 2 KiB를 넘거나 16바이트보다 큰 정렬이 필요하면 None(큰 목록으로 가요).
+/// 바구니 번호. 2 KiB를 넘거나(4 KiB는 빼고) 16바이트보다 큰 정렬이 필요하면 None(큰 목록으로 가요).
 /// 작은 조각은 바구니를 켜기 전에도 늘 반 크기(2의 거듭제곱)로 잘라요. 그래야 켜기 전에 받은 조각이
 /// 켠 뒤에 바구니로 돌아와도 크기가 맞아요.
 fn class_of(layout: Layout) -> Option<usize> {
     if layout.align() as u64 > UNIT || layout.size() > 2048 {
-        return None;
+        // (46단계) 딱 4 KiB만 받아요. 2~4 KiB를 4 KiB로 올리면 버리는 메모리가 많아요.
+        return (layout.align() as u64 <= UNIT && layout.size() == 4096).then_some(PAGE_CLASS);
     }
     let size = (layout.size() as u64).max(UNIT);
     let shift = 64 - (size - 1).leading_zeros();
@@ -370,13 +503,13 @@ unsafe impl GlobalAlloc for Locked {
             CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
             let size = class_size(class);
             let mut heap = self.0.lock();
-            let first = unsafe { heap.take_or_grow(size, UNIT) };
+            let first = unsafe { heap.take_class(class) };
             if first.is_null() {
                 return first;
             }
             let mut got = 1u64;
-            for _ in 1..REFILL {
-                let p = unsafe { heap.take(size, UNIT) };
+            for _ in 1..refill(class) {
+                let p = unsafe { heap.take_kept(class) };
                 if p.is_null() {
                     break;
                 }
@@ -392,12 +525,14 @@ unsafe impl GlobalAlloc for Locked {
             CACHED_BYTES.fetch_add(size * (got - 1), Ordering::Relaxed);
             return first;
         }
-        let (size, align) = match class {
-            Some(class) => (class_size(class), UNIT),
-            None => fit(layout),
-        };
         let mut heap = self.0.lock();
-        let ptr = unsafe { heap.take_or_grow(size, align) };
+        let (ptr, size) = match class {
+            Some(class) => (unsafe { heap.take_class(class) }, class_size(class)),
+            None => {
+                let (size, align) = fit(layout);
+                (unsafe { heap.take_or_grow(size, align) }, size)
+            }
+        };
         if !ptr.is_null() {
             heap.used += size;
             heap.live += 1;
@@ -422,27 +557,34 @@ unsafe impl GlobalAlloc for Locked {
             bin.count += 1;
             let size = class_size(class);
             CACHED_BYTES.fetch_add(size, Ordering::Relaxed);
-            if bin.count > CACHE_MAX {
+            let max = cache_max(class);
+            if bin.count > max {
                 // 너무 많이 모였어요. 절반을 큰 목록에 돌려줘요.
                 let mut heap = self.0.lock();
-                for _ in 0..CACHE_MAX / 2 {
+                for _ in 0..max / 2 {
                     let n = bin.head;
                     bin.head = unsafe { (*n).next };
                     bin.count -= 1;
-                    unsafe { heap.insert_free(n as u64, size) };
+                    unsafe { heap.keep(n as u64, class) };
                     heap.used -= size;
                     heap.live -= 1;
                 }
-                CACHED_BYTES.fetch_sub(size * (CACHE_MAX / 2) as u64, Ordering::Relaxed);
+                CACHED_BYTES.fetch_sub(size * (max / 2) as u64, Ordering::Relaxed);
             }
             return;
         }
-        let size = match class {
-            Some(class) => class_size(class),
-            None => fit(layout).0,
-        };
         let mut heap = self.0.lock();
-        unsafe { heap.insert_free(ptr as u64, size) };
+        let size = match class {
+            Some(class) => {
+                unsafe { heap.keep(ptr as u64, class) };
+                class_size(class)
+            }
+            None => {
+                let size = fit(layout).0;
+                unsafe { heap.insert_free(ptr as u64, size) };
+                size
+            }
+        };
         heap.used -= size;
         heap.live -= 1;
     }

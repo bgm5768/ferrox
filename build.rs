@@ -664,7 +664,7 @@ fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<Strin
     if let Some(e) = core.get_mut("/etc/services") {
         let text = String::from_utf8_lossy(&e.data).into_owned();
         let kept: String = text.lines()
-            .filter(|l| !(l.starts_with("ssh ") || l.starts_with("https ")))
+            .filter(|l| !(l.starts_with("ssh ") || l.starts_with("https ")) || l.ends_with("/tcp") || l.ends_with("/udp"))
             .map(|l| format!("{}\n", l))
             .collect();
         e.data = kept.into_bytes();
@@ -693,7 +693,7 @@ fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<Strin
 }
 
 const CORE_MOTD: &str = "
-  Ferrox 45 core - a hobby OS written in Rust, made to host AI agents. (small edition)
+  Ferrox 53 core - a hobby OS written in Rust, made to host AI agents. (small edition)
   Linux commands: busybox (ash, ls -al, vi, less, top, tar, wget, ...). More: pkg search
   Big programs come as signed packages: pkg install python git curl bash nano lua
   Sandbox a job: sandbox -f agent -- sh   Ferrox notes: cat /README.txt
@@ -841,8 +841,8 @@ fn build_c_programs(root: &Path, out_dir: &Path, files: &mut Vec<(String, Vec<u8
     tests.sort();
     for path in tests {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        // (50단계) undo는 핵심판에도 들어가서 8 KiB를 아껴요: 코드와 상수를 한 구역에 담아 4 KiB 맞춤 빈자리를 없애요.
-        let extra = if name == "undo" { vec!["-Wl,-z,noseparate-code".to_string()] } else { vec![] };
+        // (50단계) 핵심판에 들어가는 프로그램은 하나에 4~8 KiB를 아껴요: 코드와 상수를 한 구역에 담아 4 KiB 맞춤 빈자리를 없애요.
+        let extra = if ["undo", "svd", "svc", "sntp", "cepoll", "sandbox"].contains(&name.as_str()) { vec!["-Wl,-z,noseparate-code".to_string()] } else { vec![] };
         jobs.push((name, vec![path], extra));
     }
     let lua_src = c_dir.join("lua/src");

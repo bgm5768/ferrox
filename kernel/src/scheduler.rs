@@ -50,8 +50,9 @@ const STUCK_TICKS: u64 = 100;
 
 const PANELS: usize = console::PANEL_COUNT;
 /// 좀비를 최대 몇 개까지 기억할지. 넘치면 가장 오래된 것부터 잊어요(부모가 안 가져가는 경우 대비).
-/// (53단계) 64 → 1024: 태스크가 64개보다 많아질 수 있어서, 자식 100개를 띄우고 나중에 거두는 프로그램이 모자랐어요.
-const KEEP_EXIT_CODES: usize = 1024;
+/// (46단계) 부모 하나가 안 거두고 둘 수 있는 좀비 수. 넘으면 그 부모의 가장 오래된 것부터 지워요. 한도가 부모마다라서,
+/// VM 안의 프로그램이 좀비를 잔뜩 만들어도 호스트 명령(부모가 커널 태스크 hostctl)의 종료 코드는 남아요.
+const KEEP_UNWAITED: usize = 4096;
 /// (53단계) 가져갈 부모가 없는 것(고아가 끝난 기록)은 이만큼만
 const KEEP_ORPHANS: usize = 16;
 /// (53단계) 끝난 태스크를 한 번에 이만큼만 치워요. 큰 프로그램 수백 개가 한꺼번에 끝나면, 그 주소 공간을 모두 돌려받는
@@ -89,6 +90,10 @@ pub struct Zombie {
     pub name: String,
     /// (48단계) clone이 SIGCHLD가 아닌 끝 시그널로 만든 자식(wait에 __WCLONE이나 __WALL을 줘야 보여요)
     pub cloned: bool,
+    /// (46단계) 거두기 전까지는 그룹과 세션의 식구, 그리고 그 사용자의 프로세스 수(RLIMIT_NPROC)에 들어요.
+    pub pgid: u64,
+    pub sid: u64,
+    pub uid: u32,
 }
 
 /// (8단계) 앞쪽(foreground) 프로세스 그룹. 키보드 입력과 Ctrl+C는 이 그룹 몫이에요.
@@ -643,13 +648,14 @@ pub fn spawn_kernel(name: &str, entry: Entry, arg: usize) -> Option<u64> {
 
 /// 사용자 프로세스를 목록에 넣어요. 주소 공간은 process.rs가 이미 만들어 왔어요.
 /// 커널 스택이 모자라 실패하면 None (주소 공간 정리는 부른 쪽이 해요).
-/// (53단계) setup은 실행 대기열에 서기 전에 새 태스크를 꾸며요(자격, 열린 파일, 세션). 스케줄러 락 안에서 불러요.
-pub fn add_user(name: &str, user: UserInfo, setup: impl FnOnce(&mut Task)) -> Option<u64> {
+/// (46단계) setup은 새 태스크가 돌기 전에 스케줄러 락 안에서 불려요: 자격, seccomp, 열린 파일, 세션 같은 것은 첫 명령보다
+/// 먼저 정해져야 해요. setup이 바꿔 낀 옛것은 돌려주면 락을 놓은 뒤에 버려요(파일이나 이름 공간을 버릴 때 다른 락을 잡을 수 있어요).
+pub fn add_user<R>(name: &str, user: UserInfo, setup: impl FnOnce(&mut Task) -> R) -> Option<u64> {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
     let id = s.next_id;
     let me = s.cur();
-    if me_mut(s).is_user() && !crate::kstack::room_for_user() {
+    if me_mut(s).is_user() && !crate::kstack::has_room(true) {
         return None;
     }
     // (13단계) 부모는 "프로세스"(스레드 그룹) 번호예요. 스레드가 띄워도 부모는 그 프로세스예요.
@@ -658,12 +664,30 @@ pub fn add_user(name: &str, user: UserInfo, setup: impl FnOnce(&mut Task)) -> Op
     let cwd = s.tasks.iter().find(|t| t.id == me).map_or_else(|| String::from("/"), |t| t.cwd.clone());
     let mut task = Box::new(Task::new_user(id, name, parent, cwd, user)?);
     // (8단계) 커널이 띄운 프로세스(셸)는 자기만의 그룹, 프로세스가 띄운 것은 부모의 그룹에 들어가요.
-    task.pgid = s.tasks.iter().find(|t| t.id == me && t.is_user()).map_or(id, |t| t.pgid);
-    setup(&mut task);
+    (task.pgid, task.sid) = (id, id);
+    let mut old_files = None;
+    if let Some(p) = s.tasks.iter().find(|t| t.id == me && t.is_user()) {
+        task.pgid = p.pgid;
+        // (46단계) 세션과 자원 한도도 fork처럼 물려받아요.
+        task.sid = p.sid;
+        task.ctty = p.ctty.clone();
+        // 표준 입출력도 만든 쪽의 것이에요: 콘솔을 쓰지 않던 사용자에게 콘솔을 열어 주지 않아요.
+        let std = {
+            let f = p.files.lock();
+            f.fds.iter().take(3).enumerate().map(|(i, fd)| fd.clone().filter(|_| !f.cloexec(i))).collect()
+        };
+        old_files = Some(core::mem::replace(&mut task.files, crate::task::new_files(std)));
+        task.rlimits = p.rlimits;
+        task.nice = p.nice;
+        task.oom_score_adj = p.oom_score_adj;
+    }
+    let old = setup(&mut task);
     s.next_id += 1;
     s.tasks.push(task);
     enqueue_new(s.tasks.last_mut().unwrap());
     TASK_COUNT.store(s.tasks.len(), Ordering::Relaxed);
+    drop(guard);
+    drop((old, old_files));
     Some(id)
 }
 
@@ -675,7 +699,7 @@ pub fn add_child(make: impl FnOnce(u64, &Task) -> Option<Task>) -> Option<u64> {
     let id = s.next_id;
     let cur = s.cur();
     // (53단계) 몇 칸은 호스트 명령 몫으로 남겨요.
-    if !crate::kstack::room_for_user() {
+    if !crate::kstack::has_room(true) {
         return None;
     }
     let parent = s.tasks.iter().find(|t| t.id == cur)?;
@@ -778,11 +802,12 @@ pub fn unreaped_user() -> bool {
     FREEING.load(Ordering::SeqCst) != 0 || guard.as_ref().unwrap().tasks.iter().any(|t| t.state == State::Finished && t.user.is_some())
 }
 
-/// (33단계) RLIMIT_NPROC: 이 사용자의 살아 있는 프로세스 수
+/// (33단계) RLIMIT_NPROC: 이 사용자의 살아 있는 프로세스 수. (46단계) 스레드도 커널 스택을 하나씩 쓰니 함께 세고, 안 거둔 좀비도 세요(리눅스와 같아요).
 pub fn processes_of(uid: u32) -> usize {
     let guard = SCHED.lock();
     let s = guard.as_ref().unwrap();
-    s.tasks.iter().filter(|t| t.is_user() && t.state != State::Finished && t.id == t.tgid && t.cred.uid == uid).count()
+    let alive = s.tasks.iter().filter(|t| t.is_user() && t.state != State::Finished && t.cred.uid == uid).count();
+    alive + s.exited.iter().filter(|z| z.uid == uid && z.parent != KERNEL).count()
 }
 
 /// (13단계) 지금 프로세스의 살아 있는 스레드 모두(자기 자신 포함)에 f를 해요.
@@ -871,6 +896,17 @@ pub fn task_count() -> usize {
     SCHED.lock().as_ref().unwrap().tasks.len()
 }
 
+/// (46단계) 프로세스 그룹 pgid의 세션. 그런 그룹이 없으면 None. 아직 안 거둔 좀비도 그룹의 식구예요:
+/// `true | cat`에서 true가 먼저 끝나도 cat은 그 그룹에 들어갈 수 있어야 해요(리눅스와 같아요).
+pub fn group_session(pgid: u64) -> Option<u64> {
+    let guard = SCHED.lock();
+    let s = guard.as_ref().unwrap();
+    let alive = s.tasks.iter().find(|t| t.pgid == pgid && t.is_user() && t.state != State::Finished).map(|t| t.sid);
+    alive
+        .or_else(|| s.exited.iter().find(|z| z.pgid == pgid).map(|z| z.sid))
+        .or_else(|| tracing::held_exits(s).find(|d| d.pgid == pgid).map(|d| d.sid))
+}
+
 /// (19단계) 마지막으로 준 번호
 pub fn last_id() -> u64 {
     SCHED.lock().as_ref().unwrap().next_id - 1
@@ -943,6 +979,7 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
     let total = crate::sysmisc::total_ticks(task); // (48단계) 아래 thread_gone보다 먼저
     let parent = task.parent;
     let uid = task.cred.uid;
+    let (pgid, sid) = (task.pgid, task.sid);
     let name = task.name.clone();
     // (48단계) 끝날 때 부모에게 보낼 시그널(clone이 정해요), vfork로 기다리는 부모, 이 스레드에 서 있던 타이머 시그널
     let exit_signal = task.x.proc.exit_signal();
@@ -974,6 +1011,18 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
         members.next().map(|t| (t.parent, t.x.sec.subreaper))
     });
     let mut death_sigs: Vec<(u64, u64)> = Vec::new();
+    // (46단계) 이 프로세스가 끝나서 고아가 될 수 있는 그룹: 같은 세션의 다른 그룹에 있는 자식들의 그룹과, 부모가 같은 세션의
+    // 다른 그룹이면(셸이 시킨 일) 자기 그룹. 전부터 고아였던 그룹은 아니에요: 거기서 `sleep` 하나가 끝났다고 SIGHUP을 보내면,
+    // 호스트가 시킨 명령(53단계)이 멈춰 둔 자식 때문에 통째로 끝났어요.
+    let mut groups: Vec<(u64, u64)> = Vec::new();
+    if s.tasks.iter().any(|p| p.tgid == parent && p.state != State::Finished && p.sid == sid && p.pgid != pgid) {
+        groups.push((pgid, sid));
+    }
+    for t in s.tasks.iter().filter(|t| t.parent == id && t.tgid != id && t.sid == sid && t.pgid != pgid && t.is_user()) {
+        if !groups.contains(&(t.pgid, sid)) {
+            groups.push((t.pgid, sid));
+        }
+    }
     for t in s.tasks.iter_mut().filter(|t| t.parent == id && t.tgid != id) {
         t.parent = reaper.unwrap_or(KERNEL);
         if t.x.sec.pdeathsig != 0 && t.state != State::Finished {
@@ -1004,13 +1053,14 @@ fn finish(s: &mut Scheduler, id: u64, code: i64) {
     }
     s.exited.retain(|z| z.parent != id);
     // (48단계) 부모가 아닌 추적자가 지켜보던 프로세스면, 부모에게 알리는 일은 추적자가 가져간 다음에 해요.
-    let dead = Died { pid: id, parent, code, name, uid, ticks: total, exit_signal, made_by, unwaited };
+    let dead = Died { pid: id, parent, code, name, uid, ticks: total, exit_signal, made_by, pgid, sid, unwaited };
     if let Some(dead) = tracing::hold_exit(s, dead, heir.unwrap_or(KERNEL)) {
         report_exit(s, dead);
     }
     for (tgid, sig) in death_sigs {
         post_process(s, tgid, sig, crate::task::SigInfo { pid: id as u32, uid, ..Default::default() });
     }
+    hang_up_orphans(s, &groups);
 }
 
 /// (48단계) 끝난 프로세스에 대해 부모에게 알릴 것
@@ -1027,19 +1077,18 @@ pub(crate) struct Died {
     made_by: u64,
     /// (53단계) 기다릴 부모가 없는 커널 태스크: 좀비를 남기지 않아요
     unwaited: bool,
+    pgid: u64,
+    sid: u64,
 }
 
 /// 끝난 프로세스를 부모에게 알려요: 좀비 기록, 기다리던 부모 깨우기, SIGCHLD.
 fn report_exit(s: &mut Scheduler, dead: Died) {
-    let Died { pid: id, parent, code, name, uid, ticks, exit_signal, made_by, unwaited } = dead;
-    let orphan = parent == KERNEL;
-    if s.exited.iter().filter(|z| (z.parent == KERNEL) == orphan).count() >= if orphan { KEEP_ORPHANS } else { KEEP_EXIT_CODES } {
-        // (53단계) 호스트 명령의 종료 코드(부모가 커널 태스크 hostctl)는 밀어내지 않아요. VM 안의 프로그램이 좀비를
-        // 잔뜩 만들어 그 기록을 없앨 수 있으면 안 되니까요.
-        let old = |z: &Zombie| if orphan { z.parent == KERNEL } else { s.tasks.iter().any(|t| t.tgid == z.parent && t.is_user()) };
-        if let Some(i) = s.exited.iter().position(old) {
-            s.exited.remove(i);
-        }
+    let Died { pid: id, parent, code, name, uid, ticks, exit_signal, made_by, pgid, sid, unwaited } = dead;
+    // (46단계) 한도는 부모마다예요: 한 부모가 거두지 않아도 다른 부모의 자식 기록은 남아요.
+    let keep = if parent == KERNEL { KEEP_ORPHANS } else { KEEP_UNWAITED };
+    if s.exited.iter().filter(|z| z.parent == parent).count() >= keep {
+        let oldest = s.exited.iter().position(|z| z.parent == parent).unwrap();
+        s.exited.remove(oldest);
     }
     // (12단계) 부모가 SIGCHLD를 무시(SIG_IGN)하거나 SA_NOCLDWAIT로 정해 두었으면 좀비를 남기지 않아요(리눅스와 같아요).
     let (no_zombie, parent_is_user, same_parent) = s
@@ -1054,7 +1103,7 @@ fn report_exit(s: &mut Scheduler, dead: Died) {
     let exit_signal = if same_parent { exit_signal } else { SIGCHLD };
     let no_zombie = no_zombie && exit_signal == SIGCHLD;
     if !no_zombie && !unwaited {
-        s.exited.push(Zombie { pid: id, parent, code, name, cloned: exit_signal != SIGCHLD });
+        s.exited.push(Zombie { pid: id, parent, code, name, cloned: exit_signal != SIGCHLD, pgid, sid, uid });
         crate::sysmisc::process_gone(id, ticks);
     }
     // (53단계) 부모가 poll로 자는 커널 태스크(hostctl)면 그것도 깨워요. 확인과 잠들기 사이였으면 이 번호로 알아채요.
@@ -1171,6 +1220,7 @@ pub enum Disposition {
 
 pub const SIGCONT: u64 = 18;
 pub const SIGSTOP: u64 = 19;
+pub const SIGHUP: u64 = 1;
 pub const SIGTSTP: u64 = 20;
 pub const SIGTTIN: u64 = 21;
 pub const SIGTTOU: u64 = 22;
@@ -1286,7 +1336,10 @@ fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) 
     match disp {
         Disposition::Ignore => Some(false),
         Disposition::Stop => {
-            stop_process(s, tgid, sig);
+            let (pgid, sid) = (t.pgid, t.sid);
+            if sig == SIGSTOP || !group_orphaned(s, pgid, sid) {
+                stop_process(s, tgid, sig);
+            }
             Some(false)
         }
         Disposition::Handler => {
@@ -1309,6 +1362,39 @@ fn post_inner(s: &mut Scheduler, id: u64, sig: u64, info: crate::task::SigInfo) 
                 finish(s, id, -(sig as i64));
             }
             Some(true)
+        }
+    }
+}
+
+/// (46단계) 고아 그룹인가요? 같은 세션의 다른 그룹에 부모(셸)를 둔 식구가 하나도 없으면, 멈춰도 다시 움직여 줄 쪽이 없어요.
+/// 그래서 POSIX는 이런 그룹에게 온 SIGTSTP, SIGTTIN, SIGTTOU로는 멈추지 않게 해요(로그인 화면에서 누른 Ctrl+Z 같은 것).
+fn group_orphaned(s: &Scheduler, pgid: u64, sid: u64) -> bool {
+    !s.tasks.iter().any(|t| {
+        t.pgid == pgid && t.sid == sid && t.is_user() && t.state != State::Finished
+            && s.tasks.iter().any(|p| p.tgid == t.parent && p.state != State::Finished && p.sid == sid && p.pgid != pgid)
+    })
+}
+
+/// (46단계) 지금 프로세스의 그룹이 고아 그룹인가요? (tty.rs: 뒤쪽 고아 그룹이 터미널을 읽으면 멈추지 않고 EIO)
+pub fn my_group_orphaned() -> bool {
+    let guard = SCHED.lock();
+    let s = guard.as_ref().unwrap();
+    let id = s.cur();
+    s.tasks.iter().find(|t| t.id == id).is_some_and(|t| group_orphaned(s, t.pgid, t.sid))
+}
+
+/// (46단계) 프로세스가 끝나서 막 고아가 된 그룹에 멈춘 식구가 있으면 SIGHUP과 SIGCONT를 보내요(POSIX).
+fn hang_up_orphans(s: &mut Scheduler, groups: &[(u64, u64)]) {
+    for &(pgid, sid) in groups {
+        let members = |s: &Scheduler| -> Vec<u64> {
+            s.tasks.iter().filter(|t| t.id == t.tgid && t.pgid == pgid && t.sid == sid && t.is_user() && t.state != State::Finished).map(|t| t.id).collect()
+        };
+        let stopped = s.tasks.iter().any(|t| t.pgid == pgid && t.sid == sid && t.state != State::Finished && (t.stop_sig != 0 || t.state == State::Stopped));
+        if stopped && group_orphaned(s, pgid, sid) {
+            for tgid in members(s) {
+                post_process(s, tgid, SIGHUP, Default::default());
+                post_process(s, tgid, SIGCONT, Default::default());
+            }
         }
     }
 }
@@ -1400,8 +1486,13 @@ pub fn stop_if_asked() -> bool {
 pub fn stop_self(sig: u64) {
     let mut guard = SCHED.lock();
     let s = guard.as_mut().unwrap();
-    let tgid = me_mut(s).tgid;
-    stop_process(s, tgid, sig);
+    let (tgid, pgid, sid) = {
+        let t = me_mut(s);
+        (t.tgid, t.pgid, t.sid)
+    };
+    if sig == SIGSTOP || !group_orphaned(s, pgid, sid) {
+        stop_process(s, tgid, sig);
+    }
 }
 
 /// (13단계) 프로세스(스레드 그룹) tgid에게 보내는 시그널(kill, SIGCHLD, Ctrl+C). 리눅스처럼 스레드 하나가 받아요:
@@ -1512,6 +1603,18 @@ fn signal_inner(target: i64, sig: u64, code: i32, from_user: bool) -> Result<Sig
     }
     if targets.is_empty() && refused > 0 {
         return Err(SysError::Perm);
+    }
+    // 끝났지만 아직 안 거둔 프로세스에게는 보낸 셈 쳐요(리눅스와 같아요). kill -0로 "아직 있나요?"를 묻는 셸이 있어요.
+    if targets.is_empty() && from_user && s.exited.iter().any(|z| if target > 0 { z.pid == target as u64 } else { z.pgid == target.unsigned_abs() }) {
+        let c = &me_mut(s).cred;
+        let (uid, euid, free) = (c.uid, c.euid, c.policy.is_none());
+        let mine = |z: &Zombie| euid == 0 || z.uid == uid || z.uid == euid;
+        let hit = s.exited.iter().filter(|z| if target > 0 { z.pid == target as u64 } else { z.pgid == target.unsigned_abs() }).filter(|z| mine(z)).count();
+        return if hit > 0 && (free || s.exited.iter().any(|z| z.pid == target as u64 && z.parent == sender)) {
+            Ok(SignalResult { matched: hit, terminated: Vec::new(), current_terminated: false })
+        } else {
+            Err(SysError::Perm)
+        };
     }
     if targets.is_empty() {
         // 커널 태스크(0번, idle, net)는 사용자가 끝낼 수 없어요.
@@ -1633,11 +1736,16 @@ pub fn signal_queued(mask: u64) -> bool {
 
 /// 이 태스크에 처리할 시그널이 와 있나요? (13단계) 프로세스가 끝나는 중이면 언제나 "예"예요.
 fn has_signal(t: &Task) -> bool {
+    has_signal_but(t, 0)
+}
+
+/// except의 시그널은 빼고 봐요.
+fn has_signal_but(t: &Task, except: u64) -> bool {
     // (19단계) 멈추라는 표시도: 잠든 시스템 호출에서 나와 멈춰야 해요(다시 움직이면 그 호출을 다시 해요).
     if t.exiting.is_some() || t.stop_sig != 0 || t.x.trace.wants_trap() {
         return true;
     }
-    let mut ready = t.pending & !(t.sigmask & !UNBLOCKABLE_BITS);
+    let mut ready = t.pending & !(t.sigmask & !UNBLOCKABLE_BITS) & !except;
     while ready != 0 {
         let sig = ready.trailing_zeros() as u64 + 1;
         ready &= ready - 1;
@@ -1928,10 +2036,16 @@ pub fn waitpid_ex(pid: i64, options: u64, exited: bool, nowait: bool) -> Result<
     let nohang = options & 1 != 0;
     // (48단계) SIGCHLD가 아닌 시그널로 만든 자식은 __WCLONE(그것만)이나 __WALL(모두)이 있어야 보여요.
     let wanted = |cloned: bool| options & 0x4000_0000 != 0 || cloned == (options & 0x8000_0000 != 0);
+    let mut slept = false;
     without_interrupts(|| loop {
         {
             let mut guard = SCHED.lock();
             let s = guard.as_mut().unwrap();
+            // (46단계) 자다가 시그널로 깼으면 먼저 EINTR이에요. 깨는 사이에 끝난 자식을 함께 거두면, 시그널 처리기에서 wait를 빠져나가는
+            // bash가 그 자식을 잃고 끝없이 기다려요. 자식이 끝나서 온 SIGCHLD는 빼요(그건 자식을 바로 돌려줘요).
+            if slept && has_signal_but(me_mut(s), sig_bit(SIGCHLD)) {
+                return Err(SysError::Interrupted);
+            }
             let me = me_mut(s).tgid;
             let my_pgid = me_mut(s).pgid;
             let want_pgid = if pid == 0 { Some(my_pgid) } else if pid < -1 { Some(pid.unsigned_abs()) } else { None };
@@ -1991,6 +2105,7 @@ pub fn waitpid_ex(pid: i64, options: u64, exited: bool, nowait: bool) -> Result<
             }
             let state = if pid == -1 { State::WaitingForChild } else { State::WaitingForExit { pid: pid as u64 } };
             sleep_current(me_mut(s), state);
+            slept = true;
         }
         schedule();
     })
@@ -2839,4 +2954,24 @@ pub fn debug_dump() {
             crate::interrupts::TICKS.load(Ordering::Relaxed)
         );
     });
+}
+
+/// (46단계) 폴더 이름이 바뀌었어요: 지금 폴더를 글자로 기억하니, 그 폴더(또는 그 아래)에 있던 프로세스의 글자도 고쳐요.
+/// 같은 마운트 표를 쓰는 프로세스만요(다른 표에서는 같은 글자가 다른 폴더예요).
+pub fn folder_moved(old: &str, new: &str) {
+    folders_moved(&[(String::from(old), String::from(new))]);
+}
+
+/// 폴더 여럿이 한꺼번에 옮겨졌어요(맞바꾸기, 되돌리기). 프로세스마다 가장 안쪽 것 하나만 따라가요.
+pub fn folders_moved(list: &[(String, String)]) {
+    let mut guard = SCHED.lock();
+    let s = guard.as_mut().unwrap();
+    let id = s.cur();
+    let Some(mnt) = s.tasks.iter().find(|t| t.id == id).map(|t| t.x.ns.mnt_key()) else { return };
+    for t in s.tasks.iter_mut().filter(|t| t.is_user() && t.x.ns.mnt_key() == mnt) {
+        let inside = |old: &str| t.cwd.strip_prefix(old).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        if let Some((old, new)) = list.iter().filter(|(old, _)| inside(old)).max_by_key(|(old, _)| old.len()) {
+            t.cwd = alloc::format!("{}{}", new, &t.cwd[old.len()..]);
+        }
+    }
 }

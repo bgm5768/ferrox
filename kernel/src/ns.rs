@@ -152,6 +152,11 @@ pub struct State {
 }
 
 impl State {
+    /// (46단계) 같은 마운트 표인지 견줄 때 쓰는 값(처음 표면 0)
+    pub fn mnt_key(&self) -> usize {
+        self.mnt.as_ref().map_or(0, |m| Arc::as_ptr(m) as *const () as usize)
+    }
+
     pub fn new() -> State {
         State { uts: None, mnt: None, ipc: None, prepared: IrqLock::new(None), armed: AtomicBool::new(false) }
     }

@@ -2,7 +2,7 @@
 extern crate alloc;
 #[macro_export]
 macro_rules! serial_println { ($($t:tt)*) => { if std::env::var("VERBOSE").is_ok() { println!($($t)*) } }; }
-mod allocator; mod ata; mod blockdev; mod diskfs; mod diskfs1; mod fs; mod image; mod lock; mod memory; mod model; mod shm; mod syscall; mod vfs;
+mod allocator; mod ata; mod blockdev; mod diskfs; mod diskfs1; mod fs; mod image; mod lock; mod memory; mod model; mod shm; mod syscall; mod vfs; mod xattr;
 mod world; mod crash; mod shmtest; mod bigdir;
 
 fn main() {

@@ -10,7 +10,9 @@ data_files = "--data" in sys.argv[1:]
 src, out = args[0], args[1]
 prefix = args[2] if len(args) > 2 else "/usr/lib/python3.12"
 skip_dirs = {"test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "__pycache__", "site-packages",
-             "lib-dynload"}
+             "lib-dynload",
+             # (46단계) venv는 옆의 scripts/ 폴더(activate)를 읽어서 zip이 아니라 rootfs/usr/lib/python3.12/venv에 있어요.
+             "venv"}
 skip_files = {"turtle.py"}
 n = 0
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

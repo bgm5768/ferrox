@@ -671,7 +671,8 @@ fn call(regs: &mut Registers) -> SysResult {
         // 프로세스
         nr::GETPID => Ok(scheduler::current_tgid()),
         nr::GETTID => Ok(scheduler::current_id()),
-        nr::GETPPID => Ok(scheduler::with_current(|t| t.parent)),
+        // 부모가 먼저 끝나 맡을 프로세스가 없으면 /proc의 PPid처럼 1이에요.
+        nr::GETPPID => Ok(scheduler::with_current(|t| t.parent).max((scheduler::current_tgid() != 1) as u64)),
         nr::GETUID => Ok(vfs::cred().uid as u64),
         nr::GETGID => Ok(vfs::cred().gid as u64),
         nr::GETEUID => Ok(vfs::cred().euid as u64),
@@ -694,8 +695,9 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::SETPGID => syscall::sys_setpgid(a, b),
         nr::SETSID => {
             let me = scheduler::current_tgid();
-            if scheduler::with_current(|t| t.pgid) == me {
-                return Err(SysError::Perm); // 이미 그룹 대장이면 안 돼요.
+            // 이미 그룹 대장이면 안 돼요. (46단계) 내가 떠난 뒤에도 내 번호의 그룹이 남아 있을 때도요(한 그룹이 두 세션에 걸쳐요).
+            if scheduler::group_session(me).is_some() {
+                return Err(SysError::Perm);
             }
             scheduler::with_group(|t| {
                 t.pgid = me;
@@ -715,6 +717,7 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::WAIT4 => sys_wait4(a as i32 as i64, b, c, d),
         nr::KILL => sys_kill(a as i32 as i64, b),
         nr::TKILL => sys_tgkill(0, a, b),
+        nr::TGKILL if a as i32 <= 0 => Err(SysError::Invalid), // (46단계) 프로세스 번호를 안 보는 건 tkill뿐이에요.
         nr::TGKILL => sys_tgkill(a as i32 as i64, b, c),
         nr::UNAME => sys_uname(a),
         nr::SYSINFO => sys_sysinfo(a),
@@ -904,17 +907,7 @@ const O_DIRECTORY: u64 = 0x1_0000;
 const O_CLOEXEC: u64 = 0x8_0000;
 
 pub(crate) fn set_cloexec(fd: u64, on: bool) {
-    if fd >= 64 {
-        return;
-    }
-    scheduler::with_current(|t| {
-        let mut table = t.files.lock();
-        if on {
-            table.cloexec |= 1 << fd;
-        } else {
-            table.cloexec &= !(1 << fd);
-        }
-    });
+    scheduler::with_current(|t| t.files.lock().set_cloexec(fd as usize, on));
 }
 
 /// (21단계) 보통 파일은 MAX_IO(64 KiB)보다 큰 read/write도 한 번에 끝까지 해요(64 KiB씩 나눠서).
@@ -959,6 +952,9 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
 }
 
 pub(crate) fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
+    if (offset as i64) < 0 {
+        return Err(SysError::Invalid); // (46단계)
+    }
     match syscall::handle(fd)? {
         Handle::File { .. } if !syscall::file(fd)?.readable() => Err(SysError::BadFd), // (48단계) O_WRONLY, O_PATH
         Handle::File { file, .. } => chunked(ptr, len, |p, n| {
@@ -971,10 +967,15 @@ pub(crate) fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
 }
 
 pub(crate) fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
+    if (offset as i64) < 0 {
+        return Err(SysError::Invalid); // (46단계)
+    }
     match syscall::handle(fd)? {
         Handle::File { file, writable: true } => chunked(ptr, len, |p, n| {
             let bytes = syscall::user_bytes(p, n)?;
-            let at = offset.saturating_add(p - ptr);
+            // (46단계) O_APPEND로 연 파일이면 자리를 줘도 끝에 써요(리눅스와 같아요).
+            let append = syscall::file(fd)?.flags.load(core::sync::atomic::Ordering::Relaxed) & 0x400 != 0;
+            let at = if append { vfs::size(file.clone())? as u64 } else { offset.saturating_add(p - ptr) };
             let room = crate::rlimit::file_room(at, n)? as usize; // (33단계) RLIMIT_FSIZE
             vfs::write(file.clone(), at as usize, &bytes[..room]).map(|n| n as u64)
         }),
@@ -1021,6 +1022,24 @@ pub(crate) fn sys_writev(fd: u64, iov: u64, count: u64) -> SysResult {
         }
         return crate::tty::user_write(&all);
     }
+    // 짧은 글은 한 번에 써요: 파이프에서는 다른 프로세스의 글과 섞이지 않고, /proc의 설정 파일은 bash의 echo처럼
+    // 글과 줄바꿈을 두 조각으로 주어도 한 명령으로 봐요.
+    if count > 1 && matches!(syscall::handle(fd)?, Handle::PipeWrite(_) | Handle::File { file: vfs::FileId::Proc(_), .. }) {
+        let mut parts = alloc::vec::Vec::new();
+        let mut sum = 0u64;
+        for i in 0..count.min(1024) {
+            let part = (read_u64(iov + i * 16)?, read_u64(iov + i * 16 + 8)?);
+            sum = sum.saturating_add(part.1);
+            parts.push(part);
+        }
+        if sum <= crate::pipe::PIPE_SIZE as u64 {
+            let mut all = alloc::vec::Vec::with_capacity(sum as usize);
+            for (base, len) in parts.into_iter().filter(|p| p.1 > 0) {
+                all.extend_from_slice(syscall::user_bytes(base, len)?);
+            }
+            return syscall::write_bytes(fd, &all);
+        }
+    }
     let mut total = 0;
     for i in 0..count.min(1024) {
         let base = read_u64(iov + i * 16)?;
@@ -1045,9 +1064,10 @@ fn sys_lseek(fd: u64, offset: i64, whence: u64) -> SysResult {
     let open = syscall::file(fd)?;
     let size = match &open.handle {
         Handle::File { file, .. } => vfs::size(*file)? as i64,
-        Handle::Dir { .. } if offset == 0 && whence == 0 => {
-            open.offset.store(0, Ordering::Relaxed);
-            return Ok(0);
+        // rewinddir(0)와 seekdir(getdents가 준 자리)
+        Handle::Dir { .. } if offset >= 0 && whence == 0 => {
+            open.offset.store(offset as usize, Ordering::Relaxed);
+            return Ok(offset as u64);
         }
         Handle::Null => return Ok(0),
         _ => return Err(SysError::Spipe),
@@ -1141,7 +1161,14 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
         // (48단계) memfd 봉인
         1034 => crate::fsmisc::get_seals(&open),
         1033 => crate::fsmisc::add_seals(&open, arg),
-        F_GETFD => Ok((fd < 64 && scheduler::current_files().lock().cloexec & (1 << fd) != 0) as u64),
+        // 파이프 버퍼 크기(F_SETPIPE_SZ, F_GETPIPE_SZ)
+        1031 | 1032 => match &open.handle {
+            Handle::PipeRead(p) | Handle::PipeWrite(p) if !open.path_only() => {
+                if cmd == 1031 { p.set_capacity(arg & 0xffff_ffff) } else { Ok(p.capacity()) }.map(|n| n as u64)
+            }
+            _ => Err(SysError::BadFd),
+        },
+        F_GETFD => Ok(scheduler::current_files().lock().cloexec(fd as usize) as u64),
         F_SETFD => {
             set_cloexec(fd, arg & 1 != 0);
             Ok(0)
@@ -1325,10 +1352,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
         }
         TIOCSCTTY if tty && !master => match &term {
             Some(TermRef::Pty(p)) => crate::tty::ioctl_sctty(p, arg == 1).map(|_| 0),
-            _ => {
-                scheduler::with_group(|x| x.ctty = None);
-                Ok(0)
-            }
+            _ => crate::tty::console_sctty().map(|_| 0),
         },
         TIOCNOTTY if tty && !master => {
             crate::tty::ioctl_notty();
@@ -1361,8 +1385,19 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
             Ok(0)
         }
         TIOCGPGRP if tty => {
+            // (46단계) 제어 터미널이어야 해요(주인 쪽 번호로는 언제나 물어볼 수 있어요). 셸은 ENOTTY를 보고 작업 제어를 끄는데,
+            // 남의 앞쪽 그룹을 알려 주면 "앞쪽이 될 때까지" SIGTTIN으로 끝없이 멈춰요.
+            let t = t.unwrap();
+            let mine = if t.is_console() {
+                crate::tty::owns_console()
+            } else {
+                master || scheduler::with_current(|x| x.ctty.as_ref().is_some_and(|c| core::ptr::eq(&**c, t)))
+            };
+            if !mine {
+                return Err(SysError::NotTty);
+            }
             // 정해진 앞쪽 그룹이 없으면 부른 프로세스의 그룹을 알려 줘요(셸이 작업 제어를 켤 수 있게).
-            let fg = match t.unwrap().foreground() {
+            let fg = match t.foreground() {
                 0 => scheduler::with_current(|t| t.pgid),
                 fg => fg,
             };
@@ -1374,14 +1409,18 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
             if pgid <= 0 {
                 return Err(SysError::Invalid);
             }
+            // (46단계) 제어 터미널이어야 하고(주인 쪽 번호로 불러도), 같은 세션에 있는 그룹이어야 해요. 터미널은 앞쪽 그룹에
+            // 시그널을 보내니, 아무 그룹이나 고를 수 있으면 안 돼요. 콘솔은 콘솔 세션의 것이에요.
             let t = t.unwrap();
-            if !master && !t.is_console() {
-                // 제어 터미널이고, 같은 세션의 그룹이어야 해요.
-                let mine = scheduler::with_current(|x| x.ctty.as_ref().is_some_and(|c| core::ptr::eq(&**c, t)));
-                if !mine {
-                    return Err(SysError::NotTty);
-                }
+            let mine = if t.is_console() {
+                crate::tty::owns_console()
+            } else {
+                scheduler::with_current(|x| x.ctty.as_ref().is_some_and(|c| core::ptr::eq(&**c, t)))
+            };
+            if !mine {
+                return Err(SysError::NotTty);
             }
+            crate::tty::may_front(pgid as u64)?;
             t.set_foreground(pgid as u64);
             crate::undo::tty_owner(pgid as u64); // (50단계)
             Ok(0)
@@ -1562,7 +1601,7 @@ fn timespec_ticks(ptr: u64) -> Result<Option<u64>, SysError> {
     if (sec as i64) < 0 || nsec >= 1_000_000_000 {
         return Err(SysError::Invalid);
     }
-    Ok(Some(sec.saturating_mul(1_000_000_000).saturating_add(nsec).div_ceil(TICK_NS)))
+    Ok(Some(crate::clock::ticks_for(sec.saturating_mul(1_000_000_000).saturating_add(nsec))))
 }
 
 /// ppoll/pselect6의 "기다리는 동안만 쓸 시그널 마스크". 돌아갈 때 signal::deliver가 되돌려요.
@@ -1594,7 +1633,7 @@ fn swap_mask_for_wait(set: u64) -> Result<(), SysError> {
 /// struct pollfd: i32 fd | i16 events | i16 revents (8바이트)
 /// 아무것도 준비되지 않았으면 잠들고, 파이프·키보드·네트워크에 일이 생길 때마다 깨어나 다시 봐요.
 fn do_poll(fds: u64, count: u64, deadline: u64) -> SysResult {
-    if count > 1024 {
+    if count > crate::task::MAX_FILES as u64 {
         return Err(SysError::Invalid);
     }
     syscall::check_user(fds, count * 8, true)?;
@@ -1627,7 +1666,7 @@ fn do_poll(fds: u64, count: u64, deadline: u64) -> SysResult {
 
 fn sys_poll(fds: u64, count: u64, timeout_ms: u64) -> SysResult {
     let ms = timeout_ms as i32;
-    let ticks = if ms < 0 { None } else { Some((ms as u64 * pic::TIMER_HZ as u64).div_ceil(1000)) };
+    let ticks = if ms < 0 { None } else { Some(crate::clock::ticks_for(ms as u64 * 1_000_000)) };
     do_poll(fds, count, deadline_after_ticks(ticks))
 }
 
@@ -1706,7 +1745,7 @@ fn sys_select(nfds: u64, r: u64, w: u64, e: u64, timeout: u64) -> SysResult {
         }
         b[0..8].copy_from_slice(&sec.saturating_add(usec / 1_000_000).to_le_bytes());
         b[8..16].copy_from_slice(&(usec % 1_000_000).to_le_bytes());
-        Some(read_timeval_ticks(&b)?)
+        Some(crate::clock::ticks_for(read_timeval_ns(&b)?))
     };
     let result = do_select(nfds, [r, w, e], deadline_after_ticks(ticks));
     if timeout != 0 && result == Ok(0) {
@@ -2199,11 +2238,8 @@ fn sys_rt_sigsuspend(set: u64) -> SysResult {
 fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64) -> SysResult {
     let set = read_u64(set)? & !scheduler::UNBLOCKABLE_BITS;
     let deadline = if timeout != 0 {
-        let b = syscall::user_bytes(timeout, 16)?;
-        let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
-        let nsec = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let tick = 1_000_000_000 / pic::TIMER_HZ as u64;
-        crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + sec.saturating_mul(1_000_000_000).saturating_add(nsec).div_ceil(tick)
+        let ns = crate::linuxext::read_timespec(timeout)?; // (46단계) 음수나 1초 넘는 나노초는 EINVAL
+        crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + crate::clock::ticks_for(ns)
     } else {
         u64::MAX
     };
@@ -2295,13 +2331,13 @@ fn itimerval(interval_ticks: u64, value_ticks: u64) -> [u8; 32] {
 }
 
 /// (48단계) 음수나 100만 마이크로초 이상이면 EINVAL(전에는 큰 값에서 셈이 넘쳤어요).
-fn read_timeval_ticks(b: &[u8]) -> Result<u64, SysError> {
+fn read_timeval_ns(b: &[u8]) -> Result<u64, SysError> {
     let sec = u64::from_le_bytes(b[0..8].try_into().unwrap());
     let usec = u64::from_le_bytes(b[8..16].try_into().unwrap());
     if sec as i64 <= -1 || usec >= 1_000_000 {
         return Err(SysError::Invalid);
     }
-    Ok(sec.saturating_mul(1_000_000_000).saturating_add(usec * 1000).div_ceil(TICK_NS))
+    Ok(sec.saturating_mul(1_000_000_000).saturating_add(usec * 1000))
 }
 
 /// getitimer/setitimer: ITIMER_REAL(0)은 벽시계 시간으로 SIGALRM. (48단계) VIRTUAL(1)·PROF(2)는 CPU 시간(ptimer.rs)
@@ -2331,16 +2367,18 @@ fn sys_setitimer(which: u64, new: u64, old: u64) -> SysResult {
         let (mut value, mut interval) = (0, 0);
         if new != 0 {
             let b = syscall::user_bytes(new, 32)?;
-            (interval, value) = (read_timeval_ticks(&b[0..16])?, read_timeval_ticks(&b[16..32])?);
+            (interval, value) = (read_timeval_ns(&b[0..16])?.div_ceil(TICK_NS), read_timeval_ns(&b[16..32])?.div_ceil(TICK_NS));
         }
         crate::ptimer::set_itimer(which, value, interval);
         return Ok(0);
     }
     if new != 0 {
         let b = syscall::user_bytes(new, 32)?;
-        let interval = read_timeval_ticks(&b[0..16])?;
-        let value = read_timeval_ticks(&b[16..32])?;
+        let interval = read_timeval_ns(&b[0..16])?.div_ceil(TICK_NS);
+        let value = crate::clock::ticks_for(read_timeval_ns(&b[16..32])?);
         scheduler::set_real_timer(if value == 0 { 0 } else { now_tick().saturating_add(value) }, interval);
+    } else {
+        scheduler::set_real_timer(0, 0); // (46단계) NULL이면 끄기예요(리눅스와 같아요).
     }
     Ok(0)
 }
@@ -2575,7 +2613,18 @@ fn sys_syslog(kind: u64, buf: u64, len: u64) -> SysResult {
             crate::klog::clear();
             Ok(0)
         }
-        6 | 7 | 8 => Ok(0), // 콘솔로 찍는 수준
+        // 콘솔로 찍는 수준. (46단계) 커널 메시지는 모두 "정보"(6)라서, 수준이 6 이하면 콘솔(시리얼)에 안 찍고 dmesg에만 남겨요.
+        6 | 7 | 8 => {
+            if vfs::cred().euid != 0 {
+                return Err(SysError::Perm);
+            }
+            crate::policy::deny_admin("syslog console level")?;
+            if kind == 8 && !(1..=8).contains(&(len as i32)) {
+                return Err(SysError::Invalid);
+            }
+            crate::serial::CONSOLE_OFF.store(kind == 6 || kind == 8 && (len as i32) <= 6, core::sync::atomic::Ordering::Relaxed);
+            Ok(0)
+        }
         9 => Ok(crate::klog::unread() as u64),
         10 => Ok(crate::klog::len() as u64),
         _ => Err(SysError::Invalid),
@@ -2766,7 +2815,12 @@ fn sys_settime(ptr: u64, unit: u64) -> SysResult {
     }
     let sec = read_u64(ptr)?;
     let frac = read_u64(ptr + 8)?;
-    crate::clock::set_now(sec.saturating_mul(1_000_000_000) + frac.saturating_mul(unit));
+    // (46단계) 리눅스의 timespec64_valid_settod: 나노초로 센 시각에서 30년은 남아 있어야 해요.
+    const SEC_MAX: u64 = i64::MAX as u64 / 1_000_000_000 - 30 * 365 * 86_400;
+    if sec >= SEC_MAX || frac >= 1_000_000_000 / unit {
+        return Err(SysError::Invalid);
+    }
+    crate::clock::set_now(sec * 1_000_000_000 + frac * unit);
     crate::undo::outside("clock set"); // (50단계)
     Ok(0)
 }
@@ -2827,7 +2881,6 @@ fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) 
             if cmd == 9 && val3 as u32 == 0 {
                 return Err(SysError::Invalid);
             }
-            let tick = 1_000_000_000 / pic::TIMER_HZ as u64;
             let now_tick = now_tick();
             let until = if timeout == 0 {
                 u64::MAX
@@ -2844,7 +2897,7 @@ fn sys_futex(addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) 
                     let now = if op & FUTEX_CLOCK_REALTIME != 0 { crate::clock::now_ns() } else { crate::clock::uptime_ns() };
                     ns = ns.saturating_sub(now);
                 }
-                now_tick + ns.div_ceil(tick)
+                now_tick + crate::clock::ticks_for(ns)
             };
             loop {
                 // 값 확인과 잠들기를 인터럽트를 끈 채로: 그 사이에 다른 스레드가 값을 바꾸고 WAKE하면 놓치니까요.
@@ -3073,7 +3126,7 @@ fn sys_nanosleep(req: u64, flags: u64, clock: u64, rem: u64) -> SysResult {
         ns = ns.saturating_sub(now);
     }
     let tick = 1_000_000_000 / pic::TIMER_HZ as u64;
-    let ticks = ns.div_ceil(tick);
+    let ticks = crate::clock::ticks_for(ns);
     // (12단계) 자는 동안 처리할 시그널이 오면 깨어나서 EINTR을 돌려줘요.
     let until = crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + ticks;
     loop {
@@ -3085,7 +3138,7 @@ fn sys_nanosleep(req: u64, flags: u64, clock: u64, rem: u64) -> SysResult {
             // (19단계) 남은 시간을 rem에 적어요(상대 시간일 때). busybox sleep은 req와 rem에 같은 곳을 줘서,
             // 멈췄다가(Ctrl+Z) 다시 움직이면 커널이 같은 호출을 다시 해서 남은 시간만 더 자요.
             if rem != 0 && flags & 1 == 0 {
-                let left = (until - now) * tick;
+                let left = (until - now).saturating_mul(tick).min(ns); // 아주 긴 잠은 올림한 틱이 u64 끝을 넘을 수 있어요.
                 let mut out = [0u8; 16];
                 out[0..8].copy_from_slice(&((left / 1_000_000_000) as i64).to_le_bytes());
                 out[8..16].copy_from_slice(&((left % 1_000_000_000) as i64).to_le_bytes());

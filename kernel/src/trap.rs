@@ -349,6 +349,9 @@ extern "C" fn trap_handler(regs: &mut Registers, code: u64, vector: u64) {
 
 /// 커널 코드가 낸 예외는 버그예요. 부팅 때 일부러 하는 int3만 빼고 멈춰요.
 fn in_kernel(regs: &mut Registers, code: u64, vector: u64, cr2: u64) {
+    if vector == PF && lent_page(cr2, code) {
+        return;
+    }
     let frame = Frame(regs);
     match vector {
         BP => {
@@ -366,6 +369,45 @@ fn in_kernel(regs: &mut Registers, code: u64, vector: u64, cr2: u64) {
         UD => panic!("INVALID OPCODE\n{:?}", frame),
         _ => panic!("CPU EXCEPTION {} code={:#x}\n{:?}", vector, code, frame),
     }
+}
+
+/// (46단계) 시스템 호출이 빌려 간 사용자 버퍼에서 난 폴트예요. 빌릴 때 확인했어도, 커널이 자는 사이에 같은 프로세스의
+/// 다른 스레드가 그 페이지를 바꿀 수 있어요. true면 같은 명령을 다시 실행하면 돼요.
+///  - fork: 페이지가 copy-on-write가 됐어요. 사용자 코드가 쓴 것처럼 복사해 줘요.
+///  - munmap, mprotect: 쓸 곳이 없어졌어요. 커널이 하던 일을 마치게 빈 페이지를 끼우고, 프로세스는 끝내요.
+///
+/// 커널은 이런 폴트가 난 채로 아무 락이나 쥐고 있을 수 있어서, 여기서는 자거나 메모리를 기다리지 않아요.
+fn lent_page(address: u64, code: u64) -> bool {
+    let (write, exec) = (code & 2 != 0, code & 16 != 0);
+    if exec || !(USER_START..USER_END).contains(&address) || crate::lock::holds_scheduler() {
+        return false;
+    }
+    if !scheduler::with_current(|t| t.is_user() && t.state != crate::task::State::Finished) {
+        return false;
+    }
+    let _bkl = crate::smp::bkl_enter_at(crate::smp::SITE_USERMEM);
+    let l4 = memory::current_l4();
+    if memory::access_allowed(l4, address, write, false) {
+        unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+        return true;
+    }
+    if code & 3 == 3 && memory::break_cow(l4, address) == Some(true) {
+        return true;
+    }
+    if code & 1 == 0 && crate::vm::fault_in_now(address, write) {
+        return true;
+    }
+    let page = address & !(memory::PAGE_SIZE - 1);
+    let Some(frame) = memory::alloc_zeroed_frame() else { return false };
+    crate::vm::unmap_range(l4, page, page + memory::PAGE_SIZE);
+    if memory::map(l4, page, frame, memory::USER | WRITABLE | NO_EXECUTE).is_err() {
+        memory::free_frame(frame);
+        return false;
+    }
+    let id = scheduler::current_id();
+    serial_println!("[kernel] #{} 시스템 호출 중에 버퍼 {:#x}가 사라졌어요: 끝내요", id, address);
+    let _ = scheduler::signal(id as i64, scheduler::SIGKILL);
+    true
 }
 
 /// 진짜 잘못이 아닌 페이지 폴트를 고쳐요. true면 같은 명령을 다시 실행하면 돼요.

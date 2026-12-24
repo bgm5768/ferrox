@@ -43,7 +43,7 @@ pub fn run(seed: u64, rounds: u64, ops: u64) {
             }
             let top = f.pos - 1;
             match r.below(10) {
-                0 | 1 => if f.c.size > 0 { let p = r.below(f.c.size.div_ceil(B)); let fr = shm::file_page(ino, p).unwrap(); f.maps.push((p, fr, true)); f.cached.insert(p); },
+                0 | 1 => if f.c.size > 0 { let p = r.below(f.c.size.div_ceil(B)); let mut got = vec![]; assert!(shm::file_pages(ino, p, 1, true, &mut got)); let fr = got[0]; f.maps.push((p, fr, true)); f.cached.insert(p); },
                 2 | 3 => {
                     // 메모리로 쓰기: 기록하는 쪽이 미리 옮기고 남겨 둔 경우
                     let live: Vec<_> = f.maps.iter().filter(|m| m.2).copied().collect();

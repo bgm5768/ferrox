@@ -9,7 +9,14 @@ name agent
 
 # 프로그램과 라이브러리, 설정은 읽고 실행해요.
 exec  /bin /sbin /usr/bin /usr/sbin /usr/libexec /lib /usr/lib
-read  /etc /usr/share /usr/include /home
+read  /usr/share /usr/include /home
+# (46단계) /etc는 통째로 열지 않고 프로그램들이 읽는 설정만 적어요. 비밀번호 파일(shadow), sudoers, 서버의 열쇠는
+# 여기에 없어서 root로 돌려도 못 읽어요. 다른 설정이 필요하면 한 줄 더하거나 sandbox -r /etc/이름 으로 열어요.
+read  /etc/passwd /etc/group /etc/shells /etc/environment /etc/profile /etc/profile.d /etc/motd /etc/issue
+read  /etc/hostname /etc/hosts /etc/resolv.conf /etc/services /etc/protocols /etc/nsswitch.conf /etc/mime.types
+read  /etc/localtime /etc/timezone /etc/adjtime /etc/os-release /etc/mtab /etc/fstab /etc/terminfo /etc/inputrc
+read  /etc/gitconfig /etc/pip.conf /etc/nanorc /etc/man.conf /etc/pkg /etc/ferrox
+read  /etc/ssl/certs /etc/ssl/cert.pem /etc/ssl/openssl.cnf /etc/ld-musl-x86_64.path
 
 # 쓸 수 있는 곳은 임시 폴더뿐이에요. 작업 폴더는 sandbox -w로 더해요.
 write /tmp

@@ -78,11 +78,17 @@ pub fn write_raw(byte: u8) {
     SERIAL.lock().write_byte(byte);
 }
 
+/// (46단계) 커널 메시지를 시리얼에 찍지 않아요(dmesg -n 1). 커널 기록에는 남고, 패닉은 언제나 찍어요.
+pub static CONSOLE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
     // (19단계) 커널 메시지는 dmesg로도 볼 수 있게 커널 기록(klog)에도 남겨요.
     crate::klog::push_fmt(args);
+    if CONSOLE_OFF.load(core::sync::atomic::Ordering::Relaxed) && !crate::PANICKING.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     SERIAL.lock().write_fmt(args).unwrap();
 }
 

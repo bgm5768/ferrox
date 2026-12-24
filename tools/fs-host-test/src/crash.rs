@@ -57,7 +57,7 @@ pub fn run(seed: u64, rounds: u64, _ops: u64) {
         if !r.freed.is_empty() { e[3] += 1; }
         let d = crate::blockdev::Disk::from_bytes(bytes);
         let data = d.data.clone();
-        let (fs, _) = match crate::diskfs::DiskFs::mount(d, false) { Ok(x) => x, Err((err, _)) => { e[4] += 1; if !op.starts_with("cut") && !op.starts_with("(old)") { panic!("seed {s} {op}: mount {err:?}") } continue; } };
+        let (fs, _) = match crate::diskfs::DiskFs::mount(d, false, false) { Ok(x) => x, Err((err, _)) => { e[4] += 1; if !op.starts_with("cut") && !op.starts_with("(old)") { panic!("seed {s} {op}: mount {err:?}") } continue; } };
         let mut fs = Disk { fs, data };
         let r = crate::image::check(&fs.data.borrow().bytes);
         assert!(r.double.is_empty());

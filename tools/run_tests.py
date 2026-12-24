@@ -45,6 +45,7 @@ import codecs
 import json
 import shutil
 import glob
+import stage46.table
 import stage48
 
 from stage51_tests import stage51_main, stage51_tests
@@ -357,8 +358,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (45.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 45.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (53.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 53.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -590,7 +591,7 @@ def stage12_tests(m, check):
     time.sleep(0.3)
     m.monitor("sendkey ctrl-c")
     stopped = m.wait_for(PROMPT, start, 20)
-    check("busybox httpd in the OS serves a page to the host", "Hello from my_os!" in page, page)
+    check("busybox httpd in the OS serves a page to the host", "Hello from Ferrox!" in page, page)
     check("Ctrl+C stops a server that is waiting for connections", bool(stopped), m.output()[start:][-300:])
     time.sleep(0.3)
     out = m.run("echo shell still alive after the servers") or ""
@@ -737,16 +738,16 @@ def stage13_tests(m, check):
         return urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=5).read().decode("utf-8", "replace")
     page_web, page_www = retry(lambda: get(FWD_WEB)), retry(lambda: get(FWD_WWW))
     check("services: the host reaches both services (ports 5581 and 5582)",
-          "hello from my_os epoll server" in page_web and "Hello from my_os!" in page_www, page_web + page_www)
+          "hello from Ferrox epoll server" in page_web and "Hello from Ferrox!" in page_www, page_web + page_www)
     load = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "loadtest.py"), "http://127.0.0.1:%d/" % FWD_WEB,
-                           "--clients", "8", "--seconds", "5", "--expect", "hello from my_os"],
+                           "--clients", "8", "--seconds", "5", "--expect", "hello from Ferrox"],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()
     done = re.search(r"(\d+) ok \((\d+) requests/s\), (\d+) failed", load)
     check("services: 8 host clients for 5 s against the epoll server, no failures (%s)" % (
           "%s requests, %s/s" % (done.group(1), done.group(2)) if done else "?"),
           bool(done) and int(done.group(1)) > 100 and done.group(3) == "0", load)
     load = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "loadtest.py"), "http://127.0.0.1:%d/" % FWD_WWW,
-                           "--clients", "8", "--seconds", "5", "--expect", "Hello from my_os"],
+                           "--clients", "8", "--seconds", "5", "--expect", "Hello from Ferrox"],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()
     done = re.search(r"(\d+) ok \((\d+) requests/s\), (\d+) failed", load)
     check("services: 8 host clients for 5 s against busybox httpd (a fork per request), no failures (%s)" % (
@@ -760,7 +761,7 @@ def stage13_tests(m, check):
         page = retry(lambda: get(FWD_WEB))
         log = m.run("cat /var/log/svd.log") or ""
         check("services: when the web server is killed, svd starts it again and logs it",
-              bool(again) and again.group(1) != web_pid.group(1) and "hello from my_os" in page
+              bool(again) and again.group(1) != web_pid.group(1) and "hello from Ferrox" in page
               and "web: exited with code" in log, out + log)
     out = m.run("svc stop www") or ""
     time.sleep(1)
@@ -772,6 +773,25 @@ def stage13_tests(m, check):
     check("services: svc stop / svc start", stopped and re.search(r"^www\s+running", out.split("ok: starting www")[-1], re.M) is not None, out)
     out = m.run("svc log web") or ""
     check("services: svc log shows a service's own output", "serving HTTP on port 8080" in out, out)
+    # (46단계) 보기는 누구나, 바꾸기는 root만. 정책 안에서는 root여도 못 바꿔요. 예전의 UDP 7999번은 없어요.
+    out = m.run("su user -c 'svc list | grep -c running; for c in \"stop www\" \"start www\" \"restart www\" reload; do svc $c; echo rc=$?; done'; "
+                "svc | grep ^www; netstat -lun | grep -c 7999") or ""
+    check("services: a normal user can list services, but start, stop, restart and reload are refused (use sudo)",
+          bool(re.match(r"\s*[1-9]", out)) and out.count("permission denied: only root can") == 4 and out.count("(use sudo)") == 4
+          and out.count("rc=1") == 4 and re.search(r"^www\s+running", out, re.M) is not None and out.strip().endswith("\n0"), out)
+    out = m.run("sandbox -f agent -- svc stop www; echo a=$?; sandbox -n svc46 -r / -x / -w / -- sh -c 'svc | grep -c running; svc stop www; echo b=$?'; "
+                "svc | grep ^www; svc reload; echo c=$?") or ""
+    check("services: root inside a policy cannot control services, even with a policy that allows every path; root outside can",
+          "a=1" in out and "b=1" in out and "permission denied: only root can stop" in out and re.search(r"^www\s+running", out, re.M) is not None
+          and "ok: reloaded" in out and "c=0" in out, out)
+    out = m.run("getent hosts ferrox; hostname -i; ping -c 1 ferrox | grep -c '1 packets received'; getent services ssh; getent services 443/udp; "
+                "getent passwd 1000; getent group tty; getent passwd nobody46; echo g=$?") or ""
+    check("names: the machine's own name resolves to 127.0.1.1 and answers ping; getent finds hosts, services, users and groups",
+          "127.0.1.1       ferrox\n127.0.1.1\n1\n" in out and "ssh                   22/tcp" in out and "https                 443/udp" in out
+          and "user:x:1000:" in out and "tty:x:5:" in out and "g=2" in out, out)
+    out = m.run("svc --help | head -1; svc help >/dev/null; echo h=$?; svc nosuch 2>&1 | head -1; svc stop; echo s=$?; svc stop nosuch; echo n=$?") or ""
+    check("services: svc help and --help show the usage; wrong use exits with 2, an unknown service with 1",
+          "usage: svc" in out and "h=0" in out and "unknown command nosuch" in out and "s=2" in out and "no service named nosuch" in out and "n=1" in out, out)
 
 
 
@@ -862,7 +882,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 45.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 53.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1291,7 +1311,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n45.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n53.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1584,7 +1604,7 @@ def stage18_tests(m, check):
           "virtio-net (1 queue)" in out and "MSI-X" in out and "(virtio-net)" in out, out)
 
     m.run("lockstat reset")
-    ok, failed, text = http_bench("127.0.0.1", FWD_WEB, 32, 4, "hello from my_os")
+    ok, failed, text = http_bench("127.0.0.1", FWD_WEB, 32, 4, "hello from Ferrox")
     check("virtio-net: 32 host connections at once for 4 s against the web server, no failures (%d requests)" % ok,
           ok > 200 and failed == 0, text)
     out = m.run("lockstat") or ""
@@ -1694,7 +1714,7 @@ def stage23_tests(check):
             except OSError as e:
                 got = str(e)
         check("microvm: the host reaches the web server inside through virtio-mmio (hostfwd)",
-              "hello from my_os" in got, got)
+              "hello from Ferrox" in got, got)
     finally:
         m.quit()
 
@@ -1732,7 +1752,7 @@ def stage23_tests(check):
         out = m.run("svc; date +%s; wget -qO- http://127.0.0.1:8080/; test -e /dev/rtc0 || echo nortc36 $(ls /sys/class/rtc | wc -l)") if up and m.wait_for(r"TCP 포트 8080", 0, 30) else ""
         secs = re.search(r"^(\d{10})$", out or "", re.M)
         check("microvm without a card: svd's services run and talk over 127.0.0.1",
-              bool(out) and re.search(r"^web\s+running", out, re.M) is not None and "hello from my_os" in out, out or "")
+              bool(out) and re.search(r"^web\s+running", out, re.M) is not None and "hello from Ferrox" in out, out or "")
         check("microvm without an RTC: date counts on from ferrox.time=",
               bool(secs) and 1800000000 <= int(secs.group(1)) < 1800000000 + 600, out or "")
         check("microvm without an RTC (36): no /dev/rtc0 and /sys/class/rtc is empty",
@@ -1976,6 +1996,14 @@ def stage31_tests(m, check):
     check("tls: pip 24.0 runs from site-packages/pip.zip and lists itself once, with no warning",
           "pip 24.0 from /usr/lib/python3.12/site-packages/pip.zip" in out and out.count("pip     24.0") == 1
           and "DEPRECATION" not in out, out)
+    # (46단계) venv는 인터넷 없이 pip와 activate까지 만들어요. --without-pip면 pip만 빼요.
+    out = m.run("python3 -m venv /tmp/v46 && . /tmp/v46/bin/activate && command -v python && command -v pip && pip --version && "
+                "python -c 'import sys; print(sys.prefix)'; deactivate; command -v pip; python3 -m venv --without-pip /tmp/w46; "
+                "ls /tmp/w46/bin; rm -rf /tmp/v46 /tmp/w46", timeout=240) or ""
+    check("python: python3 -m venv works offline with its own pip and activate script; --without-pip leaves out only pip",
+          "/tmp/v46/bin/python\n/tmp/v46/bin/pip\n" in out and "pip 24.0 from /tmp/v46/lib/python3.12/site-packages" in out
+          and "\n/tmp/v46\n" in out and "\n/usr/bin/pip\n" in out and "activate" in out.split("/usr/bin/pip\n")[-1]
+          and "pip" not in out.split("/usr/bin/pip\n")[-1], out)
     m.run("python3 -c 'import zipfile, os; d = \"/www/simple/ferrox-hello\"; os.makedirs(d, exist_ok=True); "
           "w = \"ferrox_hello-1.0-py3-none-any.whl\"; z = zipfile.ZipFile(d + \"/\" + w, \"w\"); "
           "z.writestr(\"ferrox_hello/__init__.py\", \"def hi(): return 42\\n\"); "
@@ -2066,7 +2094,7 @@ echo devrtc $(stat -c '%A %t:%T' /dev/rtc0) $(stat -c %A /dev/rtc) $(readlink /d
 echo rtc=$(cat /sys/class/rtc/rtc0/since_epoch) now=$(date +%s) name=$(cat /sys/class/rtc/rtc0/name) $(readlink /sys/dev/char/252:0)
 hwclock -r -u >/dev/null && echo hwr=ok
 python3 -c 'import fcntl,struct,calendar;b=fcntl.ioctl(open("/dev/rtc0"),0x80247009,bytes(36));s,mi,h,d,mo,y=struct.unpack("9i",b)[:6];print("ioc=%d sys=%s" % (calendar.timegm((y+1900,mo+1,d,h,mi,s)), open("/sys/class/rtc/rtc0/since_epoch").read().strip()))'
-echo adj $(TZ=KST-9 hwclock -r | cut -c12-13) $(TZ=KST-9 date +%H)
+echo adj $(TZ=KST-9 hwclock -r | cut -c12-16 | tr -d :) $(TZ=KST-9 date +%H%M)
 t=$(date +%s); date -s @$((t+3600)) >/dev/null; hwclock -w -u; echo shifted=$(( $(cat /sys/class/rtc/rtc0/since_epoch) - t ))
 date -s @$t >/dev/null; hwclock -s -u; echo back=$(( $(date +%s) - t ))
 date -s @$t >/dev/null; hwclock -w -u; echo restored=$(( $(cat /sys/class/rtc/rtc0/since_epoch) - $(date +%s) ))
@@ -2094,9 +2122,9 @@ su user -c 'cat /dev/rtc0 >/dev/null 2>&1 || echo user-rtc-denied; { echo 9000 >
           "devrtc crw------- fc:0 lrwxrwxrwx rtc0" in out and bool(rtc) and bool(ioc)
           and abs(int(ioc.group(1)) - int(ioc.group(2))) <= 2
           and abs(int(rtc.group(1)) - int(rtc.group(2))) <= 60 and "hwr=ok" in out, out)
-    adj = re.search(r"^adj (\d\d) (\d\d)$", out, re.M)
+    adj = re.search(r"^adj (\d\d)(\d\d) (\d\d)(\d\d)$", out, re.M)
     check("/etc/adjtime says the RTC keeps UTC, so hwclock shows local time (TZ=KST-9) like date",
-          bool(adj) and adj.group(1) == adj.group(2), out)
+          bool(adj) and (lambda h, m, k, n: min(d := (h * 60 + m - k * 60 - n) % 1440, 1440 - d) <= 1)(*map(int, adj.groups())), out)
     nums = {k: int(v) for k, v in re.findall(r"^(shifted|back|restored)=(-?\d+)$", out, re.M)}
     check("hwclock -w writes the RTC (an hour ahead shows +3600), hwclock -s sets the clock from it, then both go back",
           len(nums) == 3 and 3595 <= nums["shifted"] <= 3605 and 3595 <= nums["back"] <= 3605 and abs(nums["restored"]) <= 3, out)
@@ -2303,11 +2331,11 @@ print('allowed38', ask('www.allowed.test'), conn())
 def stage38_main(m, check, host_port=None):
     """(38단계) 프로세스별 권한: 정책 파일(읽기·쓰기·실행·접속), 커널이 지키고 뗄 수 없어요. 서비스는 www-data로."""
     out = m.run("ps -o pid,user,args | grep -E '[c]epoll|[h]ttpd|[t]lsd' | while read p u a; do echo $u $a; grep ^name /proc/$p/policy; done; head -2 /etc/motd") or ""
-    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 45",
+    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 53",
           len(re.findall(r"^www-data\s", out, re.M)) >= 3 and not re.search(r"^root ", out, re.M)
-          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 45" in out, out)
+          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 53" in out, out)
     out = m.run("wget -q -O - http://127.0.0.1:8080/ | head -c 20; echo; wget -q -O - http://127.0.0.1:8081/ | grep -c Hello") or ""
-    check("policy: the sandboxed web and www services still answer", "hello from my_os" in out and out.strip().endswith("1"), out)
+    check("policy: the sandboxed web and www services still answer", "hello from Ferrox" in out and out.strip().endswith("1"), out)
     m.run("echo top > /root/s38; chmod 600 /root/s38; ln -sf /root/s38 /tmp/l38; rm -f /tmp/h38 /tmp/w38")
     out = m.run("sandbox -n t38 -r /etc -x /bin -x /usr/bin -x /lib -w /tmp -- /bin/sh -c 'cat /etc/hostname; echo w > /tmp/w38 && cat /tmp/w38;"
                 " echo x > /etc/x38; ls /root; cat /tmp/l38; ln /root/s38 /tmp/h38; cat /proc/self/policy';"
@@ -2370,6 +2398,11 @@ def stage38_main(m, check, host_port=None):
     out = m.run("sandbox -f agent -- sh -c 'git --version; python3 -c \"import ssl; print(38)\"; touch /tmp/a38 && echo tmp-ok; echo x > /etc/a38'", timeout=60) or ""
     check("policy: the example agent policy runs git and Python, can write /tmp, cannot write /etc",
           "git version" in out and "\n38\n" in out and "tmp-ok" in out and "can't create /etc/a38" in out, out)
+    # (46단계) agent 정책은 /etc를 통째로 열지 않아요: 비밀번호 파일, sudoers, 서버의 열쇠는 root로 돌려도 못 읽어요.
+    out = m.run("sandbox -f agent -- bash -c 'for f in /etc/shadow /etc/sudoers /etc/dropbear/dropbear_ed25519_host_key /disk/etc/ssl/ferrox.key;"
+                " do cat $f >/dev/null 2>&1; echo r=$?; done; head -1 /etc/passwd; getent hosts ferrox; head -c 0 /etc/ssl/cert.pem && echo certs-ok'") or ""
+    check("policy: root inside the agent policy cannot read password hashes, sudoers or server keys; ordinary settings and certificates are readable",
+          out.count("r=1") == 4 and "root:x:0:0" in out and "127.0.1.1" in out and "certs-ok" in out, out)
     m.run("rm -f /root/s38 /tmp/l38 /tmp/rm38 /tmp/dyn38 /tmp/a38 /tmp/bad38.policy /tmp/dns38.py /tmp/ask38.py; rm -rf /tmp/in38")
 
 
@@ -2751,6 +2784,24 @@ def stage24_tests(check):
     finally:
         m.quit()
 
+    # 다른 것이 든 디스크는 묻지 않고 지우면 안 돼요. ext4처럼 앞 1 KiB는 비어 있고 그 뒤에 표시가 있어요.
+    with open(disk, "r+b") as f:
+        f.write(bytes(1024) + b"someone else's file system" + bytes(8192))
+    before = open(disk, "rb").read(1 << 20)
+    m = SerialMachine([], {})
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        out = m.run("grep -c ' /disk ' /proc/mounts; mkdir /tmp/m; mount /dev/vda /tmp/m || echo refused", 30) if up else ""
+        same = open(disk, "rb").read(1 << 20) == before
+        out2 = m.run("mount -o format /dev/vda /tmp/m && echo hi > /tmp/m/x && cat /tmp/m/x && grep -c '/dev/vda /tmp/m myfs' /proc/mounts", 30) if up else ""
+        check("a disk that holds something else is left alone, at boot and by mount; mount -o format erases it on purpose",
+              "/dev/vda holds something that is not MyFS" in boot and "refused" in (out or "") and re.search(r"^0$", out or "", re.M) is not None and same
+              and re.search(r"^hi$", out2 or "", re.M) is not None and re.search(r"^1$", out2 or "", re.M) is not None,
+              "%s\nsame=%s\n%s\n%s" % ("\n".join(l for l in boot.split("\n") if "disk" in l.lower() or "vda" in l), same, out, out2))
+    finally:
+        m.quit()
+
     # PCI: QEMU virtio-blk-pci (클라우드 VM의 디스크)
     disk = os.path.join(ROOT, "target", "test-disk24.img")
     if os.path.exists(disk):
@@ -2786,7 +2837,7 @@ def stage18_other_nics(mode, check, cpus):
         check("e1000 still works: MYOS_NIC=e1000 boots, gets DHCP, ifconfig shows e1000",
               bool(up) and "e1000 NIC: MAC" in boot and "DHCP: 10.0.2.15" in boot and "  e1000  MAC" in out,
               boot[-1500:] + out)
-        ok, failed, text = http_bench("127.0.0.1", FWD_WEB, 32, 3, "hello from my_os") if up else (0, -1, "")
+        ok, failed, text = http_bench("127.0.0.1", FWD_WEB, 32, 3, "hello from Ferrox") if up else (0, -1, "")
         check("e1000 still works: 32 host connections for 3 s, no failures (%d requests)" % ok,
               ok > 100 and failed == 0, text)
         # 부하가 끝나면 net 태스크는 잠들어야 해요. (18단계 중에 찾은 버그: 받기 줄 "남음" 표시가 안 지워져서
@@ -2826,7 +2877,7 @@ def stage18_other_nics(mode, check, cpus):
               and bool(re.search(r"virtio-net: %d RX queue interrupt\(s\) via MSI-X" % queues, boot)),
               "\n".join(l for l in boot.split("\n") if "virtio" in l or "DHCP" in l))
         m.run("lockstat reset")
-        ok, failed, text = http_bench(tapnet.GUEST_IP, 8080, 32, 4, "hello from my_os") if up else (0, -1, "")
+        ok, failed, text = http_bench(tapnet.GUEST_IP, 8080, 32, 4, "hello from Ferrox") if up else (0, -1, "")
         out = m.run("lockstat") or ""
         counts, queue_cpus = rx_by_cpu(out)
         used = sum(1 for c in counts if c > 0)
@@ -2934,7 +2985,7 @@ def stage42_user(m, check):
         check("user (42): the same for UDP", "b'near'" in out, out)
     out = m.run("su user -c 'svc stop cron; svc | grep ^cron'; svc restart cron; sleep 3; svc | grep ^cron") or ""
     check("user (42): svc lets everyone look but only root stop or restart services",
-          "error: only root may do that" in out and "ok: restarting cron" in out and len(re.findall(r"^cron\s+running", out, re.M)) == 2, out)
+          "permission denied: only root can stop" in out and "ok: restarting cron" in out and len(re.findall(r"^cron\s+running", out, re.M)) == 2, out)
     out = m.run("echo q | cat /dev/stdin; echo q | { [ -p /dev/stdin ] && echo pipe; }; echo abc | wc -c /dev/stdin; echo to-err 2>&1 >/dev/stderr") or ""
     check("user (42): /dev/stdin and /dev/stderr work when they are pipes",
           out.split() == ["q", "pipe", "4", "/dev/stdin", "to-err"], out)
@@ -3020,10 +3071,24 @@ def secfix_main(m, check):
             ("elf", "damaged ELF headers are refused"),
             ("script", "set-user-ID bits on #! scripts are ignored"),
             ("trap", "rare CPU exceptions end only that process"),
-            ("thread", "SIGKILL while threads are being created leaves nothing behind")):
+            ("thread", "SIGKILL while threads are being created leaves nothing behind"),
+            ("session", "process groups and the terminal's foreground group stay inside one session"),
+            ("nproc", "RLIMIT_NPROC counts threads and zombies"),
+            ("buffer", "fork, munmap and mprotect while another thread waits in read"),
+            ("setid", "writes clear set-user-ID bits; nosuid mounts ignore them"),
+            ("proc", "/proc/<pid> links are only readable for processes one may inspect"),
+            ("limits", "passed descriptors, empty messages and nested epoll have limits"),
+            ("time", "interrupted long sleeps, frequent timer changes, unrepresentable clock times"),
+            ("listen", "shutdown on a listening socket wakes accept with EINVAL and refuses new connections (TCP and AF_UNIX)"),
+            ("daily", "a stopped job without a shell, sendmsg over 64 KiB, 900 open files, 150 processes, a renamed or deleted current folder, "
+                      "deleting and renaming files while listing them, hard links to other people's files, 64 KiB pipes, EEXIST before EACCES, kill of a zombie, the parent of an orphan")):
         t = time.time()
         out = m.run("csecfix " + group, 60) or "no answer"
         check(name, bool(re.search(r"^csecfix: [1-9]\d* ok, 0 fail", out, re.M)) and (group != "range" or time.time() - t < 8), out)
+    out = m.run("for i in 1 2 3 4; do timeout 20 bash -c 'trap \"echo T\" TERM; sleep 1 & c=$!; (sleep .3; kill -TERM $$) & "
+                "wait $c; wait; echo done$1' - $i 2>&1 | head -4; done; bash -c 'diff <(seq 3) <(seq 4); test -p <(true) && echo pipe46'", 90) or ""
+    check("bash: a trapped signal during wait does not lose the child that ends right then; diff <(..) <(..)",
+          all("done%d" % i in out for i in (1, 2, 3, 4)) and re.search(r"^[>+] ?4$", out, re.M) and "pipe46" in out, out)
 
 
 def stage41_main(m, check):
@@ -3467,8 +3532,8 @@ def core_main(mode):
             sys.exit(1)
         print("booted the core image (%s). running commands:" % mode)
         out = m.run("cat /etc/ferrox/edition; uname -r; grep -E '^(root|user):' /etc/passwd | cut -d: -f7") or ""
-        check("core: /etc/ferrox/edition says core, uname 45.0-ferrox, root and user log in to ash (/bin/sh)",
-              out.split() == ["core", "45.0-ferrox", "/bin/sh", "/bin/sh"], out)
+        check("core: /etc/ferrox/edition says core, uname 53.0-ferrox, root and user log in to ash (/bin/sh)",
+              out.split() == ["core", "53.0-ferrox", "/bin/sh", "/bin/sh"], out)
         out = m.run("readlink /bin/ls; readlink /usr/bin/sort; ls --help 2>&1 | head -n 1") or ""
         check("core: ls and sort are busybox", out.split()[:2] == ["/bin/busybox", "/bin/busybox"] and "BusyBox" in out, out)
         out = m.run("for p in python3 git bash curl openssl sudo nano mandoc; do command -v $p || echo no-$p; done") or ""
@@ -3484,7 +3549,7 @@ def core_main(mode):
         got = retry(lambda: http_get_host(FWD_WEB)) or ""
         got2 = retry(lambda: http_get_host(FWD_WWW)) or ""
         check("core: the host reaches the web (cepoll) and www (busybox httpd) services",
-              "hello from my_os" in got and "Hello from my_os!" in got2, got[:200] + "\n" + got2[:200])
+              "hello from Ferrox" in got and "Hello from Ferrox!" in got2, got[:200] + "\n" + got2[:200])
         out = m.run("free -m | head -n 2") or ""
         print("        (core, %s: %s)" % (mode, " ".join(out.split())))
         stage42_main(m, check)
@@ -3498,7 +3563,7 @@ def core_main(mode):
         # ---- 패키지로 받기 ----
         m.run("pkg repo 10.0.2.2 %d" % ports["ports"])
         out = m.run("pkg update") or ""
-        check("core pkg: the ports repository has 10 signed packages", "10 packages available" in out and "signature ok" in out, out)
+        check("core pkg: the ports repository has 11 signed packages", "11 packages available" in out and "signature ok" in out, out)
         out = m.run("pkg search") or ""
         check("core pkg: pkg search lists python, git, curl, openssl, bash, nano, lua, pigz, ca-certs, libs, strace",
               all(n in out for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs", "libs", "strace")), out)
@@ -3873,6 +3938,7 @@ def main():
         stage38_main(m, check, ports.get("repo"))
         stage41_main(m, check)
         stage48.run(m, check)
+        stage46.table.run(m, check)
         secfix_main(m, check)
         stage51_main(m, check)
         import stage50_tests  # (50단계) 저쪽도 이 파일을 불러서, 여기서 불러요

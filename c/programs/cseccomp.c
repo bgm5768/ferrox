@@ -577,7 +577,7 @@ static int no_pretend(void) { // 못 하는 것을 했다고 하지 않아요(Fe
     if (prctl(PR_SET_KEEPCAPS, 1) != -1 || errno != EPERM) return 2;
     if (prctl(PR_CAP_AMBIENT, 2, 0, 0, 0) != -1 || errno != EPERM) return 3;
     if (prctl(PR_SET_SECUREBITS, 1) != -1 || errno != EPERM) return 4;
-    if (syscall(SYS_personality, 0x0040000) != -1 || errno != EINVAL) return 5;
+    if (syscall(SYS_personality, 0x0400000) != -1 || errno != EINVAL) return 5; // READ_IMPLIES_EXEC
     uint32_t h[2] = { 0x20080522, 0 }, d[6];
     if (syscall(SYS_capget, h, d)) return 6;
     d[0] &= ~1u;

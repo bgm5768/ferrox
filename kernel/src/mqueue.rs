@@ -35,6 +35,8 @@ const SI_MESGQ: i32 = -3;
 
 struct Notify {
     tgid: u64,
+    /// (46단계) 부탁할 때의 exec 번호. 그 뒤 다른 프로그램(setuid일 수도 있어요)이 됐으면 보내지 않아요.
+    exec: Option<u64>,
     /// 0이면 알림 없음(SIGEV_NONE): 자리만 차지해요.
     sig: u64,
     value: u64,
@@ -146,6 +148,12 @@ fn name_at(ptr: u64) -> Result<String, SysError> {
     Ok(name)
 }
 
+impl Drop for Queue {
+    fn drop(&mut self) {
+        crate::anonfd::forget(self.wait_id);
+    }
+}
+
 fn allows(q: &Queue, c: &Cred, want: u32) -> bool {
     let bits = if c.euid == q.uid {
         q.mode >> 6
@@ -247,7 +255,7 @@ fn deadline(ptr: u64) -> Result<Option<u64>, SysError> {
         return Ok(None);
     }
     let left = crate::linuxext::read_timespec(ptr)?.saturating_sub(crate::clock::now_ns());
-    Ok(Some(crate::anonfd::now_tick().saturating_add(crate::anonfd::ns_to_ticks(left))))
+    Ok(Some(crate::anonfd::now_tick().saturating_add(crate::clock::ticks_for(left))))
 }
 
 /// 자리가 나거나 메시지가 올 때까지 자요. 시간이 다 됐으면 ETIMEDOUT, 시그널이면 EINTR.
@@ -296,7 +304,7 @@ fn send(fd: u64, ptr: u64, len: u64, prio: u64, timeout: u64) -> SysResult {
                 let tell = if first && !scheduler::any_task(|t| t.state == asleep) { st.notify.take() } else { None };
                 drop(st);
                 scheduler::wake_pipe_waiters(f.q.wait_id);
-                if let Some(n) = tell.filter(|n| n.sig != 0) {
+                if let Some(n) = tell.filter(|n| n.sig != 0 && n.exec == exec_of(n.tgid)) {
                     let me = crate::vfs::cred();
                     let info = crate::task::SigInfo {
                         code: SI_MESGQ,
@@ -357,6 +365,16 @@ fn receive(fd: u64, ptr: u64, len: u64, prio: u64, timeout: u64) -> SysResult {
     }
 }
 
+fn exec_of(tgid: u64) -> Option<u64> {
+    let mut id = None;
+    scheduler::with_each(|t| {
+        if t.tgid == tgid {
+            id = Some(t.x.proc.exec_id());
+        }
+    });
+    id
+}
+
 fn notify(fd: u64, event: u64) -> SysResult {
     const SIGEV_SIGNAL: i32 = 0;
     const SIGEV_NONE: i32 = 1;
@@ -369,8 +387,8 @@ fn notify(fd: u64, event: u64) -> SysResult {
         let value = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let sig = i32::from_le_bytes(b[8..12].try_into().unwrap());
         match i32::from_le_bytes(b[12..16].try_into().unwrap()) {
-            SIGEV_NONE => Some(Notify { tgid: me, sig: 0, value }),
-            SIGEV_SIGNAL if (1..=64).contains(&sig) => Some(Notify { tgid: me, sig: sig as u64, value }),
+            SIGEV_NONE => Some(Notify { tgid: me, exec: exec_of(me), sig: 0, value }),
+            SIGEV_SIGNAL if (1..=64).contains(&sig) => Some(Notify { tgid: me, exec: exec_of(me), sig: sig as u64, value }),
             _ => return Err(SysError::Invalid),
         }
     };

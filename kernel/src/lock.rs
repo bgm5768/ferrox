@@ -281,6 +281,13 @@ fn held_top(cpu: usize) -> Option<&'static LockClass> {
     (!p.is_null()).then(|| unsafe { &*p })
 }
 
+/// (46단계) 이 CPU가 스케줄러 락(이나 그보다 안쪽 락)을 쥐고 있나요?
+pub fn holds_scheduler() -> bool {
+    let h = &HELD[crate::smp::cpu_id()];
+    let d = h.depth.load(Ordering::Relaxed);
+    d > HELD_MAX || h.classes[..d].iter().any(|c| unsafe { c.load(Ordering::Relaxed).as_ref() }.is_some_and(|c| c.rank >= rank::SCHED))
+}
+
 /// 큰 커널 잠금을 잡기 직전에 불러요: 다른 락을 쥔 채 BKL을 기다리면 데드락이 날 수 있어요.
 pub fn check_before_bkl(bkl: &'static LockClass) {
     let cpu = crate::smp::cpu_id();

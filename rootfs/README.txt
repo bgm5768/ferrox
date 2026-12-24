@@ -391,6 +391,15 @@ Try:
   flock /tmp/lock sleep 5 & flock -n /tmp/lock echo hi || echo busy
   ldd /usr/bin/curl; grep -E 'Mapped|SReclaimable' /proc/meminfo
 
+New in stage 46: kernel log lines between your typing? As root, dmesg -n 1
+keeps them off the console (dmesg still shows them; dmesg -n 7 brings them
+back). Anyone can look at services, but only root can change them. An agent
+job (sandbox -f agent) reads only the ordinary settings in /etc. Try:
+  svc help                             all service commands
+  sudo svc restart web                 change a service (password: user)
+  getent services ssh; getent passwd user; getent hosts ferrox
+  python3 -m venv /tmp/v; . /tmp/v/bin/activate; pip list
+
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)
   ping -c 3 10.0.2.2         ping the QEMU gateway (= the host)

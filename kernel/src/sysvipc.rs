@@ -66,7 +66,7 @@ fn now_secs() -> u64 {
 
 // ---- 권한 -----------------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Perm {
     key: i32,
     uid: u32,
@@ -75,17 +75,22 @@ struct Perm {
     cgid: u32,
     mode: u32,
     seq: u16,
+    /// (46단계) 만든 쪽의 정책: 정책 안에서는 같은 세션이나 그 안쪽이 만든 것만 써요(mqueue, 시그널과 같은 규칙).
+    policy: Option<alloc::sync::Arc<crate::policy::Layers>>,
 }
 
 impl Perm {
     fn new(key: i32, mode: u32, seq: u16) -> Perm {
         let c = vfs::cred();
-        Perm { key, uid: c.euid, gid: c.egid, cuid: c.euid, cgid: c.egid, mode: mode & 0o777, seq }
+        Perm { key, uid: c.euid, gid: c.egid, cuid: c.euid, cgid: c.egid, mode: mode & 0o777, seq, policy: c.policy.clone() }
     }
 
     /// want: 4 읽기, 2 쓰기(바꾸기)
     fn allows(&self, want: u32) -> bool {
         let c = vfs::cred();
+        if !crate::policy::in_scope(&c.policy, &self.policy) {
+            return false;
+        }
         if c.euid == 0 {
             return true;
         }
@@ -101,7 +106,7 @@ impl Perm {
 
     fn owner(&self) -> bool {
         let c = vfs::cred();
-        c.euid == 0 || c.euid == self.uid || c.euid == self.cuid
+        (c.euid == 0 || c.euid == self.uid || c.euid == self.cuid) && crate::policy::in_scope(&c.policy, &self.policy)
     }
 
     /// struct ipc64_perm (48바이트)
@@ -300,7 +305,7 @@ pub fn shmget(key: u64, size: u64, flags: u64) -> SysResult {
     let key = key as i32;
     {
         let mut t = SHMS.lock();
-        if let Some(id) = lookup_key(&t, key, flags, |s| s.perm)? {
+        if let Some(id) = lookup_key(&t, key, flags, |s| s.perm.clone())? {
             let s = t.get(id as u64).unwrap();
             if size > s.size {
                 return Err(SysError::Invalid);
@@ -469,7 +474,7 @@ pub fn shmctl(id: u64, cmd: u64, buf: u64) -> SysResult {
             }
             // struct shmid64_ds (112바이트)
             let mut b = [0u8; 112];
-            let mut p = s.perm;
+            let mut p = s.perm.clone();
             if s.removed {
                 p.mode |= 0o1000; // SHM_DEST
                 p.key = IPC_PRIVATE;
@@ -534,7 +539,7 @@ static SEMS: Cur<SemSet> = Cur(|t| &t.sems);
 pub fn semget(key: u64, nsems: u64, flags: u64) -> SysResult {
     let key = key as i32;
     let mut t = SEMS.lock();
-    if let Some(id) = lookup_key(&t, key, flags, |s| s.perm)? {
+    if let Some(id) = lookup_key(&t, key, flags, |s| s.perm.clone())? {
         if nsems > t.get(id as u64).unwrap().vals.len() as u64 {
             return Err(SysError::Invalid);
         }
@@ -572,7 +577,7 @@ pub fn semop(id: u64, sops: u64, nsops: u64, timeout_ns: Option<u64>) -> SysResu
         .map(|c| (u16::from_le_bytes([c[0], c[1]]) as usize, i16::from_le_bytes([c[2], c[3]]), u16::from_le_bytes([c[4], c[5]])))
         .collect();
     let alter = ops.iter().any(|o| o.1 != 0);
-    let deadline = timeout_ns.map(|ns| crate::anonfd::now_tick().saturating_add(crate::anonfd::ns_to_ticks(ns)));
+    let deadline = timeout_ns.map(|ns| crate::anonfd::now_tick().saturating_add(crate::clock::ticks_for(ns)));
     let me = scheduler::current_tgid() as u32;
     loop {
         let seq = scheduler::poll_seq();
@@ -771,6 +776,7 @@ pub fn semctl(id: u64, num: u64, cmd: u64, arg: u64) -> SysResult {
                 return Err(SysError::Perm);
             }
             let w = s.wait_id;
+            crate::anonfd::forget(w);
             t.remove(id);
             drop(t);
             scheduler::wake_pipe_waiters(w); // 기다리던 쪽은 EIDRM을 받아요.
@@ -800,7 +806,7 @@ static MSGS: Cur<MsgQ> = Cur(|t| &t.msgs);
 pub fn msgget(key: u64, flags: u64) -> SysResult {
     let key = key as i32;
     let mut t = MSGS.lock();
-    if let Some(id) = lookup_key(&t, key, flags, |q| q.perm)? {
+    if let Some(id) = lookup_key(&t, key, flags, |q| q.perm.clone())? {
         return Ok(id as u64);
     }
     let (slot, seq) = t.reserve().ok_or(SysError::NoSpace)?;
@@ -839,7 +845,8 @@ pub fn msgsnd(id: u64, ptr: u64, size: u64, flags: u64) -> SysResult {
             if !q.perm.allows(2) {
                 return Err(SysError::Access);
             }
-            if q.bytes + size <= q.qbytes {
+            // (46단계) 빈 메시지도 자리를 차지하니 수에도 같은 한도를 둬요(리눅스와 같아요).
+            if q.bytes + size <= q.qbytes && (q.msgs.len() as u64) < q.qbytes {
                 q.bytes += size;
                 q.msgs.push_back((mtype, data));
                 q.stime = now_secs();

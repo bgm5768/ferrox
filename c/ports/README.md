@@ -18,7 +18,7 @@ OS 이미지를 만들 때 `build.rs`가 이 파일들을 넣어요.
 | `bin/git` | `/usr/bin/git`, `git-upload-pack`, `git-receive-pack`, `git-upload-archive`, `git-remote-http(s)` | git 2.43.0 (27단계). 45단계부터 https 도우미와 합쳐서, 그 이름으로 불리면 `lib/git-remote-curl.so`를 불러요 | 2.9 MB |
 | `bin/python3` | `/usr/bin/python3`, `python`, `python3.12` | CPython 3.12.3 (27단계, 확장 모듈 86개를 안에 넣음, libffi 3.4.6·SQLite 3.45.1·zlib 포함). 45단계부터 OpenSSL은 `lib/`의 것을 써요 | 10.4 MB |
 | `bin/coreutils` | `/usr/bin/coreutils`, 그리고 `ls`, `cp`, `sort`, `date`, `df`, `stat`, `timeout` 등 98개 이름의 심볼릭 링크 | GNU coreutils 9.7 (28단계, 프로그램 하나에 모두) | 1.4 MB |
-| `bin/python312.zip` | `/usr/lib/python312.zip` | CPython 3.12.3 표준 라이브러리 513개 모듈(.pyc, `src/pyzip.py`로 묶음) | 4.2 MB |
+| `bin/python312.zip` | `/usr/lib/python312.zip` | CPython 3.12.3 표준 라이브러리 511개 모듈(.pyc, `src/pyzip.py`로 묶음. venv와 ensurepip는 (46단계) `rootfs/usr/lib/python3.12/`에 진짜 파일로 있어요. venv는 CPython 것 그대로, 보안 수정 gh-124651 포함) | 4.2 MB |
 | `bin/openssl` | `/usr/bin/openssl` | OpenSSL 3.5.5의 `openssl` 명령 (31단계). 45단계부터 `lib/`의 libssl·libcrypto를 써요 | 1.0 MB |
 | `bin/lib/libcrypto.so.3`, `libssl.so.3` | `/usr/lib/` (핵심판은 `libs` 패키지로 `/disk/lib/`) | (45단계) OpenSSL 3.5.5. python3, openssl, curl, git이 한 벌을 나눠 써요 | 5.7 MB, 1.0 MB |
 | `bin/lib/libcurl.so.4`, `libz.so.1` | 같은 곳 | (45단계) libcurl 8.23.0(OpenSSL로), zlib 1.3.1 | 0.7 MB, 0.1 MB |
