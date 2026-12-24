@@ -192,6 +192,13 @@ class Machine:
         if m is None:
             return None
         time.sleep(0.2)  # 프롬프트 뒤에 늦게 오는 커널 메시지를 기다려요(다음 명령에 섞이지 않게).
+        if "kill " in command and re.search(r"(?<![&>])&(?![&>\d])", command):
+            # 방금 끝낸 백그라운드 작업이 이제야 정리되면 셸이 "[1]+  Terminated"와 프롬프트를 한 번 더 찍어요. 그 프롬프트를 다음 명령의 끝으로 잘못 보지 않게,
+            # 1초 동안 조용할 때까지(길어야 5초) 기다려요.
+            still, seen = time.time() + 5, -1
+            while seen != len(self.output()) and time.time() < still:
+                seen = len(self.output())
+                time.sleep(1)
         body = self.output()[body_start: body_start + m.start()].replace("\r", "")
         # (28단계) 프로세스가 끝날 때 나오는 커널 메시지가 줄 한가운데에 끼면("1[sched] #42 sh 정리...\n23") 그것만 빼요.
         body = re.sub(r"(?<=[^\n])\[(?:sched|proc|pty)\] [^\n]*\n", "", body)
