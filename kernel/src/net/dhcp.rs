@@ -127,6 +127,9 @@ fn send(stack: &mut Stack, kind: u8) {
 }
 
 /// 받은 DHCP 메시지 처리
+/// (44단계) 처음 받은 주소를 부팅 기록에 한 번 찍었는지
+static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub fn receive(stack: &mut Stack, m: &[u8]) {
     if m.len() < 240 || m[0] != 2 || be32(m, 4) != stack.dhcp.xid || m[28..34] != stack.mac || m[236..240] != MAGIC {
         return; // 남의 대화이거나 모양이 틀렸어요.
@@ -188,6 +191,12 @@ pub fn receive(stack: &mut Stack, m: &[u8]) {
                 IpFmt(stack.config.dns),
                 offer.lease_secs
             );
+            // (44단계) 부팅은 DHCP를 기다리지 않아요. 처음 주소를 받으면 예전에 부팅이 찍던 줄을 여기서 찍어요
+            // (자동 시험이 이 줄을 봐요).
+            if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                serial_println!("[ok] DHCP: {}/{} gateway {} dns {} ({})", IpFmt(stack.config.ip), IpFmt(stack.config.mask),
+                    IpFmt(stack.config.gateway), IpFmt(stack.config.dns), if super::uses_irq() { "interrupts" } else { "polling" });
+            }
             super::wake_users();
         }
         (State::Requesting, NAK) => {

@@ -1,0 +1,12 @@
+[package]
+# (44단계) 커널의 xz 풀기만 따로 둔 크레이트(외부 크레이트가 아니라 이 저장소 안의 코드예요).
+# 커널은 크기를 보려고 opt-level "s"로 빌드하는데, 풀기는 부팅 시간에 바로 걸려서 이 크레이트만 3으로 빌드해요
+# (kernel/Cargo.toml의 [profile.release.package.xz]).
+name = "xz"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+test = false
+bench = false

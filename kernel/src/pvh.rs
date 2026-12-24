@@ -238,6 +238,11 @@ static mut BOOT_INFO: core::mem::MaybeUninit<BootInfo> = core::mem::MaybeUninit:
 static mut CMDLINE: [u8; 512] = [0; 512];
 static CMDLINE_LEN: AtomicU64 = AtomicU64::new(0);
 
+/// (44단계) 명령줄에 이 낱말(`ferrox.selftest`)이나 `낱말=1`이 있는지. BIOS·UEFI(부트로더)로 켜면 명령줄이 없어서 늘 거짓이에요.
+pub fn cmdline_flag(flag: &str) -> bool {
+    cmdline().split_whitespace().any(|w| w == flag || w.strip_prefix(flag).and_then(|r| r.strip_prefix('=')).map(|v| v == "1" || v == "on" || v == "yes").unwrap_or(false))
+}
+
 pub fn cmdline() -> &'static str {
     let len = CMDLINE_LEN.load(Ordering::Relaxed) as usize;
     let bytes: &[u8; 512] = unsafe { &*(&raw const CMDLINE) };

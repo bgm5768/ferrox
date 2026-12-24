@@ -17,6 +17,8 @@ bench = false
 # 진짜 부트로더(BIOS/UEFI 프로그램)는 맨 위 폴더의 빌드 스크립트가 커널 파일과 묶어서 디스크 이미지로 만들어요.
 # 외부 크레이트는 여전히 이것 하나뿐이에요.
 bootloader_api = "0.11.17"
+# (44단계) 커널의 xz 풀기(이 저장소 안, kernel/xz). 속도 때문에 따로 빌드 설정을 줘요(아래).
+xz = { path = "xz" }
 
 # 이 폴더는 맨 위 폴더와 따로 빌드되는 독립된 프로젝트라고 cargo에게 알려요.
 [workspace]
@@ -42,4 +44,8 @@ strip = true
 # 표준 라이브러리 쪽(core, alloc, compiler_builtins의 memcpy 등)은 속도를 위해 3으로 둬요.
 # 커널까지 "s"로 하면 시스템 호출(dd bs=1)이 약 1.4배 느려졌는데, 이것만 3으로 두니 원래 빠르기로 돌아왔어요.
 [profile.release.package."*"]
+opt-level = 3
+
+# (44단계) xz 풀기는 부팅 때 램디스크 전체를 지나가요. "s"로 빌드하면 명령 수가 약 20% 많아서 3으로 둬요.
+[profile.release.package.xz]
 opt-level = 3
