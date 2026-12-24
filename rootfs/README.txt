@@ -368,11 +368,11 @@ boot. Try:
   python3 -c 'import zoneinfo; print(zoneinfo.ZoneInfo("Europe/Paris"))'
 
 New in stage 42: release files. The kernel can unpack an xz-compressed initrd
-by itself, the release kernel is 1.49 MB (only Hangul and Latin glyphs are
+by itself, the release kernel is 1.50 MB (only Hangul and Latin glyphs are
 inside; the full edition loads the complete font from
 /usr/share/consolefonts/unifont.bin at boot), and on the host
-python3 tools/mkdist.py writes the microVM files (kernel + initrd.xz, 2.55 MB
-for the core edition) and ISOs that boot with BIOS and UEFI (core 3.60 MB).
+python3 tools/mkdist.py writes the microVM files (kernel + initrd.xz, 2.57 MB
+for the core edition) and ISOs that boot with BIOS and UEFI (core 3.61 MB).
 Try:
   dmesg | grep -E 'unpacked xz|Console font'
   printf '\352\260\200 \344\270\200\n'   a Hangul syllable and a kanji; on the core

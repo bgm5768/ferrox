@@ -8,7 +8,7 @@ Claude Code에게 이렇게 시키면 돼요:
 
 ## 지금 어디까지 했나
 
-42단계(압축한 램디스크·release 커널·ISO)가 끝났어요. 기록은 [stages/stage-42.md](stages/stage-42.md)에 있어요. 커널이 xz로 압축한 램디스크를 스스로 풀고(`kernel/src/xz.rs`), 커널 안 글꼴은 한글·라틴만 남겼어요(전체판은 `/usr/share/consolefonts/unifont.bin`을 켤 때 읽어요). `python3 tools/mkdist.py`가 `target/dist/`에 release 커널(1.49 MB), xz 램디스크 두 가지, 핵심판·전체판 ISO(BIOS·UEFI), `SHA256SUMS`를 만들어요. microVM 핵심판은 커널과 램디스크를 합쳐 2.55 MB, 핵심판 ISO는 3.60 MB예요. `cargo run`과 시험은 기본이 압축하지 않은 램디스크와 debug 커널이고, `MYOS_INITRD_XZ=1`이면 xz 램디스크를 써요. ISO는 `cargo run -- iso`, `cargo run -- iso-uefi`로 켜요.
+42단계(압축한 램디스크·release 커널·ISO)가 끝났어요. 기록은 [stages/stage-42.md](stages/stage-42.md)에 있어요. 커널이 xz로 압축한 램디스크를 스스로 풀고(`kernel/src/xz.rs`), 커널 안 글꼴은 한글·라틴만 남겼어요(전체판은 `/usr/share/consolefonts/unifont.bin`을 켤 때 읽어요). `python3 tools/mkdist.py`가 `target/dist/`에 release 커널(1.50 MB), xz 램디스크 두 가지, 핵심판·전체판 ISO(BIOS·UEFI), `SHA256SUMS`를 만들어요. microVM 핵심판은 커널과 램디스크를 합쳐 2.57 MB, 핵심판 ISO는 3.61 MB예요. `cargo run`과 시험은 기본이 압축하지 않은 램디스크와 debug 커널이고, `MYOS_INITRD_XZ=1`이면 xz 램디스크를 써요. ISO는 `cargo run -- iso`, `cargo run -- iso-uefi`로 켜요.
 
 41단계(리눅스 기본: syslogd·klogd·crond·zoneinfo)까지의 기록은 [stages/stage-41.md](stages/stage-41.md)에 있어요.
 
