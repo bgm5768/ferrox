@@ -305,13 +305,17 @@ fn audit_before(number: u64, regs: &Registers) -> Option<crate::audit::Pending> 
     use core::fmt::Write;
     let (a, b, c, d, e) = (regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8);
     let path = |dirfd: i64, ptr: u64| -> Option<String> {
-        let p = lfs::path_at(dirfd, ptr).ok()?;
+        let p = match lfs::path_at(dirfd, ptr) {
+            // (43단계 점검) chroot 안에서 루트 밖 디렉터리 번호로 닿으려던 것도 적어요(결과는 EACCES).
+            Err(SysError::Access) => return lfs::outside_path(dirfd, ptr),
+            r => r.ok()?,
+        };
         (!audit_skip(&p)).then_some(p)
     };
     let fd_path = |fd: u64| -> Option<String> {
         // (43단계) 기록의 경로는 루트 안 기준이에요("root" 칸이 붙어요).
         let p = crate::procfs::describe_fd_view(&*syscall::file(fd).ok()?);
-        (p.starts_with('/') && !audit_skip(&p)).then_some(p)
+        (p.starts_with(['/', '(']) && !audit_skip(&p)).then_some(p)
     };
     let mut f = String::new();
     let ev = match number {
@@ -1764,6 +1768,9 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
         crate::policy::check_map_exec(path.as_deref())?;
     }
     let mut read_only = false;
+    // (45단계 점검) 다 붙일 때까지 열린 파일을 쥐고 있어요. 그 사이 다른 스레드가 닫고 지우면 아이노드 번호가 다른
+    // 파일에 다시 쓰여서, 남의 파일 내용이 붙을 수 있어요.
+    let _open;
     let file = if anonymous {
         None
     } else {
@@ -1774,7 +1781,7 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
         if !open.readable() {
             return Err(SysError::Access); // (48단계) O_WRONLY로는 못 붙여요(리눅스와 같아요).
         }
-        match open.handle.clone() {
+        let file = match open.handle.clone() {
             Handle::File { file, writable } => {
                 read_only = !writable;
                 if shared && prot & 2 != 0 {
@@ -1789,7 +1796,9 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
                 Some(file)
             }
             _ => return Err(SysError::NoDevice),
-        }
+        };
+        _open = open;
+        file
     };
     mmap_file_as(addr, len, prot, flags, file, offset, read_only)
 }
@@ -1867,23 +1876,18 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
         };
         let mut page = start;
         let mut added = 0;
+        if let Some(ino) = shm_ino {
+            // 파일 끝 뒤는 붙이지 않아요(건드리면 잘못된 접근).
+            return map_file_pages(l4, start, len, ino, offset, size, map_flags, true);
+        }
+        crate::shm::make_room((len / PAGE_SIZE) as usize);
         while page < start + len {
-            let file_at = offset + (page - start);
-            if file_at >= size {
-                break; // 파일 끝 뒤: 붙이지 않아요(건드리면 잘못된 접근).
-            }
-            let frame = match shm_ino {
-                Some(ino) => crate::shm::file_page(ino, file_at / PAGE_SIZE),
-                None => crate::shm::anon_page(),
-            };
-            let Some(frame) = frame else {
-                sys_munmap(start, len)?;
-                return Err(SysError::NoMemory);
+            let Some(frame) = crate::shm::anon_page() else {
+                return unmap_failed(start, len, added);
             };
             if memory::map(l4, page, frame, map_flags).is_err() {
                 memory::release_frame(frame);
-                sys_munmap(start, len)?;
-                return Err(SysError::NoMemory);
+                return unmap_failed(start, len, added);
             }
             added += 1;
             page += PAGE_SIZE;
@@ -1903,42 +1907,67 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
             if offset % PAGE_SIZE == 0 && page_flags != 0 {
                 let ro_flags = (page_flags & !memory::WRITABLE)
                     | if page_flags & memory::WRITABLE != 0 { memory::COPY_ON_WRITE } else { 0 };
-                while page < start + len {
-                    let file_at = offset + (page - start);
-                    if file_at >= size {
-                        break; // 파일 끝 뒤는 그대로(건드리면 0으로 찬 페이지가 생겨요).
-                    }
-                    let Some(frame) = crate::shm::file_page(ino, file_at / PAGE_SIZE) else {
-                        sys_munmap(start, len)?;
-                        return Err(SysError::NoMemory);
-                    };
-                    if memory::map(l4, page, frame, ro_flags).is_err() {
-                        memory::release_frame(frame);
-                        sys_munmap(start, len)?;
-                        return Err(SysError::NoMemory);
-                    }
-                    added += 1;
-                    PRIVATE_SHARED_PAGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    page += PAGE_SIZE;
-                }
-                scheduler::with_current(|t| t.user.as_ref().unwrap().mm().pages += added);
-                return Ok(start);
+                // 파일 끝 뒤는 그대로 둬요(건드리면 0으로 찬 페이지가 생겨요).
+                return map_file_pages(l4, start, len, ino, offset, size, ro_flags, false);
             }
         }
+        crate::shm::make_room((len / PAGE_SIZE) as usize);
         while page < start + len {
             let file_at = offset + (page - start);
             if page_flags == 0 || file_at >= size {
                 break; // (48단계) 여기부터는 붙일 것이 없어요.
             }
-            let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
+            let Some(frame) = memory::alloc_zeroed_frame() else {
+                return unmap_failed(start, len, added);
+            };
             let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
-            vfs::read(file, file_at as usize, buf)?;
-            memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
+            let read = vfs::read(file, file_at as usize, buf);
+            if read.is_err() || memory::map(l4, page, frame, page_flags).is_err() {
+                memory::free_frame(frame);
+                let _ = unmap_failed(start, len, added);
+                return Err(read.err().unwrap_or(SysError::NoMemory));
+            }
             added += 1;
             page += PAGE_SIZE;
         }
         scheduler::with_current(|t| t.user.as_ref().unwrap().mm().pages += added);
     }
+    Ok(start)
+}
+
+/// (45단계 점검) mmap이 도중에 실패했어요: 붙인 만큼(added)을 이 프로세스 몫에 적은 뒤에 모두 떼요.
+/// 안 적고 떼면 페이지 수(/proc의 RSS, OOM 점수)가 실제보다 적게 남아요.
+fn unmap_failed(start: u64, len: u64, added: usize) -> SysResult {
+    scheduler::with_current(|t| t.user.as_ref().unwrap().mm().pages += added);
+    sys_munmap(start, len)?;
+    Err(SysError::NoMemory)
+}
+
+/// (45단계) 램디스크 파일 ino의 페이지를 복사하지 않고 그대로 붙여요(shm.rs의 표). shared: MAP_SHARED인가요.
+fn map_file_pages(l4: u64, start: u64, len: u64, ino: usize, offset: u64, size: u64, flags: u64, shared: bool) -> SysResult {
+    let total = (len / PAGE_SIZE).min(size.saturating_sub(offset).div_ceil(PAGE_SIZE)) as usize;
+    crate::shm::make_room(total);
+    let mut frames = Vec::with_capacity(64);
+    let mut added = 0usize;
+    while added < total {
+        let got_all = crate::shm::file_pages(ino, offset / PAGE_SIZE + added as u64, total - added, shared, &mut frames);
+        for (i, &frame) in frames.iter().enumerate() {
+            if memory::map(l4, start + added as u64 * PAGE_SIZE, frame, flags).is_err() {
+                for &f in &frames[i..] {
+                    memory::release_frame(f);
+                }
+                return unmap_failed(start, len, added);
+            }
+            added += 1;
+        }
+        if !got_all {
+            return unmap_failed(start, len, added);
+        }
+    }
+    if !shared {
+        PRIVATE_SHARED_PAGES.fetch_add(added as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+    scheduler::with_current(|t| t.user.as_ref().unwrap().mm().pages += added);
     Ok(start)
 }
 

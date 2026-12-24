@@ -122,6 +122,8 @@ pub mod rank {
     pub const KSTACK: u8 = 60;
     /// (27단계) MAP_SHARED 파일 페이지 표. 램디스크 락 안에서 잡고, 이 안에서 fork 나눔 표(SHARED)를 잡아요.
     pub const SHM: u8 = 61;
+    /// (45단계 점검) shm.rs가 표를 어디까지 훑었는지. 램디스크 락 안, 표 락 밖에서 잡아요.
+    pub const SHM_CURSOR: u8 = 60;
     pub const SHARED: u8 = 62;
     /// (40단계) 64 → 95: 커널 힙이 모자라면 힙 락을 쥔 채 프레임을 받아 늘려요. 그래서 힙보다 안쪽이에요.
     /// 프레임 락 안에서는 다른 락도, 힙도 잡지 않아요.

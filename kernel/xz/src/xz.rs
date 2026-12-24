@@ -6,7 +6,7 @@
 //! 할 수 있는 것
 //!   - 스트림 머리·꼬리, 블록 여러 개, 스트림 여러 개를 이어 붙인 것, 스트림 사이의 0 채움
 //!   - 필터는 LZMA2 하나만(BCJ, delta 같은 다른 필터가 있으면 오류)
-//!   - 검사값: 없음, CRC32, CRC64(맞는지 확인해요). SHA-256은 확인하지 않고 건너뛰어요.
+//!   - 검사값: CRC32, CRC64(맞는지 확인해요). 없거나 SHA-256이면 확인할 수 없어서 거절해요.
 //!
 //! 풀린 크기는 파일 끝의 목차(index)에 적혀 있어요. 그래서 먼저 크기를 읽어 버퍼를 딱 그만큼 잡고,
 //! 그 버퍼에 바로 풀어요. LZMA는 "앞에서 n바이트 전의 것을 m바이트 복사"로 압축하는데, 그 앞 내용(사전, 창)이
@@ -267,9 +267,12 @@ pub fn decompress(data: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
         return Err("xz: output buffer has the wrong size");
     }
     let mut pos = 0;
+    // (44단계 점검) 확률표와 입력 칸(150 KiB)은 한 번만 잡아 모든 블록이 같이 써요. 블록마다 잡으면 아주 작은
+    // 블록이 많은 파일에서 푸는 시간보다 0으로 채우는 시간이 훨씬 길었어요. 블록은 언제나 새로 시작(reset)해요.
+    let mut lz = Lzma::new();
     for i in (0..n).rev() {
         let (s, e) = bounds[i];
-        pos = decode_stream(&data[s..e], out, pos)?;
+        pos = decode_stream(&data[s..e], out, pos, &mut lz)?;
     }
     if pos != out.len() {
         return Err("xz: size differs from the index");
@@ -278,7 +281,7 @@ pub fn decompress(data: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
 }
 
 /// 스트림 하나(머리부터 꼬리까지)를 out[pos..]에 풀어요. 새 pos를 돌려줘요.
-fn decode_stream(d: &[u8], out: &mut [u8], mut pos: usize) -> Result<usize, &'static str> {
+fn decode_stream(d: &[u8], out: &mut [u8], mut pos: usize, lz: &mut Lzma) -> Result<usize, &'static str> {
     let check = stream_header(d)?;
     // (42단계 점검) 검사값이 없거나 확인할 수 없는 종류(SHA-256 등)는 받지 않아요. 망가진 내용을 그대로 받게 되니까요.
     if check != 1 && check != 4 {
@@ -332,7 +335,7 @@ fn decode_stream(d: &[u8], out: &mut [u8], mut pos: usize) -> Result<usize, &'st
         let data_start = at + header_len;
         let body = d.get(data_start..index_start).ok_or("xz: truncated")?;
         let block_start = pos;
-        let used = lzma2(body, out, &mut pos)?;
+        let used = lzma2(body, out, &mut pos, lz)?;
         if let Some(c) = csize_hdr {
             if c != used as u64 {
                 return Err("xz: compressed size differs from the block header");
@@ -365,7 +368,7 @@ fn decode_stream(d: &[u8], out: &mut [u8], mut pos: usize) -> Result<usize, &'st
                     return Err("xz: CRC64 mismatch");
                 }
             }
-            _ => {} // 없음, SHA-256과 나머지는 확인하지 않아요
+            _ => {} // 위에서 이미 거절했어요
         }
         let unpadded = (header_len + used + csize) as u64;
         let size = (pos - block_start) as u64;
@@ -396,9 +399,8 @@ fn decode_stream(d: &[u8], out: &mut [u8], mut pos: usize) -> Result<usize, &'st
 // ---------------------------------------------------------------------------
 
 /// LZMA2 데이터를 out[*pos..]에 풀어요. 읽은 입력 바이트 수를 돌려줘요.
-fn lzma2(d: &[u8], out: &mut [u8], pos: &mut usize) -> Result<usize, &'static str> {
+fn lzma2(d: &[u8], out: &mut [u8], pos: &mut usize, lz: &mut Lzma) -> Result<usize, &'static str> {
     let mut at = 0;
-    let mut lz = Lzma::new();
     let mut dict_start = *pos;
     let mut first = true;
     let mut need_props = true;

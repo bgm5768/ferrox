@@ -26,7 +26,17 @@ fn main(args: &str) -> i64 {
         return 2;
     }
     let server = if server.is_empty() {
-        match ulib::net_info() {
+        let mut info = ulib::net_info();
+        // (44단계 점검) 부팅 직후라 DHCP가 아직 답을 기다리는 중이면(상태 1, 2) DNS 서버를 알게 될 때까지 기다려요.
+        // DHCP는 길어야 16초쯤이면 포기해요.
+        for _ in 0..170 {
+            if !matches!(&info, Ok(i) if i.dns == 0 && matches!(i.dhcp_state, 1 | 2)) {
+                break;
+            }
+            ulib::sleep_ms(100);
+            info = ulib::net_info();
+        }
+        match info {
             Ok(info) if info.dns != 0 => Ipv4::from_u32(info.dns),
             _ => {
                 println!("nslookup: no DNS server known. give one: nslookup NAME SERVER");

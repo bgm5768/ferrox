@@ -290,7 +290,7 @@ fn tsc_from_rtc_seconds() -> Option<u64> {
     Some((rdtsc() - start) / 1_000_000)
 }
 
-fn measure_tsc() -> Option<(u64, usize)> {
+pub fn measure_tsc() -> Option<(u64, usize)> {
     if let Some(r) = tsc_from_kvm() {
         return Some(r);
     }

@@ -571,6 +571,7 @@ fn load_interp(l4: u64, main: &mut Elf, path: &str) -> Result<(), SysError> {
     crate::policy::check_exec(&interp, None)?;
     let data = match vfs::read_all(&interp) {
         Ok(d) => d,
+        Err(SysError::NoMemory) => return Err(SysError::NoMemory),
         Err(e) => {
             // 화면과 시리얼 둘 다에 알려요(셸의 "not found"만으로는 무엇이 없는지 알 수 없으니까요).
             let text = alloc::format!("{}: dynamically linked, but its loader {} is missing\n", path, interp);

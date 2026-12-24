@@ -219,6 +219,7 @@ fn find(addr: &Addr) -> Result<Arc<Unix>, SysError> {
     let key = match addr {
         Addr::Unnamed => return Err(SysError::Invalid),
         Addr::Path(p) => {
+            let p = &crate::linuxfs::path_from(crate::linuxfs::AT_FDCWD, p)?; // (43단계 점검) 상대 경로는 지금 디렉터리에서
             // (38단계) 정책: 소켓 이름에 닿으려면 그 경로에 쓰기가 돼야 해요(리눅스도 소켓 파일의 w 권한을 봐요).
             crate::policy::check_path(p, true, crate::policy::Access::Write)?;
             path_key(p)?
@@ -306,7 +307,8 @@ pub fn bind(u: &Arc<Unix>, addr: u64, len: u64) -> SysResult {
             (key, name)
         }
         Addr::Path(p) => {
-            let id = crate::vfs::mksock(&p, 0o777)?;
+            // (43단계 점검) 상대 경로는 지금 디렉터리에서 풀어요(전에는 늘 "/"에서 풀었어요). 이름은 준 그대로 기억해요.
+            let id = crate::vfs::mksock(&crate::linuxfs::path_from(crate::linuxfs::AT_FDCWD, &p)?, 0o777)?;
             let mut key = Vec::from(&b"P"[..]);
             key.extend_from_slice(&crate::linuxfs::fifo_key(id).to_le_bytes());
             let mut name = Vec::from(p.as_bytes());
@@ -316,7 +318,9 @@ pub fn bind(u: &Arc<Unix>, addr: u64, len: u64) -> SysResult {
     };
     {
         let mut names = NAMES.lock();
-        if names.get(&key).is_some_and(|w| w.strong_count() > 0) {
+        // (43단계 점검) 경로 이름은 방금 새로 만든 아이노드예요. 장부에 같은 번호가 있으면 이미 지운 옛 소켓 파일의
+        // 번호가 다시 쓰인 것이라 덮어써요(옛 소켓은 close에서 자기 것인지 보고 지워요).
+        if key[0] == b'A' && names.get(&key).is_some_and(|w| w.strong_count() > 0) {
             return Err(SysError::AddrInUse);
         }
         names.insert(key.clone(), Arc::downgrade(u));

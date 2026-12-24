@@ -692,6 +692,28 @@ impl FileSystem {
         Ok(bytes.len())
     }
 
+    /// (45단계 점검) shm.rs가 표의 페이지를 버리기 전에: 그 내용이 파일과 다르면 옮겨 적어요. 파일 끝 뒤는 버려요.
+    /// 시각은 안 바꿔요. 옮겨 적을 메모리가 없으면 false.
+    pub fn settle(&mut self, ino: usize, offset: usize, page: &[u8]) -> bool {
+        let Ok(n) = self.inode_mut(ino) else { return true };
+        let Kind::File(data) = &mut n.kind else { return true };
+        let len = data.len();
+        let end = len.min(offset + page.len());
+        if offset >= end || data[offset..end] == page[..end - offset] {
+            return true;
+        }
+        let was_static = matches!(data, FileData::Static(_));
+        if was_static && len as u64 + RAM_MARGIN > crate::allocator::available() {
+            return false;
+        }
+        let Ok(d) = data.make_mut(0) else { return false };
+        d[offset..end].copy_from_slice(&page[..end - offset]);
+        if was_static {
+            self.static_bytes -= len;
+        }
+        true
+    }
+
     /// 파일 길이를 len으로(줄이거나 0으로 늘리기).
     pub fn set_size(&mut self, ino: usize, len: usize) -> Result<(), SysError> {
         let total = self.total;

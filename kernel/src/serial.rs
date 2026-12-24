@@ -86,6 +86,16 @@ pub fn _print(args: fmt::Arguments) {
     SERIAL.lock().write_fmt(args).unwrap();
 }
 
+/// (44단계 점검) 진행 메시지: ferrox.quiet=1이면 커널 기록에만 남기고 시리얼에는 내지 않아요.
+#[doc(hidden)]
+pub fn _print_progress(args: fmt::Arguments) {
+    if QUIET.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::klog::push_fmt(args);
+    } else {
+        _print(args);
+    }
+}
+
 #[macro_export]
 macro_rules! serial_println {
     () => ($crate::serial::_print(format_args!("\n")));
@@ -101,7 +111,8 @@ pub struct LogLimit {
     dropped: core::sync::atomic::AtomicU32,
 }
 
-/// (44단계) 진행 메시지를 끌지(명령줄 ferrox.quiet=1)
+/// (44단계) 진행 메시지를 끌지(명령줄 ferrox.quiet=1). 끄면 진행 메시지([proc], [sched] ...)를 시리얼에 내지 않아요.
+/// (44단계 점검) 커널 기록(dmesg, /var/log/messages)에는 그대로 남아요. 오류, 패닉, 정책이 막은 일은 끄지 않아요.
 pub static QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// 한 곳(메시지 종류)에서 1초에 내보내는 최대 줄 수
@@ -115,17 +126,13 @@ impl LogLimit {
 
     pub fn allow(&self) -> bool {
         use core::sync::atomic::Ordering::Relaxed;
-        // (44단계) 명령줄 ferrox.quiet=1이면 진행 메시지([proc], [sched] ...)를 시리얼에 내지 않아요.
-        if QUIET.load(Relaxed) {
-            return false;
-        }
         let now = crate::interrupts::TICKS.load(Relaxed) / crate::pic::TIMER_HZ as u64;
         let seen = self.second.load(Relaxed);
         if seen != now && self.second.compare_exchange(seen, now, Relaxed, Relaxed).is_ok() {
             self.count.store(0, Relaxed);
             let dropped = self.dropped.swap(0, Relaxed);
             if dropped > 0 {
-                _print(format_args!("[klog] (같은 종류 메시지 {}줄 생략)\n", dropped));
+                _print_progress(format_args!("[klog] (같은 종류 메시지 {}줄 생략)\n", dropped));
             }
         }
         if self.count.fetch_add(1, Relaxed) < LOG_LINES_PER_SECOND {
@@ -137,9 +144,20 @@ impl LogLimit {
     }
 }
 
-/// serial_println과 같은데, 이 자리에서 1초에 LOG_LINES_PER_SECOND줄까지만 내보내요.
+/// serial_println과 같은데, 이 자리에서 1초에 LOG_LINES_PER_SECOND줄까지만 내보내요(진행 메시지용).
 #[macro_export]
 macro_rules! serial_println_limited {
+    ($($arg:tt)*) => {{
+        static LIMIT: $crate::serial::LogLimit = $crate::serial::LogLimit::new();
+        if LIMIT.allow() {
+            $crate::serial::_print_progress(format_args!("{}\n", format_args!($($arg)*)));
+        }
+    }};
+}
+
+/// (44단계 점검) serial_println_limited와 같은데 ferrox.quiet=1이어도 내보내요(막은 일, 오류).
+#[macro_export]
+macro_rules! serial_warn_limited {
     ($($arg:tt)*) => {{
         static LIMIT: $crate::serial::LogLimit = $crate::serial::LogLimit::new();
         if LIMIT.allow() {

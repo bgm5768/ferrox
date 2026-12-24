@@ -594,6 +594,7 @@ extern "C" fn timer_handler(regs: &mut crate::syscall::Registers) {
 /// 여기서는 이 CPU에서 도는 태스크의 시간 조각만 세요.
 extern "C" fn lapic_timer_handler(regs: &mut crate::syscall::Registers) {
     crate::apic::eoi();
+    crate::clock::tick_elsewhere();
     // (15단계) 큰 커널 잠금 없이: 스케줄러는 자기 락이 있어요.
     scheduler::on_cpu_tick();
     crate::signal::deliver(regs, None);

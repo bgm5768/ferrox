@@ -1,4 +1,4 @@
-Welcome to Ferrox stage 42!
+Welcome to Ferrox stage 45!
 
 This file lives in a RAM disk. It was packed into an initrd file at build
 time (rootfs/README.txt). The bootloader loaded that file into memory next
@@ -377,6 +377,19 @@ Try:
   dmesg | grep -E 'unpacked xz|Console font'
   printf '\352\260\200 \344\270\200\n'   a Hangul syllable and a kanji; on the core
                                        edition the kanji shows as U+FFFD
+
+New in stages 43 to 45. 43: chroot(2) and flock(2) are real now. Inside a new
+root ".." stops at "/", links and /proc entries that lead outside are refused,
+and mount and the sandbox policy are not available. 44: booting is faster; the
+login prompt no longer waits for DHCP, and a program that uses the network
+before the address arrives waits for it by itself. 45: python3, openssl, curl
+and git share one copy of OpenSSL, libcurl and zlib in /usr/lib (package "libs"
+on the core edition), and programs that map the same file share its memory.
+Try:
+  mkdir -p /tmp/r/bin && cp /bin/busybox /tmp/r/bin/sh
+  chroot /tmp/r /bin/sh -c 'cd ../..; pwd; echo /*'
+  flock /tmp/lock sleep 5 & flock -n /tmp/lock echo hi || echo busy
+  ldd /usr/bin/curl; grep -E 'Mapped|SReclaimable' /proc/meminfo
 
 Network things to try:
   ifconfig                   address and packet counters (ip addr also works)

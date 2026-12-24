@@ -272,13 +272,50 @@ static TICK_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 static TICK_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static LAST_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// (19단계) 타이머 틱마다: 틱 수를 늘리고 그때의 TSC를 함께 적어요.
-pub fn tick() -> u64 {
+/// (44단계 점검) 합쳐진 틱을 메우는 셈(pitcal.rs)
+static TICK_DEBT: crate::lock::IrqLock<crate::pitcal::TickDebt> = crate::lock::IrqLock::new(crate::pitcal::TickDebt::NEW);
+/// 부팅 때 TSC 빠르기를 깨끗하게 못 쟀으면 false. 그러면 틱을 그대로 하나씩 세요.
+pub static TSC_TRUSTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// 한 틱의 TSC. 모르거나 못 믿으면 0
+fn tick_period() -> u64 {
+    let per_us = if TSC_TRUSTED.load(Ordering::Relaxed) { crate::net::tsc_per_us() } else { 0 };
+    if per_us <= 1 { 0 } else { per_us * (1_000_000 / crate::pic::TIMER_HZ as u64) }
+}
+
+/// 틱을 n개 보내요. TICK_DEBT를 쥐고 불러요.
+fn advance(n: u64, now: u64) -> u64 {
     TICK_SEQ.fetch_add(1, Ordering::AcqRel);
-    let ticks = crate::interrupts::TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    TICK_TSC.store(rdtsc(), Ordering::Relaxed);
+    let ticks = crate::interrupts::TICKS.fetch_add(n, Ordering::Relaxed) + n;
+    TICK_TSC.store(now, Ordering::Relaxed);
     TICK_SEQ.fetch_add(1, Ordering::AcqRel);
     ticks
+}
+
+/// (19단계) 0번 CPU의 타이머 틱마다: 틱 수를 늘리고 그때의 TSC를 함께 적어요. (44단계 점검) 합쳐진 틱은 TSC로 알아채고 함께 세요.
+pub fn tick() -> u64 {
+    let mut debt = TICK_DEBT.lock();
+    let now = rdtsc();
+    let last = TICK_TSC.load(Ordering::Relaxed);
+    let n = if last == 0 { 1 } else { debt.count(now.saturating_sub(last), tick_period()) };
+    advance(n, now)
+}
+
+/// (44단계 점검) 다른 CPU의 타이머 틱마다: 0번 CPU가 인터럽트를 못 받고 있으면(큰 디스크 쓰기, 잠금 기다리기) 대신 시계를 보내요.
+/// 안 그러면 그사이 시각이 멈춰 있다가 한꺼번에 뛰어서, 그때 막 시작한 기다리기가 바로 시간 초과가 돼요.
+pub fn tick_elsewhere() {
+    let period = tick_period();
+    let last = TICK_TSC.load(Ordering::Relaxed);
+    if period == 0 || last == 0 || rdtsc().saturating_sub(last) < 2 * period {
+        return;
+    }
+    // 못 잡으면 다른 CPU가 하고 있는 거예요.
+    let Some(mut debt) = TICK_DEBT.try_lock() else { return };
+    let now = rdtsc();
+    let n = debt.lend(now.saturating_sub(TICK_TSC.load(Ordering::Relaxed)), period);
+    if n > 0 {
+        advance(n, now);
+    }
 }
 
 /// 지금 시각(유닉스 시간, 나노초)

@@ -1,6 +1,6 @@
 # CPython 3.12.3 + pip 24.0. python3는 자기 자리(/disk/bin)의 한 단계 위(/disk)에서 lib/python312.zip을 찾아요.
 name: python
-version: 3.12.3
+version: 3.12.3.1
 description: Python 3.12 with its standard library and pip
 depends: ca-certs, libs
 file: bin/python3 <- ../../c/ports/bin/python3

@@ -186,7 +186,7 @@ fn deny(layers: &Layers, who: &Policy, op: &str, what: &str) -> SysError {
     DENIED.fetch_add(1, Ordering::Relaxed);
     let _ = layers;
     crate::audit::deny(op, what, &who.name, who.id);
-    crate::serial_println_limited!("[policy] 정책 {}(세션 {})이 막았어요: {} {}", who.name, who.id, op, what);
+    crate::serial_warn_limited!("[policy] 정책 {}(세션 {})이 막았어요: {} {}", who.name, who.id, op, what);
     SysError::Access
 }
 

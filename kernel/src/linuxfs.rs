@@ -49,7 +49,11 @@ pub fn path_at(dirfd: i64, ptr: u64) -> Result<String, SysError> {
     if raw.is_empty() {
         return Err(SysError::NotFound);
     }
-    let path = core::str::from_utf8(&raw).map_err(|_| SysError::NotFound)?;
+    path_from(dirfd, core::str::from_utf8(&raw).map_err(|_| SysError::NotFound)?)
+}
+
+/// path_at의 몸통(경로 글을 이미 가져왔을 때: AF_UNIX 주소처럼)
+pub fn path_from(dirfd: i64, path: &str) -> Result<String, SysError> {
     let base = base_dir(dirfd, path)?;
     let mut full = physical(&base, path);
     // 끝의 /는 "디렉터리여야 해요"라는 뜻이라 남겨 둬요(vfs::walk가 봐요).
@@ -95,6 +99,26 @@ fn base_dir(dirfd: i64, path: &str) -> Result<String, SysError> {
         Handle::Dir { path, .. } => vfs::view_path(path).ok_or(SysError::Access),
         _ => Err(SysError::NotDir),
     }
+}
+
+/// (43단계 점검) 감사 기록용: base_dir가 막은(루트 밖 디렉터리 번호) 경로를 "(unreachable)/진짜/경로"로 적어요.
+pub fn outside_path(dirfd: i64, ptr: u64) -> Option<String> {
+    let raw = c_string(ptr, 4096).ok()?;
+    let f = syscall::file(dirfd as u64).ok()?;
+    match &f.handle {
+        Handle::Dir { path, .. } => Some(alloc::format!("(unreachable){}/{}", path.trim_end_matches('/'), String::from_utf8_lossy(&raw))),
+        _ => None,
+    }
+}
+
+/// 열린 파일이 기억할 진짜 경로. (43단계 점검) chroot 안에서 열었으면 심볼릭 링크를 먼저 풀어요. 루트 안의 절대 경로
+/// 링크는 진짜 루트에서 풀면 다른 파일이라서, 나중에 밖에서 이 경로를 다시 쓰면(fexecve, inotify) 엉뚱한 파일이 돼요.
+fn remembered(path: &str) -> String {
+    let c = vfs::cred();
+    if c.root.is_none() {
+        return String::from(path);
+    }
+    vfs::real_path_as(&vfs::canonical(path).unwrap_or_else(|_| String::from(path)), &c)
 }
 
 /// 경로가 비어 있고 AT_EMPTY_PATH면 dirfd 자체를 가리켜요(fstatat(fd, "", ..)).
@@ -339,19 +363,23 @@ fn may_borrow(pid: u64) -> Result<(), SysError> {
 
 /// (42단계) /proc/<pid>/fd/<n> 링크가 보통 파일을 가리키면 그 파일. 다른 것(폴더, 파이프, 장치)이면 None이고,
 /// 그때는 링크의 글자(경로)를 따라가요.
-pub(crate) fn fd_link_file(pid: u64, fd: usize) -> Result<Option<FileId>, SysError> {
+/// (43단계) 열린 파일은 진짜 경로를 기억해요. c의 루트 밖에 있는 파일이면 경로로는 닿을 수 없어요(EACCES).
+pub(crate) fn fd_link_file(pid: u64, fd: usize, c: &vfs::Cred) -> Result<Option<FileId>, SysError> {
     may_borrow(pid)?;
     let open = borrow_fd(pid, fd).ok_or(SysError::NotFound)?;
     let Handle::File { file, .. } = &open.handle else { return Ok(None) };
+    if !open.path.is_empty() && vfs::view_path_as(&open.path, c).is_none() {
+        return Err(SysError::Access);
+    }
     if open.path_only() || (crate::policy::active() && !still_at(&open.path, *file)) {
         return Ok(None); // 정책은 경로로 검사하니, 경로와 파일이 어긋나면 바로 가지 않아요.
     }
     Ok(Some(*file))
 }
 
-/// 그 경로에 아직 그 파일이 있나요?
-fn still_at(path: &str, file: FileId) -> bool {
-    !path.starts_with("/proc/") && vfs::walk(path, true).is_ok_and(|w| w.id == file)
+/// 그 (진짜) 경로에 아직 그 파일이 있나요?
+fn still_at(real: &str, file: FileId) -> bool {
+    vfs::view_path(real).is_some_and(|p| !p.starts_with("/proc/") && vfs::walk(&p, true).is_ok_and(|w| w.id == file))
 }
 
 pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
@@ -371,7 +399,8 @@ pub(crate) fn open_abs(path: String, flags: u64, mode: u64) -> SysResult {
         let open = borrow_fd(pid, fd).ok_or(SysError::NotFound)?;
         // (48단계) O_PATH 번호는 내용을 볼 권한을 아직 안 물었어요. 그 경로를 처음부터 다시 열어요.
         if open.path_only() {
-            let p = open.path.clone();
+            // (43단계 점검) 기억한 것은 진짜 경로라 루트 안 경로로 바꿔서 풀어요. 루트 밖이면 열지 않아요.
+            let p = vfs::view_path(&open.path).ok_or(SysError::Access)?;
             drop(open);
             let magic = vfs::walk(&p, false).is_ok_and(|w| matches!(w.id, FileId::Proc(q) if crate::procfs::fd_target(q).is_some()));
             return if magic || p.is_empty() { Err(SysError::Loop) } else { open_abs(p, flags, mode) };
@@ -380,9 +409,12 @@ pub(crate) fn open_abs(path: String, flags: u64, mode: u64) -> SysResult {
             let file = *file;
             let kind = vfs::meta(file)?.mode & S_IFMT;
             // 정책 안에서는 경로로 검사하니, 열 때의 경로에 아직 그 파일이 있을 때만 새로 열어요.
+            // (43단계) 루트 밖에서 받아 온 번호(chroot 전에 연 표준 입력 등)는 새로 열 경로가 없으니 전처럼 나눠 가져요.
             if (kind == S_IFREG || kind == S_IFDIR) && (!crate::policy::active() || still_at(&open.path, file)) {
-                // open을 끝까지 쥐고 있어서, 지운 파일도 여는 동안 사라지지 않아요.
-                return open_file(open.path.clone(), Some(file), flags, mode);
+                if let Some(p) = vfs::view_path(&open.path) {
+                    // open을 끝까지 쥐고 있어서, 지운 파일도 여는 동안 사라지지 않아요.
+                    return open_file(p, Some(file), flags, mode);
+                }
             }
         }
         let fd = syscall::alloc_fd(open)?;
@@ -441,7 +473,7 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
     if flags & O_PATH != 0 {
         // (43단계) 진짜 경로로 기억해요.
         let h = if m.is_dir() { Handle::Dir { file, path: vfs::real_path(&vfs::canonical(&path)?) } } else { Handle::File { file, writable: false } };
-        let open = OpenFile::with_path(h, 0, vfs::real_path(&path));
+        let open = OpenFile::with_path(h, 0, remembered(&path));
         // (48단계) 권한도 정책도 안 물었으니, 이 번호로는 읽지 못하게 적어 둬요.
         open.flags.store(crate::task::O_PATH, Ordering::Relaxed);
         let fd = syscall::alloc_fd(open)?;
@@ -499,7 +531,7 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
             Handle::File { file, writable }
         }
     };
-    let open = OpenFile::with_path(handle, 0, vfs::real_path(&path));
+    let open = OpenFile::with_path(handle, 0, remembered(&path));
     let mut fl = 0u32;
     if !readable {
         fl |= crate::task::O_WRONLY; // (48단계) 쓰기만 물었으니 읽지 못해요.
@@ -620,7 +652,8 @@ pub fn sys_chroot(ptr: u64) -> SysResult {
         return Err(SysError::Access);
     }
     let real = vfs::real_path_as(&vfs::canonical(&p)?, &c);
-    let root = Some(alloc::sync::Arc::new(vfs::Chroot { id, path: real.clone() }));
+    // (43단계 점검) 진짜 루트에서 chroot("/")는 바꾸는 게 없어요. 표시를 남기지 않아야 그 뒤에도 mount와 정책이 돼요.
+    let root = if real == "/" { None } else { Some(alloc::sync::Arc::new(vfs::Chroot::new(id, real.clone()))) };
     scheduler::with_group(|t| {
         t.cred.root = root.clone();
         t.cwd = real.clone(); // 진짜 경로(새 루트의 "/")

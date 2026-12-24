@@ -314,6 +314,8 @@ fn inotify_add_watch(fd: u64, path: u64, mask: u64) -> SysResult {
     if mask & IN_ONLYDIR != 0 && !m.is_dir() {
         return Err(SysError::NotDir);
     }
+    // (43단계 점검) 정책 안에서도요: 지켜보면 그 디렉터리의 이름들이 보이니까 읽기로 쳐요.
+    crate::policy::check_path(&path, mask & IN_DONT_FOLLOW == 0, crate::policy::Access::Read)?;
     // 지켜보려면 읽을 수 있어야 해요.
     if !vfs::permitted(&m, &vfs::cred(), 4) {
         return Err(SysError::Access);

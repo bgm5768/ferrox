@@ -514,13 +514,17 @@ pub fn sys_bind(fd: u64, addr: u64, len: u64) -> SysResult {
     if family == AF_UNSPEC {
         return Err(SysError::AfNoSupport);
     }
-    if !wire::is_unspecified(&ip) && !net::is_local_addr(&ip) {
-        return Err(SysError::AddrNotAvail);
-    }
     // (38단계) 정책: 정한 포트에 묶으려면 listen 규칙이 있어야 해요(포트 0은 언제나 돼요).
     if port != 0 {
         let proto = if sock.kind() == Kind::Dgram { crate::policy::Proto::Udp } else { crate::policy::Proto::Tcp };
         crate::policy::check_listen(proto, port)?;
+    }
+    if !wire::is_unspecified(&ip) {
+        // (44단계 점검) DHCP로 받을 내 주소에 묶는 서버일 수 있어요. 첫 주소가 정해진 뒤에 봐요(정책 검사가 먼저예요).
+        net::wait_first_address(&ip, 0)?;
+        if !net::is_local_addr(&ip) {
+            return Err(SysError::AddrNotAvail);
+        }
     }
     let mut i = sock.inner.lock();
     let fam = i.fam;
@@ -645,6 +649,8 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
             return Err(SysError::Invalid);
         }
         check_dst(fam, &fix_dst(ip))?;
+        // (44단계 점검) 뒤이은 getsockname이 내 주소를 말할 수 있게(프로그램들이 "내 IP"를 이렇게 알아내요)
+        net::wait_first_address(&fix_dst(ip), 0)?;
         ensure_udp(&sock)?;
         sock.inner.lock().peer = Some((fix_dst(ip), port));
         return Ok(0);
@@ -655,6 +661,15 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
     check_dst(fam, &fix_dst(ip))?;
     // (38단계) 정책: 이 주소와 포트에 TCP로 접속해도 되나요?
     crate::policy::check_connect(crate::policy::Proto::Tcp, &fix_dst(ip), port)?;
+    let mut timeout = sock.inner.lock().sndtimeo;
+    if port != 0 && net::needs_first_address(&fix_dst(ip)) {
+        // (44단계 점검) 부팅 직후: 첫 DHCP가 끝나기를 기다려요. 기다린 만큼 SO_SNDTIMEO에서 빼요.
+        let start = net::now_ticks();
+        net::wait_first_address(&fix_dst(ip), timeout)?;
+        if timeout != 0 {
+            timeout = timeout.saturating_sub(net::now_ticks() - start).max(1);
+        }
+    }
     let conn = {
         let mut i = sock.inner.lock();
         if i.listener.is_some() {
@@ -684,7 +699,6 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
     if nonblock {
         return Err(SysError::InProgress);
     }
-    let timeout = sock.inner.lock().sndtimeo;
     let timeout = if timeout == 0 { CONNECT_TIMEOUT_TICKS } else { timeout };
     match twait(false, timeout, conn.id, || tcp::connect_result(&conn)) {
         Ok(()) => {
@@ -706,6 +720,18 @@ pub fn sys_connect(fd: u64, addr: u64, len: u64) -> SysResult {
             Err(if e == SysError::Again { SysError::TimedOut } else { e })
         }
     }
+}
+
+/// (44단계 점검) 데이터그램을 보내기 전에: 첫 DHCP가 아직이면 끝나기를 기다려요(net::wait_first_address).
+/// bytes는 사용자 메모리를 빌린 것일 수 있고 자는 동안 바뀔 수 있어서, 기다려야 하면 먼저 복사해서 복사본을 돌려줘요.
+fn wait_address(sock: &Socket, dst: &Addr, bytes: &[u8]) -> Result<Option<Vec<u8>>, SysError> {
+    if !net::needs_first_address(dst) {
+        return Ok(None);
+    }
+    let copy = bytes.to_vec();
+    let timeout = sock.inner.lock().sndtimeo;
+    net::wait_first_address(dst, timeout)?;
+    Ok(Some(copy))
 }
 
 /// 보내기. TCP는 다 넣을 때까지(블로킹이면) 이어서, UDP는 데이터그램 하나.
@@ -733,7 +759,8 @@ pub fn send(sock: &Socket, bytes: &[u8], flags: u64, nonblock: bool, to: Option<
                 net::ipv6::raw_send(&dst, bytes, hops)?;
             } else {
                 let v4 = wire::v4_of(&dst).ok_or(SysError::AfNoSupport)?;
-                stack(|s| net::icmp::raw_send(s, v4, bytes))??;
+                let copy = wait_address(sock, &dst, bytes)?;
+                stack(|s| net::icmp::raw_send(s, v4, copy.as_deref().unwrap_or(bytes)))??;
             }
             net::kick();
             Ok(bytes.len() as u64)
@@ -761,7 +788,8 @@ pub fn send(sock: &Socket, bytes: &[u8], flags: u64, nonblock: bool, to: Option<
             if bytes.len() > UDP_MAX {
                 return Err(SysError::MsgSize);
             }
-            stack(|s| udp::send(s, id, fix_dst(dst), port, bytes))??;
+            let copy = wait_address(sock, &fix_dst(dst), bytes)?;
+            stack(|s| udp::send(s, id, fix_dst(dst), port, copy.as_deref().unwrap_or(bytes)))??;
             net::kick();
             Ok(bytes.len() as u64)
         }

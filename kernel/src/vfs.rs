@@ -134,11 +134,43 @@ pub struct Cred {
     pub root: Option<alloc::sync::Arc<Chroot>>,
 }
 
-#[derive(Debug)]
 /// (43단계) chroot로 바꾼 루트: 그 디렉터리와 진짜 루트에서 본 경로(/proc/PID/root, 기록용)
+///
+/// (43단계 점검) 열린 디렉터리처럼 아이노드를 붙잡고 있어요(opened). 안 그러면 밖에서 그 디렉터리를 지운 뒤 같은
+/// 번호로 만든 다른 디렉터리가 이 프로세스들의 루트가 돼요.
+#[derive(Debug)]
 pub struct Chroot {
     pub id: FileId,
     pub path: String,
+}
+
+impl Chroot {
+    pub fn new(id: FileId, path: String) -> Chroot {
+        opened(id);
+        Chroot { id, path }
+    }
+}
+
+/// 마지막 프로세스가 놓은 루트들. 자격(Cred)은 스케줄러 락 안에서 버려질 때가 많은데 거기서는 파일 시스템 락을
+/// 잡을 수 없어요. 그래서 여기 적어만 두고, 다음에 파일을 닫거나 디스크를 내릴 때 진짜로 놓아요(release_roots).
+static LEFT_ROOTS: IrqLock<Vec<FileId>> = IrqLock::new(Vec::new());
+static LEFT_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+impl Drop for Chroot {
+    fn drop(&mut self) {
+        LEFT_ROOTS.lock().push(self.id);
+        LEFT_ANY.store(true, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// 락을 하나도 쥐지 않은 곳에서만 불러요.
+pub fn release_roots() {
+    if LEFT_ANY.swap(false, core::sync::atomic::Ordering::Acquire) {
+        let left = core::mem::take(&mut *LEFT_ROOTS.lock());
+        for id in left {
+            close_id(id);
+        }
+    }
 }
 
 impl Cred {
@@ -295,6 +327,14 @@ fn ram<R>(f: impl FnOnce(&mut fs::FileSystem) -> Result<R, SysError>) -> Result<
     f(FS.lock().as_mut().unwrap())
 }
 
+/// (45단계 점검) 램디스크 파일을 키우는 일. 메모리가 모자라면 노는 파일 페이지(shm.rs)를 돌려받고 한 번 더 해 봐요.
+fn with_room<R>(mut f: impl FnMut(&mut fs::FileSystem) -> Result<R, SysError>) -> Result<R, SysError> {
+    match ram(&mut f) {
+        Err(SysError::NoSpace) if crate::shm::reclaim(usize::MAX) > 0 => ram(f),
+        r => r,
+    }
+}
+
 fn disk<R>(slot: u8, f: impl FnOnce(&mut DiskFs) -> Result<R, SysError>) -> Result<R, SysError> {
     let mut g = DISK.lock();
     let s = g.get_mut(slot as usize).ok_or(SysError::NotFound)?;
@@ -360,8 +400,8 @@ pub fn probe_disks(pci: &[crate::pci::Device]) -> usize {
     {
         match AtaDisk::probe(bus, slave) {
             Ok(disk) => found.push((String::from(name), devno, Disk::ata(disk, place))),
-            // (44단계) 없는 자리는 ferrox.verbose=1일 때만 알려요.
-            Err(e) => if crate::pvh::cmdline_flag("ferrox.verbose") { crate::serial_println!("[disk] {} 자리: {:?}", place, e) },
+            // (44단계) 없는 자리(CD 자리 포함)는 ferrox.verbose=1일 때만 알려요. 디스크가 있는데 못 읽은 것은 늘 알려요.
+            Err(e) => if !matches!(e, crate::ata::AtaError::NoDevice | crate::ata::AtaError::NotAta) || crate::pvh::cmdline_flag("ferrox.verbose") { crate::serial_println!("[disk] {} 자리: {:?}", place, e) },
         }
     }
     let mut g = DISK.lock();
@@ -653,6 +693,7 @@ pub fn do_mount(source: Option<&str>, target: &str, fstype: Option<&str>, flags:
 
 /// umount2(2)
 pub fn do_umount(target: &str, flags: u64) -> Result<(), SysError> {
+    release_roots(); // (43단계 점검) 끝난 chroot 때문에 EBUSY가 나지 않게요.
     let canon = canonical(target)?;
     let m = MOUNTS.lock().iter().rev().find(|m| m.path == canon).cloned().ok_or(SysError::Invalid)?;
     if m.at.is_none() {
@@ -705,9 +746,18 @@ pub fn data_superblock() -> Option<diskfs::SuperBlock> {
     slot_superblock(slot)
 }
 
-/// 마운트 표 사본(/proc/mounts, mountinfo, df)
-pub fn mount_table() -> Vec<Mount> {
-    MOUNTS.lock().clone()
+/// 마운트 표 사본(/proc/mounts, mountinfo, df).
+/// (43단계 점검) chroot한 프로세스(c)에게는 그 루트 안의 마운트만, 루트 안 경로로 보여 줘요(리눅스처럼).
+pub fn mount_table(c: &Cred) -> Vec<Mount> {
+    let mut t = MOUNTS.lock().clone();
+    t.retain_mut(|m| match view_path_as(&m.path, c) {
+        Some(p) => {
+            m.path = p;
+            true
+        }
+        None => false,
+    });
+    t
 }
 
 // ---------------------------------------------------------------------------
@@ -746,6 +796,17 @@ fn split(path: &str) -> VecDeque<String> {
 pub fn walk(path: &str, follow_last: bool) -> Result<Walked, SysError> {
     let c = cred();
     walk_as(path, follow_last, &c)
+}
+
+/// 따라갈 링크가 가리키는 글. (43단계 점검) /proc/PID/fd/N·cwd·root·exe는 진짜 파일을 가리키는 링크라서, c의 루트
+/// 밖이면 EACCES예요. 글자 그대로 따라가면 루트 안에 있는 같은 이름의 엉뚱한 파일에 닿아요.
+fn link_target(id: FileId, c: &Cred) -> Result<String, SysError> {
+    if let FileId::Proc(p) = id {
+        if let Some(real) = crate::procfs::magic_path(p) {
+            return view_path_as(&real, c).ok_or(SysError::Access);
+        }
+    }
+    readlink_id(id)
 }
 
 pub fn walk_as(path: &str, follow_last: bool, c: &Cred) -> Result<Walked, SysError> {
@@ -814,13 +875,13 @@ fn walk_inner(path: &str, follow_last: bool, c: &Cred, stop_at_fd: bool) -> Resu
                         continue;
                     }
                     // (42단계) 보통 파일이면 그 파일로 바로 가요. 이름을 바꿨거나 지운 파일도 맞게 찾아요.
-                    if let Some(id) = crate::linuxfs::fd_link_file(pid, fd)? {
+                    if let Some(id) = crate::linuxfs::fd_link_file(pid, fd, c)? {
                         stack.push(id);
                         continue;
                     }
                 }
             }
-            let target = readlink_id(child)?;
+            let target = link_target(child, c)?;
             if target.starts_with('/') {
                 stack.truncate(1);
             }
@@ -885,7 +946,7 @@ pub fn canonical(path: &str) -> Result<String, SysError> {
             if links > MAX_LINKS {
                 return Err(SysError::Loop);
             }
-            let target = readlink_id(id)?;
+            let target = link_target(id, &cred())?;
             if target.starts_with('/') {
                 out.clear();
             }
@@ -926,7 +987,11 @@ fn may_create(dir: FileId, c: &Cred) -> Result<(), SysError> {
         _ => {}
     }
     writable(dir)?;
-    check(dir, c, W_OK | X_OK).map(|_| ())
+    // (43단계 점검) 이미 지운 디렉터리(지워진 chroot 루트)에는 새로 만들 수 없어요(ENOENT).
+    if check(dir, c, W_OK | X_OK)?.nlink == 0 {
+        return Err(SysError::NotFound);
+    }
+    Ok(())
 }
 
 /// 새 아이노드의 그룹: 부모 디렉터리에 setgid가 있으면 그 그룹(BSD 규칙), 아니면 내 그룹
@@ -1267,7 +1332,21 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, SysError> {
     if is_dir(id)? {
         return Err(SysError::IsDir);
     }
-    let mut data = vec![0u8; size(id)?];
+    // (45단계 점검) 메모리가 모자라면 커널이 멈추지 않고 ENOMEM이에요. 그 전에 노는 파일 페이지를 돌려받고,
+    // 끝난 프로세스의 메모리가 돌아오는 중이면 잠깐(3초까지) 기다려요.
+    let want = size(id)?;
+    let mut data = Vec::new();
+    let mut tries = 0;
+    while data.try_reserve_exact(want).is_err() {
+        tries += 1;
+        if crate::shm::reclaim(want / 4096 + 1) == 0 {
+            if tries > 300 || !crate::scheduler::unreaped_user() {
+                return Err(SysError::NoMemory);
+            }
+            crate::scheduler::sleep(1);
+        }
+    }
+    data.resize(want, 0);
     let n = read(id, 0, &mut data)?;
     data.truncate(n);
     Ok(data)
@@ -1452,9 +1531,11 @@ pub fn read(id: FileId, offset: usize, buf: &mut [u8]) -> Result<usize, SysError
     match id {
         FileId::Ram(i) => {
             // (27단계) MAP_SHARED로 붙인 페이지가 있으면 그 프레임이 진짜 내용이에요.
-            let n = ram(|r| r.read(i, offset, buf))?;
-            crate::shm::overlay_read(i, offset, &mut buf[..n]);
-            Ok(n)
+            ram(|r| {
+                let n = r.read(i, offset, buf)?;
+                crate::shm::overlay_read(i, offset, &mut buf[..n]);
+                Ok(n)
+            })
         }
         FileId::Disk(s, i) => {
             let mut done = 0;
@@ -1482,11 +1563,6 @@ pub fn read(id: FileId, offset: usize, buf: &mut [u8]) -> Result<usize, SysError
     }
 }
 
-/// (27단계) 램디스크 파일 내용 그대로(MAP_SHARED 페이지를 덮지 않고). shm.rs가 새 페이지를 채울 때 써요.
-pub fn read_ram_raw(ino: usize, offset: usize, buf: &mut [u8]) -> Result<usize, SysError> {
-    ram(|r| r.read(ino, offset, buf))
-}
-
 pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
     if offset.checked_add(bytes.len()).is_none_or(|e| e > i64::MAX as usize) {
         return Err(SysError::FileTooBig); // (48단계)
@@ -1501,9 +1577,12 @@ pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError>
 fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
     match id {
         FileId::Ram(i) => {
-            let n = ram(|r| r.write(i, offset, bytes))?;
-            crate::shm::write_through(i, offset, &bytes[..n]);
-            Ok(n)
+            // (45단계 점검) 파일과 페이지 표를 한 락 안에서 같이 고쳐요. 사이가 벌어지면 다른 CPU의 mmap이 옛 내용으로 페이지를 만들어요.
+            with_room(|r| {
+                let n = r.write(i, offset, bytes)?;
+                crate::shm::write_through(i, offset, &bytes[..n]);
+                Ok(n)
+            })
         }
         FileId::Disk(s, i) => {
             writable(id)?;
@@ -1547,9 +1626,11 @@ pub fn set_size(id: FileId, len: u64) -> Result<(), SysError> {
 fn set_size_inner(id: FileId, len: u64) -> Result<(), SysError> {
     match id {
         FileId::Ram(i) => {
-            ram(|r| r.set_size(i, len as usize))?;
-            crate::shm::truncate(i, len as usize);
-            Ok(())
+            with_room(|r| {
+                r.set_size(i, len as usize)?;
+                crate::shm::truncate(i, len as usize);
+                Ok(())
+            })
         }
         FileId::Disk(s, i) => {
             writable(id)?;
@@ -1599,6 +1680,11 @@ pub fn opened(id: FileId) {
 }
 
 pub fn closed(id: FileId) {
+    release_roots(); // (43단계 점검) 아무도 안 쓰는 chroot 루트도 이때 놓아요.
+    close_id(id);
+}
+
+fn close_id(id: FileId) {
     match id {
         FileId::Ram(i) => {
             if let Some(r) = FS.lock().as_mut() {
@@ -1691,7 +1777,11 @@ pub fn sync() -> Result<(), SysError> {
 
 /// /disk를 모두 지우고 새로 포맷해요. 디스크 파일을 열어 둔 프로세스가 있으면 거절해요.
 pub fn format_disk() -> Result<(), SysError> {
-    if crate::scheduler::any_task(|t| t.files.lock().fds.iter().flatten().any(|h| h.is_disk_file())) {
+    // (43단계 점검) 디스크 안으로 chroot한 프로세스가 있어도요(루트가 새 디스크의 엉뚱한 디렉터리가 돼요).
+    release_roots();
+    if crate::scheduler::any_task(|t| {
+        t.files.lock().fds.iter().flatten().any(|h| h.is_disk_file()) || t.cred.root.as_ref().is_some_and(|r| matches!(r.id, FileId::Disk(..)))
+    }) {
         return Err(SysError::Busy);
     }
     // /disk에 붙은 칸만 다시 포맷해요(루트 디스크는 안 돼요).
@@ -1736,9 +1826,9 @@ pub fn unmount_all() -> Result<(), SysError> {
 }
 
 /// /proc/mounts의 줄들
-pub fn mounts_text() -> String {
+pub fn mounts_text(c: &Cred) -> String {
     let mut s = String::new();
-    for m in mount_table() {
+    for m in mount_table(c) {
         s.push_str(&alloc::format!("{} {} {} {},relatime 0 0\n", m.source, m.path, m.fstype, if m.ro { "ro" } else { "rw" }));
     }
     s

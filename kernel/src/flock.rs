@@ -9,6 +9,9 @@
 //!
 //! (43단계 점검) 공유를 독점으로 바꾸다 막히면 리눅스처럼 가진 잠금을 먼저 내려놓아요. 안 그러면 공유를 쥔 둘이
 //! 함께 독점을 청할 때 서로를 영원히 기다려요. 그래서 LOCK_NB로 바꾸다 막혀도 원래 잠금은 없어져요(리눅스와 같아요).
+//!
+//! (43단계 점검) 기다리며 잘 때는 열린 파일(Arc)을 쥐지 않아요. 자는 스레드는 그 자리에서 없어질 수 있어서(다른
+//! 스레드의 exec), 쥔 채로 없어지면 열린 파일이 영영 안 닫히고 나중에 잡은 잠금도 안 풀려요.
 
 use alloc::vec::Vec;
 
@@ -61,39 +64,50 @@ fn try_lock(key: u64, owner: usize, exclusive: bool) -> bool {
 }
 
 pub fn sys_flock(fd: u64, op: u64) -> Result<u64, SysError> {
+    let op = op as u32 as u64; // 리눅스의 op는 32비트예요.
     // (43단계 점검) 잘못된 op는 파일 종류와 상관없이 EINVAL이에요(리눅스처럼).
     if !matches!(op & !LOCK_NB, LOCK_SH | LOCK_EX | LOCK_UN) {
         return Err(SysError::Invalid);
     }
+    let mut waiting_for = None;
+    loop {
+        if attempt(fd, op, &mut waiting_for)? {
+            return Ok(0);
+        }
+        if op & LOCK_NB != 0 {
+            return Err(SysError::Again); // EWOULDBLOCK
+        }
+        // 풀릴 때 깨우는 줄은 없어요. 0.02초마다 다시 봐요(apk --wait 같은 드문 경우라 충분해요).
+        if !crate::scheduler::signal_pending() {
+            crate::scheduler::sleep(2);
+        }
+        // 자는 동안 온 시그널부터 봐요. 안 그러면 SIGSTOP을 받은 프로세스가 잠금을 잡은 채로 멈춰요.
+        if crate::scheduler::signal_pending() {
+            return Err(SysError::Interrupted);
+        }
+    }
+}
+
+/// 한 번 해 봐요. 막혀 있으면 false. 열린 파일은 이 함수 안에서만 쥐어요(위의 설명).
+/// waiting_for: 처음 본 열린 파일. 기다리는 사이 다른 스레드가 번호를 닫거나 딴 파일로 바꿨으면 EBADF예요.
+fn attempt(fd: u64, op: u64, waiting_for: &mut Option<usize>) -> Result<bool, SysError> {
     let open = crate::syscall::file(fd)?;
+    // (43단계 점검) O_PATH 번호는 권한을 묻지 않고 얻은 거라 잠글 수 없어요(리눅스처럼 EBADF).
+    if open.path_only() {
+        return Err(SysError::BadFd);
+    }
     let Some(key) = key_of(&open) else {
-        return Ok(0); // 파이프·소켓 같은 것은 잠글 게 없어요(예전처럼 0).
+        return Ok(true); // 파이프·소켓 같은 것은 잠글 게 없어요(예전처럼 0).
     };
     let owner = alloc::sync::Arc::as_ptr(&open) as usize;
-    let nb = op & LOCK_NB != 0;
-    match op & !LOCK_NB {
-        LOCK_UN => {
-            LOCKS.lock().retain(|l| l.owner != owner);
-            Ok(0)
-        }
-        LOCK_SH | LOCK_EX => {
-            let exclusive = op & !LOCK_NB == LOCK_EX;
-            loop {
-                if try_lock(key, owner, exclusive) {
-                    return Ok(0);
-                }
-                if nb {
-                    return Err(SysError::Again); // EWOULDBLOCK
-                }
-                if crate::scheduler::signal_pending() {
-                    return Err(SysError::Interrupted);
-                }
-                // 풀릴 때 깨우는 줄은 없어요. 0.02초마다 다시 봐요(apk --wait 같은 드문 경우라 충분해요).
-                crate::scheduler::sleep(2);
-            }
-        }
-        _ => Err(SysError::Invalid),
+    if *waiting_for.get_or_insert(owner) != owner {
+        return Err(SysError::BadFd);
     }
+    if op & !LOCK_NB == LOCK_UN {
+        LOCKS.lock().retain(|l| l.owner != owner);
+        return Ok(true);
+    }
+    Ok(try_lock(key, owner, op & !LOCK_NB == LOCK_EX))
 }
 
 /// 열린 파일이 진짜로 닫힐 때(OpenFile::drop) 그 파일의 잠금을 풀어요.

@@ -438,7 +438,8 @@ fn new_conn(id: u32, owner: u64, local_ip: Addr, local_port: u16, remote: Addr, 
 /// (12단계) 내 쪽 포트를 정해서(bind 뒤 connect) 연결해요. 0이면 빈 포트를 골라요.
 /// 연결을 돌려주고, 맺어질 때까지는 부른 쪽이 기다려요(connect_result).
 pub fn connect(owner: u64, local_port: u16, remote: Addr, remote_port: u16) -> Result<ConnRef, SysError> {
-    if wire::is_v4(&remote) && !super::config().configured() {
+    // (44단계 점검) 127.x는 주소를 받기 전에도 돼요(부팅이 DHCP를 기다리지 않아서 그런 때가 생겨요).
+    if matches!(wire::v4_of(&remote), Some(v4) if v4[0] != 127) && !super::config().configured() {
         return Err(SysError::NetUnreachable);
     }
     if remote_port == 0 {
@@ -739,7 +740,8 @@ pub fn receive(src: Addr, dst: Addr, data: &[u8]) {
     }
 
     // (35단계) IPv6는 IPv4 주소가 없어도 돼요(링크 로컬, ::1).
-    let configured = super::config().configured() || !wire::is_v4(&src);
+    // (44단계 점검) 127.x도요.
+    let configured = super::config().configured() || !matches!(wire::v4_of(&src), Some(v4) if v4[0] != 127);
     // (12단계) listen 중인 포트로 온 새 연결 요청(SYN)이면 받아요.
     if flags & (SYN | ACK | RST) == SYN && configured {
         // (35단계) IPv4로 온 것은 IPv4 소켓이 먼저, 없으면 IPv6 소켓(IPV6_V6ONLY가 아니면)이 받아요.

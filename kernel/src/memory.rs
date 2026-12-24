@@ -445,6 +445,19 @@ pub fn share_frame(frame: u64) {
     *SHARED.lock().entry(frame).or_insert(1) += 1;
 }
 
+/// (45단계 점검) 여러 프레임을 한 번에(락을 한 번만 잡아요)
+pub fn share_frames(frames: &[u64]) {
+    let mut shared = SHARED.lock();
+    for &f in frames {
+        *shared.entry(f).or_insert(1) += 1;
+    }
+}
+
+/// (45단계 점검) 둘 이상이 나눠 쓰는 프레임인가요?
+pub fn is_shared(frame: u64) -> bool {
+    SHARED.lock().contains_key(&frame)
+}
+
 /// 한 주소 공간이 이 프레임을 더 이상 안 써요. 마지막 사용자였으면 반납하고 true.
 pub fn release_frame(frame: u64) -> bool {
     {

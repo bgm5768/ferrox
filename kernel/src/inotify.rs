@@ -9,7 +9,8 @@
 //!   - 대상 자신의 일(바꾸기, 속성, 지워짐, 옮겨짐): 그 아이노드
 //! 지켜보는 게 하나도 없으면 vfs의 알림은 원자 변수 하나만 보고 지나가요.
 //!
-//! 아직 없는 것: IN_ACCESS, IN_OPEN, IN_CLOSE_NOWRITE(읽기만 해도 사건이 너무 많아서요), 마운트 경계(IN_UNMOUNT).
+//! 아직 없는 것: IN_ACCESS, IN_OPEN, IN_CLOSE_NOWRITE(읽기만 해도 사건이 너무 많아서요), 마운트 경계(IN_UNMOUNT),
+//! 연 채로 지우거나 이름을 바꾼 파일에 쓰고 닫을 때 디렉터리 쪽 알림(열 때의 이름으로 찾아서요. 파일 자신을 지켜보면 와요).
 
 use crate::anonfd::AnonFile;
 use crate::lock::IrqLock;
@@ -297,34 +298,49 @@ pub fn target(id: FileId, mask: u32) {
     broadcast(id, if is_dir && mask & (IN_DELETE_SELF | IN_MOVE_SELF) == 0 { mask | IN_ISDIR } else { mask }, 0, "");
 }
 
-/// 경로의 부모 디렉터리를 지켜보는 쪽에 알려요("안의 파일 name이 바뀌었어요"). 대상 자신에게는 vfs가 따로 알려요.
-/// 쓰기, 크기 바꾸기, 속성, 쓰려고 연 파일 닫기에 써요.
-pub fn in_parent(path: &str, mask: u32) {
-    if !active() || path.is_empty() {
+/// (43단계) 열린 파일 file에 쓰거나 그 파일을 닫았어요: 그 파일이 든 디렉터리를 지켜보는 쪽에 알려요.
+/// real은 열 때 적어 둔 진짜 경로예요. 대상 자신에게는 vfs가 따로 알려요.
+pub fn in_parent_real(real: &str, file: FileId, mask: u32) {
+    if !active() || !real.starts_with('/') {
         return;
     }
-    let Ok((dir, name)) = crate::vfs::walk_parent(path) else { return };
-    if name.is_empty() {
-        return;
+    if let Some((dir, name)) = place_of(real, file) {
+        child(dir, &name, mask, false);
     }
-    let is_dir = crate::vfs::lookup_in(dir, &name).and_then(crate::vfs::is_dir).unwrap_or(false);
-    child(dir, &name, mask, is_dir);
 }
 
-/// (43단계) 열린 파일이 기억하는 진짜 경로로 알려요(닫기, 쓰기). chroot한 프로세스가 닫아도 맞는 디렉터리를 찾아요.
-pub fn in_parent_real(real: &str, mask: u32) {
-    if !active() || real.is_empty() || !real.starts_with('/') {
-        return;
+/// real에 지금도 file이 있으면 그 디렉터리와 이름. 마지막 칸이 링크면 따라가요.
+/// (43단계 점검) 연 뒤에 디렉터리 이름이 바뀌고 그 자리에 딴 디렉터리가 생겼을 수 있어요. 아이노드가 같을 때만 알려야
+/// 엉뚱한 디렉터리를 지켜보는 쪽이 남의 파일 이름을 받지 않아요.
+/// 길은 root로 찾아요. 알림은 파일의 일이지 닫는 사람의 권한과 상관없고, 끝난 프로세스의 파일은 스케줄러가 대신
+/// 닫아서(그때 "지금 태스크"는 아무 태스크예요) 지금 사용자로 찾으면 될 때도 있고 안 될 때도 있어요.
+fn place_of(real: &str, file: FileId) -> Option<(FileId, String)> {
+    let mut c = crate::vfs::cred();
+    c.euid = 0;
+    // chroot 안이면 절대 경로 링크를 그 루트 안에서 풀어요.
+    let mut path = match crate::vfs::view_path_as(real, &c) {
+        Some(p) => p,
+        None => {
+            c.root = None;
+            String::from(real)
+        }
+    };
+    for _ in 0..40 {
+        let trimmed = path.trim_end_matches('/');
+        let i = trimmed.rfind('/')?;
+        let (dir, name) = (&trimmed[..i + 1], &trimmed[i + 1..]);
+        let d = crate::vfs::walk_as(dir, true, &c).ok()?.id;
+        let id = crate::vfs::lookup_in(d, name).ok()?;
+        if id == file {
+            return Some((d, String::from(name)));
+        }
+        if !crate::vfs::is_link(id) {
+            return None;
+        }
+        let target = crate::vfs::readlink_id(id).ok()?;
+        path = if target.starts_with('/') { target } else { alloc::format!("{}{}", dir, target) };
     }
-    let trimmed = real.trim_end_matches('/');
-    let Some(i) = trimmed.rfind('/') else { return };
-    let (dir, name) = (if i == 0 { "/" } else { &trimmed[..i] }, &trimmed[i + 1..]);
-    if name.is_empty() {
-        return;
-    }
-    let Ok(d) = crate::vfs::walk_real(dir, true) else { return };
-    let is_dir = crate::vfs::lookup_in(d.id, name).and_then(crate::vfs::is_dir).unwrap_or(false);
-    child(d.id, name, mask, is_dir);
+    None
 }
 
 /// rename: 옮기기 전 디렉터리에 MOVED_FROM, 옮긴 디렉터리에 MOVED_TO(같은 cookie), 대상에 MOVE_SELF.

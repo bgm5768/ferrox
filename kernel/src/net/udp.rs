@@ -168,12 +168,13 @@ pub fn receive(stack: &mut Stack, src: Addr, dst: Addr, ip_packet: &[u8], data: 
         return;
     }
     let payload = &data[8..];
-    if dst_port == dhcp::CLIENT_PORT && wire::is_v4(&src) {
+    // (44단계 점검) DHCP 답은 바깥에서만 와요. 루프백(127.x)에서 온 것은 이 컴퓨터 안의 프로그램이 보낸 거라 안 들어요.
+    if dst_port == dhcp::CLIENT_PORT && matches!(wire::v4_of(&src), Some(v4) if v4[0] != 127) {
         dhcp::receive(stack, payload);
         return;
     }
     let v4 = wire::is_v4(&src);
-    if v4 && !stack.config.configured() {
+    if matches!(wire::v4_of(&src), Some(ip) if ip[0] != 127) && !stack.config.configured() {
         return;
     }
     // (35단계) 같은 포트에 IPv4 소켓과 "IPv6만" 소켓이 함께 있을 수 있어요. 받을 수 있는 쪽으로(IPv4 소켓 먼저).

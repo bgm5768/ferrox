@@ -1,6 +1,6 @@
 # OpenSSL 3.5.5의 openssl 명령. 핵심판의 /etc/ssl/openssl.cnf가 /disk/etc/ssl/openssl.cnf를 가리켜요.
 name: openssl
-version: 3.5.5
+version: 3.5.5.1
 description: openssl command (keys, certificates, s_client)
 depends: ca-certs, libs
 file: bin/openssl <- ../../c/ports/bin/openssl

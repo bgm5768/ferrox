@@ -452,6 +452,11 @@ fn receive_ip(from_wire: bool, data: &[u8]) {
     let protocol = data[9];
     let src = ip_at(data, 12);
     let dst = ip_at(data, 16);
+    // (44단계 점검) 카드로 들어온 127.x는 가짜예요(루프백은 카드를 거치지 않아요).
+    if from_wire && (src[0] == 127 || dst[0] == 127) {
+        dropped();
+        return;
+    }
     let config = config();
     let for_me = dst == config.ip
         // (12단계) 루프백(카드를 거치지 않은 패킷)이면 127.x도 내 주소예요.
@@ -484,7 +489,45 @@ fn locked<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
     let stack = guard.as_mut()?;
     let r = f(stack);
     publish(&stack.config);
+    // (44단계 점검) 첫 DHCP가 끝났으면(주소를 받았거나, 포기하고 대비용 주소를 썼거나, 고정 주소로 바꿨거나) 기다리던 쪽을 깨워요.
+    if FIRST_DHCP.load(Ordering::Relaxed) && (stack.config.configured() || !stack.dhcp.running()) {
+        FIRST_DHCP.store(false, Ordering::Release);
+        wake_users();
+        kick();
+    }
     Some(r)
+}
+
+/// (44단계 점검) 부팅 뒤 첫 DHCP가 아직 안 끝났나요? 부팅이 DHCP를 기다리지 않아서, 로그인하자마자(또는 서비스가 뜨자마자)
+/// 네트워크를 쓰는 프로그램이 주소보다 먼저 올 수 있어요. 그동안만 wait_first_address가 잠깐 기다려 줘요.
+static FIRST_DHCP: AtomicBool = AtomicBool::new(false);
+/// 첫 DHCP를 시작한 틱. 기다리는 한도를 여기서부터 세요(그래서 여러 번 불러도 다 더한 시간이 한도를 못 넘어요).
+static FIRST_DHCP_AT: AtomicU64 = AtomicU64::new(0);
+/// 기다리는 한도: DHCP가 포기할 때까지(DISCOVER 8초 + REQUEST 8초). 보통은 그 전에 FIRST_DHCP가 꺼져서 깨어나요.
+const FIRST_WAIT_TICKS: u64 = 17 * pic::TIMER_HZ as u64;
+
+/// (44단계 점검) dst로 보내려면 첫 DHCP가 끝나기를 기다려야 하나요? 루프백, IPv6, 브로드캐스트(DHCP 프로그램이 써요)는 아니에요.
+pub fn needs_first_address(dst: &wire::Addr) -> bool {
+    FIRST_DHCP.load(Ordering::Acquire) && matches!(wire::v4_of(dst), Some(v4) if v4[0] != 127 && v4 != BROADCAST_IP)
+}
+
+/// (44단계 점검) needs_first_address면 첫 DHCP가 끝날 때까지 잠들어요. 락을 쥐지 않고 불러요. 정책 검사는 부르기 전에 끝내요.
+/// 논블로킹 소켓도 똑같이 기다려요: musl의 이름 찾기와 curl의 connect가 논블로킹이라, 안 기다리면 부팅 직후에 실패해요
+/// (musl은 ENETUNREACH를 못 본 척하고 5초를 헛돌아요). 부팅 뒤 한 번뿐이라 이벤트 고리가 잠깐 멈추는 쪽이 나아요.
+/// timeout(틱, 0이면 없음)은 부른 쪽의 한도(SO_SNDTIMEO 등)예요. 한도가 지나면 그냥 돌아가고, 그다음 보내기가 ENETUNREACH를 줘요.
+/// 시그널이 오면 Interrupted.
+pub fn wait_first_address(dst: &wire::Addr, timeout: u64) -> Result<(), SysError> {
+    if !needs_first_address(dst) {
+        return Ok(());
+    }
+    let mut deadline = FIRST_DHCP_AT.load(Ordering::Relaxed) + FIRST_WAIT_TICKS;
+    if timeout != 0 {
+        deadline = deadline.min(now_ticks().saturating_add(timeout));
+    }
+    match wait_cond(deadline, || (!FIRST_DHCP.load(Ordering::Acquire)).then_some(Ok(()))) {
+        Err(SysError::TimedOut) => Ok(()),
+        r => r,
+    }
 }
 
 /// 소켓에 데이터가 도착했다고 표시해요. net 태스크가 락을 놓은 뒤 기다리던 프로세스를 깨워요.
@@ -630,7 +673,12 @@ pub fn cmdline_ip(cmdline: &str) -> Option<Config> {
 }
 
 pub fn start_dhcp() {
-    locked(|stack| dhcp::start(stack, now_ticks()));
+    locked(|stack| {
+        let now = now_ticks();
+        dhcp::start(stack, now);
+        FIRST_DHCP_AT.store(now, Ordering::Relaxed);
+        FIRST_DHCP.store(true, Ordering::Release);
+    });
     flush_tx();
 }
 

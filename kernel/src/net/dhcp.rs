@@ -73,6 +73,8 @@ pub struct Dhcp {
     pub state: State,
     xid: u32,
     tries: u8,
+    /// (44단계 점검) 이번 시도에서 받은 거절(NAK) 수
+    naks: u8,
     next_try: u64,
     offer: Offer,
     pub server: Ipv4,
@@ -82,7 +84,12 @@ pub struct Dhcp {
 
 impl Dhcp {
     pub fn new() -> Dhcp {
-        Dhcp { state: State::Off, xid: 0, tries: 0, next_try: 0, offer: Offer::default(), server: ZERO_IP, lease_secs: 0, bound_at: 0 }
+        Dhcp { state: State::Off, xid: 0, tries: 0, naks: 0, next_try: 0, offer: Offer::default(), server: ZERO_IP, lease_secs: 0, bound_at: 0 }
+    }
+
+    /// (44단계 점검) 아직 주소를 부탁하는 중인가요?
+    pub fn running(&self) -> bool {
+        matches!(self.state, State::Selecting | State::Requesting)
     }
 }
 
@@ -95,8 +102,16 @@ pub fn start(stack: &mut Stack, now: u64) {
     d.state = State::Selecting;
     d.xid = rdtsc() as u32 ^ 0x6d79_6f73; // 대화 번호: 답이 내 질문에 대한 것인지 구별해요.
     d.tries = 1;
+    d.naks = 0;
     d.next_try = now + RETRY_TICKS;
     send(stack, DISCOVER);
+}
+
+/// (44단계 점검) 이 컴퓨터가 쓸 수 있는 주소인가요? 0.x, 127.x, 멀티캐스트, 브로드캐스트는 아니에요.
+/// 서버가 이상한 주소를 주면 그 답은 못 들은 걸로 해요. (0.0.0.0을 받아 적으면 "받았음"인데 주소가 없어서,
+/// 다시 묻지도 않고 대비용 주소로 넘어가지도 않았어요.)
+fn usable(ip: Ipv4) -> bool {
+    ip[0] != 0 && ip[0] != 127 && ip[0] < 224
 }
 
 /// DISCOVER나 REQUEST를 만들어 보내요.
@@ -126,10 +141,10 @@ fn send(stack: &mut Stack, kind: u8) {
     let _ = super::udp::send_from(stack, CLIENT_PORT, wire::mapped(BROADCAST_IP), SERVER_PORT, &m);
 }
 
-/// 받은 DHCP 메시지 처리
 /// (44단계) 처음 받은 주소를 부팅 기록에 한 번 찍었는지
 static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// 받은 DHCP 메시지 처리
 pub fn receive(stack: &mut Stack, m: &[u8]) {
     if m.len() < 240 || m[0] != 2 || be32(m, 4) != stack.dhcp.xid || m[28..34] != stack.mac || m[236..240] != MAGIC {
         return; // 남의 대화이거나 모양이 틀렸어요.
@@ -163,7 +178,7 @@ pub fn receive(stack: &mut Stack, m: &[u8]) {
     }
     let now = super::now_ticks();
     match (stack.dhcp.state, kind) {
-        (State::Selecting, OFFER) => {
+        (State::Selecting, OFFER) if usable(offer.ip) => {
             serial_println!("[dhcp] OFFER {} (서버 {})", IpFmt(offer.ip), IpFmt(offer.server));
             stack.dhcp.offer = offer;
             stack.dhcp.state = State::Requesting;
@@ -171,7 +186,7 @@ pub fn receive(stack: &mut Stack, m: &[u8]) {
             stack.dhcp.next_try = now + RETRY_TICKS;
             send(stack, REQUEST);
         }
-        (State::Requesting, ACK) => {
+        (State::Requesting, ACK) if usable(offer.ip) => {
             let offered = stack.dhcp.offer;
             let mask = if offer.mask == ZERO_IP { offered.mask } else { offer.mask };
             stack.config.ip = offer.ip;
@@ -200,8 +215,20 @@ pub fn receive(stack: &mut Stack, m: &[u8]) {
             super::wake_users();
         }
         (State::Requesting, NAK) => {
+            // (44단계 점검) 첫 거절이면 바로, 그다음부터는 쉬었다가 처음부터 다시 해요. 늘 거절하는 서버와 쉬지 않고
+            // 주고받지 않게요. 네 번 거절당하면 답이 없을 때처럼 포기해요.
+            let d = &mut stack.dhcp;
+            d.naks += 1;
+            if d.naks >= MAX_TRIES {
+                serial_println!("[dhcp] 서버가 계속 거절해요(NAK). 포기해요.");
+                give_up(stack);
+                return;
+            }
             serial_println!("[dhcp] NAK: 처음부터 다시 해요");
-            start(stack, now);
+            d.state = State::Selecting;
+            d.xid = d.xid.wrapping_add(1); // 앞 대화의 늦은 답은 안 들어요.
+            d.tries = 0;
+            d.next_try = now + (d.naks as u64 - 1) * RETRY_TICKS; // DISCOVER는 poll이 보내요.
         }
         _ => {}
     }
@@ -210,27 +237,31 @@ pub fn receive(stack: &mut Stack, m: &[u8]) {
 /// 2초 동안 답이 없으면 다시 보내요. 네 번째도 없으면 포기해요.
 pub fn poll(stack: &mut Stack, now: u64) {
     let d = &mut stack.dhcp;
-    if !matches!(d.state, State::Selecting | State::Requesting) || now < d.next_try {
+    if !d.running() || now < d.next_try {
         return;
     }
     if d.tries >= MAX_TRIES {
-        d.state = State::Failed;
         serial_println!("[dhcp] 서버가 답하지 않아요. 포기해요.");
-        // 주소가 하나도 없으면 대비용 고정 주소를 써요. 그래야 DHCP 서버가 없는 곳에서도
-        // 바로 ping을 해 볼 수 있어요. (이미 주소가 있으면 그대로 둬요.)
-        if stack.config.ip == ZERO_IP {
-            stack.config.ip = super::FALLBACK_IP;
-            stack.config.mask = super::FALLBACK_MASK;
-            stack.config.gateway = super::FALLBACK_GATEWAY;
-            stack.config.dns = super::FALLBACK_DNS;
-            stack.config.how = How::Fallback;
-            serial_println!("[dhcp] 대비용 고정 주소 {}를 써요.", IpFmt(super::FALLBACK_IP));
-        }
-        super::wake_users();
+        give_up(stack);
         return;
     }
     d.tries += 1;
     d.next_try = now + RETRY_TICKS;
     let kind = if d.state == State::Selecting { DISCOVER } else { REQUEST };
     send(stack, kind);
+}
+
+/// 포기해요. 주소가 하나도 없으면 대비용 고정 주소를 써요. 그래야 DHCP 서버가 없는 곳에서도
+/// 바로 ping을 해 볼 수 있어요. (이미 주소가 있으면 그대로 둬요.)
+fn give_up(stack: &mut Stack) {
+    stack.dhcp.state = State::Failed;
+    if stack.config.ip == ZERO_IP {
+        stack.config.ip = super::FALLBACK_IP;
+        stack.config.mask = super::FALLBACK_MASK;
+        stack.config.gateway = super::FALLBACK_GATEWAY;
+        stack.config.dns = super::FALLBACK_DNS;
+        stack.config.how = How::Fallback;
+        serial_println!("[dhcp] 대비용 고정 주소 {}를 써요.", IpFmt(super::FALLBACK_IP));
+    }
+    super::wake_users();
 }

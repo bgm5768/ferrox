@@ -201,8 +201,8 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "42.0-ferrox";
-pub const VERSION_TEXT: &str = "#42 SMP Ferrox stage 42 (hobby OS in Rust)";
+pub const RELEASE: &str = "45.0-ferrox";
+pub const VERSION_TEXT: &str = "#45 SMP Ferrox stage 45 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -348,9 +348,52 @@ fn shown(real: String) -> String {
     }
 }
 
-/// describe_fd를 읽는 프로세스의 루트 안 경로로(감사 기록용)
+/// describe_fd를 읽는 프로세스의 루트 안 경로로(감사 기록용).
+/// (43단계 점검) 루트 밖 파일은 앞에 (unreachable)을 붙여요. 안 그러면 루트 안의 같은 이름 파일처럼 읽혀요.
 pub fn describe_fd_view(f: &crate::task::OpenFile) -> String {
-    shown(describe_fd(f))
+    let real = describe_fd(f);
+    if real.starts_with('/') && !real.starts_with("/dev/") && crate::vfs::view_path(&real).is_none() {
+        return format!("(unreachable){}", real);
+    }
+    shown(real)
+}
+
+/// (43단계 점검) 링크를 따라갈 때 쓰는 진짜 경로: /proc/PID/exe·cwd·root와, 파일이나 디렉터리를 연 fd/N.
+/// 장치, 파이프처럼 자리가 없는 것은 None이에요(readlink의 글을 그대로 써요).
+pub fn magic_path(id: ProcId) -> Option<String> {
+    use crate::task::Handle;
+    use crate::vfs::FileId;
+    if is_sys(id) {
+        return None;
+    }
+    match id.kind {
+        K_PEXE => gather(id.pid as u64, id.arg == 1, false).map(|i| i.exe),
+        K_PCWD => gather(id.pid as u64, id.arg == 1, false).map(|i| i.cwd),
+        K_PROOT => gather(id.pid as u64, id.arg == 1, false).map(|i| i.cred.root.as_ref().map_or_else(|| String::from("/"), |r| r.path.clone())),
+        K_PFDN => {
+            let mut open = None;
+            crate::scheduler::with_each(|t| {
+                if open.is_none() && t.id == id.pid as u64 {
+                    open = t.files.lock().fds.get(id.arg as usize).cloned().flatten();
+                }
+            });
+            let open = open?;
+            match &open.handle {
+                Handle::Dir { path, .. } => Some(path.clone()),
+                Handle::File { file: FileId::Ram(_) | FileId::Disk(..), .. } if !open.path.is_empty() => Some(open.path.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// /proc/PID/mounts처럼 그 프로세스의 눈으로 보여 줄 것: PID의 자격(PID가 없는 파일이면 읽는 쪽)
+fn cred_of(id: ProcId) -> Result<crate::vfs::Cred, SysError> {
+    if id.pid == 0 {
+        return Ok(crate::vfs::cred());
+    }
+    gather(id.pid as u64, id.arg == 1, false).map(|i| i.cred).ok_or(SysError::NotFound)
 }
 
 /// fd 하나가 가리키는 것(readlink /proc/pid/fd/N). 파일·디렉터리는 진짜 경로예요(정책 검사도 이걸 써요).
@@ -840,11 +883,11 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
             );
         }
         K_CPUINFO => cpuinfo(&mut s),
-        K_MOUNTS | K_PMOUNTS => s = crate::vfs::mounts_text(),
+        K_MOUNTS | K_PMOUNTS => s = crate::vfs::mounts_text(&cred_of(id)?),
         // (28단계) GNU df·findmnt가 읽는 꼴: 번호 부모 장치 뿌리 자리 옵션 - 종류 원본 옵션
         K_PMOUNTINFO => {
             // (32단계) 마운트 표 그대로: 진짜 부모 번호와 장치 번호(st_dev와 같아요)
-            for m in crate::vfs::mount_table() {
+            for m in crate::vfs::mount_table(&cred_of(id)?) {
                 let dev = crate::vfs::meta(m.root).map(|x| x.dev).unwrap_or(0);
                 let opt = if m.ro { "ro,relatime" } else { "rw,relatime" };
                 let _ = writeln!(s, "{} {} {}:{} {} {} {} - {} {} {}", m.id, m.parent, dev >> 8, dev & 0xff, m.bind_root, m.path, opt, m.fstype, m.source, opt);
@@ -948,7 +991,9 @@ fn meminfo(s: &mut String) {
     let ram_used = crate::fs::FS.lock().as_ref().map(|r| r.heap_bytes()).unwrap_or(0);
     let cache: u64 = crate::vfs::DISK.lock().iter().filter_map(|d| d.fs.as_ref()).map(|f| f.cache_kib() as u64 * 1024).sum();
     // 커널 힙 중 아직 안 쓴 부분도 "사용 가능"으로 쳐 줘요(램디스크 파일과 디스크 캐시가 거기서 받아요).
-    let avail = free + heap.size.saturating_sub(heap.used);
+    // (45단계 점검) 아무도 안 붙인 파일 페이지(shm.rs)는 모자라면 바로 돌려받으니 그것도요.
+    let idle = crate::shm::idle_pages() as u64 * 4096;
+    let avail = free + heap.size.saturating_sub(heap.used) + idle;
     let _ = writeln!(s, "MemTotal:       {:8} kB", kb(total));
     let _ = writeln!(s, "MemFree:        {:8} kB", kb(free));
     let _ = writeln!(s, "MemAvailable:   {:8} kB", kb(avail));
@@ -964,7 +1009,7 @@ fn meminfo(s: &mut String) {
     // (45단계) 램디스크 파일 페이지 표(shm.rs)의 프레임: MAP_SHARED와, 복사 없이 나눠 붙인 MAP_PRIVATE(동적 라이브러리)
     let _ = writeln!(s, "Mapped:         {:8} kB", crate::shm::pages() as u64 * 4);
     let _ = writeln!(s, "Slab:           {:8} kB", kb(heap.used));
-    let _ = writeln!(s, "SReclaimable:   {:8} kB", 0);
+    let _ = writeln!(s, "SReclaimable:   {:8} kB", kb(idle));
     let _ = writeln!(s, "KernelStack:    {:8} kB", 0);
     let _ = writeln!(s, "PageTables:     {:8} kB", 0);
     let _ = writeln!(s, "CommitLimit:    {:8} kB", kb(total));

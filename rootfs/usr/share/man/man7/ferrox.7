@@ -1,13 +1,13 @@
-.TH FERROX 7 2026-12-22 "Ferrox 42" "Ferrox Manual"
+.TH FERROX 7 2026-12-22 "Ferrox 45" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
 Ferrox is a small x86_64 kernel written from scratch in Rust.
 It speaks the Linux system call interface, so ordinary Linux programs,
-built with musl and linked statically, run on it without changes:
+built with musl, run on it without changes:
 BusyBox, GNU coreutils, bash, nano, mandoc (this
 .BR man ),
-sudo, Lua and pigz.
+sudo, Lua, pigz, Python, git, curl and OpenSSL.
 .PP
 It boots with BIOS or UEFI, or directly from the virtual machine manager
 with no firmware at all (PVH, the entry point Firecracker and QEMU
@@ -504,6 +504,17 @@ TZ=Asia/Seoul date; date +%Z
 No logread (syslogd writes the file, not a shared memory buffer). Crontabs
 and logs on the RAM disk are gone after a reboot unless the root file
 system is a disk.
+.SH CHROOT AND FILE LOCKS
+.BR chroot (2)
+is for root and works outside the sandbox policy only. The new root also becomes
+the current directory. Directory descriptors and /proc links that lead outside
+the root fail with EACCES, and mount, umount and applying a policy fail with
+EPERM inside; mount /proc into the directory first if programs need it.
+.BR flock (2)
+locks belong to the open file, as on Linux. The
+.BR flock (1)
+command is BusyBox's: it has \-s, \-x, \-n, \-u and \-c but no \-w (timeout). Record locks (fcntl F_SETLK) always
+succeed and do nothing.
 .SH RELEASE FILES AND ISO
 The kernel unpacks an xz-compressed initrd by itself (LZMA2 with a CRC32 or
 CRC64 check; other filters and files without a check are refused). The
@@ -558,6 +569,16 @@ the time (seconds since 1970) when the machine has no RTC.
 .TP
 .B ferrox.ntp=SERVER[:PORT]
 an NTP server for the time service (see CLOCK).
+.TP
+.B ferrox.selftest=1
+test a breakpoint exception and the kernel stack guard page while booting.
+.TP
+.B ferrox.verbose=1
+print the memory map and other details while booting.
+.TP
+.B ferrox.quiet=1
+keep progress lines ([proc], [sched]) off the serial console. They stay in dmesg;
+errors and policy denials are still printed.
 .TP
 .B root=/dev/vda [ro]
 the root file system on a disk, read-only with

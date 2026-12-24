@@ -476,7 +476,7 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
             let room = crate::rlimit::file_room(offset as u64, bytes.len() as u64)? as usize;
             let n = vfs::write(file, offset, &bytes[..room])?;
             if let Some(p) = ipath {
-                crate::inotify::in_parent_real(&p, crate::inotify::IN_MODIFY); // (34단계, 43단계: 진짜 경로)
+                crate::inotify::in_parent_real(&p, file, crate::inotify::IN_MODIFY); // (34단계, 43단계: 진짜 경로)
             }
             if let Ok(open) = self::file(fd) {
                 open.offset.store(offset + n, Ordering::Relaxed);
@@ -1482,7 +1482,11 @@ fn sys_net_config(op: u64, a: u64, b: u64, c: u64) -> SysResult {
             .ok_or(SysError::NoDevice)?;
             Ok(0)
         }
-        2 => net::with_stack(|s| s.config.dns = wire::u32_to_ip(a as u32)).map(|_| 0).ok_or(SysError::NoDevice),
+        2 => {
+            // (44단계 점검) 첫 DHCP가 아직이면 끝난 뒤에 적어요. 먼저 적으면 곧 올 DHCP 답의 DNS가 덮어써요.
+            net::wait_first_address(&wire::mapped(wire::u32_to_ip(a as u32)), 0)?;
+            net::with_stack(|s| s.config.dns = wire::u32_to_ip(a as u32)).map(|_| 0).ok_or(SysError::NoDevice)
+        }
         _ => Err(SysError::Invalid),
     }
 }
@@ -1526,8 +1530,10 @@ struct PingReply {
 
 /// ping(주소, 순번, 기다릴 ms, 결과): 에코 요청을 하나 보내고 답을 기다려요.
 fn sys_ping(ip: u64, seq: u64, timeout_ms: u64, out: u64) -> SysResult {
-    let buf = user_bytes_mut(out, core::mem::size_of::<PingReply>() as u64)?;
     let target = wire::u32_to_ip(ip as u32);
+    // (44단계 점검) 부팅 직후면 첫 DHCP가 끝나기를 기다려요.
+    net::wait_first_address(&wire::mapped(target), 0)?;
+    let buf = user_bytes_mut(out, core::mem::size_of::<PingReply>() as u64)?;
     let id = scheduler::current_id() as u16;
     let seq = seq as u16;
     let started = net::now_ticks();
@@ -1582,11 +1588,12 @@ fn udp_id(fd: u64) -> Result<u32, SysError> {
 /// udp_send(fd, 데이터, 길이, (ip << 16) | port)
 fn sys_udp_send(fd: u64, ptr: u64, len: u64, addr: u64) -> SysResult {
     let id = udp_id(fd)?;
+    let dst = wire::u32_to_ip((addr >> 16) as u32);
+    net::wait_first_address(&wire::mapped(dst), 0)?; // (44단계 점검)
     let data = user_bytes(ptr, len)?;
     if data.len() > net::MTU - 28 {
         return Err(SysError::Invalid); // 조각내기(fragmentation)는 안 해요.
     }
-    let dst = wire::u32_to_ip((addr >> 16) as u32);
     let port = (addr & 0xffff) as u16;
     net::with_stack(|s| udp::send(s, id, wire::mapped(dst), port, data)).ok_or(SysError::NoDevice)??;
     net::kick();
@@ -1620,6 +1627,7 @@ fn sys_tcp_connect(ip: u64, port: u64, timeout_ms: u64) -> SysResult {
     if !net::stack_up() {
         return Err(SysError::NoDevice);
     }
+    net::wait_first_address(&wire::mapped(remote), 0)?; // (44단계 점검)
     let conn = tcp::connect(owner, 0, wire::mapped(remote), port as u16)?;
     net::kick();
     let result = net::wait_cond_mask(net::deadline_from_ms(timeout_ms.clamp(1, 120_000)), net::key_bit(conn.id), || tcp::connect_result(&conn));

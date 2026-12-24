@@ -1,6 +1,6 @@
 # curl 8.23.0. (45단계) libcurl과 OpenSSL은 libs 패키지에서 같이 써요.
 name: curl
-version: 8.23.0
+version: 8.23.0.1
 description: curl, transfers files with http, https, ftp
 depends: ca-certs, libs
 file: bin/curl <- ../../c/ports/bin/curl

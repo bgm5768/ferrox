@@ -153,11 +153,17 @@ class Machine:
         if not self.login("root", "ferrox", 0, timeout):
             return False
         time.sleep(0.5)
-        at = len(self.output())
-        self.type("exec /bin/sh -l\n")
-        ok = bool(self.wait_for(PROMPT, at + 10, 20))
-        time.sleep(0.5)
-        return ok
+        # (44단계) 로그인이 빨라져서 서비스들이 아직 켜지는 중이에요. 바쁜 컴퓨터에서는 QEMU의 키보드 버퍼(16바이트)가 넘쳐
+        # 글자가 빠질 수 있으니, 프롬프트가 안 나오면 줄을 지우고(Ctrl+U) 다시 쳐요.
+        for again in range(3):
+            if again:
+                self.monitor("sendkey ctrl-u")
+            at = len(self.output())
+            self.type("exec /bin/sh -l\n")
+            if self.wait_for(PROMPT, at + 10, 20):
+                time.sleep(0.5)
+                return True
+        return False
 
     def quiet(self):
         """(19단계) 셸이 친 글자를 되돌려 찍지 않게 해요(stty -echo). 그러면 ash가 줄 편집 없이 한 줄씩 읽어서,
@@ -347,8 +353,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (42.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 42.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (45.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 45.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -852,7 +858,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 42.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 45.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1281,7 +1287,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n42.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n45.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -1900,7 +1906,7 @@ def stage30_tests(check):
             host = audit_lines(f.read())
         hseq = [l["seq"] for l in host if l is not None]
         check("when the 256 KiB ring overflows it drops the oldest lines and counts them; the host file still has every line",
-              int(st.get("dropped", "0")) > 0 and first and first[0] is not None and first[0]["seq"] == int(st["dropped"])
+              int(st.get("dropped", "0")) > 0 and first and first[0] is not None and 0 <= first[0]["seq"] - int(st["dropped"]) <= 20  # 두 파일을 읽는 사이에도 새 줄이 와요
               and None not in host and hseq == list(range(len(hseq))) and len(hseq) >= int(st.get("lines", "0")),
               out + "\nhost lines %d" % len(hseq))
     finally:
@@ -1961,7 +1967,7 @@ def stage31_tests(m, check):
                 timeout=90) or ""
     check("tls: git clones over https (git-remote-https) and refuses a certificate it doesn't trust",
           "over-https\nrc=0" in out.replace("\r", "") and "unable to access" in out
-          and "not correctly signed by the trusted CA" in out, out)
+          and "SSL certificate" in out and "self-signed" in out, out)
     out = m.run("pip --version; pip list 2>&1", timeout=90) or ""
     check("tls: pip 24.0 runs from site-packages/pip.zip and lists itself once, with no warning",
           "pip 24.0 from /usr/lib/python3.12/site-packages/pip.zip" in out and out.count("pip     24.0") == 1
@@ -2293,9 +2299,9 @@ print('allowed38', ask('www.allowed.test'), conn())
 def stage38_main(m, check, host_port=None):
     """(38단계) 프로세스별 권한: 정책 파일(읽기·쓰기·실행·접속), 커널이 지키고 뗄 수 없어요. 서비스는 www-data로."""
     out = m.run("ps -o pid,user,args | grep -E '[c]epoll|[h]ttpd|[t]lsd' | while read p u a; do echo $u $a; grep ^name /proc/$p/policy; done; head -2 /etc/motd") or ""
-    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 42",
+    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 45",
           len(re.findall(r"^www-data\s", out, re.M)) >= 3 and not re.search(r"^root ", out, re.M)
-          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 42" in out, out)
+          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 45" in out, out)
     out = m.run("wget -q -O - http://127.0.0.1:8080/ | head -c 20; echo; wget -q -O - http://127.0.0.1:8081/ | grep -c Hello") or ""
     check("policy: the sandboxed web and www services still answer", "hello from my_os" in out and out.strip().endswith("1"), out)
     m.run("echo top > /root/s38; chmod 600 /root/s38; ln -sf /root/s38 /tmp/l38; rm -f /tmp/h38 /tmp/w38")
@@ -3090,6 +3096,257 @@ grep '"ev":"chroot"' /proc/audit | grep '"ret":0' | tail -n 1
     m.run("rm -rf /tmp/capk-r /tmp/capk.out", 60)
 
 
+def stage43_core_main(m, check):
+    """(43단계) 핵심판에는 시험 프로그램(capk)이 없어서, BusyBox만으로 작은 루트를 만들어 chroot와 flock을 봐요."""
+    script = b"""R=/tmp/core43
+mkdir -p $R/bin $R/proc; cp /bin/busybox $R/bin/busybox; ln -s busybox $R/bin/sh; ln -s /bin $R/up
+mount -t proc proc $R/proc
+chroot $R /bin/sh -c 'cd /; cd ../../..; echo pwd43 $(busybox pwd); echo ls43 $(busybox ls /); echo up43 $(busybox ls /up); echo m43 $(busybox wc -l < /proc/mounts)'
+echo out43 > /tmp/o43; chroot $R /bin/sh -c 'busybox cat /proc/self/fd/0' < /tmp/o43
+chroot $R /bin/sh -c 'echo in43 > /f; exec 3</f; busybox cat /proc/self/fd/3 /proc/self/fd/3; busybox rm /f; busybox cat /proc/self/fd/3'; rm -f /tmp/o43
+su user -c "chroot $R /bin/sh -c true" >/dev/null 2>&1; echo user43 $?
+umount $R/proc; rm -rf $R
+flock /tmp/l43 sleep 3 & sleep 1; flock -n /tmp/l43 echo free43 || echo busy43
+wait; flock -n /tmp/l43 echo free43; rm -f /tmp/l43
+"""
+    out = (m.run("sh /tmp/t43.sh; rm -f /tmp/t43.sh", 60) or "") if put_file(m, "/tmp/t43.sh", script) else "put_file failed"
+    check("core (43): chroot into a small BusyBox root shows only that root, links stay inside, a normal user is refused",
+          "pwd43 /\n" in out and "ls43 bin proc up\n" in out and "up43 busybox sh\n" in out and "m43 1\n" in out
+          and bool(re.search(r"^user43 [1-9]", out, re.M)), out)
+    check("chroot (43): /proc/self/fd/N inside opens a file of that root afresh (also after rm), and a file handed in from outside still reads",
+          re.findall(r"^(out43|in43)$", out, re.M) == ["out43", "in43", "in43", "in43"], out)
+    check("core (43): the flock command locks a file and gives it back", out.count("busy43") == 1 and out.count("free43") == 1
+          and out.index("busy43") < out.index("free43"), out)
+
+
+def stage45_oom_main(m, check):
+    """(45단계 점검) 끝낸 프로세스의 메모리가 돌아오는 중에 또 모자라도, 기다렸다가 쓰고 다른 프로세스는 안 끝내요. 전체판에서만."""
+    # 메모리를 다 쓰는 python3 둘을 차례로 끝내는 동안, 옆에서 셸이 쉬지 않고 작은 프로그램을 띄워요.
+    m.run("oom45() { T=$(awk '/^MemTotal/{print $2}' /proc/meminfo); (while :; do ls /bin > /dev/null 2>&1; done) 2>/dev/null & P=$!; for i in 1 2; do "
+          "python3 -c \"b=bytearray(($T+65536)*1024)\" 2>/dev/null; echo rc$?; done; "
+          "kill $P; wait $P; dmesg | grep 'Out of memory' | grep -v python3; echo end45; } 2>/dev/null")
+    out = m.run("oom45", 240) or ""
+    check("OOM (45): only the program that asks for too much is killed, also while its memory is still being given back",
+          out.count("rc137") == 2 and "Out of memory" not in out and "end45" in out, out)
+
+
+def stage44_clock_main(m, check):
+    """(44단계 점검) 디스크에 크게 쓰는 동안 0번 CPU가 타이머 인터럽트를 못 받아도 시계가 늦어지지 않아요."""
+    # 치는 시간이 섞이지 않게 함수로 먼저 넣어 둬요.
+    m.run("c44() { cat /proc/uptime; dd if=/dev/urandom of=/disk/clock44 bs=1M count=2 2>/dev/null; sync; rm /disk/clock44; sync; cat /proc/uptime; }")
+    t = time.monotonic()
+    out = m.run("c44", 240) or ""
+    host = time.monotonic() - t
+    times = [float(x) for x in re.findall(r"^(\d+\.\d+) \d+", out, re.M)]
+    guest = times[1] - times[0] if len(times) == 2 else -1.0
+    # 호스트 쪽 시간에는 명령을 치고 답을 읽는 시간(0.5초쯤)도 들어 있어요. 고치기 전에는 절반도 못 갔어요.
+    check("clock (44): it keeps time while 2 MiB are written to the disk (guest %.1f s, host %.1f s)" % (guest, host),
+          guest > 0 and -0.3 < host - guest < 1.5, out)
+
+
+def stage43_flock_main(m, check):
+    """(43단계 점검) flock(2)의 자세한 뜻과 닫기·쓰기 inotify 알림이 가는 곳(c/programs/cflock.c). 시험판(full)에서만 돌아요."""
+    out = m.run("cflock > /tmp/cflock.out 2>&1; echo rc=$?; grep '^cflock:' /tmp/cflock.out; grep '^FAIL' /tmp/cflock.out | head -n 8; "
+                "rm -f /tmp/cflock.out", 180) or ""
+    total = re.search(r"^cflock: (\d+) ok, 0 failed", out, re.M)
+    check("flock (43): cflock checks owners, upgrade/downgrade, which fds, signals while waiting, threads and exec, and where "
+          "write/close events go (%s)" % (total.group(1) if total else "?"),
+          out.split()[:1] == ["rc=0"] and bool(total) and int(total.group(1)) >= 40, out)
+    # 정책이 읽기를 허락하지 않은 디렉터리는 inotify로 지켜볼 수도 없어요.
+    out = m.run("mkdir -p /tmp/w43a /tmp/w43b; for d in a b; do sandbox -r /bin -r /tmp/w43a -x /bin -- /bin/cflock trywatch /tmp/w43$d; done; "
+                "cflock trywatch /tmp/w43b; rmdir /tmp/w43a /tmp/w43b", 60) or ""
+    got = re.findall(r"^trywatch (.*)$", out.replace("\r", ""), re.M)
+    check("inotify (43): inside a policy only readable directories can be watched",
+          len(got) == 3 and got[0] == "yes" and got[1] != "yes" and got[2] == "yes", out)
+
+
+def stage43_corners_main(m, check):
+    """(43단계 점검) chroot의 구석(c/programs/cchroot.c). 시험판(full)에서만 돌아요."""
+    out = m.run("cchroot; echo rc=$?", 60) or ""
+    check("chroot (43): cchroot checks /proc links, mount tables, socket names and a removed root", "cchroot: 7 ok, 0 failed" in out and "rc=0" in out, out)
+
+
+def stage45_share_main(m, check):
+    """(45단계 점검) 램디스크 파일 페이지를 나눠 붙이는 표(c/programs/cshare.c). 시험판(full)에서만 돌아요."""
+    out = m.run("cshare; echo rc=$?; dmesg | grep -c 'oom.*cshare'", 180) or ""
+    check("page sharing (45): private file mappings stay private, no stale pages while another thread writes, idle pages are given back "
+          "before anything is killed, MAP_SHARED writes survive that (cshare)",
+          "cshare: ok" in out and "rc=0" in out and out.split()[-1:] == ["0"], out)
+
+
+def stage44_net_tests(check, profile):
+    """(44단계 점검) 부팅이 DHCP를 기다리지 않아도, 로그인하자마자 네트워크를 쓰는 프로그램은 주소가 정해질 때까지 기다려요.
+    답이 늦거나 없는 DHCP는 가짜 네트워크(tools/fakelan.py)로 만들어요. 전체 시험과 핵심판 시험에서 모두 돌아요."""
+    import tempfile
+    import fakelan
+
+    def session(delay, nak=False, append=()):
+        tmp = tempfile.mkdtemp()
+        lan = fakelan.FakeLan(tmp, delay, nak)
+        return tmp, lan, SerialMachine(list(append), {"MYOS_PROFILE": profile, "MYOS_NET": lan.qemu()})
+
+    # 1. 답이 5초 늦어요(그동안 로그인해서 네트워크를 써요).
+    tmp, lan, m = session(5)
+    try:
+        up = m.boot(120)
+        m.quiet()
+        early = "DHCP: 10.9.0.15" not in m.output()
+        out = (m.run("time wget -q -O /dev/null http://127.0.0.1:8081/ && echo loop44 ok; grep -c '^eth0' /proc/net/route; "
+                     "ping -c 1 -W 3 10.9.0.1; echo ping44 $?; wget -T 5 -O - http://10.9.0.1:81/; nslookup some.name 10.9.0.1", 60) or "") if up else ""
+        waited = re.search(r"real\s+0m (\d+\.\d+)s", out)
+        check("dhcp (44, %s): the login does not wait for DHCP, and 127.0.0.1 works at once meanwhile" % profile,
+              bool(up) and early and "loop44 ok" in out and bool(waited) and float(waited.group(1)) < 3, "early=%s\n%s" % (early, out))
+        check("dhcp (44, %s): ping, TCP and DNS started before the address arrives wait for it and then work" % profile,
+              "ping44 0" in out and "refused" in out and "10.9.0.77" in out and ("ping", fakelan.GUEST_IP) in lan.seen
+              and ("tcp", fakelan.GUEST_IP) in lan.seen and ("dns", fakelan.GUEST_IP) in lan.seen, out + str(lan.seen[-12:]))
+    finally:
+        m.quit()
+        lan.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 2. 답이 아예 없어요: 포기하고(8초쯤) 대비용 주소를 쓴 뒤 끝나요. Ctrl+C로도 멈춰요.
+    tmp, lan, m = session(None)
+    try:
+        up = m.boot(120)
+        m.quiet()
+        start = len(m.output())
+        t0 = time.time()
+        if up:
+            m.type("ping 10.9.0.1\n")
+            time.sleep(1)
+            m.type("\x03")
+        stopped = bool(up) and bool(m.wait_for(PROMPT, start, 5))
+        fallback = "대비용 고정 주소" in m.output()
+        out = (m.run("ping -c 1 -W 2 10.9.0.1; echo ping44 $?; ifconfig eth0 | grep addr", 60) or "") if up else ""
+        took = time.time() - t0
+        check("dhcp (44, %s): with no DHCP server a waiting program can be interrupted, and others end in bounded time with the fallback address (%.0f s)" % (profile, took),
+              stopped and not fallback and bool(re.search(r"ping44 [1-9]", out)) and "10.0.2.15" in out and took < 40,
+              "stopped=%s fallback=%s took=%.1f\n%s" % (stopped, fallback, took, out))
+    finally:
+        m.quit()
+        lan.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 3. 늘 거절하는 서버(NAK): 쉬지 않고 주고받지 않고, 몇 번 만에 포기해요.
+    tmp, lan, m = session(0, nak=True)
+    try:
+        up = m.boot(120)
+        ok = bool(m.wait_for(r"대비용 고정 주소", 0, 60))
+        count = sum(1 for s in lan.seen if s[0] == "dhcp")
+        check("dhcp (44, %s): a server that always refuses (NAK) is asked a few times, not forever (%d requests)" % (profile, count),
+              bool(up) and ok and count <= 16, m.output()[-1200:])
+    finally:
+        m.quit()
+        lan.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def stage45_plant_main(m, check):
+    """(45단계 점검) 지금 디렉터리나 /tmp에 심어 둔 가짜 라이브러리를 git·curl·openssl·python이 불러오지 않아요.
+    (setuid 프로그램이 LD_LIBRARY_PATH를 무시하는 것은 stage26_tests가 봐요.)"""
+    out = m.run("mkdir /tmp/plant && cd /tmp/plant && for l in libcrypto.so.3 libssl.so.3 libcurl.so.4 libz.so.1 git-remote-curl.so; "
+                "do echo bad > $l; cp $l /tmp/; done; curl -V | head -n 1; openssl version; python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)'; "
+                "git ls-remote https://127.0.0.1:1/x 2>&1 | tail -n 2; cd /; rm -rf /tmp/plant /tmp/lib*.so.* /tmp/git-remote-curl.so", 60) or ""
+    check("shared libraries (45): planted copies in the current directory and /tmp are not loaded by curl, openssl, python or git's https helper",
+          "OpenSSL/3.5.5" in out and out.count("OpenSSL 3.5.5") >= 2 and "unable to access" in out and "cannot load" not in out, out)
+
+
+def stage44_boot_tests(check, profile):
+    """(44단계 점검) 빠른 부팅: 시계 재기 계산(호스트), 명령줄 ferrox.selftest·verbose·quiet, 부팅에서 뺀 자가 시험.
+    전체 시험과 핵심판 시험에서 모두 돌아요(microvm을 네 번 켜요)."""
+    import lzma, random, tempfile
+    tmp = tempfile.mkdtemp()
+    binary = os.path.join(tmp, "pitcaltest")
+    r = subprocess.run(["rustc", "--edition", "2021", "-O", os.path.join(ROOT, "tools", "pitcaltest", "main.rs"), "-o", binary],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode == 0:
+        r = subprocess.run([binary], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+    last = (r.stdout.strip().splitlines() or [""])[-1]
+    check("boot (44): the PIT calibration, built for the host, gets the TSC rate right when the host pauses the CPU and gives up on a stopped PIT (%s)" % last,
+          r.returncode == 0 and last.endswith(" 0 failed"), r.stdout[-1500:])
+
+    int3 = "[예외] 중단점(int3)을 잡았어요"
+    guard = "[ok] kernel stack overflow caught by guard page, kernel survived"
+    verbose = ("[memory] 커널이 쓰는 L4 칸", "[memory] 0x")
+    env = {"MYOS_PROFILE": profile, "MYOS_NET": ""}
+
+    # 1. 그냥 켜기: 자가 시험도 자세한 기록도 없어요. 켤 때 잰 시계(TSC)가 호스트 시계와 맞게 가는지도 봐요.
+    m = SerialMachine([], env)
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("boot (44, %s): a default boot runs no self-tests and prints no memory map" % profile,
+              bool(up) and int3 not in boot and "kernel stack overflow" not in boot and "kstack-test" not in boot
+              and not any(v in boot for v in verbose), boot[-1500:])
+        check("boot (44, %s): progress lines ([proc], [sched]) are on the serial console by default" % profile,
+              "[proc] #" in boot and "[sched] #" in boot, boot[-1500:])
+        times = []
+        for wait in (0, 8):
+            time.sleep(wait)
+            before = time.time()
+            out = (m.run("cat /proc/uptime") or "") if up else ""
+            got = re.search(r"^(\d+\.\d+) ", out, re.M)
+            times.append((before, float(got.group(1)) if got else -1.0, time.time()))
+        (a0, g0, a1), (b0, g1, b1) = times
+        # 게스트가 센 시간은 호스트에서 잰 가장 짧은 간격과 가장 긴 간격 사이여야 해요(3% 여유).
+        check("boot (44, %s): the calibrated clock keeps pace with the host (guest %.2f s, host %.2f to %.2f s)" % (profile, g1 - g0, b0 - a1, b1 - a0),
+              g0 >= 0 and g1 >= 0 and (b0 - a1) * 0.97 - 0.02 <= g1 - g0 <= (b1 - a0) * 1.03 + 0.02, str(times))
+    finally:
+        m.quit()
+
+    # 2. 자가 시험과 자세한 기록
+    m = SerialMachine(["-append", "ferrox.selftest=1 ferrox.verbose=1"], env)
+    try:
+        up = m.boot(120)
+        boot = m.output()
+        check("boot (44, %s): ferrox.selftest=1 catches int3 and a kernel stack overflow (guard page), then boots to a login" % profile,
+              bool(up) and int3 in boot and guard in boot and "ended strangely" not in boot, boot[-2500:])
+        check("boot (44, %s): ferrox.verbose=1 prints the memory map and the kernel's L4 slots" % profile,
+              all(v in boot for v in verbose), boot[:2500])
+        out = (m.run("echo after $((6 * 7)); ls /bin | wc -l") or "") if up else ""
+        check("boot (44, %s): programs run after the self-tests" % profile, "after 42" in out, out)
+    finally:
+        m.quit()
+
+    # 3. 조용히: 진행 메시지만 시리얼에서 빠져요. dmesg에는 남고, 오류와 정책이 막은 일은 시리얼에도 나와요.
+    m = SerialMachine(["-append", "ferrox.quiet=1"], env)
+    try:
+        up = m.boot(120)
+        if up:
+            if profile == "full":
+                m.run("ccrash")  # 시험 프로그램이라 핵심판에는 없어요.
+            m.run("sandbox -r / -x / -- /bin/sh -c 'echo x > /tmp/quiet44'")
+            denied = m.run("grep '\"ev\":\"deny\"' /proc/audit | grep -c quiet44") or ""
+            kept = m.run("dmesg | grep -c '^.*\\[proc\\] #'") or ""
+        else:
+            denied = kept = ""
+        log = m.output()
+        check("boot (44, %s): ferrox.quiet=1 keeps progress lines off the serial console" % profile,
+              bool(up) and not re.search(r"^\[(proc|sched|pty)\]", log, re.M), "\n".join(l for l in log.split("\n") if l.startswith("["))[-1500:])
+        check("boot (44, %s): with ferrox.quiet=1 the progress lines are still in dmesg" % profile,
+              bool(re.search(r"^[1-9]\d*$", kept, re.M)), kept)
+        check("boot (44, %s): ferrox.quiet=1 does not hide a crashing program or a policy denial (serial and /proc/audit)" % profile,
+              (profile != "full" or "강제 종료" in log) and bool(re.search(r"\[policy\] 정책 .*막았어요: .*quiet44", log))
+              and bool(re.search(r"^[1-9]\d*$", denied, re.M)), denied + "\n" + log[-1500:])
+    finally:
+        m.quit()
+
+    # 4. 조용히 켜도 패닉은 보여요: 가운데가 망가진 xz 램디스크로 켜면 이유를 찍고 멈춰요.
+    bad = bytearray(lzma.compress(bytes(random.Random(44).getrandbits(6) for _ in range(200000)), format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32))
+    bad[len(bad) // 2] ^= 0x10
+    path = os.path.join(tmp, "broken.xz")
+    with open(path, "wb") as f:
+        f.write(bad)
+    m = SerialMachine(["-append", "ferrox.quiet=1", "-initrd", path], env)
+    try:
+        got = m.wait_for(r"커널 패닉: .*\n?.*the xz initrd is broken: xz: ", 0, 60)
+        check("boot (44, %s): a damaged xz initrd stops the boot with a panic that names the reason, even with ferrox.quiet=1" % profile,
+              bool(got) and "login:" not in m.output(), m.output()[-1500:])
+    finally:
+        m.quit()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def stage39_images(check):
     """(39단계) 빌드한 램디스크 세 개(핵심판, 전체판, 시험판)를 이 컴퓨터에서 열어 봐요."""
     import size_report
@@ -3188,8 +3445,8 @@ def core_main(mode):
             sys.exit(1)
         print("booted the core image (%s). running commands:" % mode)
         out = m.run("cat /etc/ferrox/edition; uname -r; grep -E '^(root|user):' /etc/passwd | cut -d: -f7") or ""
-        check("core: /etc/ferrox/edition says core, uname 42.0-ferrox, root and user log in to ash (/bin/sh)",
-              out.split() == ["core", "42.0-ferrox", "/bin/sh", "/bin/sh"], out)
+        check("core: /etc/ferrox/edition says core, uname 45.0-ferrox, root and user log in to ash (/bin/sh)",
+              out.split() == ["core", "45.0-ferrox", "/bin/sh", "/bin/sh"], out)
         out = m.run("readlink /bin/ls; readlink /usr/bin/sort; ls --help 2>&1 | head -n 1") or ""
         check("core: ls and sort are busybox", out.split()[:2] == ["/bin/busybox", "/bin/busybox"] and "BusyBox" in out, out)
         out = m.run("for p in python3 git bash curl openssl sudo nano mandoc; do command -v $p || echo no-$p; done") or ""
@@ -3210,7 +3467,8 @@ def core_main(mode):
         print("        (core, %s: %s)" % (mode, " ".join(out.split())))
         stage42_main(m, check)
         stage42_user(m, check)
-        stage43_main(m, check)
+        stage43_core_main(m, check)
+        stage44_clock_main(m, check)
 
         # ---- 패키지로 받기 ----
         m.run("pkg repo 10.0.2.2 %d" % ports["ports"])
@@ -3277,6 +3535,8 @@ def core_main(mode):
                   % (profile, boot_time.accel(), login, kernel, mem / 1024))
     os.environ.pop("MYOS_PROFILE", None)
     stage42_tests(check, ("core",))
+    stage44_boot_tests(check, "core")
+    stage44_net_tests(check, "core")
     passed = sum(results)
     print("%d / %d passed" % (passed, len(results)))
     sys.exit(0 if passed == len(results) else 1)
@@ -3589,6 +3849,12 @@ def main():
         stage42_user(m, check)
         secfix_main(m, check)
         stage43_main(m, check)
+        stage43_flock_main(m, check)
+        stage43_corners_main(m, check)
+        stage44_clock_main(m, check)
+        stage45_share_main(m, check)
+        stage45_plant_main(m, check)
+        stage45_oom_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
@@ -3661,6 +3927,8 @@ def main():
     stage39_images(check)
     stage40_memory(check, ("core", "full"))
     stage42_tests(check, ("core", "full"))
+    stage44_boot_tests(check, "full")
+    stage44_net_tests(check, "full")
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

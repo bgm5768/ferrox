@@ -13,13 +13,16 @@
 
 use crate::scheduler;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 끝내라고 한 프로세스(0이면 없음)와 그때의 틱
 static VICTIM: AtomicU64 = AtomicU64::new(0);
 static VICTIM_AT: AtomicU64 = AtomicU64::new(0);
 /// 지금까지 끝낸 수(/proc/vmstat의 oom_kill)
 pub static KILLS: AtomicU64 = AtomicU64::new(0);
+
+/// 누군가 끝낼 프로세스를 고르는 중
+static PICKING: AtomicBool = AtomicBool::new(false);
 
 /// 끝내라고 한 프로세스가 이만큼(틱) 지나도 안 끝나면 다른 것을 골라요.
 const WAIT_TICKS: u64 = 300;
@@ -76,19 +79,38 @@ fn points(c: &Candidate, total: i64) -> i64 {
 /// 프레임이 모자라서 부르는 곳이에요. 돌아오면 다시 해 보세요. 지금 프로세스를 끝내기로 했으면 돌아오지 않아요.
 /// tries: 이번 폴트에서 몇 번째로 부르는지(0부터)
 pub fn out_of_memory(tries: u32) {
-    let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
+    // (45단계 점검) 아무도 안 붙인 파일 페이지가 있으면 그것부터 돌려받아요. 그걸로 되면 아무도 끝내지 않아요.
+    if tries < GIVE_UP && crate::shm::reclaim(512) > 0 {
+        return;
+    }
     let me = scheduler::current_tgid();
+    if tries >= GIVE_UP {
+        kill(me, &candidates(), "gave up waiting");
+    }
+    // (45단계 점검) 한 번에 한 CPU만 골라요. 둘이 함께 고르면, 하나가 방금 끝내라고 한 것을 빼고 엉뚱한 것을 하나 더 끝내요.
+    if PICKING.swap(true, Ordering::Acquire) {
+        scheduler::sleep(1);
+        return;
+    }
+    let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
     let list = candidates();
+    // 이미 끝내라는 말을 들은 프로세스가 더 달라고 했으면 기다리지 말고 지금 끝나요.
+    if list.iter().any(|c| c.dying && c.tgid == me) {
+        PICKING.store(false, Ordering::Release);
+        drop(list);
+        scheduler::exit_current(scheduler::with_current(|t| t.exiting).unwrap_or(-(scheduler::SIGKILL as i64)));
+    }
     // 끝내는 중인 프로세스(내가 보낸 SIGKILL이든 다른 이유든)가 있으면 그게 끝나기를 기다려요.
     let v = VICTIM.load(Ordering::Relaxed);
     let waiting = (v != 0 && scheduler::tgid_present(v) && now.saturating_sub(VICTIM_AT.load(Ordering::Relaxed)) < WAIT_TICKS)
-        || list.iter().any(|c| c.dying && c.tgid != me)
+        || list.iter().any(|c| c.dying)
         || scheduler::unreaped_user();
-    if tries >= GIVE_UP {
-        kill(me, &list, "gave up waiting");
-    }
-    if waiting {
-        scheduler::sleep(1);
+    // 확인하는 사이에 메모리가 돌아왔으면 다시 해 봐요.
+    if waiting || crate::memory::free_frames() > 0 {
+        PICKING.store(false, Ordering::Release);
+        if waiting {
+            scheduler::sleep(1);
+        }
         return;
     }
     let total = (crate::memory::frame_stats().1 / 4096).max(1) as i64;
@@ -96,6 +118,7 @@ pub fn out_of_memory(tries: u32) {
     let victim = victim.unwrap_or(me);
     VICTIM.store(victim, Ordering::Relaxed);
     VICTIM_AT.store(now, Ordering::Relaxed);
+    PICKING.store(false, Ordering::Release);
     kill(victim, &list, "");
     scheduler::sleep(1);
 }

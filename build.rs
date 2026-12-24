@@ -510,7 +510,7 @@ pub const TEST_PROGRAMS: &[&str] = &[
     "cconn", "ccrash", "cdlopen", "cdynamic", "cdynlib", "ceventfd", "cfile", "chello", "chttpget", "cinfo", "clinux",
     "cmem", "cnettest", "cproc", "cpty", "csched", "csecure", "cshm", "csignal", "csmp", "cstress", "ctcpserve",
     "cthread", "ctime", "cudpecho", "cunix",
-    "csecfix", "capk",
+    "csecfix", "capk", "cchroot", "cflock", "cshare",
 ];
 const TEST_FILES: &[&str] = &["/lib/libgreet.so"];
 
@@ -684,7 +684,7 @@ fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<Strin
 }
 
 const CORE_MOTD: &str = "
-  Ferrox 42 core - a hobby OS written in Rust, made to host AI agents. (small edition)
+  Ferrox 45 core - a hobby OS written in Rust, made to host AI agents. (small edition)
   Linux commands: busybox (ash, ls -al, vi, less, top, tar, wget, ...). More: pkg search
   Big programs come as signed packages: pkg install python git curl bash nano lua
   Sandbox a job: sandbox -f agent -- sh   Ferrox notes: cat /README.txt

@@ -75,6 +75,7 @@ mod net;
 mod netif;
 mod pci;
 mod pic;
+mod pitcal;
 mod pipe;
 mod policy;
 mod eventfd;
@@ -285,9 +286,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
         }
     }
-    boot_mark(1);
     kstack::init().expect("kernel stack area init failed");
     ok("kernel stacks: 32 KiB each with an unmapped guard page below");
+    boot_mark(1);
 
     // --- 4. 파일 시스템 ------------------------------------------------------
     // (7단계) initrd는 커널 안에 넣지 않고 따로 된 파일(디스크 이미지 안의 "ramdisk")이에요.
@@ -415,7 +416,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let _ = scheduler::spawn_kernel("loadavg", procfs::loadavg_task, 0);
 
     // (22단계) 로컬 APIC를 켜고 타이머와 TSC 빠르기를 한 번에 재요. 네트워크 스택도 이 TSC 값을 써요.
-    // (44단계) 50 ms → 10 ms(PIT 카운터를 직접 읽어요, apic::calibrate).
+    // (44단계) 50 ms → 8 ms(PIT 카운터를 직접 읽어요, apic::calibrate).
     boot_mark(5);
     let apic_result = apic::init_bsp();
     if apic_result.is_ok() && !ioapic::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
@@ -575,7 +576,7 @@ fn boot_mark(i: usize) {
     BOOT_MARKS[i].store(unsafe { core::arch::x86_64::_rdtsc() }, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// "[boot] phases (ms): start+memory 9.1, heap+stacks 0.4, ..." (PVH로 켰을 때만. 부트로더는 들어온 시각을 몰라요)
+/// "[boot] phases (ms): start+memory 9.1, heap+stacks 0.4, ..." (커널에 들어온 때부터. 부트로더로 켜면 부트로더가 쓴 시간은 빠져요)
 fn report_boot_phases() {
     use core::fmt::Write;
     let mut prev = pvh::PVH_ENTRY_TSC.load(core::sync::atomic::Ordering::Relaxed);

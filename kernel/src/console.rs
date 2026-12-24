@@ -1122,7 +1122,7 @@ pub fn draw_status(ticks: u64) {
     let _ = fmt::write(
         &mut line,
         format_args!(
-            " Ferrox stage 42 ({} {}x{}, {} CPU)   uptime {}.{}s   tasks {}   switches {}   ip {}",
+            " Ferrox stage 45 ({} {}x{}, {} CPU)   uptime {}.{}s   tasks {}   switches {}   ip {}",
             s.firmware,
             s.width,
             s.height,

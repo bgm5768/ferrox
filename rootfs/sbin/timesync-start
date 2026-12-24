@@ -11,13 +11,8 @@ if [ -z "$server" ]; then
     echo "timesync-start: no ferrox.ntp= on the kernel command line, nothing to do"
     exec sleep infinity
 fi
-# (44단계) 부팅이 DHCP를 기다리지 않아서, 기본 경로(주소)가 생길 때까지 최대 5초 기다려요.
-i=0
-while [ $i -lt 50 ] && ! awk 'NR > 1 && $2 == "00000000" { found = 1 } END { exit !found }' /proc/net/route 2>/dev/null; do
-    sleep 0.1
-    i=$((i + 1))
-done
-# 네트워크가 아직 안 올라왔으면 실패해요. 그러면 svd가 1초, 2초, 4초 뒤에 다시 불러요.
+# (44단계) 부팅은 DHCP를 기다리지 않지만, 주소를 받는 중이면 커널이 sntp의 connect를 잠깐 기다려 줘요.
+# 그래도 네트워크가 없으면 실패해요. 그러면 svd가 1초, 2초, 4초 뒤에 다시 불러요.
 /bin/sntp -s "$server" || exit 1
 # -n: 앞에서 돌기(svd가 지켜봐요), -p: 서버. 1초보다 큰 차이도 다시 생기면 ntpd가 고쳐요.
 exec /usr/sbin/ntpd -n -p "$server"

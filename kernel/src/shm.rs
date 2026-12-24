@@ -15,6 +15,12 @@
 //!     파일이 지워지거나(마지막으로 닫힐 때) 짧아지면 표의 몫을 내려놔요. 마지막 사용자가 떼면 반납돼요.
 //! 익명 MAP_SHARED는 표 없이, mmap할 때 0으로 찬 프레임을 다 붙여 두고(fork 뒤에 붙이면 갈라지니까요) SHARED_MAP으로 표시해요.
 //!
+//! (45단계 점검) 표만 들고 있는(아무도 안 붙인) 프레임은 언제든 돌려줄 수 있어요(reclaim). 파일 내용과 같거나, 다르면
+//! 파일에 옮겨 적고 버려요. 메모리가 모자랄 때(OOM으로 프로세스를 끝내기 전에)와 표가 RAM의 1/8을 넘을 때 해요.
+//! 그래서 큰 파일을 붙였다 떼는 것만으로 메모리를 두 배로 잡아 둘 수 없어요.
+//! 표를 바꾸는 일(넣기, 빼기, 파일 쓰기 따라 하기)은 모두 램디스크 락(FS)을 쥔 채로 해요. 안 그러면 파일을 읽어
+//! 프레임을 채우는 사이에 다른 CPU가 파일에 쓴 것이 프레임에 빠져요.
+//!
 //! 한계: 램디스크(/, /tmp, /run, /dev/shm) 파일만 MAP_SHARED로 쓸 수 있어요. 디스크(/disk) 파일은
 //! 읽기 전용 MAP_SHARED만 되고(복사본), 쓰기 가능 MAP_SHARED는 ENODEV예요.
 
@@ -22,50 +28,155 @@ use crate::lock::IrqLock;
 use crate::memory::{self, PAGE_SIZE};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub static CACHE_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("shm-pages", crate::lock::rank::SHM);
-/// (램디스크 아이노드, 페이지 번호) -> 프레임
-static CACHE: IrqLock<BTreeMap<(usize, u64), u64>> = IrqLock::named(&CACHE_CLASS, BTreeMap::new());
+/// 표 한 칸
+#[derive(Clone, Copy)]
+struct Entry {
+    frame: u64,
+    /// MAP_SHARED로 붙인 적이 있어요. 메모리로 쓴 내용이 파일에는 아직 없을 수 있어서, 버리기 전에 옮겨 적어요.
+    shared: bool,
+}
+
+/// (램디스크 아이노드, 페이지 번호) -> 프레임. 고칠 때는 FS 락을 먼저 쥐어요.
+static CACHE: IrqLock<BTreeMap<(usize, u64), Entry>> = IrqLock::named(&CACHE_CLASS, BTreeMap::new());
 /// 통계: 지금 표에 있는 프레임 수는 CACHE.len(), 붙인 횟수는 여기
 pub static MAPPED: AtomicU64 = AtomicU64::new(0);
+/// 통계: 표에서 돌려준 프레임 수(/proc/vmstat의 pgsteal)
+pub static RECLAIMED: AtomicU64 = AtomicU64::new(0);
+/// 표가 이만큼(페이지) 커지면 안 쓰는 것을 돌려줘요.
+static TRIM_AT: AtomicUsize = AtomicUsize::new(0);
+/// reclaim이 다음에 볼 자리(늘 처음부터 보면 같은 것만 보니까요)
+static CURSOR: IrqLock<(usize, u64)> = IrqLock::named(&CURSOR_CLASS, (0, 0));
+static CURSOR_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("shm-cursor", crate::lock::rank::SHM_CURSOR);
+/// 락을 한 번 쥐고 다루는 페이지 수(그동안 인터럽트가 꺼져 있어요)
+const BATCH: usize = 64;
 
-/// 지금 표에 있는 프레임 수(/proc/meminfo의 Shmem)
+/// 지금 표에 있는 프레임 수(/proc/meminfo의 Mapped)
 pub fn pages() -> usize {
     CACHE.lock().len()
 }
 
-/// 파일 ino의 page번째 페이지 프레임. 없으면 파일 내용으로 만들어 표에 넣어요.
-/// 받은 프레임은 부른 쪽 몫(share)이 하나 늘어 있어요. 그대로 페이지 표에 붙이면 돼요.
-pub fn file_page(ino: usize, page: u64) -> Option<u64> {
-    if let Some(&frame) = CACHE.lock().get(&(ino, page)) {
-        memory::share_frame(frame);
-        return Some(frame);
+/// 표만 들고 있어서 돌려줄 수 있는 프레임 수(/proc/meminfo의 MemAvailable, SReclaimable)
+pub fn idle_pages() -> usize {
+    CACHE.lock().values().filter(|e| !memory::is_shared(e.frame)).count()
+}
+
+/// 파일 ino의 first번째부터 n페이지(BATCH까지)의 프레임을 out에 넣어요. 표에 없으면 파일 내용으로 만들어 표에 넣어요.
+/// 받은 프레임은 부른 쪽 몫(share)이 하나씩 늘어 있어요. 그대로 페이지 표에 붙이면 돼요.
+/// 프레임이 모자라거나 파일이 없으면 받은 데까지만 넣고 false. shared: MAP_SHARED로 붙이나요.
+pub fn file_pages(ino: usize, first: u64, n: usize, shared: bool, out: &mut Vec<u64>) -> bool {
+    out.clear();
+    let mut spare = Vec::new();
+    let mut complete = true;
+    {
+        let guard = crate::fs::FS.lock();
+        let Some(ram) = guard.as_ref() else { return false };
+        let mut cache = CACHE.lock();
+        for page in first..first + n.min(BATCH) as u64 {
+            if let Some(e) = cache.get_mut(&(ino, page)) {
+                e.shared |= shared;
+                out.push(e.frame);
+                continue;
+            }
+            let Some(frame) = memory::alloc_zeroed_frame() else {
+                complete = false;
+                break;
+            };
+            let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
+            if ram.read(ino, (page * PAGE_SIZE) as usize, buf).is_err() {
+                spare.push(frame);
+                complete = false;
+                break;
+            }
+            cache.insert((ino, page), Entry { frame, shared });
+            out.push(frame);
+        }
+        memory::share_frames(out);
     }
-    // 락 순서(램디스크 -> 이 표)를 지키려고 파일 내용은 표 락 밖에서 읽어요.
-    let frame = memory::alloc_zeroed_frame()?;
-    let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
-    let _ = crate::vfs::read_ram_raw(ino, (page * PAGE_SIZE) as usize, buf);
-    let mut cache = CACHE.lock();
-    if let Some(&other) = cache.get(&(ino, page)) {
-        // 그 사이 다른 CPU가 먼저 만들었어요. 그걸 써요.
-        drop(cache);
-        memory::free_frame(frame);
-        memory::share_frame(other);
-        return Some(other);
+    MAPPED.fetch_add(out.len() as u64, Ordering::Relaxed);
+    for f in spare {
+        memory::free_frame(f);
     }
-    cache.insert((ino, page), frame);
-    memory::share_frame(frame);
-    MAPPED.fetch_add(1, Ordering::Relaxed);
-    Some(frame)
+    complete
+}
+
+/// n페이지를 곧 써요. 빈 프레임이 모자라면 표에서 먼저 돌려받아요. 락을 쥐지 않고 불러요.
+pub fn make_room(n: usize) {
+    let limit = trim_limit();
+    let held = pages();
+    if held <= limit {
+        TRIM_AT.store(limit, Ordering::Relaxed);
+    } else if held > TRIM_AT.load(Ordering::Relaxed) {
+        reclaim(held - limit / 2);
+        // 다 붙어 있어서 못 줄였으면, 그보다 더 커질 때까지는 다시 훑지 않아요.
+        TRIM_AT.store((pages() + limit / 4).max(limit), Ordering::Relaxed);
+    }
+    let want = n.saturating_add(ROOM);
+    let free = memory::free_frames();
+    if free < want && held > 0 {
+        reclaim(want - free);
+    }
+}
+
+/// 곧 쓸 것 말고도 이만큼은 비워 둬요(페이지 표, 커널 힙).
+const ROOM: usize = 256;
+
+fn trim_limit() -> usize {
+    (memory::frame_stats().1 / PAGE_SIZE / 8) as usize
+}
+
+/// 표만 들고 있는 프레임을 want개까지 돌려줘요. 돌려준 수. 락을 쥐지 않고 불러요.
+pub fn reclaim(want: usize) -> usize {
+    let mut done = 0;
+    let mut left = pages(); // 많아야 한 바퀴
+    while done < want && left > 0 {
+        let mut gone = Vec::with_capacity(BATCH);
+        {
+            let mut guard = crate::fs::FS.lock();
+            let Some(ram) = guard.as_mut() else { return done };
+            let mut cursor = CURSOR.lock();
+            let mut cache = CACHE.lock();
+            let mut some: Vec<((usize, u64), Entry)> = cache.range(*cursor..).take(BATCH).map(|(k, e)| (*k, *e)).collect();
+            if some.is_empty() {
+                some = cache.iter().take(BATCH).map(|(k, e)| (*k, *e)).collect();
+            }
+            let Some(last) = some.last() else { return done };
+            *cursor = (last.0 .0, last.0 .1 + 1);
+            left = left.saturating_sub(some.len());
+            for (key, e) in some {
+                if done + gone.len() >= want {
+                    break;
+                }
+                if memory::is_shared(e.frame) {
+                    continue; // 누가 붙이고 있어요.
+                }
+                if e.shared {
+                    let page = unsafe { core::slice::from_raw_parts(memory::phys_to_virt(e.frame) as *const u8, PAGE_SIZE as usize) };
+                    if !ram.settle(key.0, (key.1 * PAGE_SIZE) as usize, page) {
+                        continue; // 옮겨 적을 메모리가 없어요. 그대로 둬요.
+                    }
+                }
+                cache.remove(&key);
+                gone.push(e.frame);
+            }
+        }
+        done += gone.len();
+        for f in gone {
+            memory::release_frame(f);
+        }
+    }
+    RECLAIMED.fetch_add(done as u64, Ordering::Relaxed);
+    done
 }
 
 /// 이 파일에 표에 든 페이지가 있나요? (read/write가 빨리 지나가려고)
-fn has_pages(cache: &BTreeMap<(usize, u64), u64>, ino: usize) -> bool {
+fn has_pages(cache: &BTreeMap<(usize, u64), Entry>, ino: usize) -> bool {
     cache.range((ino, 0)..=(ino, u64::MAX)).next().is_some()
 }
 
-/// read(): 파일에서 읽은 buf(파일의 offset부터) 위에, 표에 든 페이지 내용을 덮어요.
+/// (FS 락을 쥔 채로 불러요) read(): 파일에서 읽은 buf(파일의 offset부터) 위에, 표에 든 페이지 내용을 덮어요.
 pub fn overlay_read(ino: usize, offset: usize, buf: &mut [u8]) {
     if buf.is_empty() {
         return;
@@ -76,14 +187,14 @@ pub fn overlay_read(ino: usize, offset: usize, buf: &mut [u8]) {
     }
     let first = offset as u64 / PAGE_SIZE;
     let last = (offset + buf.len() - 1) as u64 / PAGE_SIZE;
-    for (&(_, page), &frame) in cache.range((ino, first)..=(ino, last)) {
+    for (&(_, page), &Entry { frame, .. }) in cache.range((ino, first)..=(ino, last)) {
         copy_page_part(page, frame, offset, buf.len(), |page_off, buf_off, n| unsafe {
             core::ptr::copy_nonoverlapping((memory::phys_to_virt(frame) + page_off as u64) as *const u8, buf[buf_off..].as_mut_ptr(), n)
         });
     }
 }
 
-/// write(): 파일에 쓴 bytes(파일의 offset부터)를 표에 든 페이지에도 써요.
+/// (FS 락을 쥔 채로 불러요) write(): 파일에 쓴 bytes(파일의 offset부터)를 표에 든 페이지에도 써요.
 pub fn write_through(ino: usize, offset: usize, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
@@ -94,7 +205,7 @@ pub fn write_through(ino: usize, offset: usize, bytes: &[u8]) {
     }
     let first = offset as u64 / PAGE_SIZE;
     let last = (offset + bytes.len() - 1) as u64 / PAGE_SIZE;
-    for (&(_, page), &frame) in cache.range((ino, first)..=(ino, last)) {
+    for (&(_, page), &Entry { frame, .. }) in cache.range((ino, first)..=(ino, last)) {
         copy_page_part(page, frame, offset, bytes.len(), |page_off, buf_off, n| unsafe {
             core::ptr::copy_nonoverlapping(bytes[buf_off..].as_ptr(), (memory::phys_to_virt(frame) + page_off as u64) as *mut u8, n)
         });
@@ -111,7 +222,7 @@ fn copy_page_part(page: u64, _frame: u64, offset: usize, len: usize, f: impl FnO
     }
 }
 
-/// 파일 길이가 len이 됐어요: 끝 뒤의 페이지는 표에서 빼고(붙인 사람은 그대로 들고 있어요),
+/// (FS 락을 쥔 채로 불러요) 파일 길이가 len이 됐어요: 끝 뒤의 페이지는 표에서 빼고(붙인 사람은 그대로 들고 있어요),
 /// 끝이 걸친 페이지는 끝 뒤를 0으로 채워요(다시 늘렸을 때 옛 내용이 보이지 않게요).
 pub fn truncate(ino: usize, len: usize) {
     let mut gone = Vec::new();
@@ -124,11 +235,11 @@ pub fn truncate(ino: usize, len: usize) {
         let drop: Vec<(usize, u64)> = cache.range((ino, keep)..=(ino, u64::MAX)).map(|(k, _)| *k).collect();
         for k in drop {
             if let Some(f) = cache.remove(&k) {
-                gone.push(f);
+                gone.push(f.frame);
             }
         }
         if len as u64 % PAGE_SIZE != 0 {
-            if let Some(&frame) = cache.get(&(ino, len as u64 / PAGE_SIZE)) {
+            if let Some(&Entry { frame, .. }) = cache.get(&(ino, len as u64 / PAGE_SIZE)) {
                 let from = len as u64 % PAGE_SIZE;
                 unsafe { core::ptr::write_bytes((memory::phys_to_virt(frame) + from) as *mut u8, 0, (PAGE_SIZE - from) as usize) };
             }

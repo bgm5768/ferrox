@@ -708,8 +708,13 @@ pub fn tgid_alive(tgid: u64) -> bool {
 /// 돌아오기를 기다릴지 정할 때 봐요.
 pub fn unreaped_user() -> bool {
     let guard = SCHED.lock();
-    guard.as_ref().unwrap().tasks.iter().any(|t| t.state == State::Finished && t.user.is_some())
+    // (45단계 점검) 목록에서 빠졌어도 메모리를 돌려주는 중일 수 있어요. 큰 프로세스는 이게 오래 걸려서, 그 사이에
+    // 메모리가 모자라면 엉뚱한 프로세스까지 끝냈어요.
+    CLEANING.load(Ordering::Relaxed) > 0 || guard.as_ref().unwrap().tasks.iter().any(|t| t.state == State::Finished && t.user.is_some())
 }
+
+/// (45단계 점검) 목록에서 뺐지만 아직 뒷정리(cleanup)가 안 끝난 태스크 수. 스케줄러 락을 쥐고 늘려요.
+static CLEANING: AtomicUsize = AtomicUsize::new(0);
 
 /// (33단계) RLIMIT_NPROC: 이 사용자의 살아 있는 프로세스 수
 pub fn processes_of(uid: u32) -> usize {
@@ -2252,6 +2257,7 @@ fn cleanup(dead: Vec<Box<Task>>) {
         // 나머지(KernelStack, 열린 파일 표 등)는 여기서 버려지면서 정리돼요.
     }
     REAPED.fetch_add(removed as u64, Ordering::Relaxed);
+    CLEANING.fetch_sub(removed, Ordering::Relaxed);
 }
 
 /// Finished 태스크를 목록에서 빼요(뒷정리는 cleanup이 락 밖에서 해요).
@@ -2276,6 +2282,7 @@ fn reap(s: &mut Scheduler) -> Vec<Box<Task>> {
     MAYBE_DEAD.store(left, Ordering::Relaxed);
     if !dead.is_empty() {
         TASK_COUNT.store(s.tasks.len(), Ordering::Relaxed);
+        CLEANING.fetch_add(dead.len(), Ordering::Relaxed);
     }
     dead
 }

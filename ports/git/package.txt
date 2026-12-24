@@ -2,7 +2,7 @@
 # git이 lib/git-remote-curl.so를 불러요. libcurl, OpenSSL, zlib은 libs 패키지에서 같이 써요.
 # git은 PATH(/disk/bin)에서 git-remote-https를 찾아요.
 name: git
-version: 2.43.0
+version: 2.43.0.1
 description: git version control, with https
 depends: ca-certs, libs
 file: bin/git <- ../../c/ports/bin/git
