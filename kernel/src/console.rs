@@ -252,6 +252,51 @@ fn cell_bits(cell: Cell) -> [u8; 16] {
     out
 }
 
+// 8x16 글자 하나를 그려요: at(왼쪽 위 픽셀의 주소), stride(한 줄의 바이트 수), bits(글자 16바이트), fg, bg.
+// 어셈블리로 쓴 까닭: KVM 없는 QEMU는 두 페이지에 걸친 명령을 돌 때마다 다시 찾아서 수십 배 느려요. 컴파일러가 픽셀 반복문을 그런 자리에
+// 놓으면(코드가 조금만 바뀌어도 그럴 수 있어요) 150줄을 내는 데 1분이 넘게 걸렸어요. 128바이트에 맞춰 두면 페이지를 넘지 않아요.
+core::arch::global_asm!(
+    ".macro CONSOLE_BLIT name, bytes",
+    ".p2align 7",
+    ".global \\name",
+    "\\name:",
+    "push rbx",
+    "mov r9d, 16",
+    "2:",
+    "movzx eax, byte ptr [rdx]",
+    "inc rdx",
+    "shl eax, 24",
+    "mov r10, rdi",
+    "mov r11d, 8",
+    "3:",
+    "add eax, eax", // 맨 위 비트가 CF로 나와요.
+    "mov ebx, r8d",
+    "cmovc ebx, ecx",
+    ".if \\bytes == 4",
+    "mov dword ptr [r10], ebx",
+    ".else",
+    "mov word ptr [r10], bx",
+    "shr ebx, 16",
+    "mov byte ptr [r10 + 2], bl",
+    ".endif",
+    "add r10, \\bytes",
+    "dec r11d",
+    "jnz 3b",
+    "add rdi, rsi",
+    "dec r9d",
+    "jnz 2b",
+    "pop rbx",
+    "ret",
+    ".endm",
+    ".text",
+    "CONSOLE_BLIT console_blit32, 4",
+    "CONSOLE_BLIT console_blit24, 3",
+);
+unsafe extern "sysv64" {
+    fn console_blit32(at: *mut u8, stride: usize, bits: *const u8, fg: u32, bg: u32);
+    fn console_blit24(at: *mut u8, stride: usize, bits: *const u8, fg: u32, bg: u32);
+}
+
 /// 칸 (row, col)에 글자 하나를 그려요. 색 바이트의 위 4비트가 배경색, 아래 4비트가 글자색이에요.
 fn draw_cell(row: usize, col: usize, cell: Cell) {
     let s = screen();
@@ -263,14 +308,14 @@ fn draw_cell(row: usize, col: usize, cell: Cell) {
     let bg = s.colors[(cell >> 28 & 0x0f) as usize];
     let x0 = col * font::WIDTH * s.scale;
     let y0 = row * font::HEIGHT * s.scale;
-    if s.bpp == 4 && s.scale == 1 {
-        // 가장 흔한 경우(픽셀 4바이트, 확대 없음)는 빠른 길로: 글자 한 줄(8픽셀)마다 줄의 시작 주소를
-        // 한 번만 계산하고 u32 8개를 연달아 써요. 스크롤할 때 수천 칸을 그리니 차이가 커요.
-        for (line, &bits) in glyph.iter().enumerate() {
-            let row_ptr = unsafe { (s.base as *mut u32).add((y0 + line) * s.stride + x0) };
-            for bit in 0..font::WIDTH {
-                let value = if bits & (0x80 >> bit) != 0 { fg } else { bg };
-                unsafe { row_ptr.add(bit).write_volatile(value) };
+    if (s.bpp == 4 || s.bpp == 3) && s.scale == 1 {
+        // 가장 흔한 경우(UEFI는 픽셀 4바이트, BIOS는 3바이트, 확대 없음)는 빠른 길로 그려요. 스크롤할 때 수천 칸을 그리니 차이가 커요.
+        unsafe {
+            let at = s.base.add((y0 * s.stride + x0) * s.bpp);
+            if s.bpp == 4 {
+                console_blit32(at, s.stride * 4, glyph.as_ptr(), fg, bg);
+            } else {
+                console_blit24(at, s.stride * 3, glyph.as_ptr(), fg, bg);
             }
         }
         return;
