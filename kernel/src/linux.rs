@@ -519,7 +519,7 @@ fn fd_has_own_lock(fd: u64) -> bool {
     syscall::file(fd).is_ok_and(|f| {
         matches!(
             f.handle,
-            Handle::Socket(_) | Handle::PipeRead(_) | Handle::PipeWrite(_) | Handle::Epoll(_) | Handle::Null | Handle::EventFd(_) | Handle::Anon(_)
+            Handle::Socket(_) | Handle::PipeRead(_) | Handle::PipeWrite(_) | Handle::PipeBoth(_) | Handle::Epoll(_) | Handle::Null | Handle::EventFd(_) | Handle::Anon(_)
                 | Handle::Tcp { .. } | Handle::Udp { .. }
         )
     })
@@ -1024,7 +1024,7 @@ pub(crate) fn sys_writev(fd: u64, iov: u64, count: u64) -> SysResult {
     }
     // 짧은 글은 한 번에 써요: 파이프에서는 다른 프로세스의 글과 섞이지 않고, /proc의 설정 파일은 bash의 echo처럼
     // 글과 줄바꿈을 두 조각으로 주어도 한 명령으로 봐요.
-    if count > 1 && matches!(syscall::handle(fd)?, Handle::PipeWrite(_) | Handle::File { file: vfs::FileId::Proc(_), .. }) {
+    if count > 1 && matches!(syscall::handle(fd)?, Handle::PipeWrite(_) | Handle::PipeBoth(_) | Handle::File { file: vfs::FileId::Proc(_), .. }) {
         let mut parts = alloc::vec::Vec::new();
         let mut sum = 0u64;
         for i in 0..count.min(1024) {
@@ -1163,7 +1163,7 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
         1033 => crate::fsmisc::add_seals(&open, arg),
         // 파이프 버퍼 크기(F_SETPIPE_SZ, F_GETPIPE_SZ)
         1031 | 1032 => match &open.handle {
-            Handle::PipeRead(p) | Handle::PipeWrite(p) if !open.path_only() => {
+            Handle::PipeRead(p) | Handle::PipeWrite(p) | Handle::PipeBoth(p) if !open.path_only() => {
                 if cmd == 1031 { p.set_capacity(arg & 0xffff_ffff) } else { Ok(p.capacity()) }.map(|n| n as u64)
             }
             _ => Err(SysError::BadFd),
@@ -1429,7 +1429,7 @@ fn sys_ioctl(fd: u64, request: u64, arg: u64) -> SysResult {
         FIONREAD => {
             let n = match &h {
                 Handle::Socket(sock) => crate::socket::pending(sock),
-                Handle::PipeRead(p) => p.len(),
+                Handle::PipeRead(p) | Handle::PipeBoth(p) => p.len(),
                 Handle::Keyboard | Handle::Console => crate::tty::pending(),
                 Handle::PtySlave(t) => t.pending(),
                 Handle::PtyMaster(t) => t.master_pending(),
@@ -1548,6 +1548,10 @@ pub(crate) fn fd_revents(fd: u64, events: u16) -> u16 {
         Handle::PipeRead(p) => {
             let (data, _, _, writer_closed) = p.poll_state();
             (if data || writer_closed { POLLIN } else { 0 }) | if writer_closed { POLLHUP } else { 0 }
+        }
+        Handle::PipeBoth(p) => {
+            let (data, room, _, _) = p.poll_state();
+            (if data { POLLIN } else { 0 }) | if room { POLLOUT } else { 0 }
         }
         Handle::PipeWrite(p) => {
             let (_, room, reader_closed, _) = p.poll_state();

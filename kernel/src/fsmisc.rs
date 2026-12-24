@@ -132,7 +132,7 @@ fn write_out(fd: u64, bytes: &[u8]) -> SysResult {
             }
             Ok(n as u64)
         }
-        Handle::PipeWrite(_) => {
+        Handle::PipeWrite(_) | Handle::PipeBoth(_) => {
             drop(open);
             syscall::pipe_write(fd, bytes)
         }
@@ -240,6 +240,7 @@ const SPLICE_F_ALL: u64 = 0xf;
 
 fn pipe_of(fd: u64, write: bool) -> Result<Arc<Pipe>, SysError> {
     match &syscall::file(fd)?.handle {
+        Handle::PipeBoth(p) => Ok(p.clone()),
         Handle::PipeRead(p) if !write => Ok(p.clone()),
         Handle::PipeWrite(p) if write => Ok(p.clone()),
         _ => Err(SysError::BadFd),
@@ -486,7 +487,7 @@ fn fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> SysResult {
     let file = match syscall::handle(fd)? {
         Handle::File { file, writable: true } => file,
         Handle::File { .. } | Handle::Dir { .. } | Handle::PipeRead(_) => return Err(SysError::BadFd),
-        Handle::PipeWrite(_) => return Err(SysError::Spipe),
+        Handle::PipeWrite(_) | Handle::PipeBoth(_) => return Err(SysError::Spipe),
         _ => return Err(SysError::NoDevice),
     };
     if mode & !FALLOC_FL_KEEP_SIZE != 0 {
@@ -959,7 +960,7 @@ fn key_of(h: &Handle) -> Key {
         Handle::Null => FileId::Dev(vfs::DEV_NULL),
         Handle::PtySlave(t) => FileId::Dev(vfs::DEV_PTS_BASE + t.index as u16),
         Handle::PtyMaster(t) => return (6, Arc::as_ptr(t) as usize as u64, 0),
-        Handle::PipeRead(p) | Handle::PipeWrite(p) => return (4, p.id, 0),
+        Handle::PipeRead(p) | Handle::PipeWrite(p) | Handle::PipeBoth(p) => return (4, p.id, 0),
         Handle::Socket(s) => return (5, Arc::as_ptr(s) as usize as u64, 0),
         Handle::Epoll(e) => return (7, Arc::as_ptr(e) as usize as u64, 0),
         Handle::EventFd(e) => return (8, Arc::as_ptr(e) as usize as u64, 0),

@@ -499,7 +499,7 @@ pub fn describe_fd(f: &crate::task::OpenFile) -> String {
             }
         }
         Handle::Dir { path, .. } => path.clone(),
-        Handle::PipeRead(p) | Handle::PipeWrite(p) => format!("pipe:[{}]", p.as_ref() as *const _ as usize as u64 % 100_000_000),
+        Handle::PipeRead(p) | Handle::PipeWrite(p) | Handle::PipeBoth(p) => format!("pipe:[{}]", p.as_ref() as *const _ as usize as u64 % 100_000_000),
         Handle::Udp { id } => format!("socket:[{}]", 20000 + id),
         Handle::Tcp { .. } => String::from("socket:[tcp]"),
         Handle::Socket(s) => format!("socket:[{}]", s.as_ref() as *const _ as usize as u64 % 100_000_000),

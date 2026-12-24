@@ -3081,7 +3081,7 @@ def secfix_main(m, check):
             ("time", "interrupted long sleeps, frequent timer changes, unrepresentable clock times"),
             ("listen", "shutdown on a listening socket wakes accept with EINVAL and refuses new connections (TCP and AF_UNIX)"),
             ("daily", "a stopped job without a shell, sendmsg over 64 KiB, 900 open files, 150 processes, a renamed or deleted current folder, "
-                      "deleting and renaming files while listing them, hard links to other people's files, 64 KiB pipes, EEXIST before EACCES, kill of a zombie, the parent of an orphan")):
+                      "deleting and renaming files while listing them, hard links to other people's files, 64 KiB pipes, opening named pipes, EEXIST before EACCES, kill of a zombie, the parent of an orphan")):
         t = time.time()
         out = m.run("csecfix " + group, 60) or "no answer"
         check(name, bool(re.search(r"^csecfix: [1-9]\d* ok, 0 fail", out, re.M)) and (group != "range" or time.time() - t < 8), out)

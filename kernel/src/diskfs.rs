@@ -1382,11 +1382,18 @@ fn dirent(name: &str, ino: u32, mode: u32) -> [u8; DIRENT_SIZE] {
     e
 }
 
-/// 빈 디스크인가요? 파일 시스템, 파티션 표, 묶음 파일의 표시는 앞 132 KiB나 맨 끝에 있어요. 거기가 모두 0일 때만 비었다고 봐요.
+/// MyFS가 있거나 빈 디스크인가요?
+pub fn usable(disk: &Disk) -> bool {
+    let mut first = vec![0u8; BLOCK_SIZE];
+    disk.read_sectors(0, &mut first).is_ok() && (&first[..8] == MAGIC || blank(disk) == Ok(true))
+}
+
+/// 빈 디스크인가요? 파일 시스템, 파티션 표, 묶음 파일의 표시는 앞 132 KiB나 맨 끝 64 KiB에 있어요. 거기와, 고르게 떨어진 16곳이 모두 0일 때만
+/// 비었다고 봐요.
 fn blank(disk: &Disk) -> Result<bool, SysError> {
     let blocks = disk.sectors / SECTORS_PER_BLOCK;
     let mut b = vec![0u8; BLOCK_SIZE];
-    for i in (0..blocks.min(33)).chain(blocks.checked_sub(1)) {
+    for i in (0..blocks.min(33)).chain((1..17).map(|n| (blocks as u64 * n / 17) as u32)).chain(blocks.saturating_sub(16)..blocks) {
         disk.read_sectors(i * SECTORS_PER_BLOCK, &mut b)?;
         if b.iter().any(|&x| x != 0) {
             return Ok(false);

@@ -430,10 +430,18 @@ pub fn probe_disks(pci: &[crate::pci::Device]) -> usize {
         vd += 1;
     }
     for (bus, slave, place, name, devno) in
-        [(Bus::Primary, true, "primary slave", "hdb", 0x340u64), (Bus::Secondary, false, "secondary master", "hdc", 0x1600)]
+        [(Bus::Primary, false, "primary master", "hda", 0x300u64), (Bus::Primary, true, "primary slave", "hdb", 0x340), (Bus::Secondary, false, "secondary master", "hdc", 0x1600)]
     {
         match AtaDisk::probe(bus, slave) {
-            Ok(disk) => found.push((String::from(name), devno, Disk::ata(disk, place))),
+            Ok(disk) => {
+                let disk = Disk::ata(disk, place);
+                // 첫 자리는 보통 켜진 디스크 이미지예요. CD로 켰을 때처럼 사용자의 데이터 디스크(MyFS거나 빈 디스크)일 때만 써요.
+                if name != "hda" || crate::diskfs::usable(&disk) {
+                    found.push((String::from(name), devno, disk));
+                } else {
+                    crate::serial_println!("[disk] {} 자리: 켜진 디스크이거나 다른 것이 들어 있어서 쓰지 않아요", place);
+                }
+            }
             // (44단계) 없는 자리(CD 자리 포함)는 ferrox.verbose=1일 때만 알려요. 디스크가 있는데 못 읽은 것은 늘 알려요.
             Err(e) => if !matches!(e, crate::ata::AtaError::NoDevice | crate::ata::AtaError::NotAta) || crate::pvh::cmdline_flag("ferrox.verbose") { crate::serial_println!("[disk] {} 자리: {:?}", place, e) },
         }

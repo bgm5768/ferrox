@@ -274,6 +274,8 @@ pub enum Handle {
     /// (8단계) 파이프의 읽는 쪽과 쓰는 쪽
     PipeRead(Arc<Pipe>),
     PipeWrite(Arc<Pipe>),
+    /// 읽기와 쓰기로 함께 연 이름 있는 파이프(`exec 5<>fifo`)
+    PipeBoth(Arc<Pipe>),
     /// (11단계) 열어 둔 디렉터리. 리눅스 프로그램은 open(디렉터리) 뒤 getdents64로 목록을 읽어요(readdir).
     /// path는 정리된 절대 경로. 목록을 어디까지 읽었는지는 OpenFile의 offset(항목의 자리표)이에요.
     /// end는 처음부터 읽기 시작할 때 있던 마지막 자리표(0 = 아직 안 읽음). 그 뒤에 생긴 것은 이번에는 안 줘요.
@@ -410,6 +412,10 @@ impl Drop for OpenFile {
             }
             Handle::PipeRead(pipe) => pipe.close_reader(),
             Handle::PipeWrite(pipe) => pipe.close_writer(),
+            Handle::PipeBoth(pipe) => {
+                pipe.close_reader();
+                pipe.close_writer();
+            }
             Handle::File { file, writable } => {
                 // (34단계) 쓰려고 연 파일을 닫으면 inotify에 IN_CLOSE_WRITE
                 if *writable && crate::inotify::active() {

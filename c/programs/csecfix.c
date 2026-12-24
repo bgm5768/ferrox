@@ -1094,6 +1094,37 @@ static int exists_first(void) {
     return !st;
 }
 
+/* 이름 있는 파이프: 읽기와 쓰기로 함께 열면 안 기다리고(exec 5<>fifo), 한쪽만 열면 상대가 올 때까지 기다려요. */
+static int fifo_opens(const char *at) {
+    char b[8];
+    int st, r;
+    unlink(at);
+    if (mkfifo(at, 0600)) return 0;
+    r = FAILS(open(at, O_WRONLY | O_NONBLOCK), ENXIO);
+    alarm(20);
+    int both = open(at, O_RDWR), more;
+    struct pollfd f = {both, POLLIN | POLLOUT, 0};
+    r = r && poll(&f, 1, 0) == 1 && f.revents == POLLOUT && write(both, "hi", 2) == 2 && poll(&f, 1, 0) == 1 && f.revents == (POLLIN | POLLOUT)
+        && read(both, b, 8) == 2 && (fcntl(both, F_GETFL) & O_ACCMODE) == O_RDWR && lseek(both, 0, SEEK_CUR) == -1;
+    r = r && (more = open(at, O_WRONLY)) >= 0 && write(more, "x", 1) == 1 && read(both, b, 8) == 1;
+    close(more); close(both);
+    r = r && (both = open(at, O_RDONLY | O_NONBLOCK)) >= 0 && read(both, b, 1) == 0;   /* 쓰는 쪽이 없으면 파일 끝 */
+    close(both);
+    pid_t c = fork();   /* 쓰는 쪽은 열자마자 닫아요(: > fifo). 늦게 온 읽는 쪽은 파일 끝을 봐요 */
+    if (!c) { close(open(at, O_WRONLY)); _exit(0); }
+    usleep(100000);
+    r = r && waitpid(c, &st, WNOHANG) == 0 && (both = open(at, O_RDONLY)) >= 0 && read(both, b, 1) == 0 && waitpid(c, &st, 0) == c;
+    close(both);
+    c = fork();         /* 기다리는 open은 시그널로 끝나고, 자리를 남기지 않아요 */
+    if (!c) { open(at, O_RDONLY); _exit(0); }
+    usleep(100000);
+    kill(c, SIGKILL);
+    r = r && waitpid(c, &st, 0) == c && WIFSIGNALED(st) && FAILS(open(at, O_WRONLY | O_NONBLOCK), ENXIO);
+    alarm(0);
+    unlink(at);
+    return r;
+}
+
 static int orphan_parent(void) {
     int p[2], got = -1;
     if (pipe(p)) return 0;
@@ -1170,6 +1201,7 @@ static void t_daily(void) {
     ok("renames_once", renames_once("/tmp/csecfix.r") && renames_once("/disk/csecfix.r"));
     ok("pipe_sizes", pipe_sizes());
     ok("exists_first", exists_first());
+    ok("fifo_opens", fifo_opens("/tmp/csecfix.p") && fifo_opens("/disk/csecfix.p"));
     c = fork();
     if (!c) _exit(3);
     siginfo_t si;

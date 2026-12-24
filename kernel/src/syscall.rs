@@ -510,7 +510,7 @@ pub(crate) fn write_bytes(fd: u64, bytes: &[u8]) -> SysResult {
             Ok(n as u64)
         }
         // (8단계) 파이프: 다 넣을 때까지 자리가 나기를 기다리며 넣어요.
-        Handle::PipeWrite(_) => {
+        Handle::PipeWrite(_) | Handle::PipeBoth(_) => {
             drop(open);
             pipe_write(fd, bytes)
         }
@@ -581,7 +581,7 @@ pub(crate) fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             Ok(n as u64)
         }
         // (8단계) 파이프: 데이터가 올 때까지 기다려요. 쓰는 쪽이 모두 닫히면 0(파일 끝).
-        Handle::PipeRead(_) => {
+        Handle::PipeRead(_) | Handle::PipeBoth(_) => {
             drop(open);
             pipe_read(fd, buf)
         }
@@ -1134,7 +1134,7 @@ pub(crate) fn pipe_read(fd: u64, buf: &mut [u8]) -> SysResult {
     loop {
         let seq = scheduler::poll_seq();
         let (progress, id) = match handle(fd)? {
-            Handle::PipeRead(pipe) => (pipe.try_read(buf), pipe.id),
+            Handle::PipeRead(pipe) | Handle::PipeBoth(pipe) => (pipe.try_read(buf), pipe.id),
             _ => return Err(SysError::BadFd),
         };
         match progress {
@@ -1220,7 +1220,7 @@ pub(crate) fn pipe_write(fd: u64, bytes: &[u8]) -> SysResult {
     while done < bytes.len() {
         let seq = scheduler::poll_seq();
         let (progress, id) = match handle(fd)? {
-            Handle::PipeWrite(pipe) => (pipe.try_write(&bytes[done..]), pipe.id),
+            Handle::PipeWrite(pipe) | Handle::PipeBoth(pipe) => (pipe.try_write(&bytes[done..]), pipe.id),
             _ => return Err(SysError::BadFd),
         };
         match progress {
@@ -1291,7 +1291,7 @@ fn sys_fd_kind(fd: u64) -> SysResult {
         Ok(Handle::Keyboard) => 1,
         Ok(Handle::Console) => 2,
         Ok(Handle::File { .. } | Handle::Dir { .. } | Handle::Null) => 3,
-        Ok(Handle::PipeRead(_) | Handle::PipeWrite(_)) => 4,
+        Ok(Handle::PipeRead(_) | Handle::PipeWrite(_) | Handle::PipeBoth(_)) => 4,
         Ok(Handle::Udp { .. } | Handle::Tcp { .. } | Handle::Socket(_)) => 5,
         Ok(Handle::Epoll(_)) => 6,
         Ok(Handle::EventFd(_) | Handle::Anon(_)) => 7,

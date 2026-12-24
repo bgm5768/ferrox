@@ -179,7 +179,7 @@ pub fn handle_meta(h: &Handle) -> Result<Meta, SysError> {
         // (20단계) 하인 쪽은 /dev/pts/N과 같은 stat(ttyname이 둘을 견줘요). 주인 쪽은 /dev/ptmx.
         Handle::PtySlave(t) => vfs::meta(FileId::Dev(vfs::DEV_PTS_BASE + t.index as u16)).or_else(|_| Ok(simple_meta(S_IFCHR | 0o620, 3 + t.index as u64, vfs::DEV_DEV + 1, 0x8800 + t.index as u64, 0, 5))),
         Handle::PtyMaster(_) => vfs::meta(FileId::Dev(vfs::DEV_PTMX)),
-        Handle::PipeRead(p) | Handle::PipeWrite(p) => Ok(simple_meta(S_IFIFO | 0o600, p.id, 9, 0, 0, 0)),
+        Handle::PipeRead(p) | Handle::PipeWrite(p) | Handle::PipeBoth(p) => Ok(simple_meta(S_IFIFO | 0o600, p.id, 9, 0, 0, 0)),
         Handle::Udp { .. } | Handle::Tcp { .. } => Ok(simple_meta(S_IFSOCK | 0o777, 1, 8, 0, 0, 0)),
         Handle::Socket(s) => Ok(simple_meta(S_IFSOCK | 0o777, Arc::as_ptr(s) as u64 & 0xffff_ffff, 8, 0, 0, 0)),
         Handle::Epoll(_) => Ok(simple_meta(0o600, 1, 10, 0, 0, 0)),
@@ -311,18 +311,46 @@ pub(crate) fn fifo_key(id: FileId) -> u64 {
     }
 }
 
-fn open_fifo(id: FileId, writable: bool) -> Handle {
+/// 이름 있는 파이프 열기. 둘째 값은 상대가 이미 연 횟수예요: 한쪽으로만 열면 상대가 올 때까지 기다려야 해요(wait_fifo).
+fn open_fifo(id: FileId, readable: bool, writable: bool, nonblock: bool) -> Result<(Handle, u32), SysError> {
     let pipe = {
         let mut t = FIFOS.lock();
         t.retain(|_, p| !(Arc::strong_count(p) == 1 && p.unused()));
         t.entry(fifo_key(id)).or_insert_with(|| Arc::new(crate::pipe::Pipe::new_fifo())).clone()
     };
-    if writable {
-        pipe.open_writer();
-        Handle::PipeWrite(pipe)
-    } else {
+    Ok(if readable && writable {
         pipe.open_reader();
-        Handle::PipeRead(pipe)
+        let seen = pipe.open_writer();
+        (Handle::PipeBoth(pipe), seen)
+    } else if writable {
+        if nonblock && !pipe.met(true, pipe.read_opens()) {
+            return Err(SysError::NxIo); // 읽을 쪽이 없어요.
+        }
+        let seen = pipe.open_writer();
+        (Handle::PipeWrite(pipe), seen)
+    } else {
+        let seen = pipe.open_reader();
+        (Handle::PipeRead(pipe), seen)
+    })
+}
+
+/// 한쪽으로만 연 FIFO는 상대가 열 때까지 open에서 기다려요. 자는 동안 kill되어도 파이프가 닫히게 번호를 먼저 받아 두고 기다려요.
+fn wait_fifo(fd: u64, seen: u32) -> SysResult {
+    loop {
+        let seq = scheduler::poll_seq();
+        let (met, id) = match syscall::handle(fd)? {
+            Handle::PipeRead(p) => (p.met(false, seen), p.id),
+            Handle::PipeWrite(p) => (p.met(true, seen), p.id),
+            _ => return Ok(fd),
+        };
+        if met {
+            return Ok(fd);
+        }
+        if scheduler::signal_pending() {
+            let _ = syscall::sys_close(fd);
+            return Err(SysError::Interrupted);
+        }
+        scheduler::wait_for_pipe(id, seq);
     }
 }
 
@@ -510,6 +538,7 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
             return Err(SysError::Access);
         }
     }
+    let mut fifo = None;
     let handle = match m.mode & S_IFMT {
         S_IFDIR => {
             if writable {
@@ -518,7 +547,14 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
             // (43단계) 진짜 경로로 기억해요(chroot 안팎에서 같은 디렉터리를 가리키게).
             Handle::Dir { file, path: vfs::real_path(&vfs::canonical(&path).unwrap_or(path.clone())), end: Default::default() }
         }
-        S_IFIFO => open_fifo(file, writable),
+        S_IFIFO => {
+            let nonblock = flags & O_NONBLOCK != 0;
+            let (h, seen) = open_fifo(file, readable, writable, nonblock)?;
+            if !nonblock {
+                fifo = Some(seen);
+            }
+            h
+        }
         // (20단계) 소켓 이름은 open으로 열 수 없어요(connect로 이어요).
         S_IFSOCK => return Err(SysError::NxIo),
         S_IFCHR => match file {
@@ -573,6 +609,10 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
     let fd = syscall::alloc_fd(open)?;
     if flags & O_CLOEXEC != 0 {
         crate::linux::set_cloexec(fd, true);
+    }
+    if let Some(seen) = fifo {
+        drop(path);
+        return wait_fifo(fd, seen);
     }
     Ok(fd)
 }
