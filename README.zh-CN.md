@@ -268,7 +268,7 @@ Ferrox 是一个边学边做的业余项目，目前还不能替代 Linux。
 | 39 | [`69d7496`](https://github.com/bgm5768/ferrox/tree/69d749688b0fb99a848c42859df137b00fce841c) | 两种版本：核心版（BusyBox 和 Ferrox 工具，根文件系统 2.53 MB）和完整版；为核心版提供大型程序的签名 `pkg` 软件包；测试程序只放在测试镜像里；`tools/size_report.py` | [第 39 阶段](docs/stages/stage-39.md) |
 | 40 | [`cba54eb`](https://github.com/bgm5768/ferrox/tree/cba54eb593b0d0e395efc271d9e45b9eea365bac) | 内存：内核堆按需增长，大块内存释放后归还，initrd 文件原地读取，`/tmp` 最多占一半内存；核心版 48 MB、完整版 128 MB 即可启动 | [阶段 40](docs/stages/stage-40.md) |
 | 41 | [`7b7c324`](https://github.com/bgm5768/ferrox/tree/7b7c3241c2fb3bbddd2955c37ed9f2adced2f7ed) | Linux 基础：启动时运行 syslogd、klogd、crond（`/var/log/messages`、crontab），IANA 时区数据（`/usr/share/zoneinfo`），内核命令行 `ferrox.tz=` | [阶段 41](docs/stages/stage-41.md) |
-| 42 | — | 发布文件：内核自己解压的 xz initrd，1.50 MB 的 release 内核（内核里只有韩文和拉丁字母字体，完整字体放在完整版的 initrd 里），给 microVM 用的内核和 initrd 两个文件（核心版 2.57 MB），以及能用 BIOS 和 UEFI 启动的 ISO（核心版 3.61 MB），`tools/mkdist.py` | [阶段 42](docs/stages/stage-42.md) |
+| 42 | [`eced62f`](https://github.com/bgm5768/ferrox/tree/eced62fbed980110bbc297a1f66f705892fe5003) | 发布文件：内核自己解压的 xz initrd，1.50 MB 的 release 内核（内核里只有韩文和拉丁字母字体，完整字体放在完整版的 initrd 里），给 microVM 用的内核和 initrd 两个文件（核心版 2.57 MB），以及能用 BIOS 和 UEFI 启动的 ISO（核心版 3.61 MB），`tools/mkdist.py` | [阶段 42](docs/stages/stage-42.md) |
 
 延伸阅读（韩语）：[锁设计](docs/LOCKING.md) · [路线图](docs/ROADMAP.md)
 

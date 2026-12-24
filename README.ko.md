@@ -268,7 +268,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 39 | [`69d7496`](https://github.com/bgm5768/ferrox/tree/69d749688b0fb99a848c42859df137b00fce841c) | 두 가지 이미지: 핵심판(BusyBox와 Ferrox 도구, 루트 파일 2.53 MB)과 전체판, 핵심판용 큰 프로그램 서명 패키지(`pkg`), 시험 프로그램은 시험판에만, `tools/size_report.py` | [39단계](docs/stages/stage-39.md) |
 | 40 | [`cba54eb`](https://github.com/bgm5768/ferrox/tree/cba54eb593b0d0e395efc271d9e45b9eea365bac) | 메모리: 커널 힙은 필요할 때 늘고, 큰 조각은 메모리를 돌려주고, 램디스크 파일은 제자리에서 읽고, `/tmp`는 RAM 절반까지. 핵심판 48 MB, 전체판 128 MB에서 켜짐 | [40단계](docs/stages/stage-40.md) |
 | 41 | [`7b7c324`](https://github.com/bgm5768/ferrox/tree/7b7c3241c2fb3bbddd2955c37ed9f2adced2f7ed) | 리눅스 기본: 부팅 때 syslogd·klogd·crond(`/var/log/messages`, crontab), IANA 시간대 자료(`/usr/share/zoneinfo`), 커널 명령줄 `ferrox.tz=` | [41단계](docs/stages/stage-41.md) |
-| 42 | — | 배포 파일: 커널이 푸는 xz 램디스크, release 커널 1.50 MB(한글·라틴만 남긴 글꼴, 전체 글꼴은 전체판 램디스크에), microVM용 커널·램디스크 두 파일(핵심판 2.57 MB)과 BIOS·UEFI로 켜지는 ISO(핵심판 3.61 MB), `tools/mkdist.py` | [42단계](docs/stages/stage-42.md) |
+| 42 | [`eced62f`](https://github.com/bgm5768/ferrox/tree/eced62fbed980110bbc297a1f66f705892fe5003) | 배포 파일: 커널이 푸는 xz 램디스크, release 커널 1.50 MB(한글·라틴만 남긴 글꼴, 전체 글꼴은 전체판 램디스크에), microVM용 커널·램디스크 두 파일(핵심판 2.57 MB)과 BIOS·UEFI로 켜지는 ISO(핵심판 3.61 MB), `tools/mkdist.py` | [42단계](docs/stages/stage-42.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

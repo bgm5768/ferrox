@@ -8,7 +8,7 @@ Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
-| 42 | [압축한 램디스크(xz), release 커널, 한글·라틴 글꼴, PC용 ISO](stage-42.md) | (커밋) |
+| 42 | [압축한 램디스크(xz), release 커널, 한글·라틴 글꼴, PC용 ISO](stage-42.md) | [`eced62f`](https://github.com/bgm5768/ferrox/tree/eced62fbed980110bbc297a1f66f705892fe5003) |
 | 41 | [syslogd·crond 부팅 때, 시간대 자료(zoneinfo)](stage-41.md) | [`7b7c324`](https://github.com/bgm5768/ferrox/tree/7b7c3241c2fb3bbddd2955c37ed9f2adced2f7ed) |
 | 40 | [메모리: 필요할 때 느는 힙, 제자리 램디스크](stage-40.md) | [`cba54eb`](https://github.com/bgm5768/ferrox/tree/cba54eb593b0d0e395efc271d9e45b9eea365bac) |
 | 39 | [핵심판·전체판 두 가지 이미지](stage-39.md) | [`69d7496`](https://github.com/bgm5768/ferrox/tree/69d749688b0fb99a848c42859df137b00fce841c) |

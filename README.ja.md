@@ -268,7 +268,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 39 | [`69d7496`](https://github.com/bgm5768/ferrox/tree/69d749688b0fb99a848c42859df137b00fce841c) | 2 つのエディション: コア版 (BusyBox と Ferrox のツール、ルートファイルシステム 2.53 MB) とフル版、コア版向けの大きなプログラムの署名付き `pkg` パッケージ、テスト用プログラムはテスト用イメージだけに、`tools/size_report.py` | [段階 39](docs/stages/stage-39.md) |
 | 40 | [`cba54eb`](https://github.com/bgm5768/ferrox/tree/cba54eb593b0d0e395efc271d9e45b9eea365bac) | メモリ：カーネルヒープは必要なときだけ増え、大きなブロックはメモリを返し、initrd のファイルはその場で読み、`/tmp` は RAM の半分まで。コア版 48 MB、フル版 128 MB で起動 | [段階 40](docs/stages/stage-40.md) |
 | 41 | [`7b7c324`](https://github.com/bgm5768/ferrox/tree/7b7c3241c2fb3bbddd2955c37ed9f2adced2f7ed) | Linux の基本：起動時の syslogd・klogd・crond（`/var/log/messages`、crontab）、IANA タイムゾーンデータ（`/usr/share/zoneinfo`）、カーネルコマンドラインの `ferrox.tz=` | [段階 41](docs/stages/stage-41.md) |
-| 42 | — | 配布ファイル：カーネルが展開する xz の initrd、1.50 MB の release カーネル（カーネル内はハングルとラテン文字のフォントだけ、完全なフォントはフル版の initrd に）、microVM 用のカーネルと initrd の 2 ファイル（コア版 2.57 MB）と BIOS・UEFI で起動する ISO（コア版 3.61 MB）、`tools/mkdist.py` | [段階 42](docs/stages/stage-42.md) |
+| 42 | [`eced62f`](https://github.com/bgm5768/ferrox/tree/eced62fbed980110bbc297a1f66f705892fe5003) | 配布ファイル：カーネルが展開する xz の initrd、1.50 MB の release カーネル（カーネル内はハングルとラテン文字のフォントだけ、完全なフォントはフル版の initrd に）、microVM 用のカーネルと initrd の 2 ファイル（コア版 2.57 MB）と BIOS・UEFI で起動する ISO（コア版 3.61 MB）、`tools/mkdist.py` | [段階 42](docs/stages/stage-42.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 
