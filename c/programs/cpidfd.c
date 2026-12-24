@@ -120,16 +120,22 @@ static void t_exit(void) {
     /* epoll로 자식 여럿 */
     int ep = epoll_create1(EPOLL_CLOEXEC), fds[4], got = 0;
     pid_t ps[4];
+    /* 자는 시간으로 순서를 정하면 바쁜 컴퓨터에서 흔들려요. 파이프로 하나씩 끝나게 해서, 끝난 그 자식만 알려 오는지 봐요. */
+    int go[4][2];
     for (int i = 0; i < 4; i++) {
+        char c;
+        if (pipe(go[i]) != 0) _exit(99);
         ps[i] = fork();
-        if (ps[i] == 0) { ms_sleep(40 * (4 - i)); _exit(i); }
+        if (ps[i] == 0) { read(go[i][0], &c, 1); _exit(i); }
         fds[i] = popen_(ps[i], 0);
         struct epoll_event e = {EPOLLIN, {.u32 = i}};
         epoll_ctl(ep, EPOLL_CTL_ADD, fds[i], &e);
     }
     int order[4], n = 0;
     t0 = ms_now();
-    while (n < 4 && ms_now() - t0 < 5000) {
+    int none = epoll_wait(ep, &(struct epoll_event){0}, 1, 30) == 0; /* 아직 아무도 안 끝났어요 */
+    write(go[3][1], "x", 1);
+    while (n < 4 && ms_now() - t0 < 20000) {
         struct epoll_event e;
         if (epoll_wait(ep, &e, 1, 1000) == 1) {
             int i = e.data.u32, st;
@@ -137,9 +143,11 @@ static void t_exit(void) {
             order[n++] = i;
             epoll_ctl(ep, EPOLL_CTL_DEL, fds[i], NULL);
             close(fds[i]);
+            if (n < 4) write(go[3 - n][1], "x", 1);
         }
     }
-    CHECK("epoll_children", n == 4 && got == 4 && order[0] == 3 && order[3] == 0, "n %d got %d", n, got);
+    for (int i = 0; i < 4; i++) { close(go[i][0]); close(go[i][1]); }
+    CHECK("epoll_children", none && n == 4 && got == 4 && order[0] == 3 && order[1] == 2 && order[2] == 1 && order[3] == 0, "none %d n %d got %d", none, n, got);
     close(ep);
     /* 첫 스레드가 먼저 끝나도 다른 스레드가 살아 있으면 아직이에요 */
     p = fork();
