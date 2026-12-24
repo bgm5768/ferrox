@@ -397,7 +397,7 @@ pub fn connect(u: &Arc<Unix>, addr: u64, len: u64, nonblock: bool) -> SysResult 
     }
     wait_on(listener.id, nonblock, || {
         let mut l = listener.st.lock();
-        if !l.listening || l.closed {
+        if !l.listening || l.closed || l.shut_rd {
             return Some(Err(SysError::ConnRefused));
         }
         if l.pending.len() >= l.backlog {
@@ -425,7 +425,8 @@ pub fn accept(u: &Arc<Unix>, nonblock: bool) -> Result<(Arc<Unix>, Vec<u8>), Sys
         if !s.listening {
             return Some(Err(SysError::Invalid));
         }
-        s.pending.pop_front().map(Ok)
+        // 듣는 소켓을 shutdown했으면 기다리던 연결만 마저 주고 EINVAL이에요.
+        s.pending.pop_front().map(Ok).or(s.shut_rd.then_some(Err(SysError::Invalid)))
     })?;
     // 자리가 났으니 connect에서 기다리는 쪽을 깨워요.
     wake(u);
@@ -656,9 +657,6 @@ pub fn recv(u: &Arc<Unix>, buf: &mut [u8], flags: u64, nonblock: bool) -> Result
 pub fn shutdown(u: &Arc<Unix>, how: u64) -> SysResult {
     let peer = {
         let mut s = u.st.lock();
-        if u.stream_like() && !s.connected {
-            return Err(SysError::NotConnected);
-        }
         if how == 0 || how == 2 {
             s.shut_rd = true;
         }

@@ -557,6 +557,58 @@ static void test_waiting_buffer(void) {
     }
 }
 
+/* 잠금 없이 답을 적는 짧은 호출들과 munmap·mprotect를 겨뤄요. 답이거나 EFAULT여야 하고, 커널이 멈추면 안 돼요. */
+static char *moving;
+static atomic_int stop_racing;
+static void *short_calls_fn(void *arg) {
+    static const long nr[] = {SYS_clock_gettime, SYS_clock_getres, SYS_gettimeofday, SYS_time, SYS_getcpu};
+    intptr_t bad = 0;
+    (void)arg;
+    for (unsigned i = 0; !stop_racing; i++) {
+        long n = nr[i % 5], first = n == SYS_clock_gettime || n == SYS_clock_getres ? 0 : (long)moving;
+        if (syscall(n, first, first ? 0 : (long)moving, 0) < 0 && errno != EFAULT) bad++;
+    }
+    return (void *)bad;
+}
+
+static void test_moving_buffer(void) {
+    pthread_t t;
+    void *bad;
+    moving = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pthread_create(&t, NULL, short_calls_fn, NULL);
+    for (double end = now_s() + 1; now_s() < end;) {
+        munmap(moving, 4096);
+        mmap(moving, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        moving[0] = 1;
+        mprotect(moving, 4096, PROT_READ);
+        mprotect(moving, 4096, PROT_READ | PROT_WRITE);
+    }
+    stop_racing = 1;
+    pthread_join(t, &bad);
+    munmap(moving, 4096);
+    check(bad == NULL, "clock_gettime, getcpu ... while another thread unmaps the buffer: an answer or EFAULT");
+}
+
+/* accept에서 자는 스레드는 다른 스레드의 shutdown으로 깨어나 EINVAL을 받아요 */
+static void *accept_fn(void *arg) { return (void *)(intptr_t)(accept(*(int *)arg, NULL, NULL) < 0 ? errno : 0); }
+
+static void test_shutdown_listener(void) {
+    for (int kind = 0; kind < 2; kind++) {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        struct sockaddr u = {.sa_family = AF_UNIX}; /* 이름을 안 주면 스스로 붙어요 */
+        int s = socket(kind ? AF_UNIX : AF_INET, SOCK_STREAM, 0);
+        int up = bind(s, kind ? &u : (void *)&a, kind ? sizeof u.sa_family : sizeof a) == 0 && listen(s, 1) == 0;
+        pthread_t t;
+        void *err = NULL;
+        pthread_create(&t, NULL, accept_fn, &s);
+        usleep(50000);
+        int down = shutdown(s, SHUT_RDWR) == 0;
+        if (down) pthread_join(t, &err);
+        check(up && down && (intptr_t)err == EINVAL, kind ? "unix: shutdown of a listening socket wakes accept with EINVAL" : "TCP: shutdown of a listening socket wakes accept with EINVAL");
+        close(s);
+    }
+}
+
 static void *exit_fn(void *arg) {
     (void)arg;
     usleep(100000);
@@ -634,6 +686,8 @@ int main(int argc, char **argv) {
     test_signals();
     test_cancel_fork();
     test_waiting_buffer();
+    test_moving_buffer();
+    test_shutdown_listener();
     if (failed)
         printf("cthread: %d of %d checks FAILED\n", failed, checks);
     else

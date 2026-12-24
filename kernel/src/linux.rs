@@ -456,7 +456,8 @@ pub fn audit_skip(path: &str) -> bool {
 /// (15단계) 이 시스템 호출에 큰 커널 잠금이 필요한가요?
 ///
 /// 잠금 없이 하는 것(자기 락이 따로 있어요)
-///   - 시간, 번호(pid/tid), CPU 번호, 양보, 잠자기: 어느 프로세스든
+///   - 번호(pid/tid)와 양보: 사용자 메모리에 손대지 않으니 어느 프로세스든
+///   - 시간, CPU 번호, 잠자기: 스레드가 하나뿐인 프로세스만(답을 사용자 버퍼에 적어요)
 ///   - 소켓, epoll, poll/select, 파이프 만들기, 그리고 소켓·파이프·epoll 번호에 대한 read/write/close/fcntl/ioctl:
 ///     스레드가 하나뿐인 프로세스만
 /// 스레드가 여럿이면 잠금을 잡아요. 다른 스레드가 munmap으로 버퍼를 떼어 내는 동안 커널이 그 버퍼에 쓰면 안 되는데,
@@ -464,14 +465,14 @@ pub fn audit_skip(path: &str) -> bool {
 fn needs_bkl(number: u64, regs: &Registers) -> bool {
     match number {
         nr::GETPID | nr::GETTID | nr::GETPPID | nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID
-        | nr::CLOCK_GETTIME | nr::CLOCK_GETRES | nr::GETTIMEOFDAY | nr::TIME | nr::SCHED_YIELD | nr::GETCPU
-        | nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => return false,
+        | nr::SCHED_YIELD => return false,
         _ => {}
     }
     if scheduler::current_is_multithreaded() {
         return true;
     }
     match number {
+        nr::CLOCK_GETTIME | nr::CLOCK_GETRES | nr::GETTIMEOFDAY | nr::TIME | nr::GETCPU | nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => false,
         // (20단계) AF_UNIX 소켓은 큰 커널 잠금 안에서 돌아요(파일 이름, 파일 번호 건네기).
         nr::BIND | nr::LISTEN | nr::ACCEPT | nr::ACCEPT4 | nr::CONNECT | nr::SENDTO | nr::RECVFROM
         | nr::SENDMSG | nr::RECVMSG | nr::SHUTDOWN | nr::SETSOCKOPT | nr::GETSOCKOPT | nr::GETSOCKNAME

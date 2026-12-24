@@ -1157,6 +1157,17 @@ pub fn sys_shutdown(fd: u64, how: u64) -> SysResult {
         return crate::unix::shutdown(&u, how);
     }
     let mut i = sock.inner.lock();
+    // 듣는 소켓: 읽기를 닫으면 리눅스처럼 듣기를 그만둬요(accept에서 자던 스레드는 깨어나 EINVAL). 쓰기만 닫으면 아무 일도 없어요.
+    if i.listener.is_some() {
+        if how != 1 {
+            let l = i.listener.take().unwrap();
+            drop(i);
+            tcp::close_listener(&l);
+            net::kick();
+            net::wake_users();
+        }
+        return Ok(0);
+    }
     if i.kind == Kind::Stream && i.tcp.is_none() {
         return Err(SysError::NotConnected);
     }

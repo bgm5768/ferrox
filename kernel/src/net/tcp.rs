@@ -650,7 +650,7 @@ pub fn accept(l: &ListenCell, owner: u64) -> Option<Result<ConnRef, SysError>> {
         let cell = {
             let mut q = l.q.lock();
             if q.closed {
-                return Some(Err(SysError::BadFd));
+                return Some(Err(SysError::Invalid)); // shutdown으로 듣기를 그만뒀어요.
             }
             let cell = q.ready.pop_front()?;
             q.accepted_total += 1;
