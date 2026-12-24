@@ -8,9 +8,9 @@ Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
-| 45 | [중복 없애기(공유 OpenSSL·libcurl·zlib, 라이브러리 페이지 나눠 쓰기)](stage-45.md) | (커밋) |
-| 44 | [빠른 부팅(자가 시험·타이머 재기·DHCP 기다리기 줄이기, xz 풀기 빠르게)](stage-44.md) | (커밋) |
-| 43 | [chroot·flock, 알파인 apk가 쓰는 시스템 호출](stage-43.md) | (커밋) |
+| 45 | [중복 없애기(공유 OpenSSL·libcurl·zlib, 라이브러리 페이지 나눠 쓰기)](stage-45.md) | [`ea0c7ea`](https://github.com/bgm5768/ferrox/tree/ea0c7ea65680e6010bcb32ca22568202a06d5fed) |
+| 44 | [빠른 부팅(자가 시험·타이머 재기·DHCP 기다리기 줄이기, xz 풀기 빠르게)](stage-44.md) | [`970010b`](https://github.com/bgm5768/ferrox/tree/970010b5a2ea53d317f17620cb8ac727689f4fc3) |
+| 43 | [chroot·flock, 알파인 apk가 쓰는 시스템 호출](stage-43.md) | [`d6440d7`](https://github.com/bgm5768/ferrox/tree/d6440d7769a9366a9b17e29abc2e92158d16a97d) |
 | 42 | [압축한 램디스크(xz), release 커널, 한글·라틴 글꼴, PC용 ISO](stage-42.md) | [`eced62f`](https://github.com/bgm5768/ferrox/tree/eced62fbed980110bbc297a1f66f705892fe5003) |
 | 41 | [syslogd·crond 부팅 때, 시간대 자료(zoneinfo)](stage-41.md) | [`7b7c324`](https://github.com/bgm5768/ferrox/tree/7b7c3241c2fb3bbddd2955c37ed9f2adced2f7ed) |
 | 40 | [메모리: 필요할 때 느는 힙, 제자리 램디스크](stage-40.md) | [`cba54eb`](https://github.com/bgm5768/ferrox/tree/cba54eb593b0d0e395efc271d9e45b9eea365bac) |

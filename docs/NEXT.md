@@ -1,20 +1,22 @@
 # 다음에 할 일 (이어서 시키는 곳)
 
-이 파일만 읽고 다른 컴퓨터(집 PC의 Claude Code 등)에서 이어서 할 수 있게 적었어요. 2026-12-23 기준, main은 42단계까지예요. 43~46·48·50~53단계는 만들었지만 아직 브랜치에만 있어요.
+이 파일만 읽고 다른 컴퓨터(집 PC의 Claude Code 등)에서 이어서 할 수 있게 적었어요. 2026-12-24 기준, main은 45단계까지예요. 46·48·50~53단계는 만들었지만 아직 브랜치에만 있어요.
 
 Claude Code에게 이렇게 시키면 돼요:
 
-> `docs/ROADMAP.md`의 "0. 지금 상태"를 읽고 "다시 할 때 이을 순서" 1번부터 해 줘. 단계 관례대로 시험하고 커밋·푸시해.
+> `docs/ROADMAP.md`의 "0. 지금 상태"를 읽고 "다시 할 때 이을 순서" 3번부터 해 줘. 단계 관례대로 시험하고 커밋·푸시해.
 
 ## 지금 어디까지 했나
 
-42단계(압축한 램디스크·release 커널·ISO)가 끝났어요. 기록은 [stages/stage-42.md](stages/stage-42.md)에 있어요. 커널이 xz로 압축한 램디스크를 스스로 풀고(`kernel/src/xz.rs`), 커널 안 글꼴은 한글·라틴만 남겼어요(전체판은 `/usr/share/consolefonts/unifont.bin`을 켤 때 읽어요). `python3 tools/mkdist.py`가 `target/dist/`에 release 커널(1.50 MB), xz 램디스크 두 가지, 핵심판·전체판 ISO(BIOS·UEFI), `SHA256SUMS`를 만들어요. microVM 핵심판은 커널과 램디스크를 합쳐 2.57 MB, 핵심판 ISO는 3.61 MB예요. `cargo run`과 시험은 기본이 압축하지 않은 램디스크와 debug 커널이고, `MYOS_INITRD_XZ=1`이면 xz 램디스크를 써요. ISO는 `cargo run -- iso`, `cargo run -- iso-uefi`로 켜요.
+43~45단계(chroot·flock, 빠른 부팅, 중복 없애기)가 끝났어요. 기록은 [stages/stage-43.md](stages/stage-43.md), [stage-44.md](stages/stage-44.md), [stage-45.md](stages/stage-45.md)에 있어요. 진짜 알파인 `apk`로는 아직 못 해 봤어요(작업 컴퓨터에서 알파인 저장소가 막혀 있어요).
+
+42단계(압축한 램디스크·release 커널·ISO)가 끝났어요. 기록은 [stages/stage-42.md](stages/stage-42.md)에 있어요. 커널이 xz로 압축한 램디스크를 스스로 풀고(`kernel/src/xz.rs`), 커널 안 글꼴은 한글·라틴만 남겼어요(전체판은 `/usr/share/consolefonts/unifont.bin`을 켤 때 읽어요). `python3 tools/mkdist.py`가 `target/dist/`에 release 커널(1.54 MB), xz 램디스크 두 가지, 핵심판·전체판 ISO(BIOS·UEFI), `SHA256SUMS`를 만들어요. microVM 핵심판은 커널과 램디스크를 합쳐 2.61 MB, 핵심판 ISO는 3.65 MB예요. `cargo run`과 시험은 기본이 압축하지 않은 램디스크와 debug 커널이고, `MYOS_INITRD_XZ=1`이면 xz 램디스크를 써요. ISO는 `cargo run -- iso`, `cargo run -- iso-uefi`로 켜요.
 
 41단계(리눅스 기본: syslogd·klogd·crond·zoneinfo)까지의 기록은 [stages/stage-41.md](stages/stage-41.md)에 있어요.
 
 ## 1. 다음에 할 것
 
-2026-12-23에 작업을 멈췄어요. 브랜치마다 커밋, 통과한 시험, 남은 시험, 안 고친 것, 막힌 것, 이을 순서는 [ROADMAP.md의 0. 지금 상태](ROADMAP.md#0-지금-상태-2026-12-23)에 모아 두었어요. 단계 번호는 그 문서의 E 묶음 표(42~49)와 C·D 묶음(50~55)을 따라요.
+2026-12-24부터 브랜치를 차례로 합쳐 main에 올리고 있어요. 브랜치마다 커밋, 통과한 시험, 남은 시험, 안 고친 것, 막힌 것, 이을 순서는 [ROADMAP.md의 0. 지금 상태](ROADMAP.md#0-지금-상태-2026-12-24)에 모아 두었어요. 단계 번호는 그 문서의 E 묶음 표(42~49)와 C·D 묶음(50~55)을 따라요.
 
 ## 빌드와 시험
 
@@ -24,7 +26,7 @@ Claude Code에게 이렇게 시키면 돼요:
 - 켜기: `cargo run -- bios`, `MYOS_PROFILE=core cargo run -- bios`, `cargo run -- microvm`. root 비밀번호 ferrox, user는 user.
 - 핵심판 패키지 손으로 써 보기: `python3 tools/pkgtool.py keygen me` → `cargo build` → `python3 tools/pkgtool.py ports` → `python3 tools/pkgtool.py serve repo-ports` → 다른 터미널에서 `MYOS_PROFILE=core cargo run -- bios`, 안에서 `pkg update; pkg install python`.
 - 시험: `python3 tools/run_tests.py bios|uefi|pvh`(전체, 한 번에 약 25분, `MYOS_SMP=1`로 CPU 하나), `python3 tools/run_tests.py core bios|uefi|pvh`(핵심판, 약 3분). 한 번에 하나씩만 돌려요(5581, 5582 등 포트를 같이 써요). 시험 중에 다른 cargo 빌드를 돌리면 잠금 때문에 시험이 기다리다 실패할 수 있어요.
-- 알려진 흔들림: 시계 맞추기·부팅 시간·`clinux` 타이머·`csched` 나눠 쓰기(KVM 없는 느린 컴퓨터에서).
+- 알려진 흔들림: 시계 맞추기·부팅 시간·`pigz`와 `csched`의 빨라짐(KVM 없는 컴퓨터에서 다른 일을 함께 시킬 때). 전체 시험은 다른 무거운 일 없이 돌려요.
 
 ## 작업 노트
 

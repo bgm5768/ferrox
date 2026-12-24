@@ -47,6 +47,14 @@
 - **메모리가 바닥났을 때**: 끝낸 프로세스의 메모리가 다 돌아오기 전이거나 두 CPU가 함께 모자라면, 셸처럼 엉뚱한 프로세스까지 끝낼 수 있었어요. 이제 한 번에 한 CPU만 고르고, 돌아오는 중인 메모리를 기다려요. 메모리가 없을 때 프로그램을 띄우면 커널이 멈출 수 있던 것도 고쳐서, 이제 그 명령만 "Out of memory"로 실패해요.
 - **패키지 판 번호**: `python`, `git`, `curl`, `openssl` 패키지의 내용이 바뀌었는데 판 번호가 같아서, 이미 깔아 둔 사람은 `pkg upgrade`로 새것을 못 받았어요. 끝에 `.1`을 붙였어요.
 
+### 사용자처럼 써 보고 고친 것
+
+- **`git clone file://`와 `git push`가 커널을 멈추던 것**: 스레드 하나가 파이프에서 읽기를 기다리는 동안 다른 스레드가 `fork`나 `munmap`을 하면, 깨어난 `read`가 자기 전에 확인한 버퍼에 그대로 썼어요. 이제 깨어날 때마다 다시 확인해요. `clock_gettime`처럼 큰 커널 잠금 없이 도는 짧은 호출도, 스레드가 여럿이면 잠금을 잡아요. 예전부터 있던 문제예요.
+- **`tail /dev/zero`가 커널을 멈추던 것**: 작은 `mmap`을 만 번 넘게 한 프로그램이 메모리를 다 쓰면, 커널이 구역 목록을 정렬할 자리를 못 받았어요. 이제 목록을 제자리에서 고치고, 자리가 없거나 65,530개(리눅스의 기본값)를 넘으면 `ENOMEM`이에요.
+- **메모리 96 MB에서 `python3`이 한 번만 켜지던 것**: 두 번째부터 `Out of memory`였어요. 프로그램을 올릴 프레임이 모자라면 노는 파일 페이지부터 돌려받아요.
+- **`csched`의 공평함 시험**: 23단계부터 KVM 없이 돌리면 가끔 실패했어요. 실패한 순간을 잡아 보니 커널은 8개 프로세스에 시간을 고르게(1.5초에 0.73~0.80초) 줬는데, QEMU의 가상 CPU 하나가 한동안 느리게 돌아 계산한 양만 1/3까지 줄어 있었어요. 이제 계산한 양 대신 받은 CPU 시간을 견줘요. 합격 기준(3배 안)은 그대로예요.
+- 듣는 소켓에 `shutdown`하면 `accept`에서 자던 스레드가 깨어나요. `/etc/hosts`에 `ferrox`가 있어요.
+
 ## 45단계에서 바뀐 것 한눈에
 
 | 바뀐 것 | 파일 | 확인하는 방법 |
@@ -57,7 +65,8 @@
 | `libs` 패키지 | `ports/libs/package.txt`, `ports/{python,git,curl,openssl}/package.txt` | 핵심판에서 `pkg install python` |
 | 겹치는 바이트 찾기 | `tools/dedup_report.py`, `tools/size_report.py` | `python3 tools/dedup_report.py` |
 | 안 쓰는 페이지 돌려받기 | `kernel/src/shm.rs`, `kernel/src/oom.rs`, `kernel/src/fs.rs` | `grep SReclaimable /proc/meminfo` |
-| 메모리가 바닥났을 때 | `kernel/src/oom.rs`, `kernel/src/scheduler.rs`, `kernel/src/vfs.rs` | `stage45_oom_main` |
+| 메모리가 바닥났을 때 | `kernel/src/oom.rs`, `kernel/src/scheduler.rs`, `kernel/src/vfs.rs`, `kernel/src/vm.rs` | `stage45_oom_main`, `stage45_user_main` |
+| 자는 동안 바뀐 버퍼 | `kernel/src/syscall.rs`(`still_user`), `socket.rs`, `unix.rs`, `tty.rs` | `cthread` |
 | 시험 | `c/programs/cshare.c`, `tools/run_tests.py` (`stage45_share_main`, `stage45_plant_main`, `stage21_tls_tests`, `core_main`) | `python3 tools/run_tests.py` |
 
 ## 잰 숫자
@@ -101,17 +110,16 @@
 - `stage45_plant_main`: 지금 디렉터리나 `/tmp`에 심어 둔 가짜 라이브러리를 `curl`, `openssl`, `python3`, git의 https 도우미가 불러오지 않아요.
 - `stage45_oom_main`: 셸이 쉬지 않고 프로그램을 띄우는 옆에서 메모리를 다 쓰는 프로그램만 끝나는지 봐요. 고치기 전 커널은 여기서 멈췄어요.
 
-43·44·45단계를 합친 판으로 돌린 전체 시험이에요. 부팅 방식마다 도는 시험이 조금 달라요.
+- `stage45_user_main`: 위의 "사용자처럼 써 보고 고친 것".
+
+43·44·45단계를 합친 판으로 돌린 전체 시험이에요. 부팅 방식마다 도는 시험이 조금 달라요. 시험은 모두 508개예요.
 
 | 실행 | 결과 |
 |---|---|
-| 전체판 PVH, 4 CPU | 419 / 421 |
-| 전체판 BIOS, 4 CPU | 430 / 430 |
-| 전체판 UEFI, 4 CPU | 429 / 430 |
+| 전체판 PVH, 4 CPU | 426 / 426 |
+| 전체판 BIOS, 4 CPU | 435/435 |
+| 전체판 UEFI, 4 CPU | 435 / 435 |
 | 핵심판 BIOS, UEFI, PVH | 셋 다 72 / 72 |
-
-- 실패한 셋은 CPU 여러 개로 나눠 돌리면 얼마나 빨라지는지 보는 시험이에요(PVH의 `pigz`와 `csched`, UEFI의 `csched`). 가상 컴퓨터 셋을 CPU 4개짜리 컴퓨터에서 나란히 돌려서 CPU가 모자랐어요.
-- `csched`를 따로 20번씩 돌리면 42단계 커널은 5번, 이 커널은 4번이 기준(2.4배)에 못 미쳐요. 느려진 것이 아니라 이 컴퓨터에서 원래 가끔 실패하는 시험이에요.
 
 ## 아직 안 되는 것
 
@@ -119,4 +127,5 @@
 - `tlsd`는 mbedTLS를 안에 넣은 채예요. TLS 라이브러리가 아직 두 가지예요.
 - 페이지는 램디스크 파일을 `mmap`할 때만 나눠 써요. 실행 파일 자신과 musl 로더는 커널이 올릴 때 전처럼 복사해요.
 - 디스크(`/disk`, 디스크를 루트로 켰을 때의 `/`)의 파일은 전처럼 복사해요. 그래서 핵심판에서 `libs` 패키지로 깐 라이브러리는 디스크 자리만 아끼고 메모리는 나눠 쓰지 못해요.
+- 디스크(`/disk`)에 큰 파일을 쓰는 동안 다른 프로그램이 거의 못 돌아요. 블록마다 쓰기를 세 번 기다리고 그동안 큰 커널 잠금을 쥐어요(KVM 없는 QEMU에서 초당 약 0.8 MB). 시계는 맞아요.
 - KVM에서 잰 숫자가 없어요.
