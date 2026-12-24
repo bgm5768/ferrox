@@ -140,6 +140,13 @@ fn main() {
     // sudo는 setuid root(4755)라야 다른 사람 권한으로 명령을 돌릴 수 있어요.
     let ports = root.join("c/ports/bin");
     let mut have_ports = 0;
+    // (48단계) strace는 시험 이미지에만 넣어요(TEST_PROGRAMS). 다른 판에서는 pkg install strace로 받아요(ports/strace).
+    match fs::read(ports.join("strace")) {
+        Ok(data) => {
+            entries.insert("/bin/strace".to_string(), file(0o755, data));
+        }
+        Err(_) => println!("cargo:warning=c/ports/bin/strace is missing: the test image has no strace (run sh c/ports/build.sh strace)"),
+    }
     for (name, path, mode) in [("bash", "/bin/bash", 0o755), ("nano", "/usr/bin/nano", 0o755), ("mandoc", "/usr/bin/mandoc", 0o755),
                                ("sudo", "/usr/bin/sudo", 0o4755), ("visudo", "/usr/sbin/visudo", 0o755)] {
         match fs::read(ports.join(name)) {
@@ -509,7 +516,9 @@ pub const TEST_PROGRAMS: &[&str] = &[
     // c/programs의 시험 프로그램
     "cconn", "ccrash", "cdlopen", "cdynamic", "cdynlib", "ceventfd", "cfile", "chello", "chttpget", "cinfo", "clinux",
     "cmem", "cnettest", "cproc", "cpty", "csched", "csecure", "cshm", "csignal", "csmp", "cstress", "ctcpserve",
-    "cthread", "ctime", "cudpecho", "cunix",
+    "cthread", "ctime", "cudpecho", "cunix", "cvsock",
+    // (48단계) 리눅스 호환
+    "cptrace", "ctrap", "cseccomp", "cposixtimer", "cpidfd", "cxattr", "cfsmisc", "cnamespace", "csysmisc", "strace",
     "csecfix", "capk", "cchroot", "cflock", "cshare",
 ];
 const TEST_FILES: &[&str] = &["/lib/libgreet.so"];
@@ -608,7 +617,7 @@ fn link_target_exists(map: &BTreeMap<String, Entry>, path: &str) -> bool {
     false
 }
 
-/// (39단계) 핵심판: busybox, Ferrox 도구(pkg, svd, svc, sandbox, sntp, cepoll, fsh, http), musl 동적 로더, 설정.
+/// (39단계) 핵심판: busybox, Ferrox 도구(pkg, svd, svc, sandbox, undo, sntp, cepoll, fsh, http), musl 동적 로더, 설정.
 fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<String, Entry> {
     let mut core: BTreeMap<String, Entry> = full.iter()
         .filter(|(p, _)| !FULL_ONLY.contains(&p.as_str()))
@@ -688,6 +697,7 @@ const CORE_MOTD: &str = "
   Linux commands: busybox (ash, ls -al, vi, less, top, tar, wget, ...). More: pkg search
   Big programs come as signed packages: pkg install python git curl bash nano lua
   Sandbox a job: sandbox -f agent -- sh   Ferrox notes: cat /README.txt
+  Undo the last command: undo   (history: undo list, see it work: undo demo)
 ";
 
 /// (22단계) kernel/src/pvh.rs의 KERNEL_VIRT, KERNEL_PHYS와 같아야 해요.
@@ -831,7 +841,9 @@ fn build_c_programs(root: &Path, out_dir: &Path, files: &mut Vec<(String, Vec<u8
     tests.sort();
     for path in tests {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        jobs.push((name, vec![path], vec![]));
+        // (50단계) undo는 핵심판에도 들어가서 8 KiB를 아껴요: 코드와 상수를 한 구역에 담아 4 KiB 맞춤 빈자리를 없애요.
+        let extra = if name == "undo" { vec!["-Wl,-z,noseparate-code".to_string()] } else { vec![] };
+        jobs.push((name, vec![path], extra));
     }
     let lua_src = c_dir.join("lua/src");
     if lua_src.is_dir() {

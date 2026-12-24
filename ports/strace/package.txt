@@ -1,0 +1,5 @@
+# strace 6.8 (48단계): 프로그램이 부르는 시스템 호출과 받는 시그널을 보여 줘요
+name: strace
+version: 6.8
+description: strace - trace system calls and signals
+file: bin/strace <- ../../c/ports/bin/strace

@@ -146,9 +146,15 @@ pub fn default_env() -> Vec<Vec<u8>> {
 /// 프로그램 파일을 실행해요. 새 프로세스의 pid를 돌려줘요.
 /// cwd는 상대 경로를 풀 기준 디렉터리, args는 프로그램에게 넘길 인자 문자열이에요.
 pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
+    spawn_with(cwd, path, Args::from_line(path, args), |_| {})
+}
+
+/// (53단계) spawn의 몸통. 자격(cred)은 지금 태스크의 것에서 나오고(exec과 같은 검사를 지나요), setup은 새 프로세스가
+/// 실행 대기열에 서기 **전에** 그 태스크를 꾸며요(열린 파일, 세션). 그래서 덜 꾸며진 채로 도는 순간이 없어요.
+/// setup은 스케줄러 락 안에서 불리니, 그 안에서 다른 스케줄러 함수를 부르거나 파이프를 닫으면 안 돼요.
+pub fn spawn_with(cwd: &str, path: &str, args: Args, setup: impl FnOnce(&mut crate::task::Task)) -> Result<u64, SysError> {
     let resolved = fs::resolve(cwd, path);
     let name = resolved.rsplit('/').next().unwrap_or("?");
-    let args = Args::from_line(path, args);
     let argv = args.argv.clone();
     let (l4, built) = match build(cwd, path, args) {
         Ok(b) => b,
@@ -158,17 +164,27 @@ pub fn spawn(cwd: &str, path: &str, args: &str) -> Result<u64, SysError> {
         }
     };
     let user = built.user_info(l4);
-    match scheduler::add_user(name, user) {
-        Some(pid) => {
+    // (48단계) fork처럼 만든 쪽의 이름 공간·seccomp를 물려줘요. 부팅 때(커널 태스크)는 처음 값이에요.
+    let ext = scheduler::with_current(|t| t.x.inherited(false));
+    // (53단계) 새 프로세스를 만들고 기록을 적을 때까지 인터럽트를 꺼요: 새 프로세스의 첫 줄보다 "spawn" 줄이 먼저예요.
+    let pid = crate::interrupts::without_interrupts(|| {
+        let pid = scheduler::add_user(name, user, |t| {
+            t.x = ext;
+            t.x.sec.exec_creds(&built.cred, &built.cred, true);
+            t.cred = built.cred.clone();
+            t.cred.undo = crate::undo::forked(&built.cred.undo, |_| false); // (50단계) 원자 변수만 써요
+            t.cmdline = built.cmdline.clone();
+            t.exe = built.exe.clone();
+            setup(t);
+        });
+        if let Some(pid) = pid {
             // (30단계) 커널 기록: 새 프로세스 pid가 이 프로그램을 시작했어요.
             crate::audit::exec(&resolved, &argv, Some(pid), &Ok(0));
-            scheduler::with_each(|t| {
-                if t.id == pid {
-                    t.cred = built.cred.clone();
-                    t.cmdline = built.cmdline.clone();
-                    t.exe = built.exe.clone();
-                }
-            });
+        }
+        pid
+    });
+    match pid {
+        Some(pid) => {
             crate::serial_println_limited!("[proc] #{} {} 시작: 진입점 {:#x}, 사용자 페이지 {}개, L4 프레임 {:#x}", pid, resolved, built.entry, built.pages, l4);
             Ok(pid)
         }
@@ -213,10 +229,16 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
     crate::audit::exec(&resolved, &argv, None, &Ok(0));
     drop(argv);
     let name = String::from(built.path.rsplit('/').next().unwrap_or("?"));
+    // (48단계) 실행만 되고 읽을 수 없는 프로그램은 다른 프로세스가 메모리를 들여다봐서도 안 돼요(dumpable = 0).
+    let readable = built.cred.euid == 0 || [&built.path, &built.exe].iter().all(|p| {
+        vfs::walk(p, true).and_then(|w| vfs::meta(w.id)).is_ok_and(|m| vfs::permitted(&m, &built.cred, vfs::R_OK))
+    });
 
     // (13단계) 스레드가 여럿인 프로세스가 exec하면 다른 스레드는 모두 사라져요(리눅스와 같아요).
     // 그 스레드들은 옛 주소 공간을 쓰고 있으니, 옛 주소 공간은 그들이 정리될 때 돌려받아요.
+    let robust = crate::sysmisc::robust_lists(); // (48단계) 모두가 쥐고 있던 robust 잠금: 옛 주소 공간이 있을 때 풀어요.
     scheduler::kill_other_threads();
+    crate::sysmisc::release_robust(&robust);
 
     // 여기부터는 실패하지 않아요. 새 주소 공간으로 갈아타고 옛것을 버려요.
     let (old_l4, old_mm, closed) = scheduler::with_current(|t| {
@@ -226,6 +248,7 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         let old_mm = core::mem::replace(user, new_user).mm;
         t.clear_child_tid = 0;
         t.name = name;
+        t.x.sec.exec_creds(&t.cred, &built.cred, readable); // (48단계)
         t.cred = built.cred.clone();
         t.cmdline = built.cmdline.clone();
         t.exe = built.exe.clone();
@@ -243,6 +266,8 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         // (12단계) 옛 프로그램의 시그널 전용 스택은 이제 없는 메모리예요.
         t.altstack = crate::task::AltStack { sp: 0, size: 0, disabled: true };
         t.saved_mask = None;
+        crate::ptimer::exec_drop(t); // (48단계)
+        t.x.on_exec(); // (48단계)
         // (11단계) FD_CLOEXEC 번호들을 닫아요(락 밖에서 버려요).
         let mut closed = Vec::new();
         let mut table = t.files.lock();
@@ -257,14 +282,18 @@ pub fn exec(cwd: &str, path: &str, args: Args) -> Result<NewImage, SysError> {
         drop(table);
         (old, old_mm, closed)
     });
+    for f in &closed {
+        crate::fsmisc::fd_closed(Some(f)); // (48단계) fcntl 잠금
+    }
     drop(closed);
     unsafe { memory::switch_l4(l4) };
     // 옛 프로그램의 부동소수점/SSE 레지스터 값이 새 프로그램에 남지 않게 처음 상태로 돌려요.
     crate::task::reset_fpu();
     crate::task::write_fs_base(0);
+    scheduler::vfork_done(); // (48단계) vfork한 부모가 기다리고 있었으면 이제 움직여요.
     // 옛 주소 공간을 쓰는 스레드가 더 없을 때만 지금 돌려받아요(남은 것은 그 스레드들이 정리될 때).
-    let freed = if alloc::sync::Arc::strong_count(&old_mm) == 1 { memory::free_address_space(old_l4) } else { 0 };
-    drop(old_mm);
+    // (48단계) process_vm_readv로 잠깐 빌려 간 쪽(tracing::MmRef)이 있어도 마지막으로 놓는 하나만 돌려줘요.
+    let freed = if alloc::sync::Arc::into_inner(old_mm).is_some() { memory::free_address_space(old_l4) } else { 0 };
     crate::serial_println_limited!("[proc] #{} exec {}: 진입점 {:#x}, 옛 주소 공간 프레임 {}개 반납", scheduler::current_id(), built.path, built.entry, freed);
     Ok(NewImage { entry: built.entry, stack_pointer: built.stack_pointer, arg_ptr: built.arg_ptr, arg_len: built.arg_len })
 }
@@ -309,7 +338,8 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
     let mut cred = crate::linuxfs::exec_cred(&resolved)?;
     // (43단계) 실행 파일도 진짜 경로로 기억해요(/proc/PID/exe를 밖에서 보면 진짜 경로).
     let exe = vfs::real_path(&vfs::canonical(&resolved).unwrap_or(resolved.clone()));
-    let mut file = vfs::read_all(&resolved)?;
+    // (51단계) 읽으면서 서명된 프로그램인지도 봐요. 확인한 바이트를 그대로 올려서, 그 사이에 파일을 바꿔도 소용없어요.
+    let mut file = crate::signed::read_exec(&resolved, "exec")?;
     // (11단계) "#!"로 시작하는 스크립트: 첫 줄에 적힌 해석기를 대신 실행하고 스크립트 경로를 인자로 줘요.
     //   #!/bin/lua          ->  /bin/lua 스크립트경로 인자들...
     // 한 번만 풀어요(해석기가 또 스크립트면 거절).
@@ -335,7 +365,7 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         crate::policy::check_exec(&resolved, None)?;
         // (48단계) 스크립트의 setuid 비트는 안 봐요. 리눅스처럼 실제로 도는 해석기의 비트만 봐요.
         cred = crate::linuxfs::exec_cred(&resolved)?;
-        file = vfs::read_all(&resolved)?;
+        file = crate::signed::read_exec(&resolved, "interp")?;
         if file.starts_with(b"#!") {
             return Err(SysError::BadExec);
         }
@@ -386,14 +416,18 @@ const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1; // 실행 가능
 const PF_W: u32 = 2; // 쓰기 가능
 
+/// 파일의 [at, at + len). (51단계) 헤더에 적힌 숫자는 아무 값이나 될 수 있어서 더하기도 확인해요.
+fn bytes_at(b: &[u8], at: usize, len: usize) -> Result<&[u8], SysError> {
+    at.checked_add(len).and_then(|end| b.get(at..end)).ok_or(SysError::BadExec)
+}
 fn read_u16(b: &[u8], at: usize) -> Result<u16, SysError> {
-    b.get(at..).and_then(|s| s.get(..2)).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    bytes_at(b, at, 2).map(|s| u16::from_le_bytes(s.try_into().unwrap()))
 }
 fn read_u32(b: &[u8], at: usize) -> Result<u32, SysError> {
-    b.get(at..).and_then(|s| s.get(..4)).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    bytes_at(b, at, 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
 }
 fn read_u64(b: &[u8], at: usize) -> Result<u64, SysError> {
-    b.get(at..).and_then(|s| s.get(..8)).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
+    bytes_at(b, at, 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 
 /// (45단계 점검) 프로그램을 올릴 프레임 하나. 모자라면 노는 파일 페이지를 돌려받고 다시 해 봐요.
@@ -460,7 +494,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
     let ph_offset = read_u64(elf, 32)? as usize;
     let ph_size = read_u16(elf, 54)? as usize;
     let ph_count = read_u16(elf, 56)? as usize;
-    if !(USER_START..USER_STACK_GUARD).contains(&entry) || ph_size < 56 || ph_count > 64 {
+    if !(USER_START..USER_STACK_GUARD).contains(&entry) || ph_size < 56 || ph_count > 64 || ph_offset > elf.len() {
         return Err(SysError::BadExec);
     }
 
@@ -481,7 +515,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
             if size < 2 || size > 256 {
                 return Err(SysError::BadExec);
             }
-            let bytes = elf.get(offset..).and_then(|s| s.get(..size)).ok_or(SysError::BadExec)?;
+            let bytes = bytes_at(elf, offset, size)?;
             let text = core::str::from_utf8(bytes.split(|&b| b == 0).next().unwrap_or(b"")).map_err(|_| SysError::BadExec)?;
             if !text.starts_with('/') {
                 return Err(SysError::BadExec);
@@ -507,7 +541,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
         if vaddr < USER_START || end > vm::MMAP_BASE || filesz > memsz {
             return Err(SysError::BadExec);
         }
-        let file_bytes = elf.get(offset..).and_then(|s| s.get(..filesz as usize)).ok_or(SysError::BadExec)?;
+        let file_bytes = bytes_at(elf, offset, filesz as usize)?;
         // 프로그램 헤더 표가 이 구역 안에 들어 있으면, 메모리에서 그 주소를 알 수 있어요(AT_PHDR).
         if phdr.is_none() && offset <= ph_offset && ph_offset < offset + filesz as usize {
             phdr = Some(vaddr + (ph_offset - offset) as u64);
@@ -582,9 +616,10 @@ fn load_interp(l4: u64, main: &mut Elf, path: &str) -> Result<(), SysError> {
     let interp = main.interp.clone().ok_or(SysError::BadExec)?;
     // (38단계) 동적 로더도 실행하는 코드예요.
     crate::policy::check_exec(&interp, None)?;
-    let data = match vfs::read_all(&interp) {
+    let data = match crate::signed::read_exec(&interp, "interp") {
         Ok(d) => d,
         Err(SysError::NoMemory) => return Err(SysError::NoMemory),
+        Err(SysError::Access) => return Err(SysError::Access),
         Err(e) => {
             // 화면과 시리얼 둘 다에 알려요(셸의 "not found"만으로는 무엇이 없는지 알 수 없으니까요).
             let text = alloc::format!("{}: dynamically linked, but its loader {} is missing\n", path, interp);

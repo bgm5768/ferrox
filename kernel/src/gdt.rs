@@ -15,6 +15,8 @@ use core::mem::size_of;
 
 /// 더블 폴트 처리에 쓸 IST 번호. CPU는 1~7번을 쓰고, 0은 "IST 안 씀"이에요.
 pub const DOUBLE_FAULT_IST: u8 = 1;
+/// (48단계) #DB가 쓰는 IST 번호
+pub const DEBUG_IST: u8 = 2;
 
 /// 세그먼트 선택자: GDT 안의 위치(바이트 단위)예요. 항목 하나가 8바이트라서 8의 배수예요.
 /// 사용자용 선택자는 아래 2비트(RPL, 요청 권한)를 3으로 채워서 "링 3에서 쓰는 선택자"로 만들어요.
@@ -67,6 +69,16 @@ const EMERGENCY_STACK_SIZE: usize = 20 * 1024;
 struct Stack([u8; EMERGENCY_STACK_SIZE]);
 
 static mut EMERGENCY_STACKS: [Stack; MAX_CPUS] = [const { Stack([0; EMERGENCY_STACK_SIZE]) }; MAX_CPUS];
+
+/// (48단계) #DB(디버그 예외)가 처음 밟는 스택(CPU마다 하나). 사용자 모드에서 온 것은 바로 커널 스택으로 옮기고,
+/// 커널에서 온 것은 디버그 레지스터만 끄고 돌아가서 작아도 돼요(trap.rs).
+const DEBUG_STACK_SIZE: usize = 1024;
+
+#[repr(align(16))]
+#[allow(dead_code)]
+struct DebugStack([u8; DEBUG_STACK_SIZE]);
+
+static mut DEBUG_STACKS: [DebugStack; MAX_CPUS] = [const { DebugStack([0; DEBUG_STACK_SIZE]) }; MAX_CPUS];
 
 const GDT_ENTRIES: usize = 7;
 const GDT_TEMPLATE: [u64; GDT_ENTRIES] = [
@@ -128,6 +140,7 @@ pub fn init_cpu(cpu: usize) {
         let stack_end = stack_start + EMERGENCY_STACK_SIZE as u64;
         let tss = &raw mut TSS[cpu];
         (*tss).ist[(DOUBLE_FAULT_IST - 1) as usize] = stack_end;
+        (*tss).ist[(DEBUG_IST - 1) as usize] = (&raw const DEBUG_STACKS[cpu]) as u64 + DEBUG_STACK_SIZE as u64;
 
         let (low, high) = tss_descriptor(tss as u64, size_of::<TaskStateSegment>() as u64 - 1);
         let gdt = &mut (*(&raw mut GDTS[cpu])).0;

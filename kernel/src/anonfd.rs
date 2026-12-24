@@ -37,6 +37,14 @@ pub trait AnonFile: Send + Sync {
     fn fdinfo(&self) -> String {
         String::new()
     }
+    /// (48단계) /proc/<pid>/fd에 anon_inode:[...] 대신 보일 글자(이름 공간)
+    fn link_text(&self) -> Option<String> {
+        None
+    }
+    /// (48단계) fstat의 (장치, 아이노드)가 정해져 있으면
+    fn stat_id(&self) -> Option<(u64, u64)> {
+        None
+    }
     /// FIONREAD: 지금 읽을 수 있는 바이트 수
     fn readable_bytes(&self) -> usize {
         0
@@ -295,8 +303,16 @@ impl AnonFile for SignalFd {
             b.fill(0);
             b[0..4].copy_from_slice(&(sig as u32).to_le_bytes()); // ssi_signo
             b[8..12].copy_from_slice(&info.code.to_le_bytes()); // ssi_code
-            b[12..16].copy_from_slice(&info.pid.to_le_bytes()); // ssi_pid
+            if info.code == crate::signal::SI_TIMER {
+                b[24..28].copy_from_slice(&info.pid.to_le_bytes()); // (48단계) ssi_tid = 타이머 번호
+                b[32..36].copy_from_slice(&info.uid.to_le_bytes()); // ssi_overrun
+            } else {
+                b[12..16].copy_from_slice(&info.pid.to_le_bytes()); // ssi_pid
+                b[16..20].copy_from_slice(&info.uid.to_le_bytes()); // ssi_uid
+            }
             b[40..44].copy_from_slice(&info.status.to_le_bytes()); // ssi_status
+            b[44..48].copy_from_slice(&(info.value as u32).to_le_bytes()); // ssi_int
+            b[48..56].copy_from_slice(&info.value.to_le_bytes()); // ssi_ptr
             done += 128;
         }
         Ok(if done == 0 { None } else { Some(done) })

@@ -67,7 +67,7 @@ pub fn path_from(dirfd: i64, path: &str) -> Result<String, SysError> {
 
 /// (21단계) 경로를 합쳐요. ".."은 글자로만 지우지 않고, 그 앞부분의 심볼릭 링크를 먼저 풀어요(리눅스처럼).
 /// 예: ~/.ssh가 /disk/ssh/user를 가리키면 ~/.ssh/..은 /disk/ssh예요(그냥 지우면 ~가 돼요).
-fn physical(base: &str, path: &str) -> String {
+pub(crate) fn physical(base: &str, path: &str) -> String {
     let joined = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}/{}", base, path) };
     let comps: alloc::vec::Vec<&str> = joined.split('/').collect();
     let Some(i) = comps.iter().rposition(|c| *c == "..") else {
@@ -90,7 +90,7 @@ fn physical(base: &str, path: &str) -> String {
 /// (43단계) 열린 디렉터리는 진짜 경로를 기억해요. chroot한 프로세스에게는 그 루트 안 경로로 바꿔 주고,
 /// 루트 밖의 디렉터리(chroot 전에 연 번호, 밖에서 받은 번호)로는 풀지 않아요(EACCES). 리눅스는 이런 번호로
 /// 루트 밖에 닿을 수 있지만(고전적인 chroot 탈출) Ferrox는 막아요.
-fn base_dir(dirfd: i64, path: &str) -> Result<String, SysError> {
+pub(crate) fn base_dir(dirfd: i64, path: &str) -> Result<String, SysError> {
     if path.starts_with('/') || dirfd == AT_FDCWD {
         return Ok(vfs::cwd());
     }
@@ -122,12 +122,12 @@ fn remembered(path: &str) -> String {
 }
 
 /// 경로가 비어 있고 AT_EMPTY_PATH면 dirfd 자체를 가리켜요(fstatat(fd, "", ..)).
-fn empty_path(ptr: u64, flags: u64) -> bool {
+pub(crate) fn empty_path(ptr: u64, flags: u64) -> bool {
     flags & AT_EMPTY_PATH != 0 && (ptr == 0 || c_string(ptr, 1).map(|s| s.is_empty()).unwrap_or(false))
 }
 
 /// 열린 번호가 가리키는 파일(디렉터리 포함)
-fn fd_id(fd: i64) -> Result<FileId, SysError> {
+pub(crate) fn fd_id(fd: i64) -> Result<FileId, SysError> {
     if fd == AT_FDCWD {
         return Ok(vfs::walk(&vfs::cwd(), true)?.id);
     }
@@ -184,7 +184,10 @@ pub fn handle_meta(h: &Handle) -> Result<Meta, SysError> {
         Handle::Socket(s) => Ok(simple_meta(S_IFSOCK | 0o777, Arc::as_ptr(s) as u64 & 0xffff_ffff, 8, 0, 0, 0)),
         Handle::Epoll(_) => Ok(simple_meta(0o600, 1, 10, 0, 0, 0)),
         Handle::EventFd(e) => Ok(simple_meta(0o600, e.id, 10, 0, 0, 0)),
-        Handle::Anon(a) => Ok(simple_meta(0o600, a.wait_id(), 10, 0, 0, 0)),
+        Handle::Anon(a) => Ok(match a.stat_id() {
+            Some((dev, ino)) => simple_meta(0o100444, ino, dev, 0, 0, 0), // (48단계) 이름 공간
+            None => simple_meta(0o600, a.wait_id(), 10, 0, 0, 0),
+        }),
     }
 }
 
@@ -386,7 +389,7 @@ pub fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> SysResult {
     open_abs(path_at(dirfd, ptr)?, flags, mode)
 }
 
-/// 절대 경로 path를 열어요.
+/// 절대 경로 path를 열어요. (48단계) openat2는 경로를 조건대로 먼저 다 풀고 이걸 불러요.
 pub(crate) fn open_abs(path: String, flags: u64, mode: u64) -> SysResult {
     // /proc/<pid>/fd/<n>과 그리로 가는 링크(/dev/stdin, /dev/fd/62): 그 번호가 가리키는 것을 열어요.
     // (42단계) 보통 파일과 폴더는 리눅스처럼 처음부터 새로 열어요(읽는 자리도 권한도 따로). 파이프, 소켓, 터미널은 그대로 나눠 가져요.
@@ -432,6 +435,14 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
     let acc = flags & O_ACCMODE;
     let writable = acc == O_WRONLY || acc == O_RDWR;
     let readable = acc != O_WRONLY;
+    // (48단계) /proc/<pid>/ns/*: 링크를 따라가지 않고 그 이름 공간을 열어요.
+    if known.is_none() {
+        if let Ok(FileId::Proc(p)) = vfs::walk(&path, false).map(|w| w.id) {
+            if let Some(r) = crate::ns::open_link(p, flags) {
+                return r;
+            }
+        }
+    }
     let slash = path.len() > 1 && path.ends_with('/');
     let follow = flags & O_NOFOLLOW == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0);
     // (38단계) 정책: O_PATH가 아니면 읽기·쓰기를 진짜 경로로 검사해요. 그 경로를 열린 파일에 적어 둬요(mmap 실행 검사).
@@ -508,6 +519,8 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
                     Handle::PtySlave(t)
                 }
                 Some(_) => return Err(SysError::Io),
+                // (53단계) 호스트가 시킨 명령은 제어 터미널이 없어요(리눅스처럼 ENXIO).
+                None if crate::tty::host_job() => return Err(SysError::NxIo),
                 None => Handle::Console,
             },
             FileId::Dev(d) if vfs::dev_is_tty(d) => Handle::Console,
@@ -525,6 +538,9 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
             _ => Handle::File { file, writable },
         },
         _ => {
+            if writable {
+                crate::undo::opened(file, &path); // (50단계)
+            }
             if writable && flags & O_TRUNC != 0 && m.mode & S_IFMT == S_IFREG {
                 vfs::set_size(file, 0)?;
             }
@@ -555,6 +571,15 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
 // ---------------------------------------------------------------------------
 
 pub fn sys_getdents64(fd: u64, ptr: u64, len: u64) -> SysResult {
+    dents(fd, ptr, len, false)
+}
+
+/// (48단계) 옛 getdents: 이름이 한 바이트 앞(18)에서 시작하고 종류는 항목의 마지막 바이트예요.
+pub fn sys_getdents(fd: u64, ptr: u64, len: u64) -> SysResult {
+    dents(fd, ptr, len & 0xffff_ffff, true)
+}
+
+fn dents(fd: u64, ptr: u64, len: u64, old: bool) -> SysResult {
     let open = syscall::file(fd)?;
     let (dir, path) = match &open.handle {
         Handle::Dir { file, path } => (*file, path.clone()),
@@ -589,8 +614,9 @@ pub fn sys_getdents64(fd: u64, ptr: u64, len: u64) -> SysResult {
         out[at..at + 8].copy_from_slice(&id.to_le_bytes());
         out[at + 8..at + 16].copy_from_slice(&((i + 1) as u64).to_le_bytes());
         out[at + 16..at + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        out[at + 18] = *kind;
-        out[at + 19..at + 19 + name.len()].copy_from_slice(name.as_bytes());
+        let (kind_at, name_at) = if old { (at + reclen - 1, at + 18) } else { (at + 18, at + 19) };
+        out[kind_at] = *kind;
+        out[name_at..name_at + name.len()].copy_from_slice(name.as_bytes());
         next = i + 1;
     }
     if out.is_empty() && next < entries.len() {
@@ -703,8 +729,11 @@ pub fn sys_unlinkat(dirfd: i64, ptr: u64, flags: u64) -> SysResult {
 pub fn sys_renameat(olddir: i64, old: u64, newdir: i64, new: u64, flags: u64) -> SysResult {
     let from = path_at(olddir, old)?;
     let to = path_at(newdir, new)?;
-    if flags & 1 != 0 && vfs::lookup_nofollow(to.trim_end_matches('/')).is_ok() {
+    if flags & 1 != 0 && flags & 2 == 0 && vfs::lookup_nofollow(to.trim_end_matches('/')).is_ok() {
         return Err(SysError::Exists); // RENAME_NOREPLACE
+    }
+    if flags == 2 {
+        return crate::fsmisc::exchange(from.trim_end_matches('/'), to.trim_end_matches('/')).map(|_| 0); // (48단계) RENAME_EXCHANGE
     }
     if flags & !1 != 0 {
         return Err(SysError::Invalid);
@@ -752,7 +781,7 @@ pub fn sys_readlinkat(dirfd: i64, ptr: u64, buf: u64, size: u64) -> SysResult {
 // 권한, 주인, 시각
 // ---------------------------------------------------------------------------
 
-fn path_id(dirfd: i64, ptr: u64, flags: u64) -> Result<FileId, SysError> {
+pub(crate) fn path_id(dirfd: i64, ptr: u64, flags: u64) -> Result<FileId, SysError> {
     if empty_path(ptr, flags) {
         return fd_id(dirfd);
     }
@@ -761,7 +790,7 @@ fn path_id(dirfd: i64, ptr: u64, flags: u64) -> Result<FileId, SysError> {
 }
 
 /// (38단계) 권한·주인·시각을 바꿀 파일: path_id처럼 찾고, 정책이 있으면 그 경로에 쓰기가 되는지 봐요.
-fn change_id(dirfd: i64, ptr: u64, flags: u64) -> Result<FileId, SysError> {
+pub(crate) fn change_id(dirfd: i64, ptr: u64, flags: u64) -> Result<FileId, SysError> {
     if crate::policy::active() {
         if empty_path(ptr, flags) {
             fd_write_ok(dirfd)?;
@@ -776,7 +805,7 @@ fn change_id(dirfd: i64, ptr: u64, flags: u64) -> Result<FileId, SysError> {
 }
 
 /// (38단계) 열린 번호(fchmod, fchown, futimens)로 바꾸기: 그 파일을 연 경로에 쓰기가 되는지
-fn fd_write_ok(fd: i64) -> Result<(), SysError> {
+pub(crate) fn fd_write_ok(fd: i64) -> Result<(), SysError> {
     if !crate::policy::active() {
         return Ok(());
     }
@@ -923,7 +952,8 @@ pub fn sys_truncate(ptr: u64, len: u64) -> SysResult {
     if !vfs::permitted(&m, &vfs::cred(), vfs::W_OK) {
         return Err(SysError::Access);
     }
-    if (len as i64) < 0 {
+    // 보통 파일만 돼요. FIFO도 되던 때에는 이름 붙은 파이프에 크기가 생겼어요(리눅스는 EINVAL).
+    if (len as i64) < 0 || matches!(m.mode & S_IFMT, S_IFIFO | S_IFSOCK) {
         return Err(SysError::Invalid);
     }
     if len > vfs::size(id)? as u64 {
@@ -957,7 +987,10 @@ fn my_cred() -> Cred {
 }
 
 fn set_cred(c: Cred) {
-    scheduler::with_group(|t| t.cred = c.clone());
+    scheduler::with_group(|t| {
+        t.x.sec.creds_changed(&t.cred, &c); // (48단계) 유효 사용자가 바뀌면 dumpable = 0
+        t.cred = c.clone();
+    });
 }
 
 pub fn sys_setuid(uid: u64) -> SysResult {
@@ -1096,6 +1129,7 @@ pub fn sys_sethostname(ptr: u64, len: u64, domain: bool) -> SysResult {
     }
     let b = syscall::user_bytes(ptr, len)?;
     if domain { crate::procfs::set_domainname(b)?; } else { crate::procfs::set_hostname(b)?; }
+    crate::undo::outside(if domain { "domain name set" } else { "host name set" }); // (50단계)
     Ok(0)
 }
 
@@ -1112,7 +1146,8 @@ pub fn exec_cred(path: &str) -> Result<Cred, SysError> {
     }
     // (38단계) 정책 안에서는 setuid/setgid 비트를 보지 않아요(nosuid). 정책은 사용자가 바뀌어도 남지만,
     // sudo·su 같은 프로그램이 정책 때문에 반쯤 실패하며 엉뚱한 일을 하지 않게 아예 사용자를 바꾸지 않아요.
-    let suid = crate::policy::suid_allowed();
+    // (48단계) no_new_privs거나 root가 아닌 프로세스가 ptrace로 지켜보고 있어도 안 봐요.
+    let suid = crate::policy::suid_allowed() && crate::compat::suid_allowed();
     if suid && m.mode & vfs::S_ISUID != 0 {
         c.euid = m.uid;
     }

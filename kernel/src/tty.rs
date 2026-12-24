@@ -285,7 +285,8 @@ impl Terminal {
     fn is_my_ctty(&self) -> bool {
         scheduler::with_current(|t| match &t.ctty {
             Some(c) => core::ptr::eq(&**c, self),
-            None => self.is_console(),
+            // (53단계) 호스트가 시킨 명령에는 제어 터미널이 없어요.
+            None => self.is_console() && t.cred.job == 0,
         })
     }
 
@@ -312,6 +313,9 @@ impl Terminal {
     pub fn read(&self, buf: &mut [u8], nonblock: bool) -> SysResult {
         if buf.is_empty() {
             return Ok(0);
+        }
+        if self.is_console() && host_job() {
+            return Err(SysError::Io);
         }
         self.job_check(scheduler::SIGTTIN)?;
         let (canon, vmin, vtime) = {
@@ -617,6 +621,14 @@ impl Terminal {
         self.wake();
         scheduler::wake_pipe_waiters(self.id);
     }
+}
+
+/// (53단계) 지금 프로세스가 호스트가 vsock으로 시킨 명령(과 그 자손)인가요?
+/// 그런 명령은 로그인 콘솔을 가로챌 수 없어요: 키보드를 읽지 못하고(EIO), 앞쪽 그룹·글자 넣기 같은 터미널 설정도
+/// 못 해요(ENOTTY). /dev/console을 직접 열든, 로그인 셸의 열린 파일을 건네받든 같아요. 화면에 쓰는 것은 돼요.
+/// 가상 터미널(pty)을 새로 여는 프로그램(script, tmux)은 예전 그대로예요.
+pub fn host_job() -> bool {
+    scheduler::current_job() != 0
 }
 
 /// 화면과 키보드 콘솔(/dev/tty1, /dev/console)

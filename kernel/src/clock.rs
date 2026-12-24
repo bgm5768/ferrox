@@ -350,6 +350,7 @@ pub fn tsc_mhz() -> u64 {
 pub fn set_now(ns: u64) {
     let up = uptime_ns();
     BOOT_EPOCH_NS.store(ns.saturating_sub(up), Ordering::Relaxed);
+    crate::ptimer::clock_was_set(); // (48단계)
 }
 
 /// (29단계) 지금 시각을 delta_ns만큼 옮겨요(adjtimex의 ADJ_SETOFFSET, ADJ_OFFSET). CLOCK_MONOTONIC은 그대로예요.
@@ -357,4 +358,5 @@ pub fn step(delta_ns: i64) {
     let _ = BOOT_EPOCH_NS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
         Some(if delta_ns >= 0 { b.saturating_add(delta_ns as u64) } else { b.saturating_sub(delta_ns.unsigned_abs()) })
     });
+    crate::ptimer::clock_was_set(); // (48단계)
 }

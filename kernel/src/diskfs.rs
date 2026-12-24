@@ -13,7 +13,7 @@
 //! 아이노드(128바이트, 블록 하나에 32개):
 //!     모드 u32 (리눅스 st_mode: 종류 + 권한, 0이면 빈칸) | uid u32 | gid u32 | 링크 수 u32 | 크기 u64 |
 //!     atime 초 i64 | mtime 초 i64 | ctime 초 i64 | 세 시각의 나노초 u32 x 3 |
-//!     직접 블록 u32 x 12 | 간접 블록 u32 | 이중 간접 블록 u32 | 예비
+//!     직접 블록 u32 x 12 | 간접 블록 u32 | 이중 간접 블록 u32 | 확장 속성 블록 u32 (48단계, 0이면 없음) | 예비 8바이트
 //!   직접 12개(48 KiB) + 간접 1024개(4 MiB) + 이중 간접 1024 x 1024개(4 GiB)까지 가리켜요.
 //!   블록 번호 0은 "아직 없음"(구멍)이에요. 0번 아이노드는 안 쓰고 1번이 루트예요.
 //! 디렉터리: 내용이 256바이트짜리 항목의 배열인 파일이에요.
@@ -38,6 +38,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+
+mod undo; // (50단계) 명령 단위 되돌리기
+pub use undo::Saved as SavedDisk;
 
 pub const BLOCK_SIZE: usize = 4096;
 const SECTORS_PER_BLOCK: u32 = (BLOCK_SIZE / SECTOR_SIZE) as u32;
@@ -137,13 +140,15 @@ struct Inode {
     direct: [u32; DIRECT],
     indirect: u32,
     dindirect: u32,
+    /// (48단계) 확장 속성을 적은 블록(모양은 xattr.rs). 47단계까지는 예비(0)여서 옛 디스크는 "없음"이에요.
+    xattr: u32,
 }
 
 impl Inode {
     fn new(mode: u32, uid: u32, gid: u32) -> Inode {
         let now = Time::now();
         let nlink = if mode & S_IFMT == S_IFDIR { 2 } else { 1 };
-        Inode { mode, uid, gid, nlink, size: 0, atime: now, mtime: now, ctime: now, direct: [0; DIRECT], indirect: 0, dindirect: 0 }
+        Inode { mode, uid, gid, nlink, size: 0, atime: now, mtime: now, ctime: now, direct: [0; DIRECT], indirect: 0, dindirect: 0, xattr: 0 }
     }
 
     fn decode(b: &[u8]) -> Inode {
@@ -164,6 +169,7 @@ impl Inode {
             direct,
             indirect: get_u32(b, 108),
             dindirect: get_u32(b, 112),
+            xattr: get_u32(b, 116),
         }
     }
 
@@ -185,6 +191,7 @@ impl Inode {
         }
         put_u32(b, 108, self.indirect);
         put_u32(b, 112, self.dindirect);
+        put_u32(b, 116, self.xattr);
     }
 
     fn is_dir(&self) -> bool {
@@ -514,19 +521,6 @@ impl DiskFs {
         Ok(block)
     }
 
-    fn free_block(&mut self, block: u32) -> Result<(), SysError> {
-        if block < self.sb.data_start || block >= self.sb.total_blocks || !self.bit(block) {
-            return Err(SysError::Io);
-        }
-        self.set_bit(block, false)?;
-        self.free_blocks += 1;
-        self.cache.remove(&block);
-        if block < self.block_hint {
-            self.block_hint = block;
-        }
-        Ok(())
-    }
-
     // -----------------------------------------------------------------------
     // 아이노드
     // -----------------------------------------------------------------------
@@ -579,13 +573,20 @@ impl DiskFs {
     /// 아이노드와 그 블록을 모두 돌려줘요.
     fn destroy(&mut self, ino: u32) -> Result<(), SysError> {
         let mut inode = self.read_inode(ino)?;
-        self.free_from(&mut inode, 0)?;
+        // (50단계) 가리키는 것을 먼저 지우고 비트맵을 나중에 고쳐요. 거꾸로 하다 꺼지면 이미 빈 블록을 가리키는 고아가 남아서
+        // 다음 마운트가 실패했어요(EIO).
+        let mut gone = Vec::new();
+        self.free_from(&mut inode, 0, &mut gone)?;
+        let xattr = inode.xattr;
         self.write_inode(ino, &Inode { mode: 0, ..Inode::new(0, 0, 0) })?;
         self.free_inodes += 1;
         if ino < self.inode_hint {
             self.inode_hint = ino;
         }
-        Ok(())
+        if xattr != 0 {
+            let _ = self.undo_free(&[xattr]); // (48단계) 확장 속성 블록. 잘못된 번호면 undo_free가 거절해요.
+        }
+        self.undo_free(&gone)
     }
 
     // -----------------------------------------------------------------------
@@ -646,18 +647,18 @@ impl DiskFs {
         self.table_slot(mid, index % PTRS, allocate, false)
     }
 
-    /// 파일의 from번째 블록부터 끝까지 돌려줘요(줄이기, 지우기).
-    fn free_from(&mut self, inode: &mut Inode, from: usize) -> Result<(), SysError> {
+    /// 파일의 from번째 블록부터 끝까지 표에서 빼서 gone에 모아요(줄이기, 지우기). 부른 쪽이 아이노드를 적은 다음 돌려줘요.
+    fn free_from(&mut self, inode: &mut Inode, from: usize, gone: &mut Vec<u32>) -> Result<(), SysError> {
         for i in from.min(DIRECT)..DIRECT {
             if inode.direct[i] != 0 {
-                self.free_block(inode.direct[i])?;
+                gone.push(inode.direct[i]);
                 inode.direct[i] = 0;
             }
         }
         if inode.indirect != 0 {
             let start = from.saturating_sub(DIRECT);
-            if self.free_table(inode.indirect, start)? {
-                self.free_block(inode.indirect)?;
+            if self.free_table(inode.indirect, start, gone)? {
+                gone.push(inode.indirect);
                 inode.indirect = 0;
             }
         }
@@ -677,8 +678,8 @@ impl DiskFs {
                     all_empty = false;
                     continue;
                 }
-                if self.free_table(mid, sub_start)? {
-                    self.free_block(mid)?;
+                if self.free_table(mid, sub_start, gone)? {
+                    gone.push(mid);
                     put_u32(&mut t2[..], j * 4, 0);
                     changed = true;
                 } else {
@@ -686,7 +687,7 @@ impl DiskFs {
                 }
             }
             if all_empty {
-                self.free_block(inode.dindirect)?;
+                gone.push(inode.dindirect);
                 inode.dindirect = 0;
             } else if changed {
                 self.put_block(inode.dindirect, &t2)?;
@@ -696,13 +697,13 @@ impl DiskFs {
     }
 
     /// 간접 블록 table의 start번째 칸부터 비워요. 표가 통째로 비었으면 true.
-    fn free_table(&mut self, table: u32, start: usize) -> Result<bool, SysError> {
+    fn free_table(&mut self, table: u32, start: usize, gone: &mut Vec<u32>) -> Result<bool, SysError> {
         let mut t = self.get_block(table)?;
         let mut changed = false;
         for i in start..PTRS {
             let b = get_u32(&t[..], i * 4);
             if b != 0 {
-                self.free_block(b)?;
+                gone.push(b);
                 put_u32(&mut t[..], i * 4, 0);
                 changed = true;
             }
@@ -806,7 +807,7 @@ impl DiskFs {
             // 큰 쓰기 중에도 키보드와 다른 프로세스가 멈추지 않게, 블록 몇 개마다 잠깐 인터럽트를 받아요.
             // (락을 쥔 채라서 여기서는 못 해요. vfs가 조각내서 불러요.)
         }
-        if offset + done as u64 > inode.size {
+        if done > 0 && offset + done as u64 > inode.size {
             inode.size = offset + done as u64;
         }
         let now = Time::now();
@@ -847,17 +848,26 @@ impl DiskFs {
         if !inode.is_dir() {
             return Err(SysError::NotDir);
         }
-        let slots = inode.size as usize / DIRENT_SIZE;
-        let mut raw = [0u8; DIRENT_SIZE];
-        for slot in 0..slots {
-            self.read_data(&mut inode, (slot * DIRENT_SIZE) as u64, &mut raw)?;
-            let ino = get_u32(&raw, 0);
+        let found = self.dir_scan(&mut inode, |raw| {
             let len = (raw[4] as usize).min(MAX_NAME);
-            if ino != 0 && &raw[6..6 + len] == name.as_bytes() {
-                return Ok((slot, ino));
+            get_u32(raw, 0) != 0 && &raw[6..6 + len] == name.as_bytes()
+        })?;
+        found.ok_or(SysError::NotFound)
+    }
+
+    /// 디렉터리의 칸을 앞에서부터 보며 want가 고른 첫 칸을 찾아요: (칸 번호, 아이노드 번호).
+    /// (50단계) 한 칸씩 읽던 것을 블록째 읽어요. 파일 천 개가 든 폴더에 하나 더 만드는 데 20 ms씩 걸렸어요.
+    fn dir_scan(&mut self, inode: &mut Inode, want: impl Fn(&[u8]) -> bool) -> Result<Option<(usize, u32)>, SysError> {
+        let size = inode.size as usize / DIRENT_SIZE * DIRENT_SIZE;
+        let mut buf = alloc::vec![0u8; BLOCK_SIZE.min(size)];
+        for at in (0..size).step_by(BLOCK_SIZE) {
+            let n = BLOCK_SIZE.min(size - at);
+            self.read_data(inode, at as u64, &mut buf[..n])?;
+            if let Some(i) = buf[..n].chunks_exact(DIRENT_SIZE).position(&want) {
+                return Ok(Some((at / DIRENT_SIZE + i, get_u32(&buf, i * DIRENT_SIZE))));
             }
         }
-        Err(SysError::NotFound)
+        Ok(None)
     }
 
     fn write_dir_slot(&mut self, dir: u32, slot: usize, entry: &[u8; DIRENT_SIZE]) -> Result<(), SysError> {
@@ -869,9 +879,9 @@ impl DiskFs {
     }
 
     fn dir_add(&mut self, dir: u32, name: &str, ino: u32, mode: u32) -> Result<(), SysError> {
-        let size = self.live(dir)?.size as usize;
-        let used: Vec<usize> = self.dir_entries(dir)?.iter().map(|e| e.0).collect();
-        let slot = (0..size / DIRENT_SIZE).find(|s| !used.contains(s)).unwrap_or(size / DIRENT_SIZE);
+        let mut inode = self.live(dir)?;
+        let end = inode.size as usize / DIRENT_SIZE;
+        let slot = self.dir_scan(&mut inode, |raw| get_u32(raw, 0) == 0)?.map_or(end, |(slot, _)| slot);
         let mut entry = [0u8; DIRENT_SIZE];
         put_u32(&mut entry, 0, ino);
         entry[4] = name.len() as u8;
@@ -1031,6 +1041,100 @@ impl DiskFs {
         self.write_inode(ino, &inode)
     }
 
+    /// (48단계) renameat2(RENAME_EXCHANGE): 두 이름이 가리키는 것을 맞바꿔요. 칸 두 개를 고쳐 써요
+    /// (도중에 꺼지면 한 파일의 이름이 둘이 될 수는 있어도, 디렉터리 칸이 깨지지는 않아요).
+    pub fn exchange(&mut self, a: u32, an: &str, b: u32, bn: &str) -> Result<(), SysError> {
+        let ((aslot, x), (bslot, y)) = (self.find(a, an)?, self.find(b, bn)?);
+        if x == y {
+            return Ok(());
+        }
+        let (mut xi, mut yi) = (self.live(x)?, self.live(y)?);
+        for (dir, slot, name, ino, mode) in [(a, aslot, an, y, yi.mode), (b, bslot, bn, x, xi.mode)] {
+            let mut e = [0u8; DIRENT_SIZE];
+            put_u32(&mut e, 0, ino);
+            e[4] = name.len() as u8;
+            e[5] = (mode >> 12) as u8;
+            e[6..6 + name.len()].copy_from_slice(name.as_bytes());
+            self.write_dir_slot(dir, slot, &e)?;
+        }
+        let d = if a != b { yi.is_dir() as i32 - xi.is_dir() as i32 } else { 0 };
+        self.touch_dir(a, d)?;
+        self.touch_dir(b, -d)?;
+        let now = Time::now();
+        // 디렉터리였다면 touch_dir가 방금 고쳤을 수도 있어서(부모이면서 대상일 수는 없어요) 그대로 다시 써도 돼요.
+        xi.ctime = now;
+        yi.ctime = now;
+        self.write_inode(x, &xi)?;
+        self.write_inode(y, &yi)
+    }
+
+    /// (48단계) 확장 속성 블록을 읽어요. 없으면 None.
+    pub fn xattr_read(&mut self, ino: u32) -> Result<Option<Vec<u8>>, SysError> {
+        let n = self.live(ino)?;
+        if n.xattr == 0 {
+            return Ok(None);
+        }
+        // 망가지거나 일부러 꾸민 이미지가 다른 블록을 가리켜도 데이터 블록 밖은 보지 않아요.
+        if n.xattr < self.sb.data_start || n.xattr >= self.sb.total_blocks || !self.bit(n.xattr) {
+            return Err(SysError::Io);
+        }
+        Ok(Some(self.get_block(n.xattr)?.to_vec()))
+    }
+
+    /// (48단계) 확장 속성을 통째로 바꿔요(None이면 지워요). 새 블록을 다 쓴 다음 아이노드가 가리키게 하고 옛 블록을
+    /// 돌려줘요. 그래서 도중에 꺼져도 옛것이나 새것 가운데 하나가 그대로 있어요.
+    pub fn xattr_write(&mut self, ino: u32, data: Option<&[u8]>) -> Result<(), SysError> {
+        let mut n = self.live(ino)?;
+        let old = n.xattr;
+        n.xattr = match data {
+            Some(d) => {
+                let mut b = vec![0u8; BLOCK_SIZE]; // 커널 스택(32 KiB)을 아껴요.
+                b.get_mut(..d.len()).ok_or(SysError::NoSpace)?.copy_from_slice(d);
+                let new = self.alloc_block(false)?;
+                self.put_block(new, b[..].try_into().unwrap())?;
+                new
+            }
+            None => 0,
+        };
+        n.ctime = Time::now();
+        self.write_inode(ino, &n)?;
+        if old != 0 {
+            let _ = self.undo_free(&[old]);
+        }
+        Ok(())
+    }
+
+    /// (48단계) fallocate: [offset, offset + len) 가운데 아직 블록이 없는 곳에 0으로 찬 블록을 받아 둬요.
+    /// 파일 길이는 그대로 둬요. 부르는 쪽이 작게 나눠 불러요.
+    pub fn allocate(&mut self, ino: u32, offset: u64, len: u64) -> Result<(), SysError> {
+        let mut n = self.live(ino)?;
+        let end = offset.checked_add(len).filter(|e| *e <= MAX_FILE_SIZE).ok_or(SysError::FileTooBig)?;
+        let mut result = Ok(());
+        for i in offset / BLOCK_SIZE as u64..end.div_ceil(BLOCK_SIZE as u64) {
+            match self.block_of(&mut n, i as usize, true) {
+                Ok(Some((b, true))) => self.put_block(b, &[0u8; BLOCK_SIZE])?,
+                Ok(_) => {}
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        n.ctime = Time::now();
+        self.write_inode(ino, &n)?; // 자리가 모자라 멈췄어도 받은 블록은 아이노드에 적어야 잃지 않아요.
+        result
+    }
+
+    /// (48단계) 파일 길이 뒤로 받아 둔 블록을 돌려줘요(fallocate가 도중에 ENOSPC로 멈췄을 때).
+    pub fn trim_tail(&mut self, ino: u32) -> Result<(), SysError> {
+        let mut n = self.live(ino)?;
+        let keep = n.size.div_ceil(BLOCK_SIZE as u64) as usize;
+        let mut gone = Vec::new();
+        self.free_from(&mut n, keep, &mut gone)?;
+        self.write_inode(ino, &n)?;
+        self.undo_free(&gone) // (50단계) 아이노드를 적은 다음에 비워요.
+    }
+
     pub fn meta(&mut self, ino: u32) -> Result<Meta, SysError> {
         let n = self.live(ino)?;
         let mut blocks = 0u64;
@@ -1122,9 +1226,10 @@ impl DiskFs {
         if len > MAX_FILE_SIZE {
             return Err(SysError::FileTooBig);
         }
+        let mut gone = Vec::new();
         if len < n.size {
             let keep_blocks = (len as usize).div_ceil(BLOCK_SIZE);
-            self.free_from(&mut n, keep_blocks)?;
+            self.free_from(&mut n, keep_blocks, &mut gone)?;
             // 남는 마지막 블록의 뒷부분을 0으로(나중에 늘리면 0이 보여야 해요).
             let within = len as usize % BLOCK_SIZE;
             if within != 0 {
@@ -1139,7 +1244,8 @@ impl DiskFs {
         let now = Time::now();
         n.mtime = now;
         n.ctime = now;
-        self.write_inode(ino, &n)
+        self.write_inode(ino, &n)?;
+        self.undo_free(&gone)
     }
 
     pub fn readdir(&mut self, dir: u32) -> Result<Vec<DirEnt>, SysError> {

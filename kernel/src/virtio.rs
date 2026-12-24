@@ -609,12 +609,17 @@ impl Queue {
 
     /// 장치가 돌려준 칸 하나: (설명서 번호, 장치가 쓴 길이)
     pub fn pop_used(&mut self) -> Option<(u16, u32)> {
+        self.pop_used_wide().map(|(id, len)| (id as u16, len))
+    }
+
+    /// (53단계) pop_used와 같은데 번호를 장치가 쓴 32비트 그대로 줘요(부르는 쪽이 범위를 확인할 수 있게).
+    pub fn pop_used_wide(&mut self) -> Option<(u32, u32)> {
         if !self.used_pending() {
             return None;
         }
         fence(Ordering::Acquire);
         let e = self.used + 4 + (self.last_used % self.size) as u64 * 8;
-        let id = r32(e) as u16;
+        let id = r32(e);
         let len = r32(e + 4);
         self.last_used = self.last_used.wrapping_add(1);
         Some((id, len))

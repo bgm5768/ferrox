@@ -453,8 +453,8 @@ pub fn share_frames(frames: &[u64]) {
     }
 }
 
-/// (45단계 점검) 둘 이상이 나눠 쓰는 프레임인가요?
-pub fn is_shared(frame: u64) -> bool {
+/// (48단계) 이 프레임을 둘 이상이 쓰고 있나요?
+pub fn frame_shared(frame: u64) -> bool {
     SHARED.lock().contains_key(&frame)
 }
 
@@ -599,6 +599,30 @@ pub fn break_cow(l4: u64, address: u64) -> Option<bool> {
     Some(true)
 }
 
+/// (48단계) 사용자 페이지 하나의 (프레임, 칸의 권한 비트 모두). ptrace와 process_vm_readv가 남의 메모리를 볼 때 써요.
+/// 큰 커널 잠금을 쥐고 불러요(칸을 고치는 일이 모두 그 아래예요).
+pub fn user_entry(l4: u64, page: u64) -> Option<(u64, u64)> {
+    let entry = *l1_entry(l4, page)?;
+    (entry & PRESENT != 0).then_some((entry & ADDRESS_MASK, entry & !ADDRESS_MASK))
+}
+
+/// (48단계) 읽기 전용 비공유 페이지에 ptrace로 쓰기 전에: 다른 주소 공간과 나눠 쓰는 프레임이면 복사본으로 바꿔요.
+/// 권한은 그대로예요(프로그램에게는 계속 읽기 전용). 프레임이 모자라면 None.
+pub fn own_private(l4: u64, page: u64) -> Option<()> {
+    let entry = l1_entry(l4, page)?;
+    let old = *entry & ADDRESS_MASK;
+    if !SHARED.lock().contains_key(&old) {
+        return Some(());
+    }
+    let new = alloc_frame()?;
+    unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(old) as *const u8, phys_to_virt(new) as *mut u8, PAGE_SIZE as usize) };
+    *entry = new | (*entry & !ADDRESS_MASK);
+    crate::smp::shootdown(l4, Some(page));
+    release_frame(old);
+    COW_COPIES.fetch_add(1, Ordering::Relaxed);
+    Some(())
+}
+
 /// (27단계) addr이 MAP_SHARED 페이지 안이면 그 물리 주소(futex 열쇠로 써요).
 pub fn shared_phys(l4: u64, addr: u64) -> Option<u64> {
     let page = addr & !(PAGE_SIZE - 1);
@@ -629,6 +653,18 @@ pub fn unmap_user(l4: u64, page: u64) -> bool {
         }
         None => false,
     }
+}
+
+/// (48단계) mremap: 사용자 페이지 하나를 다른 주소로 옮겨요(프레임도, COW·공유 표시도 그대로). 안 붙어 있으면 할 일이 없어요.
+/// Err: 새 자리의 페이지 표에 쓸 프레임이 모자라요(옛 자리는 그대로예요).
+pub fn move_user_page(l4: u64, from: u64, to: u64) -> Result<(), &'static str> {
+    let Some(raw) = l1_entry(l4, from).map(|e| *e).filter(|e| e & PRESENT != 0) else { return Ok(()) };
+    // USER를 줘서 중간 표들이 사용자 것이 되게 하고, 마지막 칸은 원래 비트 그대로 덮어써요.
+    map(l4, to, raw & ADDRESS_MASK, USER | NO_EXECUTE)?;
+    *l1_entry(l4, to).unwrap() = raw;
+    flush(to);
+    unmap(l4, from);
+    Ok(())
 }
 
 /// (11단계) mprotect: 매핑된 사용자 페이지의 권한을 바꿔요. flags는 USER/WRITABLE/NO_EXECUTE 조합이에요.

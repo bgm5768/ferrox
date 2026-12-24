@@ -60,6 +60,7 @@ sudo apt install musl-tools      # musl-gcc (Debian, Ubuntu)
 | `cshm [anon\|file\|sem\|private\|all]` | (27단계) 공유 메모리 검사: `MAP_SHARED` 익명 메모리를 `fork`한 자식과 나누기, 파일을 두 번 `MAP_SHARED`로 열어 `read`/`write`와 맞는지, 공유 메모리 위 프로세스 공유 세마포어 8000번, `MAP_PRIVATE`는 따로 노는지 |
 | `ceventfd` | (28단계) eventfd 검사: 숫자 세기와 세마포어 모드, `EFD_NONBLOCK`, 넘침 한계(`EAGAIN`), `poll`, 다른 스레드가 쓰면 막혀 있던 `read`가 깨는지 등 13가지 |
 | `sntp` | (29단계) SNTP 손님: `sntp [-s] [-n 횟수] 서버[:포트]`. NTP 서버에 여러 번 물어 지연이 가장 작은 답으로 시계 차이를 보여 주고, `-s`면 `clock_adjtime(ADJ_SETOFFSET)`로 맞춰요 |
+| `undo` | (50단계) 명령 하나가 바꾼 파일 되돌리기. `undo`(방금 명령), `undo list`, `undo -p 번호`(보기만), `undo redo`, `undo run -- 명령`(한 묶음으로 기록), `undo demo`. 일은 커널이 하고 이 프로그램은 `/proc/self/undo`에 부탁을 써요. 작게 하려고 `printf` 없이 만들었어요(약 42 KB) |
 
 ## 라이선스
 

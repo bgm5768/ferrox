@@ -76,6 +76,12 @@ fn points(c: &Candidate, total: i64) -> i64 {
     c.pages as i64 + c.adj as i64 * total / 1000
 }
 
+/// 끝낼 프로세스 고르기: 점수가 가장 높은 것
+fn pick(list: &[Candidate]) -> Option<u64> {
+    let total = (crate::memory::frame_stats().1 / 4096).max(1) as i64;
+    list.iter().filter(|c| c.adj > -1000 && !c.dying).max_by_key(|c| (points(c, total), c.tgid)).map(|c| c.tgid)
+}
+
 /// 프레임이 모자라서 부르는 곳이에요. 돌아오면 다시 해 보세요. 지금 프로세스를 끝내기로 했으면 돌아오지 않아요.
 /// tries: 이번 폴트에서 몇 번째로 부르는지(0부터)
 pub fn out_of_memory(tries: u32) {
@@ -113,8 +119,19 @@ pub fn out_of_memory(tries: u32) {
         }
         return;
     }
-    let total = (crate::memory::frame_stats().1 / 4096).max(1) as i64;
-    let victim = list.iter().filter(|c| c.adj > -1000 && !c.dying).max_by_key(|c| (points(c, total), c.tgid)).map(|c| c.tgid);
+    // (50단계) 프로세스를 끝내기 전에 되돌리기 기록부터 놓아요.
+    if crate::undo::reclaim(None) {
+        PICKING.store(false, Ordering::Release);
+        return;
+    }
+    // (53단계) list를 만든 뒤 이 CPU가 오래 멈춰 있었으면(가상 CPU는 그럴 수 있어요) 그 사이에 메모리를 다 쓴 프로세스가
+    // list에 없을 수 있어요. 그러면 엉뚱한 셸을 끝내요. 지금 다시 골라도 같은 프로세스일 때만 끝내요.
+    let victim = pick(&list);
+    let list = candidates();
+    if pick(&list) != victim || list.iter().any(|c| c.dying) || crate::memory::free_frames() > 0 {
+        PICKING.store(false, Ordering::Release);
+        return;
+    }
     let victim = victim.unwrap_or(me);
     VICTIM.store(victim, Ordering::Relaxed);
     VICTIM_AT.store(now, Ordering::Relaxed);

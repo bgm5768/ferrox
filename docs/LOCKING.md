@@ -20,8 +20,10 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 20 | socket | 소켓 하나(받은 데이터, 상태) | `socket.rs` |
 | 25 | pipe | 파이프 하나의 버퍼 | `pipe.rs` |
 | 25 | eventfd | (28단계) eventfd 하나의 숫자 | `eventfd.rs` |
+| 26 | file-locks | (48단계) 파일 잠금 표(flock, fcntl, OFD). 깨우기는 놓은 뒤에 해요 | `fsmisc.rs` |
+| 27 | undo | (50단계) 되돌리기 기록. 이걸 쥔 채로 파일 시스템 락을 잡아요 | `undo.rs` |
 | 28 | disk, ramfs | 디스크 파일 시스템, 램디스크 | `vfs.rs`, `fs.rs` |
-| 29 | flock | (43단계) flock(2) 잠금 표(열린 파일마다 주인). 그 안에서 다른 락을 잡지 않아요 | `flock.rs` |
+| 29 | xattr, memfd-seals | (48단계) 램디스크 파일의 확장 속성, memfd 봉인. 램디스크 락 안에서 잡아요 | `xattr.rs`, `fsmisc.rs` |
 | 30 | net | (17단계부터) UDP 소켓, ICMP(ping), DHCP, 포트 고르기. TCP와 ARP는 이제 여기 없어요 | `net/mod.rs` |
 | 31 | tcp-listen | 듣는 소켓 목록(포트 → 듣는 소켓), 쓰는 포트 수 | `net/tcp.rs` |
 | 32 | tcp-hash | 연결 표의 한 칸(64칸 중 하나: 주소·포트 4개를 섞어 고른 칸) | `net/tcp.rs` |
@@ -29,19 +31,26 @@ poll/select, 타이머, 스케줄러)을 BKL 밖으로 꺼내고, 그 대신 데
 | 35 | accept-queue | 듣는 소켓 하나의 accept 대기열 | `net/tcp.rs` |
 | 36 | arp | ARP 표(IP → MAC), 답을 기다리는 패킷 | `net/arp.rs` |
 | 38 | loopback | 나에게 보낸 프레임(127.0.0.1, 내 IP) | `net/mod.rs` |
+| 39 | vsock | (53단계) AF_VSOCK 소켓 하나(묶은 포트, 역할, 시간 제한) | `vsock.rs` |
+| 40 | vsock-table | (53단계) vsock 연결 표, 듣는 포트, 묶인 포트 | `vsock.rs` |
+| 41 | vsock-conn | (53단계) vsock 연결 하나(받기 버퍼, credit), 듣는 소켓 하나의 accept 줄, 미뤄 둔 RST | `vsock.rs` |
 | 50 | scheduler | 태스크 목록, 잠든 이유(state), 시그널, 좀비 | `scheduler.rs` |
 | 51 | runqueue | CPU 하나의 실행 대기열(줄, 지금 태스크, 시간 조각), 태스크의 `on_rq` | `scheduler.rs` |
 | 52 | fd-table | 프로세스의 열린 파일 표 | `task.rs` |
+| 53 | posix-timers | (48단계) 프로세스의 POSIX 타이머. 스케줄러 락 안에서 잡아요 | `ptimer.rs` |
 | 54 | mm | 프로세스의 주소 공간 장부(영역 목록, brk) | `task.rs` |
 | 60 | kstack | 커널 스택 모음 | `kstack.rs` |
 | 61 | shm | (27단계) MAP_SHARED로 붙인 램디스크 파일 페이지 표 (inode, 페이지) → 프레임 | `shm.rs` |
 | 62 | cow-shared | copy-on-write로 나눠 쓰는 페이지의 사용 수 | `memory.rs` |
-| 64 | frames | 물리 메모리 프레임 할당 | `memory.rs` |
 | 70 | nic-tx | e1000 보내기 링(빈 칸, 꼬리) | `e1000.rs` |
 | 71 | nic-rx | e1000 받기 링 | `e1000.rs` |
 | 70 | vnet-tx | (18단계) virtio-net 보내기 대기열 하나(대기열마다 락 하나) | `virtio_net.rs` |
 | 71 | vnet-rx | (18단계) virtio-net 받기 대기열 하나(대기열마다 락 하나) | `virtio_net.rs` |
+| 72 | vsock-dev | (53단계) virtio-vsock 줄 하나(받기, 보내기, 알림)와 장치 레지스터 | `virtio_vsock.rs` |
+| 80 | signed | (51단계) 서명된 파일 목록, 공개 키, 파일 지문(락 셋, 서로 겹쳐 잡지 않아요) | `signed.rs` |
 | 90 | heap | 커널 힙(`Vec`, `Box`)의 큰 빈 조각 목록. (18단계) 2 KiB 이하는 CPU별 바구니에서 락 없이 나가요(9절) | `allocator.rs` |
+| 92 | heap-big | (40단계) 큰 조각(64 KiB 이상)의 자리 | `allocator.rs` |
+| 95 | frames | 물리 메모리 프레임 할당. (40단계) 힙이 모자라면 힙 락을 쥔 채 받아서 힙보다 안쪽이에요 | `memory.rs` |
 
 규칙 몇 가지:
 

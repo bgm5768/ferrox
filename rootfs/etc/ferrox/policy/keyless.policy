@@ -1,0 +1,14 @@
+# (52단계) 바깥은 비밀키 프록시로만 나가는 에이전트 정책이에요. agent.policy와 비슷하지만 DNS도, 다른 곳 접속도 없어요.
+#
+#   sandbox -f keyless -- bash -l          이 정책 안의 셸(대역 토큰과 프록시 주소가 환경 변수로 들어와요)
+#   sandbox -f keyless -w /home/user/proj -- python3 run.py
+#
+# 프록시가 8787이 아닌 포트에 있으면 -c로 더해요: sandbox -f keyless -c tcp:10.0.2.2:9000 -- bash -l
+name keyless
+
+exec  /bin /sbin /usr/bin /usr/sbin /usr/libexec /lib /usr/lib
+read  /etc /usr/share /usr/include /home /run/ferrox
+write /tmp
+
+# 호스트(QEMU에서 10.0.2.2)의 tools/secret_proxy.py. 어디로 갈 수 있는지는 프록시의 설정(allow 줄)이 정해요.
+connect tcp 10.0.2.2:8787

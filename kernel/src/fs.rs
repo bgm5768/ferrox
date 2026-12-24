@@ -24,6 +24,9 @@ use crate::vfs::{DirEnt, Meta, SetAttr, Time, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT,
 use alloc::string::String;
 use alloc::vec::Vec;
 
+mod undo; // (50단계) 명령 단위 되돌리기
+pub use undo::Saved as SavedRam;
+
 /// 이름 한 개의 최대 길이(리눅스와 같아요)
 pub const MAX_NAME: usize = 255;
 /// 파일 하나의 최대 크기, 파일 시스템 전체의 최대 크기. 커널 힙을 다 써 버리지 않게 막아요.
@@ -91,6 +94,8 @@ pub struct Inode {
     pub atime: Time,
     pub mtime: Time,
     pub ctime: Time,
+    /// (51단계) 부팅 램디스크에서 온 뒤로 내용이 한 번도 안 바뀌었나요? 바뀌면 꺼지고 다시 켜지지 않아요.
+    image: bool,
 }
 
 pub struct FileSystem {
@@ -242,7 +247,7 @@ pub fn resolve(cwd: &str, path: &str) -> String {
 impl Inode {
     fn new(kind: Kind, perm: u32, uid: u32, gid: u32, now: Time) -> Inode {
         let nlink = if matches!(kind, Kind::Dir(_)) { 2 } else { 1 };
-        Inode { kind, perm: perm & 0o7777, uid, gid, nlink, opens: 0, atime: now, mtime: now, ctime: now }
+        Inode { kind, perm: perm & 0o7777, uid, gid, nlink, opens: 0, atime: now, mtime: now, ctime: now, image: false }
     }
 
     fn type_bits(&self) -> u32 {
@@ -317,6 +322,7 @@ impl FileSystem {
             }
             self.gens[ino] = self.gens[ino].wrapping_add(1);
             crate::shm::forget(ino); // (27단계) MAP_SHARED 페이지 표의 몫도 내려놔요.
+            crate::xattr::forget(ino); // (48단계) 확장 속성과 봉인
             self.free.push(ino);
         }
     }
@@ -508,6 +514,36 @@ impl FileSystem {
         Ok(())
     }
 
+    /// (48단계) renameat2(RENAME_EXCHANGE): 두 이름이 가리키는 것을 맞바꿔요.
+    pub fn exchange(&mut self, a: usize, an: &str, b: usize, bn: &str) -> Result<(), SysError> {
+        let (x, y) = (self.lookup(a, an)?, self.lookup(b, bn)?);
+        if x == y {
+            return Ok(());
+        }
+        let is_dir = |s: &Self, i| s.inode(i).map(|n| matches!(n.kind, Kind::Dir(_)));
+        let (xd, yd) = (is_dir(self, x)?, is_dir(self, y)?);
+        for (dir, name, new) in [(a, an, y), (b, bn, x)] {
+            if let Some(e) = self.entries_mut(dir)?.iter_mut().find(|e| e.0 == name) {
+                e.1 = new;
+            }
+        }
+        if a != b && xd != yd {
+            let (up, down) = if xd { (b, a) } else { (a, b) };
+            self.inode_mut(up)?.nlink += 1;
+            self.inode_mut(down)?.nlink -= 1;
+        }
+        let now = Time::now();
+        for i in [a, b] {
+            let d = self.inode_mut(i)?;
+            d.mtime = now;
+            d.ctime = now;
+        }
+        for i in [x, y] {
+            self.inode_mut(i)?.ctime = now;
+        }
+        Ok(())
+    }
+
     /// 경로의 디렉터리를 모두 만들어요(이미 있으면 넘어가요). 초기 이미지를 풀 때 써요. 마지막 디렉터리 번호를 줘요.
     fn mkdir_all(&mut self, path: &str) -> Result<usize, SysError> {
         let mut dir = ROOT;
@@ -640,13 +676,27 @@ impl FileSystem {
         };
         let old = data.len();
         *data = FileData::Static(bytes);
+        n.image = true;
         self.total = self.total + bytes.len() - old;
         self.static_bytes += bytes.len();
         Ok(())
     }
 
+    /// (51단계) 호스트가 준 그대로인 파일인가요?
+    pub fn is_image(&self, ino: usize) -> bool {
+        self.inode(ino).is_ok_and(|n| n.image)
+    }
+
+    /// (51단계) 이제부터 내용이 바뀔 수 있어요(쓰기, 크기 바꾸기, 쓸 수 있는 MAP_SHARED).
+    pub fn not_image(&mut self, ino: usize) {
+        if let Ok(n) = self.inode_mut(ino) {
+            n.image = false;
+        }
+    }
+
     /// offset 위치에 써요. 파일보다 뒤에 쓰면 그 사이는 0으로 채워 늘려요.
     pub fn write(&mut self, ino: usize, offset: usize, bytes: &[u8]) -> Result<usize, SysError> {
+        self.not_image(ino);
         let owned = self.total - self.static_bytes;
         let now = Time::now();
         let n = self.inode_mut(ino)?;
@@ -716,6 +766,7 @@ impl FileSystem {
 
     /// 파일 길이를 len으로(줄이거나 0으로 늘리기).
     pub fn set_size(&mut self, ino: usize, len: usize) -> Result<(), SysError> {
+        self.not_image(ino);
         let total = self.total;
         let owned = self.total - self.static_bytes;
         let now = Time::now();

@@ -47,6 +47,7 @@
 //!   MYOS_ROOT_RO=1      루트를 읽기 전용으로(readonly=on, `ro`). 쓰기는 /tmp, /run(tmpfs)과 /disk에만.
 //!   MYOS_ROOT_SIZE=MiB  새로 만들 이미지 크기(기본 256)
 //!   MYOS_ROOT_FRESH=1   initrd 내용이 같아도 target/rootfs.img를 새로 만들어요(보통은 내용이 바뀔 때만).
+//!   MYOS_APPEND="..."   커널 명령줄에 덧붙일 글(microvm, pvh). (52단계)부터 램디스크로 켤 때도 돼요.
 
 use std::env;
 use std::fs;
@@ -187,6 +188,14 @@ fn main() {
                 args.remove(i);
                 let prev = env::var("MYOS_APPEND").unwrap_or_default();
                 env::set_var("MYOS_APPEND", format!("{} {}", prev, extra).trim().to_string());
+            }
+        }
+    } else if mode == "pvh" || mode == "microvm" {
+        // (52단계) 램디스크로 켤 때도 MYOS_APPEND를 커널 명령줄에 붙여요(예: ferrox.secrets=...). 인자에 -append가 있으면 그 뒤에.
+        if let Some(extra) = env::var("MYOS_APPEND").ok().filter(|v| !v.is_empty()) {
+            match args.iter().position(|a| a == "-append") {
+                Some(i) if i + 1 < args.len() => args[i + 1] = format!("{} {}", args[i + 1], extra),
+                _ => args.extend(["-append".to_string(), extra]),
             }
         }
     }

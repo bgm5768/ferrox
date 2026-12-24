@@ -45,6 +45,10 @@ import codecs
 import json
 import shutil
 import glob
+import stage48
+
+from stage51_tests import stage51_main, stage51_tests
+from stage52_tests import stage52_tests
 
 # (19단계) ash의 프롬프트. root는 "root@ferrox:~# ", 다른 사용자는 "$ "예요.
 PROMPT = r"(root@ferrox:[^\n]*# |\n\$ )"
@@ -2841,7 +2845,7 @@ def stage18_other_nics(mode, check, cpus):
 # ---------------------------------------------------------------------------------------------
 
 CORE_INITRD_BUDGET = 2_600_000   # 계획 문서의 39단계 목표: 핵심판 램디스크 2.6 MB 이하
-CORE_TOOLS = ("/bin/busybox", "/bin/pkg", "/bin/svd", "/bin/svc", "/bin/sandbox", "/bin/sntp", "/bin/cepoll",
+CORE_TOOLS = ("/bin/busybox", "/bin/pkg", "/bin/svd", "/bin/svc", "/bin/sandbox", "/bin/undo", "/bin/sntp", "/bin/cepoll",
               "/bin/fsh", "/bin/http", "/bin/login", "/lib/ld-musl-x86_64.so.1")
 BIG_PROGRAMS = ("/usr/bin/python3", "/usr/bin/git", "/usr/bin/openssl", "/usr/bin/curl", "/bin/bash", "/usr/bin/sudo",
                 "/usr/bin/nano", "/usr/bin/coreutils", "/usr/sbin/dropbearmulti", "/usr/bin/mandoc")
@@ -3444,7 +3448,7 @@ def core_main(mode):
     results = []
 
     def check(name, ok, detail=""):
-        results.append(ok)
+        results.append(bool(ok))
         print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + str(detail).replace("\n", "\n        ")))
 
     stage39_images(check)
@@ -3488,13 +3492,16 @@ def core_main(mode):
         stage43_core_main(m, check)
         stage44_clock_main(m, check)
 
+        import stage50_tests  # (50단계) 저쪽도 이 파일을 불러서, 여기서 불러요
+        stage50_tests.core50(m, check)
+
         # ---- 패키지로 받기 ----
         m.run("pkg repo 10.0.2.2 %d" % ports["ports"])
         out = m.run("pkg update") or ""
         check("core pkg: the ports repository has 10 signed packages", "10 packages available" in out and "signature ok" in out, out)
         out = m.run("pkg search") or ""
-        check("core pkg: pkg search lists python, git, curl, openssl, bash, nano, lua, pigz, ca-certs, libs",
-              all(n in out for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs", "libs")), out)
+        check("core pkg: pkg search lists python, git, curl, openssl, bash, nano, lua, pigz, ca-certs, libs, strace",
+              all(n in out for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs", "libs", "strace")), out)
         out = m.run("pkg install python", timeout=600) or ""
         check("core pkg: pkg install python pulls in ca-certs and libs (shared OpenSSL) first, checks SHA-256 and signatures",
               bool(re.search(r"will install 3 package\(s\)[^:]*: ca-certs \S+ libs \S+ python 3\.12\.3", out)) and "done." in out
@@ -3522,9 +3529,11 @@ def core_main(mode):
         check("core pkg: openssl, bash, lua, pigz and nano run from /disk/bin",
               "OpenSSL 3.5.5" in out and "\n9\n" in out and "bash 5" in out and "1024.0" in out and "\n1000\n" in out
               and "nano, version 9.3" in out, out)
+        out = m.run("pkg install strace; strace -o /tmp/s48 echo traced; grep -c -E '^(execve|write)' /tmp/s48", timeout=300) or ""
+        check("core pkg (48): pkg install strace, and it traces a program", "done." in out and bool(re.search(r"^traced$\n^[2-9]$", out, re.M)), out)
         out = m.run("pkg list") or ""
-        check("core pkg: pkg list shows the 10 packages",
-              all(re.search(r"\b%s\s+\d" % n, out) for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs", "libs")), out)
+        check("core pkg: pkg list shows the 11 packages",
+              all(re.search(r"\b%s\s+\d" % n, out) for n in ("python", "git", "curl", "openssl", "bash", "nano", "lua", "pigz", "ca-certs", "libs", "strace")), out)
         m.run("sync")
     finally:
         m.quit()
@@ -3606,8 +3615,8 @@ def main():
     results = []
 
     def check(name, ok, detail=""):
-        results.append(ok)
-        print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + detail.replace("\n", "\n        ")))
+        results.append(bool(ok))
+        print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else "\n        " + str(detail).replace("\n", "\n        ")))
 
     def run_answer(machine, command, question, answer, timeout=30):
         """질문(y/N)하는 명령: 명령을 치고, 질문이 나오면 answer를 쳐요. 출력 전체를 돌려줘요."""
@@ -3863,6 +3872,11 @@ def main():
         stage37_main(m, check)
         stage38_main(m, check, ports.get("repo"))
         stage41_main(m, check)
+        stage48.run(m, check)
+        secfix_main(m, check)
+        stage51_main(m, check)
+        import stage50_tests  # (50단계) 저쪽도 이 파일을 불러서, 여기서 불러요
+        stage50_tests.stage50_main(m, check)
         stage42_main(m, check)
         stage42_user(m, check)
         secfix_main(m, check)
@@ -3945,6 +3959,9 @@ def main():
     stage32_tests(check)
     stage39_images(check)
     stage40_memory(check, ("core", "full"))
+    stage51_tests(check)
+    stage52_tests(check)
+    stage50_tests.stage50_tests(check)
     stage42_tests(check, ("core", "full"))
     stage44_boot_tests(check, "full")
     stage44_net_tests(check, "full")

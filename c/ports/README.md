@@ -1,4 +1,4 @@
-# ports: bash, nano, man, sudo (20단계), ssh, sftp, curl, TLS (21단계), git, Python (27단계), GNU coreutils (28단계)
+# ports: bash, nano, man, sudo (20단계), ssh, sftp, curl, TLS (21단계), git, Python (27단계), GNU coreutils (28단계), strace (48단계)
 
 리눅스에서 쓰는 프로그램들을 **고치지 않고** musl로 정적 링크한 파일이에요(`bin/`). Python만 musl 동적 링크예요(26단계).
 OS 이미지를 만들 때 `build.rs`가 이 파일들을 넣어요.
@@ -23,6 +23,7 @@ OS 이미지를 만들 때 `build.rs`가 이 파일들을 넣어요.
 | `bin/lib/libcrypto.so.3`, `libssl.so.3` | `/usr/lib/` (핵심판은 `libs` 패키지로 `/disk/lib/`) | (45단계) OpenSSL 3.5.5. python3, openssl, curl, git이 한 벌을 나눠 써요 | 5.7 MB, 1.0 MB |
 | `bin/lib/libcurl.so.4`, `libz.so.1` | 같은 곳 | (45단계) libcurl 8.23.0(OpenSSL로), zlib 1.3.1 | 0.7 MB, 0.1 MB |
 | `bin/lib/git-remote-curl.so` | `/usr/lib/` (핵심판은 `git` 패키지로 `/disk/lib/`) | (45단계) git의 https 도우미(remote-curl.c, http.c). git이 https 주소를 볼 때만 불러요 | 0.1 MB |
+| `bin/strace` | `/bin/strace` (시험 이미지에만. 다른 판에서는 `pkg install strace`) | strace 6.8 (48단계, 함께 든 커널 헤더로 빌드) | 1.3 MB |
 
 `man/`에는 각 프로그램이 함께 내는 설명서 원본(`bash.1`, `nano.1`, `man.1`, `sudo.8`, `sudoers.5`, `visudo.8` ...)이 있어요.
 `build.rs`가 `/usr/share/man/manN/`에 넣고, 빌드하는 컴퓨터에서 `makewhatis`를 돌려 `mandoc.db`(apropos 목록)도 만들어요.
@@ -52,6 +53,7 @@ musl-gcc, make, xz, wget(또는 curl), 리눅스 커널 헤더가 필요해요. 
 - **Python**: `--disable-shared --without-ensurepip`, `Modules/Setup.stdlib`의 `*shared*`를 `*static*`으로 바꿔 확장 모듈을 모두 `python3` 안에 넣어요. 그래도 실행 파일은 musl 동적 링크예요. ctypes가 `dlopen(NULL)`로 자기 안의 함수를 찾기 때문이에요. libffi(ctypes)와 SQLite(sqlite3)는 정적 라이브러리로 먼저 만들어요. 빠진 것: ssl·hashlib의 OpenSSL 부분(md5, sha1, sha2, sha3, blake2는 있어요), readline, lzma, bz2, curses, tkinter, uuid. 표준 라이브러리는 `.py`를 `.pyc`로 컴파일해서 zip 하나로 묶어요(시험·IDLE·tkinter 빼고). 소스와 견주지 않는 `.pyc`라 zip 안에 `.py`가 없어도 돼요. musl-gcc가 우분투의 multiarch 이름을 알려 주면 configure가 멈춰서, 그 질문에만 빈 답을 주는 작은 셸 스크립트를 CC로 써요.
 
 - **GNU coreutils**: `--enable-single-binary=symlinks`로 명령 전부를 프로그램 하나에 넣어요. 프로그램은 자기가 불린 이름(`argv[0]`)을 보고 그 명령이 돼요. `--without-selinux --disable-acl --disable-xattr --without-openssl --without-libgmp --disable-nls`. `stdbuf`(공유 라이브러리를 끼워 넣는 방식이라 정적으로 못 써요), `kill`, `uptime`, `hostname`은 빼요(BusyBox 것을 써요). SELinux 명령(`chcon`, `runcon`)과 로그인 기록을 읽는 `who`, `users`, `pinky`도 `build.rs`가 링크를 만들지 않아요. root로 빌드하면 configure가 멈춰서 `FORCE_UNSAFE_CONFIGURE=1`을 줘요.
+- **strace**: `--enable-bundled=yes`로 소스에 함께 든 커널 헤더를 쓰고, `--enable-mpers=no`(32비트 프로그램 해석), libunwind·libdw(스택 추적), SELinux는 빼요. 쓰지 않는 함수는 링크할 때 덜어 내요(`--gc-sections`). 전체판·핵심판 크기를 늘리지 않으려고 `ports/strace` 패키지와 시험 이미지에만 넣어요.
 
 ## 라이선스와 소스
 
@@ -76,6 +78,7 @@ musl-gcc, make, xz, wget(또는 curl), 리눅스 커널 헤더가 필요해요. 
 | libffi 3.4.6 (Python 안에) | MIT | https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz (`b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e`) |
 | SQLite 3.45.1 (Python 안에) | 공개 도메인 | http://archive.ubuntu.com/ubuntu/pool/main/s/sqlite3/sqlite3_3.45.1.orig.tar.xz (`e32e817f7b4166a301f60b14a711871bfab7d35c1d7e29b585dfc479ae150aa4`) |
 | GNU coreutils 9.7 | GPL 버전 3 이상 | http://archive.ubuntu.com/ubuntu/pool/main/c/coreutils/coreutils_9.7.orig.tar.xz (`e8bb26ad0293f9b5a1fc43fb42ba970e312c66ce92c1b0b16713d7500db251bf`) |
+| strace 6.8 | LGPL 버전 2.1 이상 (시험 묶음은 GPL 버전 2 이상, 여기서는 안 써요) | http://archive.ubuntu.com/ubuntu/pool/main/s/strace/strace_6.8.orig.tar.xz (`ba6950a96824cdf93a584fa04f0a733896d2a6bc5f0ad9ffe505d9b41e970149`) |
 | musl (모든 파일 안에) | MIT | 빌드하는 컴퓨터의 musl-tools |
 
 각 소스 압축 파일 안의 `COPYING`, `LICENSE` 파일에 라이선스 전문이 있어요. 설명서(`man/`)도 각 프로그램의 라이선스를 따라요.

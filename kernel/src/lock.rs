@@ -95,9 +95,13 @@ pub mod rank {
     pub const UNIX: u8 = 21;
     pub const UNIX_NAMES: u8 = 22;
     pub const PIPE: u8 = 25;
+    /// (48단계) 파일 잠금 표(flock, fcntl). 깨우기는 놓은 뒤에 해요.
+    pub const FILE_LOCKS: u8 = 26;
+    /// (50단계) 되돌리기 기록. 이걸 쥔 채로 파일 시스템 락을 잡아요.
+    pub const UNDO: u8 = 27;
     pub const DISK: u8 = 28;
-    /// (43단계) flock 잠금 표. 안에서 힙만 써요.
-    pub const FLOCK: u8 = 29;
+    /// (48단계) 램디스크 파일의 확장 속성·memfd 봉인 표. 램디스크 락 안에서 잡아요(파일이 사라질 때).
+    pub const XATTR: u8 = 29;
     pub const NET: u8 = 30;
     /// (17단계) TCP listen 표와 쓰는 포트 장부
     pub const TCP_LISTEN: u8 = 31;
@@ -113,11 +117,18 @@ pub mod rank {
     pub const NDP: u8 = 37;
     /// (17단계) 루프백(나에게 보낸 패킷) 줄
     pub const LOOPBACK: u8 = 38;
+    /// (53단계) vsock: 소켓 하나 → 연결 표 → 연결 하나(와 accept 줄), 그리고 장치 줄(VSOCK_DEV)
+    pub const VSOCK: u8 = 39;
+    pub const VSOCK_TABLE: u8 = 40;
+    pub const VSOCK_CONN: u8 = 41;
+    pub const VSOCK_DEV: u8 = 72;
     pub const SCHED: u8 = 50;
     /// (16단계) CPU별 실행 대기열. 스케줄러 락 안에서 잡을 수 있어요. 둘을 함께 쥘 때는 try_lock만 써요(일 훔치기).
     pub const RUNQUEUE: u8 = 51;
     // 파일 표와 주소 공간 장부는 "지금 태스크"를 찾은 다음(스케줄러 락 안에서) 잡는 곳이 많아요.
     pub const FD_TABLE: u8 = 52;
+    /// (48단계) 프로세스의 POSIX 타이머 표. 스케줄러 락 안에서 잡고, 이 안에서는 다른 락을 잡지 않아요.
+    pub const PTIMER: u8 = 53;
     pub const MM: u8 = 54;
     pub const KSTACK: u8 = 60;
     /// (27단계) MAP_SHARED 파일 페이지 표. 램디스크 락 안에서 잡고, 이 안에서 fork 나눔 표(SHARED)를 잡아요.
@@ -132,14 +143,18 @@ pub mod rank {
     pub const NIC: u8 = 70;
     /// (17단계) 카드의 받기 링(net 태스크만 써요)
     pub const NIC_RX: u8 = 71;
+    /// (51단계) 서명된 프로그램 목록·공개 키·파일 지문. 이 안에서는 힙만 써요.
+    pub const SIGNED: u8 = 80;
     pub const HEAP: u8 = 90;
     /// (40단계) 큰 조각(64 KiB 이상) 영역. 이 안에서 프레임을 받아요.
     pub const HEAP_BIG: u8 = 92;
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 32] {
+pub fn classes() -> [&'static LockClass; 41] {
     [
+        &crate::undo::UNDO_CLASS,
+        &crate::signed::CLASS,
         &crate::smp::BKL_CLASS,
         &crate::scheduler::SCHED_CLASS,
         &crate::scheduler::RQ_CLASS,
@@ -170,7 +185,14 @@ pub fn classes() -> [&'static LockClass; 32] {
         &crate::fs::FS_CLASS,
         &crate::shm::CACHE_CLASS,
         &crate::eventfd::EVENTFD_CLASS,
-        &crate::flock::FLOCK_CLASS,
+        &crate::ptimer::PTIMER_CLASS,
+        &crate::fsmisc::LOCK_CLASS,
+        &crate::fsmisc::SEAL_CLASS,
+        &crate::xattr::CLASS,
+        &crate::vsock::SOCK_CLASS,
+        &crate::vsock::TABLE_CLASS,
+        &crate::vsock::CONN_CLASS,
+        &crate::virtio_vsock::DEV_CLASS,
         &OTHER,
     ]
 }

@@ -27,7 +27,9 @@ pub enum Kind {
     Mmap,
     /// (27단계) MAP_SHARED: 붙일 페이지는 mmap할 때 다 붙여요. 여기서 폴트가 나면(파일 끝 뒤) 진짜 잘못이에요.
     Shared,
-    /// (48단계) MAP_SHARED인데 쓸 수 없는 번호로 붙인 것: 나중에 mprotect로도 쓰기를 못 켜요.
+    /// (48단계) 파일의 개인 사본(MAP_PRIVATE). 내용은 mmap할 때 복사했어요. Mmap과 다른 점은 madvise·mremap이 봐요.
+    File,
+    /// (48단계) MAP_SHARED인데 쓸 수 없는 번호로 붙인 것(또는 쓰기가 봉인된 memfd): 나중에 mprotect로도 쓰기를 못 켜요.
     /// 같은 프레임을 보고 있어서, 켜 주면 읽기만 되는 파일을 고칠 수 있게 돼요.
     SharedRo,
 }
@@ -76,6 +78,7 @@ pub fn page_down(a: u64) -> u64 {
     a & !(PAGE_SIZE - 1)
 }
 
+/// (51단계) 넘치면 맨 위 페이지에서 멈춰요. 그런 크기는 부른 쪽의 범위 검사(checked_add, USER_END)에 걸려요.
 pub fn page_up(a: u64) -> u64 {
     a.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
@@ -247,7 +250,7 @@ pub fn within_limits(len: u64, data: bool, replace: Option<(u64, u64)>) -> bool 
                 size -= r.end.min(e).saturating_sub(r.start.max(s));
             }
             total += size;
-            if r.kind == Kind::Brk || (r.kind == Kind::Mmap && r.flags & WRITABLE != 0) {
+            if r.kind == Kind::Brk || (matches!(r.kind, Kind::Mmap | Kind::File) && r.flags & WRITABLE != 0) {
                 data_total += size;
             }
         }

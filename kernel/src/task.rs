@@ -47,8 +47,15 @@ pub enum State {
     /// (13단계) futex WAIT: 주소 공간 l4의 addr 주소를 누가 FUTEX_WAKE할 때까지(또는 until까지) 자는 중.
     /// until이 u64::MAX면 시간 제한 없음
     WaitingForFutex { l4: u64, addr: u64, until: u64 },
+    /// (53단계) 커널 기록을 받아 가는 호스트가 따라잡기를 until까지 기다리는 중(audit::throttle).
+    /// 시그널로는 깨지 않아요(시그널을 자꾸 보내서 기다림을 건너뛰지 못하게). 끝내라는 부탁에는 깨요.
+    WaitingForAudit { until: u64 },
     /// (19단계) 멈춤(SIGSTOP, SIGTSTP = Ctrl+Z). SIGCONT가 올 때까지 차례를 받지 않아요.
     Stopped,
+    /// (48단계) ptrace로 지켜보는 프로세스가 다시 움직이라고 할 때까지 멈춤(SIGKILL만 깨워요).
+    Traced,
+    /// (48단계) vfork: 자식이 exec하거나 끝나기를 기다리는 중(끝내기만 깨워요).
+    WaitingForVfork { id: u64 },
     /// 끝났음. 스케줄러가 다음 차례에 스택과 주소 공간을 돌려받고 목록에서 지워요.
     Finished,
 }
@@ -216,8 +223,16 @@ pub struct SigInfo {
     pub code: i32,
     /// 보낸 프로세스(SIGCHLD면 끝난 자식) 번호
     pub pid: u32,
-    /// SIGCHLD: 자식의 종료 코드나 시그널 번호
+    /// SIGCHLD: 자식의 종료 코드나 시그널 번호. SIGSYS: 시스템 호출 번호
     pub status: i32,
+    /// (48단계) 보낸 사용자(si_uid). SI_TIMER면 놓친 횟수(si_overrun), SIGSYS면 si_arch
+    pub uid: u32,
+    /// (48단계) sigqueue와 POSIX 타이머가 함께 보내는 값(si_value)
+    pub value: u64,
+    /// (48단계) 잘못된 메모리·명령(SIGSEGV, SIGILL ...)의 주소(si_addr), SIGSYS의 si_call_addr
+    pub addr: u64,
+    /// (48단계) si_errno (seccomp RET_TRAP이 데이터로 채워요)
+    pub errno: i32,
 }
 
 /// (12단계) sigaltstack으로 정한 "시그널 처리 함수 전용 스택"
@@ -354,6 +369,7 @@ impl OpenFile {
 /// 잡은 채로 버리면 안 돼요. 파일 표에서 꺼낸 뒤 락을 놓고 버려요(scheduler.rs의 reap, exit_current).
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        crate::fsmisc::open_file_gone(self); // (48단계) flock·OFD 잠금
         match &self.handle {
             // (6단계) 소켓이면 네트워크 스택에도 알려요(UDP는 포트를 놓고, TCP는 FIN으로 끊어요).
             Handle::Udp { id } => {
@@ -370,11 +386,9 @@ impl Drop for OpenFile {
                     crate::inotify::target(*file, crate::inotify::IN_CLOSE_WRITE);
                     crate::inotify::in_parent_real(&self.path, *file, crate::inotify::IN_CLOSE_WRITE);
                 }
-                crate::flock::release(self);
                 crate::vfs::closed(*file)
             }
             Handle::Dir { file, .. } => {
-                crate::flock::release(self);
                 crate::vfs::closed(*file)
             }
             Handle::PtyMaster(t) => crate::pty::master_closed(t),
@@ -432,7 +446,8 @@ pub struct Task {
     pub sigmask: u64,
     /// (12단계) 도착했지만 아직 처리하지 않은 시그널들(비트 n = n번)과 그 설명
     pub pending: u64,
-    pub siginfo: [SigInfo; 65],
+    /// (48단계) 힙에 둬요: SigInfo가 커져서 Task 안에 두면 fork·spawn이 커널 스택(32 KiB)을 넘겨요.
+    pub siginfo: alloc::boxed::Box<[SigInfo]>,
     /// (12단계) sigaltstack
     pub altstack: AltStack,
     /// (12단계) sigsuspend/ppoll/pselect가 잠깐 바꾼 마스크: 시그널을 처리한 뒤 이걸로 되돌려요.
@@ -479,6 +494,13 @@ pub struct Task {
     pub oom_score_adj: i32,
     /// (33단계) RLIMIT_CPU: SIGXCPU를 마지막으로 보낸 CPU 시간(초)
     pub cpu_warned: u64,
+    /// (48단계) ptrace, seccomp, 이름 공간 등(compat.rs)
+    pub x: crate::compat::TaskExt,
+    /// (53단계) 깨어나면 줄 맨 앞에 서는 태스크(hostctl의 커널 태스크). 프로그램 수백 개가 CPU를 다투는 중에도
+    /// 호스트의 "그만"과 시간 제한이 제때 들어요.
+    pub urgent: bool,
+    /// (53단계) 지난번 audit::throttle 뒤로 커널 기록을 썼나요?
+    pub audit_wrote: core::sync::atomic::AtomicBool,
 }
 
 impl Task {
@@ -510,7 +532,7 @@ impl Task {
             sigactions: [SigAction::default(); 65],
             sigmask: 0,
             pending: 0,
-            siginfo: [SigInfo::default(); 65],
+            siginfo: alloc::vec![SigInfo::default(); 65].into_boxed_slice(),
             altstack: AltStack { sp: 0, size: 0, disabled: true },
             saved_mask: None,
             sigwait: 0,
@@ -533,6 +555,9 @@ impl Task {
             rlimits: crate::rlimit::defaults(),
             oom_score_adj: 0,
             cpu_warned: 0,
+            x: crate::compat::TaskExt::new(),
+            urgent: false,
+            audit_wrote: core::sync::atomic::AtomicBool::new(false),
         }
     }
 

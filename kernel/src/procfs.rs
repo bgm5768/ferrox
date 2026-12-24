@@ -67,6 +67,14 @@ const K_AUDIT_STATUS: u16 = 21;
 const K_CONSOLE: u16 = 22;
 /// (38단계) 정책 숫자(모든 세션)
 const K_POLICY_STATUS: u16 = 23;
+/// (48단계) 파일 잠금
+const K_LOCKS: u16 = 24;
+/// (51단계) 서명된 프로그램만 실행
+const K_SIGNED: u16 = 25;
+/// (50단계) 되돌리기: 명령 목록과 숫자
+const K_UNDO: u16 = 160;
+const K_UNDO_STATUS: u16 = 161;
+const K_PUNDO: u16 = 162;
 // /proc/net
 const K_NET_DEV: u16 = 30;
 const K_NET_ROUTE: u16 = 31;
@@ -78,6 +86,8 @@ const K_NET_TCP6: u16 = 36;
 const K_NET_UDP6: u16 = 37;
 const K_NET_RAW: u16 = 38;
 const K_NET_RAW6: u16 = 39;
+/// (53단계)
+const K_NET_VSOCK: u16 = 40;
 /// (35단계)
 const K_NET_IF_INET6: u16 = 54;
 const K_NET_IPV6_ROUTE: u16 = 55;
@@ -117,6 +127,13 @@ const K_POOMSCORE: u16 = 119;
 /// (38단계) 프로세스의 정책: 읽으면 규칙, 자기 자신이 쓰면 정책을 하나 더 쌓아요. policy_error는 쓰다 틀린 까닭.
 const K_PPOLICY: u16 = 120;
 const K_PPOLICY_ERROR: u16 = 121;
+/// (48단계) 열린 파일마다 위치·깃발, pidfd면 가리키는 프로세스
+const K_PFDINFO: u16 = 124;
+const K_PFDINFON: u16 = 125;
+/// (48단계) /proc/<pid>/ns와 그 아래 링크(K_PNS_LINK + ns::NAMES의 차례), 그리고 링크를 따라간 이름 공간 자체
+const K_PNS: u16 = 130;
+const K_PNS_LINK: u16 = 131;
+const K_PNS_FILE: u16 = 141;
 
 /// (번호, 이름, 종류)
 const TOP: &[(u16, &str, u32)] = &[
@@ -143,6 +160,10 @@ const TOP: &[(u16, &str, u32)] = &[
     (K_AUDIT_STATUS, "audit_status", S_IFREG | 0o444),
     (K_CONSOLE, "console", S_IFREG | 0o400),
     (K_POLICY_STATUS, "policy_status", S_IFREG | 0o444),
+    (K_LOCKS, "locks", S_IFREG | 0o444),
+    (K_SIGNED, "signed", S_IFREG | 0o644),
+    (K_UNDO, "undo", S_IFREG | 0o444),
+    (K_UNDO_STATUS, "undo_status", S_IFREG | 0o444),
 ];
 
 const NET: &[(u16, &str, u32)] = &[
@@ -156,6 +177,7 @@ const NET: &[(u16, &str, u32)] = &[
     (K_NET_UDP6, "udp6", S_IFREG | 0o444),
     (K_NET_RAW, "raw", S_IFREG | 0o444),
     (K_NET_RAW6, "raw6", S_IFREG | 0o444),
+    (K_NET_VSOCK, "vsock", S_IFREG | 0o444),
     (K_NET_IF_INET6, "if_inet6", S_IFREG | 0o444),
     (K_NET_IPV6_ROUTE, "ipv6_route", S_IFREG | 0o444),
 ];
@@ -186,6 +208,7 @@ const PID: &[(u16, &str, u32)] = &[
     (K_PCWD, "cwd", S_IFLNK | 0o777),
     (K_PROOT, "root", S_IFLNK | 0o777),
     (K_PFD, "fd", S_IFDIR | 0o500),
+    (K_PFDINFO, "fdinfo", S_IFDIR | 0o500),
     (K_PMOUNTS, "mounts", S_IFREG | 0o444),
     (K_PMAPS, "maps", S_IFREG | 0o444),
     (K_PMOUNTINFO, "mountinfo", S_IFREG | 0o444),
@@ -194,7 +217,9 @@ const PID: &[(u16, &str, u32)] = &[
     (K_POOMSCORE, "oom_score", S_IFREG | 0o444),
     (K_PPOLICY, "policy", S_IFREG | 0o644),
     (K_PPOLICY_ERROR, "policy_error", S_IFREG | 0o444),
+    (K_PUNDO, "undo", S_IFREG | 0o644),
     (K_PTASK, "task", S_IFDIR | 0o555),
+    (K_PNS, "ns", S_IFDIR | 0o511),
 ];
 
 // ---------------------------------------------------------------------------
@@ -208,17 +233,45 @@ pub const VERSION_TEXT: &str = "#45 SMP Ferrox stage 45 (hobby OS in Rust)";
 static HOSTNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"ferrox\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
 static DOMAINNAME: crate::lock::IrqLock<[u8; 65]> = crate::lock::IrqLock::new(*b"(none)\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
 
+/// (48단계) 지금 태스크의 UTS 이름 공간에 있는 칸(호스트 이름, 도메인 이름)
+fn uts_slots() -> (&'static crate::lock::IrqLock<[u8; 65]>, &'static crate::lock::IrqLock<[u8; 65]>) {
+    match crate::ns::current_uts() {
+        Some(u) => (&u.host, &u.dom),
+        None => (&HOSTNAME, &DOMAINNAME),
+    }
+}
+
+/// 새 UTS 이름 공간이 물려받을 이름 둘
+pub fn uts_names() -> ([u8; 65], [u8; 65]) {
+    let (h, d) = uts_slots();
+    let host = *h.lock();
+    let dom = *d.lock();
+    (host, dom)
+}
+
+/// /proc/<pid>/ns/<이름> 링크면 (pid, 종류)
+pub fn ns_link(id: ProcId) -> Option<(u64, u32)> {
+    let n = crate::ns::NAMES.len() as u16;
+    (K_PNS_LINK..K_PNS_LINK + n).contains(&id.kind).then(|| (id.pid as u64, (id.kind - K_PNS_LINK) as u32))
+}
+
+/// 그 링크가 가리키는 것(경로 풀기가 물어봐요)
+pub fn follow_ns(id: crate::vfs::FileId) -> Option<crate::vfs::FileId> {
+    let crate::vfs::FileId::Proc(p) = id else { return None };
+    ns_link(p).map(|(_, which)| crate::vfs::FileId::Proc(ProcId { kind: K_PNS_FILE + which as u16, ..p }))
+}
+
 fn name_of(b: &[u8; 65]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(64);
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
 pub fn hostname() -> String {
-    name_of(&HOSTNAME.lock())
+    name_of(&uts_slots().0.lock())
 }
 
 pub fn domainname() -> String {
-    name_of(&DOMAINNAME.lock())
+    name_of(&uts_slots().1.lock())
 }
 
 fn set_name(slot: &crate::lock::IrqLock<[u8; 65]>, name: &[u8]) -> Result<(), SysError> {
@@ -236,11 +289,11 @@ fn set_name(slot: &crate::lock::IrqLock<[u8; 65]>, name: &[u8]) -> Result<(), Sy
 }
 
 pub fn set_hostname(name: &[u8]) -> Result<(), SysError> {
-    set_name(&HOSTNAME, name)
+    set_name(uts_slots().0, name)
 }
 
 pub fn set_domainname(name: &[u8]) -> Result<(), SysError> {
-    set_name(&DOMAINNAME, name)
+    set_name(uts_slots().1, name)
 }
 
 /// 부팅한 시각(유닉스 시간)
@@ -326,6 +379,8 @@ pub struct PInfo {
     /// (33단계) 자원 한도와 oom_score_adj
     pub rlimits: crate::rlimit::Limits,
     pub oom_score_adj: i32,
+    /// (48단계) ptrace, seccomp, 이름 공간
+    pub ext: crate::compat::ProcExt,
 }
 
 fn state_char(t: &crate::task::Task) -> char {
@@ -334,6 +389,7 @@ fn state_char(t: &crate::task::Task) -> char {
         State::Ready | State::Running => 'R',
         State::Finished => 'Z',
         State::Stopped => 'T',
+        State::Traced => 't',
         _ => 'S',
     }
 }
@@ -388,6 +444,12 @@ pub fn magic_path(id: ProcId) -> Option<String> {
     }
 }
 
+/// /proc/PID/mounts·mountinfo에 보여 줄 마운트: 그 프로세스의 마운트 이름공간(48단계)에서, chroot했으면 그 루트 안의 것만(43단계)
+fn mounts_of(id: ProcId) -> Result<Vec<crate::vfs::Mount>, SysError> {
+    let pid = if id.pid == 0 { crate::scheduler::current_tgid() } else { id.pid as u64 };
+    Ok(crate::vfs::seen_mounts(crate::vfs::mount_table_of(pid)?, &cred_of(id)?))
+}
+
 /// /proc/PID/mounts처럼 그 프로세스의 눈으로 보여 줄 것: PID의 자격(PID가 없는 파일이면 읽는 쪽)
 fn cred_of(id: ProcId) -> Result<crate::vfs::Cred, SysError> {
     if id.pid == 0 {
@@ -418,7 +480,7 @@ pub fn describe_fd(f: &crate::task::OpenFile) -> String {
         Handle::Socket(s) => format!("socket:[{}]", s.as_ref() as *const _ as usize as u64 % 100_000_000),
         Handle::Epoll(_) => String::from("anon_inode:[eventpoll]"),
         Handle::EventFd(_) => String::from("anon_inode:[eventfd]"),
-        Handle::Anon(a) => format!("anon_inode:[{}]", a.kind()),
+        Handle::Anon(a) => a.link_text().unwrap_or_else(|| format!("anon_inode:[{}]", a.kind())),
     }
 }
 
@@ -471,6 +533,7 @@ fn init_info() -> PInfo {
         vsize: 0,
         rlimits: crate::rlimit::defaults(),
         oom_score_adj: 0,
+        ext: crate::compat::ProcExt::default(),
     }
 }
 
@@ -545,6 +608,7 @@ fn gather_task(pid: u64, thread: bool, with_fds: bool) -> Option<PInfo> {
                 vsize,
                 rlimits: t.rlimits,
                 oom_score_adj: t.oom_score_adj,
+                ext: t.x.proc_ext(),
             });
         }
     });
@@ -621,6 +685,9 @@ fn mode_of(id: ProcId) -> Result<u32, SysError> {
         K_ROOT | K_PID | K_SYS => Ok(S_IFDIR | 0o555),
         K_SYS_KERNEL => Ok(S_IFDIR | 0o555),
         K_PFDN => Ok(S_IFLNK | 0o700),
+        K_PFDINFON => Ok(S_IFREG | 0o400),
+        K_PNS_LINK..K_PNS_FILE => Ok(S_IFLNK | 0o777),
+        K_PNS_FILE..=150 => Ok(S_IFREG | 0o444),
         k => all.iter().flat_map(|t| t.iter()).find(|e| e.0 == k).map(|e| e.2).ok_or(SysError::NotFound),
     }
 }
@@ -661,11 +728,15 @@ pub fn lookup(dir: ProcId, name: &str) -> Result<ProcId, SysError> {
                 .map(|e| ProcId { pid: dir.pid, kind: e.0, arg: dir.arg })
                 .ok_or(SysError::NotFound)
         }
-        K_PFD => {
+        K_PNS => {
+            let i = crate::ns::NAMES.iter().position(|n| *n == name).ok_or(SysError::NotFound)?;
+            Ok(ProcId { kind: K_PNS_LINK + i as u16, ..dir })
+        }
+        K_PFD | K_PFDINFO => {
             let n: u32 = name.parse().map_err(|_| SysError::NotFound)?;
             let info = gather(dir.pid as u64, dir.arg == 1, true).ok_or(SysError::NotFound)?;
             if info.fds.iter().any(|(i, _)| *i == n as usize) {
-                Ok(ProcId { pid: dir.pid, kind: K_PFDN, arg: n })
+                Ok(ProcId { pid: dir.pid, kind: if dir.kind == K_PFD { K_PFDN } else { K_PFDINFON }, arg: n })
             } else {
                 Err(SysError::NotFound)
             }
@@ -709,8 +780,20 @@ pub fn meta(id: ProcId) -> Result<Meta, SysError> {
         let info = gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?;
         uid = info.cred.euid;
         gid = info.cred.egid;
+        // (48단계) dumpable이 아닌 프로세스의 파일은 root 것이에요. 폴더 자체(ps가 봐요)는 그대로 둬요.
+        // 단, 자기 자신의 정책과 되돌리기 파일은 자기 것이에요: 커널이 어차피 자기 프로세스의 부탁만 받는데, root에서 보통
+        // 사용자로 내려온 프로그램(su, sshd의 자식)이 exec 전에 스스로 정책을 걸거나 되돌리지 못했어요.
+        let own = matches!(id.kind, K_PPOLICY | K_PPOLICY_ERROR | K_PUNDO) && info.tgid == crate::scheduler::current_tgid();
+        if info.ext.undumpable && mode & 0o170000 != S_IFDIR && !own {
+            (uid, gid) = (0, 0);
+        }
         let ns = boot.sec as u64 * 1_000_000_000 + info.start_ns;
         t = Time { sec: (ns / 1_000_000_000) as i64, nsec: (ns % 1_000_000_000) as u32 };
+    }
+    // (48단계) 이름 공간은 어느 pid로 보든 같은 (장치, 아이노드)예요.
+    if (K_PNS_FILE..=150).contains(&id.kind) {
+        let (dev, ino) = crate::ns::identity(id.pid as u64, (id.kind - K_PNS_FILE) as u32)?;
+        return Ok(Meta { mode, uid: 0, gid: 0, nlink: 1, size: 0, atime: t, mtime: t, ctime: t, rdev: 0, blocks: 0, blksize: 4096, ino, dev });
     }
     let ino = ((id.pid as u64) << 24) | ((id.kind as u64) << 12) | (id.arg as u64 & 0xfff);
     Ok(Meta {
@@ -755,6 +838,17 @@ pub fn readdir(id: ProcId) -> Result<Vec<DirEnt>, SysError> {
                 push(&mut out, n.to_string(), K_PFDN, S_IFLNK, id.pid, n as u32);
             }
         }
+        K_PFDINFO => {
+            let info = gather(id.pid as u64, id.arg == 1, true).ok_or(SysError::NotFound)?;
+            for (n, _) in info.fds {
+                push(&mut out, n.to_string(), K_PFDINFON, S_IFREG, id.pid, n as u32);
+            }
+        }
+        K_PNS => {
+            for (i, n) in crate::ns::NAMES.iter().enumerate() {
+                push(&mut out, n.to_string(), K_PNS_LINK + i as u16, S_IFLNK, id.pid, id.arg);
+            }
+        }
         K_PTASK => {
             for t in tids(id.pid as u64) {
                 push(&mut out, t.to_string(), K_PID, S_IFDIR, t as u32, 1);
@@ -792,12 +886,35 @@ pub fn readlink(id: ProcId) -> Result<String, SysError> {
                 Ok(shown(info.cwd))
             }
         }
+        _ if ns_link(id).is_some() => crate::ns::link_text(id.pid as u64, (id.kind - K_PNS_LINK) as u32),
         K_PFDN => {
             let info = gather(id.pid as u64, id.arg == 1, true).ok_or(SysError::NotFound)?;
             info.fds.into_iter().find(|(n, _)| *n == id.arg as usize).map(|(_, s)| shown(s)).ok_or(SysError::NotFound)
         }
         _ => Err(SysError::Invalid),
     }
+}
+
+/// (48단계) /proc/<pid>/fdinfo/<n>
+fn fd_info(pid: u64, fd: usize) -> Option<String> {
+    let mut found = None;
+    crate::scheduler::with_each(|t| {
+        if found.is_none() && (t.id == pid || t.tgid == pid) {
+            let table = t.files.lock();
+            found = table.fds.get(fd).cloned().flatten().map(|f| (f, table.cloexec >> fd & 1 != 0));
+        }
+    });
+    let (f, cloexec) = found?;
+    let mut flags = f.flags.load(Ordering::Relaxed);
+    if cloexec {
+        flags |= 0o2000000;
+    }
+    let mut s = String::new();
+    let _ = writeln!(s, "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t0", f.offset.load(Ordering::Relaxed), flags);
+    if let crate::task::Handle::Anon(a) = &f.handle {
+        s.push_str(&a.fdinfo());
+    }
+    Some(s)
 }
 
 /// /proc/<pid>/fd/<n>인가요? 그렇다면 (pid, n). open이 그 fd를 그대로 복사해요.
@@ -813,7 +930,7 @@ pub fn write(id: ProcId, bytes: &[u8]) -> Result<usize, SysError> {
         K_HOSTNAME => set_hostname(bytes).map(|_| bytes.len()),
         K_DOMAINNAME => set_domainname(bytes).map(|_| bytes.len()),
         K_PCOMM => {
-            let name = String::from_utf8_lossy(bytes).trim_end().chars().take(15).collect::<String>();
+            let name = crate::seccomp::clean_name(bytes.trim_ascii_end()); // (48단계) 제어 글자는 '?'로
             let pid = id.pid as u64;
             crate::scheduler::with_each(|t| {
                 if t.id == pid {
@@ -829,6 +946,15 @@ pub fn write(id: ProcId, bytes: &[u8]) -> Result<usize, SysError> {
                 return Err(SysError::Perm);
             }
             crate::policy::apply(bytes)
+        }
+        K_SIGNED => crate::signed::command(bytes),
+        // (50단계) 되돌리기 부탁도 자기 자신의 파일로만
+        K_PUNDO => {
+            let info = gather(id.pid as u64, false, false).ok_or(SysError::NotFound)?;
+            if info.tgid != crate::scheduler::current_tgid() {
+                return Err(SysError::Perm);
+            }
+            crate::undo::request(bytes)
         }
         // (33단계) oom_score_adj: -1000 ~ 1000. 낮추기(덜 끝내지게)는 root만, 남의 프로세스는 root만.
         K_POOMADJ => {
@@ -883,11 +1009,11 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
             );
         }
         K_CPUINFO => cpuinfo(&mut s),
-        K_MOUNTS | K_PMOUNTS => s = crate::vfs::mounts_text(&cred_of(id)?),
+        K_MOUNTS | K_PMOUNTS => s = crate::vfs::mounts_text(mounts_of(id)?),
         // (28단계) GNU df·findmnt가 읽는 꼴: 번호 부모 장치 뿌리 자리 옵션 - 종류 원본 옵션
         K_PMOUNTINFO => {
             // (32단계) 마운트 표 그대로: 진짜 부모 번호와 장치 번호(st_dev와 같아요)
-            for m in crate::vfs::mount_table(&cred_of(id)?) {
+            for m in mounts_of(id)? {
                 let dev = crate::vfs::meta(m.root).map(|x| x.dev).unwrap_or(0);
                 let opt = if m.ro { "ro,relatime" } else { "rw,relatime" };
                 let _ = writeln!(s, "{} {} {}:{} {} {} {} - {} {} {}", m.id, m.parent, dev >> 8, dev & 0xff, m.bind_root, m.path, opt, m.fstype, m.source, opt);
@@ -915,6 +1041,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
                 let _ = writeln!(s, "{:4} {:7} {:9} {}", d.devno >> 8, d.devno & 0xff, d.size_bytes / 1024, d.name);
             }
         }
+        K_LOCKS => crate::fsmisc::locks_text(&mut s),
         K_SWAPS => s.push_str("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"),
         K_INTERRUPTS => {
             let _ = writeln!(s, "  0: {:10}   timer", crate::interrupts::TICKS.load(Ordering::Relaxed));
@@ -924,9 +1051,13 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
         K_AUDIT => return Ok(crate::audit::read_all()),
         K_AUDIT_STATUS => s.push_str(&crate::audit::status_text()),
         K_POLICY_STATUS => s.push_str(&crate::policy::status_text()),
+        K_SIGNED => s.push_str(&crate::signed::status_text()),
+        K_UNDO => s.push_str(&crate::undo::list_text()),
+        K_UNDO_STATUS => s.push_str(&crate::undo::status_text()),
         K_SYSVIPC_SHM => s = crate::sysvipc::proc_text("shm"),
         K_SYSVIPC_SEM => s = crate::sysvipc::proc_text("sem"),
         K_SYSVIPC_MSG => s = crate::sysvipc::proc_text("msg"),
+        K_NET_VSOCK => crate::vsock::proc_text(&mut s),
         K_NET_DEV | K_NET_ROUTE | K_NET_TCP | K_NET_UDP | K_NET_ARP | K_NET_UNIX | K_NET_TCP6 | K_NET_UDP6 | K_NET_RAW | K_NET_RAW6 => crate::net::proc_text(id.kind - K_NET_DEV, &mut s),
         K_NET_IF_INET6 => crate::net::proc_text(10, &mut s),
         K_NET_IPV6_ROUTE => crate::net::proc_text(11, &mut s),
@@ -946,7 +1077,8 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
             let _ = writeln!(s, "{}", VERSION_TEXT);
         }
         K_PIDMAX => s.push_str("32768\n"),
-        K_PSTAT | K_PSTATUS | K_PSTATM | K_PCMDLINE | K_PCOMM | K_PENVIRON | K_PMAPS | K_PLIMITS | K_POOMADJ | K_POOMSCORE | K_PPOLICY | K_PPOLICY_ERROR => {
+        K_PFDINFON => s = fd_info(id.pid as u64, id.arg as usize).ok_or(SysError::NotFound)?,
+        K_PSTAT | K_PSTATUS | K_PSTATM | K_PCMDLINE | K_PCOMM | K_PENVIRON | K_PMAPS | K_PLIMITS | K_POOMADJ | K_POOMSCORE | K_PPOLICY | K_PPOLICY_ERROR | K_PUNDO => {
             let info = gather(id.pid as u64, id.arg == 1, false).ok_or(SysError::NotFound)?;
             match id.kind {
                 K_PSTAT => pid_stat(&info, &mut s),
@@ -969,6 +1101,7 @@ pub fn content(id: ProcId) -> Result<Vec<u8>, SysError> {
                 }
                 K_PPOLICY => s.push_str(&crate::policy::text_of(&info.cred.policy)),
                 K_PPOLICY_ERROR => s.push_str(&crate::policy::error_text(info.tgid)),
+                K_PUNDO => s.push_str(&crate::undo::text_of(info.tgid, info.cred.uid, &info.cred.undo)?),
                 _ => {}
             }
         }
@@ -1160,6 +1293,7 @@ fn pid_status(i: &PInfo, s: &mut String) {
     let state = match i.state {
         'R' => "R (running)",
         'T' => "T (stopped)",
+        't' => "t (tracing stop)",
         'Z' => "Z (zombie)",
         _ => "S (sleeping)",
     };
@@ -1169,7 +1303,7 @@ fn pid_status(i: &PInfo, s: &mut String) {
     let _ = writeln!(s, "Tgid:\t{}", i.tgid);
     let _ = writeln!(s, "Pid:\t{}", i.tid);
     let _ = writeln!(s, "PPid:\t{}", i.ppid);
-    let _ = writeln!(s, "TracerPid:\t0");
+    let _ = writeln!(s, "TracerPid:\t{}", i.ext.tracer);
     let _ = writeln!(s, "Uid:\t{}\t{}\t{}\t{}", c.uid, c.euid, c.suid, c.euid);
     let _ = writeln!(s, "Gid:\t{}\t{}\t{}\t{}", c.gid, c.egid, c.sgid, c.egid);
     let _ = writeln!(s, "FDSize:\t{}", crate::task::MAX_FILES);
@@ -1187,5 +1321,10 @@ fn pid_status(i: &PInfo, s: &mut String) {
     let _ = writeln!(s, "SigBlk:\t{:016x}", i.sigmask);
     let _ = writeln!(s, "SigIgn:\t{:016x}", i.ignored);
     let _ = writeln!(s, "SigCgt:\t{:016x}", i.caught);
+    // (48단계) 능력, no_new_privs, seccomp(0 없음, 1 strict, 2 filter)와 거르개 수
+    let (eff, prm) = crate::seccomp::caps(c);
+    let _ = writeln!(s, "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}", 0, prm, eff);
+    let _ = writeln!(s, "CapBnd:\t{:016x}\nCapAmb:\t{:016x}", crate::seccomp::CAP_ALL, 0);
+    let _ = writeln!(s, "NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}", i.ext.no_new_privs as u8, i.ext.seccomp, i.ext.seccomp_filters);
     let _ = writeln!(s, "Cpus_allowed_list:\t0-{}", crate::smp::online().max(1) - 1);
 }
