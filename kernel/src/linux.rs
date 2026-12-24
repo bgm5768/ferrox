@@ -1731,6 +1731,9 @@ fn sys_brk(addr: u64) -> SysResult {
     if new_top > old_top && !vm::within_limits(new_top - start, true, Some((start, start + process::BRK_MAX))) {
         return Ok(end);
     }
+    if !region_room() {
+        return Ok(end);
+    }
     if new_top < old_top {
         vm::unmap_range(l4, new_top, old_top);
     }
@@ -1853,6 +1856,9 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
                 return Err(SysError::Exists);
             }
         }
+        if !region_room() {
+            return Err(SysError::NoMemory);
+        }
         vm::unmap_range(l4, addr, addr + len);
         scheduler::with_current(|t| vm::insert(&mut t.user.as_ref().unwrap().mm().regions, region(addr)));
         (l4, addr)
@@ -1862,6 +1868,9 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
             let u = t.user.as_ref().unwrap();
             let mut mm = u.mm();
             let gap = vm::find_gap(&mm.regions, len, mm.mmap_base)?;
+            if !vm::room(&mut mm.regions, 2) {
+                return None;
+            }
             vm::insert(&mut mm.regions, region(gap));
             Some((u.l4, gap))
         })
@@ -1971,6 +1980,11 @@ fn map_file_pages(l4: u64, start: u64, len: u64, ino: usize, offset: u64, size: 
     Ok(start)
 }
 
+/// (45단계 점검) 구역 목록에 두 개까지 더 적을 자리가 있나요(vm::room). 페이지를 건드리기 전에 봐요.
+fn region_room() -> bool {
+    scheduler::with_current(|t| t.user.as_ref().is_some_and(|u| vm::room(&mut u.mm().regions, 2)))
+}
+
 pub(crate) fn sys_munmap(addr: u64, len: u64) -> SysResult {
     if addr % PAGE_SIZE != 0 || len == 0 {
         return Err(SysError::Invalid);
@@ -1980,6 +1994,9 @@ pub(crate) fn sys_munmap(addr: u64, len: u64) -> SysResult {
         return Err(SysError::Invalid);
     }
     let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
+    if !region_room() {
+        return Err(SysError::NoMemory);
+    }
     vm::unmap_range(l4, addr, end);
     scheduler::with_current(|t| vm::remove_range(&mut t.user.as_ref().unwrap().mm().regions, addr, end));
     Ok(0)
@@ -2019,6 +2036,9 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     }
     let flags = vm::prot_to_flags(prot);
     let l4 = scheduler::with_current(|t| t.user.as_ref().map(|u| u.l4)).ok_or(SysError::Invalid)?;
+    if !region_room() {
+        return Err(SysError::NoMemory);
+    }
     let mut page = addr;
     while page < end {
         let next = memory::skip_hole(l4, page); // (48단계)

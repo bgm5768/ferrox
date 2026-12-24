@@ -396,6 +396,19 @@ fn read_u64(b: &[u8], at: usize) -> Result<u64, SysError> {
     b.get(at..).and_then(|s| s.get(..8)).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or(SysError::BadExec)
 }
 
+/// (45단계 점검) 프로그램을 올릴 프레임 하나. 모자라면 노는 파일 페이지를 돌려받고 다시 해 봐요.
+/// 안 그러면 `free`에는 빈 메모리가 수십 MB로 보이는데 python3은 "Out of memory"로 안 켜졌어요.
+fn program_page() -> Result<u64, SysError> {
+    loop {
+        if let Some(frame) = memory::alloc_zeroed_frame() {
+            return Ok(frame);
+        }
+        if crate::shm::reclaim(256) == 0 {
+            return Err(SysError::NoMemory);
+        }
+    }
+}
+
 /// 올린 프로그램에 대해 스택(보조 벡터)에 적어 줄 것들
 struct Elf {
     entry: u64,
@@ -528,7 +541,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
                     t.physical & !(PAGE_SIZE - 1)
                 }
                 None => {
-                    let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
+                    let frame = program_page()?;
                     memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
                     pages += 1;
                     frame
@@ -694,7 +707,7 @@ fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::C
     let mut page = first_page;
     let mut pages = 0;
     while page < USER_STACK_TOP {
-        let frame = memory::alloc_zeroed_frame().ok_or(SysError::NoMemory)?;
+        let frame = program_page()?;
         memory::map(l4, page, frame, USER | WRITABLE | NO_EXECUTE).map_err(|_| SysError::NoMemory)?;
         pages += 1;
         page += PAGE_SIZE;

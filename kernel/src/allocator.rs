@@ -541,9 +541,13 @@ unsafe fn big_alloc(size: usize) -> *mut u8 {
     let pages = (size as u64).div_ceil(PAGE_SIZE);
     let mut big = BIG.lock();
     let Some(start) = big.take_va(pages) else { return null_mut() };
+    // (45단계 점검) grow와 같은 규칙이에요: 1 MiB까지는 커널 몫으로 남겨 둔 프레임도 써요.
+    let small = size <= 1024 * 1024;
+    let (alloc, map): (fn() -> Option<u64>, fn(u64, u64, u64, u64) -> _) =
+        if small { (memory::alloc_frame_reserve, memory::map_reserve) } else { (memory::alloc_frame, memory::map) };
     for i in 0..pages {
-        let ok = match memory::alloc_frame() {
-            Some(frame) => memory::map(memory::kernel_l4(), start + i * PAGE_SIZE, frame, WRITABLE | memory::NO_EXECUTE)
+        let ok = match alloc() {
+            Some(frame) => map(memory::kernel_l4(), start + i * PAGE_SIZE, frame, WRITABLE | memory::NO_EXECUTE)
                 .map_err(|_| memory::free_frame(frame))
                 .is_ok(),
             None => false,

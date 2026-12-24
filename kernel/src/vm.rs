@@ -80,42 +80,56 @@ pub fn page_up(a: u64) -> u64 {
     a.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
-/// 구역 목록에서 [start, end)를 빼요. 걸친 구역은 잘라서 남는 부분만 남겨요.
-pub fn remove_range(regions: &mut Vec<Region>, start: u64, end: u64) {
-    let mut out = Vec::with_capacity(regions.len() + 1);
-    for r in regions.drain(..) {
-        if r.end <= start || r.start >= end {
-            out.push(r);
-            continue;
-        }
-        if r.start < start {
-            out.push(Region { end: start, ..r });
-        }
-        if r.end > end {
-            out.push(Region { start: end, ..r });
-        }
-    }
-    out.sort_by_key(|r| r.start);
-    *regions = out;
+/// 한 프로세스가 가질 수 있는 구역 수(리눅스 vm.max_map_count의 기본값). 넘으면 ENOMEM이에요.
+pub const MAX_REGIONS: usize = 65530;
+
+/// (45단계 점검) 구역 목록이 n개 더 늘어도 되나요? 목록을 고치기 전에 불러요. 메모리가 바닥났거나 너무 많으면 false이고,
+/// 부른 쪽은 ENOMEM으로 거절해요. 작은 mmap을 만 번 넘게 하는 프로그램(`tail /dev/zero`)이 메모리를 다 쓰면
+/// 목록을 옮길 자리를 못 받아 커널이 멈추던 것을 고쳤어요.
+pub fn room(regions: &mut Vec<Region>, n: usize) -> bool {
+    regions.len() + n <= MAX_REGIONS && regions.try_reserve(n).is_ok()
 }
 
-/// 구역 하나를 넣어요(겹치는 부분은 먼저 빼요).
+/// 구역 목록에서 [start, end)를 빼요. 걸친 구역은 잘라서 남는 부분만 남겨요.
+/// 목록은 늘 주소 순서이고 겹치지 않아요. 가운데를 잘라 내면 하나 늘 수 있으니 room(1)을 먼저 봐요.
+pub fn remove_range(regions: &mut Vec<Region>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    // [first, last)가 걸친 구역들이에요.
+    let first = regions.partition_point(|r| r.end <= start);
+    let last = first + regions[first..].partition_point(|r| r.start < end);
+    if first == last {
+        return;
+    }
+    let head = Region { end: start, ..regions[first] };
+    let tail = Region { start: end, ..regions[last - 1] };
+    let left = [head, tail].into_iter().filter(|r| r.start < r.end);
+    regions.splice(first..last, left);
+}
+
+/// 구역 하나를 넣어요(겹치는 부분은 먼저 빼요). 둘까지 늘 수 있으니 room(2)를 먼저 봐요.
 pub fn insert(regions: &mut Vec<Region>, region: Region) {
     remove_range(regions, region.start, region.end);
-    regions.push(region);
-    regions.sort_by_key(|r| r.start);
+    let at = regions.partition_point(|r| r.start < region.start);
+    regions.insert(at, region);
 }
 
-/// [start, end) 안의 구역들 권한을 바꿔요(mprotect).
-pub fn set_flags(regions: &mut Vec<Region>, start: u64, end: u64, flags: u64) {
-    let mut changed = Vec::new();
-    for r in regions.iter() {
-        if r.end > start && r.start < end {
-            changed.push(Region { start: r.start.max(start), end: r.end.min(end), flags, kind: r.kind });
-        }
+/// at을 걸치는 구역이 있으면 at에서 둘로 나눠요.
+fn split(regions: &mut Vec<Region>, at: u64) {
+    let i = regions.partition_point(|r| r.end <= at);
+    if let Some(r) = regions.get(i).copied().filter(|r| r.start < at) {
+        regions[i].end = at;
+        regions.insert(i + 1, Region { start: at, ..r });
     }
-    for r in changed {
-        insert(regions, r);
+}
+
+/// [start, end) 안의 구역들 권한을 바꿔요(mprotect). 양 끝에서 나뉠 수 있으니 room(2)를 먼저 봐요.
+pub fn set_flags(regions: &mut Vec<Region>, start: u64, end: u64, flags: u64) {
+    split(regions, start);
+    split(regions, end);
+    for r in regions.iter_mut().filter(|r| r.start >= start && r.end <= end) {
+        r.flags = flags;
     }
 }
 
@@ -127,7 +141,7 @@ pub fn find_gap(regions: &[Region], len: u64, base: u64) -> Option<u64> {
 
 fn find_gap_from(regions: &[Region], len: u64, base: u64) -> Option<u64> {
     let mut candidate = base;
-    for r in regions.iter().filter(|r| r.end > base && r.start < MMAP_END) {
+    for r in regions[regions.partition_point(|r| r.end <= base)..].iter().take_while(|r| r.start < MMAP_END) {
         if r.start >= candidate + len + PAGE_SIZE {
             break;
         }
@@ -174,7 +188,7 @@ fn fault_in_locked(address: u64, write: bool, exec: bool) -> Fault {
     let found = scheduler::with_current(|t| {
         let user = t.user.as_ref()?;
         let mm = user.mm();
-        let r = mm.regions.iter().find(|r| r.start <= address && address < r.end)?;
+        let r = mm.regions.get(mm.regions.partition_point(|r| r.end <= address)).filter(|r| r.start <= address)?;
         Some((user.l4, r.flags, r.kind))
     });
     let Some((l4, flags, kind)) = found else { return Fault::No };

@@ -3130,6 +3130,24 @@ def stage45_oom_main(m, check):
           out.count("rc137") == 2 and "Out of memory" not in out and "end45" in out, out)
 
 
+def stage45_user_main(m, check):
+    """(45단계) 사용자처럼 써 보다가 찾은 커널 멈춤 둘과, 구역이 아주 많은 프로그램."""
+    out = m.run("tail /dev/zero; echo rc=$?; python3 -c 'print(6*7)'; echo end45", timeout=180) or ""
+    check("user (45): tail /dev/zero (over ten thousand small mmaps) runs out of memory: only tail is killed, programs still start",
+          "rc=137" in out and "\n42\n" in out and "end45" in out, out)
+    out = m.run("python3 -c \"import mmap; L=[mmap.mmap(-1,4096) for i in range(9000)]; L[5000][0]=7; L[8999][1]=9; del L[1:5000]; "
+                "print(L[1][0], L[-1][1], len(L)); M=[mmap.mmap(-1,8192) for i in range(3000)]; print(max(m[8191] for m in M), L[1][0])\"", timeout=120) or ""
+    check("user (45): 9,000 mappings at once: unmapping some in the middle keeps the others, new ones are zeroed",
+          out.split() == ["7", "9", "4001", "0", "7"], out)
+    out = m.run("mkdir /tmp/g45 && cd /tmp/g45 && git init -q p && cd p && echo hello > a && git add a && "
+                "git -c user.name=t -c user.email=t@t commit -qm one; cd ..; "
+                "for i in 1 2 3; do rm -rf s; git clone -q file:///tmp/g45/p s && cat s/a; done; "
+                "git init -q --bare b.git; cd s && git push -q /tmp/g45/b.git HEAD:refs/heads/main; "
+                "git --git-dir=/tmp/g45/b.git log --format=%s main | cat; cd /; rm -rf /tmp/g45", timeout=180) or ""
+    check("user (45): git clone file:// three times and git push to a local bare repository (threads reading pipes while others fork)",
+          out.split() == ["hello", "hello", "hello", "one"], out)
+
+
 def stage44_clock_main(m, check):
     """(44단계 점검) 디스크에 크게 쓰는 동안 0번 CPU가 타이머 인터럽트를 못 받아도 시계가 늦어지지 않아요."""
     # 치는 시간이 섞이지 않게 함수로 먼저 넣어 둬요.
@@ -3855,6 +3873,7 @@ def main():
         stage45_share_main(m, check)
         stage45_plant_main(m, check)
         stage45_oom_main(m, check)
+        stage45_user_main(m, check)
 
         # ---- (12단계) 시그널과 소켓 ------------------------------------------------
         stage12_tests(m, check)
