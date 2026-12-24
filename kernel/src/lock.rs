@@ -197,7 +197,7 @@ pub static CHECK_ORDER: AtomicBool = AtomicBool::new(true);
 
 /// 인터럽트를 잠깐 끈 채로 f를 해요(목록을 고치는 도중에 인터럽트 처리 함수가 끼어들면 목록이 꼬여요).
 #[inline]
-fn irq_off<R>(f: impl FnOnce() -> R) -> R {
+pub fn irq_off<R>(f: impl FnOnce() -> R) -> R {
     let was = interrupts_enabled();
     unsafe { asm!("cli", options(nomem, nostack)) };
     let r = f();
@@ -334,8 +334,12 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
-        let cpu = crate::smp::cpu_id();
-        irq_off(|| push_held(cpu, self.class));
+        // (46단계) CPU 번호는 인터럽트를 끈 채로 읽어요(커널 태스크가 그 사이 다른 CPU로 옮겨 갈 수 있어요).
+        let cpu = irq_off(|| {
+            let cpu = crate::smp::cpu_id();
+            push_held(cpu, self.class);
+            cpu
+        });
         self.acquire(cpu)
     }
 
@@ -373,8 +377,11 @@ impl<T> SpinLock<T> {
         if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return None;
         }
-        let cpu = crate::smp::cpu_id();
-        irq_off(|| push_held(cpu, self.class));
+        let cpu = irq_off(|| {
+            let cpu = crate::smp::cpu_id();
+            push_held(cpu, self.class);
+            cpu
+        });
         self.class.record(cpu, false, 0);
         Some(SpinLockGuard { lock: self })
     }
@@ -389,9 +396,8 @@ impl<T> SpinLock<T> {
     /// (15단계) 스케줄러 전용: 다른 태스크가 잡아 둔(guard를 forget한) 락을 이 CPU에서 풀어요.
     /// 태스크를 바꾸는 동안 스케줄러 락을 쥔 채 건너가고, 건너간 쪽에서 풀 때 써요.
     pub unsafe fn unlock_handoff(&self) {
-        let cpu = crate::smp::cpu_id();
         self.locked.store(false, Ordering::Release);
-        irq_off(|| pop_held(cpu, self.class));
+        irq_off(|| pop_held(crate::smp::cpu_id(), self.class));
     }
 }
 
@@ -416,9 +422,8 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
-        let cpu = crate::smp::cpu_id();
         let class = self.lock.class;
-        irq_off(|| pop_held(cpu, class));
+        irq_off(|| pop_held(crate::smp::cpu_id(), class));
     }
 }
 

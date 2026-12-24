@@ -17,6 +17,7 @@
 //! 4. AP(나머지 CPU) 깨우기: 부팅할 때는 BSP(0번 CPU)만 돌아요. ACPI 표(MADT)에서 CPU 목록을 읽고,
 //!    INIT-SIPI-SIPI 신호를 보내 리얼 모드(16비트)부터 64비트까지 올라오게 해요(trampoline).
 
+use crate::lock::irq_off;
 use crate::{apic, gdt, memory, serial_println};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -117,19 +118,39 @@ pub fn bkl_lock() {
     bkl_lock_at(SITE_OTHER)
 }
 
+/// (46단계) 이 아래의 잠금 함수들은 "내 CPU 번호 읽기 → 주인 칸·깊이 칸 보거나 바꾸기"를 인터럽트를 끈 채로 한 번에 해요.
+/// 인터럽트를 켜고 도는 커널 태스크(부팅 흐름, net, loadavg)는 그 사이에 타이머 때문에 다른 CPU로 옮겨 갈 수 있어요.
+/// 그러면 옛 CPU 번호로 남의 칸을 고쳐서, 아무도 안 쥔 잠금을 쥔 것으로 적거나 쥔 CPU를 잘못 알게 돼요(드물게 부팅이 멈추던 까닭).
 pub fn bkl_lock_at(site: usize) {
-    let me = cpu_id();
-    if BKL_OWNER.load(Ordering::Relaxed) == me + 1 {
-        BKL_DEPTH[me].fetch_add(1, Ordering::Relaxed);
+    let nested = irq_off(|| {
+        let me = cpu_id();
+        let mine = BKL_OWNER.load(Ordering::Relaxed) == me + 1;
+        if mine {
+            BKL_DEPTH[me].fetch_add(1, Ordering::Relaxed);
+        }
+        mine
+    });
+    if nested {
         return;
     }
     // (15단계) 다른 락을 쥔 채 큰 커널 잠금을 기다리면 안 돼요(그 락을 기다리는 CPU가 잠금을 쥐고 있을 수 있어요).
     crate::lock::check_before_bkl(&BKL_CLASS);
     let mut spins = 0u64;
-    while BKL_OWNER.compare_exchange_weak(0, me + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+    let take = || {
+        irq_off(|| {
+            let me = cpu_id();
+            let got = BKL_OWNER.compare_exchange(0, me + 1, Ordering::Acquire, Ordering::Relaxed).is_ok();
+            if got {
+                BKL_DEPTH[me].store(1, Ordering::Relaxed);
+            }
+            got
+        })
+    };
+    // 기다리는 동안은 인터럽트를 부르기 전 그대로 둬요(켜져 있었으면 그 사이 다른 CPU로 옮겨 가도 괜찮아요).
+    while !take() {
         while BKL_OWNER.load(Ordering::Relaxed) != 0 {
             spins += 1;
-            service_flush(me);
+            service_flush_here();
             core::hint::spin_loop();
         }
     }
@@ -140,44 +161,50 @@ pub fn bkl_lock_at(site: usize) {
         SITE_WAITS[site].fetch_add(1, Ordering::Relaxed);
         SITE_SPINS[site].fetch_add(spins, Ordering::Relaxed);
     }
-    BKL_CLASS.record(me, spins > 0, spins);
-    BKL_DEPTH[me].store(1, Ordering::Relaxed);
+    BKL_CLASS.record(cpu_id(), spins > 0, spins); // 통계 칸이라 옮겨 갔어도 괜찮아요
 }
 
 /// 비어 있을 때만 잡아요(이미 내가 쥐고 있으면 한 겹 더). 못 잡으면 None.
 pub fn bkl_try_enter() -> Option<BklGuard> {
-    let me = cpu_id();
-    if BKL_OWNER.load(Ordering::Relaxed) == me + 1 {
-        BKL_DEPTH[me].fetch_add(1, Ordering::Relaxed);
-        return Some(BklGuard(()));
-    }
-    if BKL_OWNER.compare_exchange(0, me + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-        BKL_DEPTH[me].store(1, Ordering::Relaxed);
-        return Some(BklGuard(()));
-    }
-    None
+    irq_off(|| {
+        let me = cpu_id();
+        if BKL_OWNER.load(Ordering::Relaxed) == me + 1 {
+            BKL_DEPTH[me].fetch_add(1, Ordering::Relaxed);
+            return Some(BklGuard(()));
+        }
+        if BKL_OWNER.compare_exchange(0, me + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            BKL_DEPTH[me].store(1, Ordering::Relaxed);
+            return Some(BklGuard(()));
+        }
+        None
+    })
 }
 
 /// 한 겹 풀어요. 마지막 겹이면 잠금을 내놔요.
 pub fn bkl_unlock() {
-    let me = cpu_id();
-    let depth = BKL_DEPTH[me].load(Ordering::Relaxed);
-    debug_assert!(depth > 0);
-    if depth > 1 {
-        BKL_DEPTH[me].store(depth - 1, Ordering::Relaxed);
-        return;
-    }
-    leave(me);
+    irq_off(|| {
+        let me = cpu_id();
+        let depth = BKL_DEPTH[me].load(Ordering::Relaxed);
+        debug_assert!(depth > 0);
+        if depth > 1 {
+            BKL_DEPTH[me].store(depth - 1, Ordering::Relaxed);
+            return;
+        }
+        leave(me);
+    })
 }
 
 /// 사용자 모드로 돌아가거나 쉬러(idle) 갈 때: 몇 겹이든 모두 풀어요.
 pub fn bkl_release_all() {
-    let me = cpu_id();
-    if BKL_OWNER.load(Ordering::Relaxed) == me + 1 {
-        leave(me);
-    }
+    irq_off(|| {
+        let me = cpu_id();
+        if BKL_OWNER.load(Ordering::Relaxed) == me + 1 {
+            leave(me);
+        }
+    })
 }
 
+/// 인터럽트가 꺼진 동안만 불러요.
 fn leave(me: usize) {
     BKL_DEPTH[me].store(0, Ordering::Relaxed);
     BKL_OWNER.store(0, Ordering::Release);
@@ -206,23 +233,27 @@ pub fn bkl_switch_in(depth: usize) {
         return;
     }
     bkl_lock_at(SITE_SWITCH);
-    BKL_DEPTH[cpu_id()].store(depth, Ordering::Relaxed);
+    BKL_DEPTH[cpu_id()].store(depth, Ordering::Relaxed); // schedule()이 인터럽트를 끈 채로 불러요
 }
 
 /// 지금 이 CPU가 쥔 깊이
 pub fn bkl_depth() -> usize {
-    let me = cpu_id();
-    if BKL_OWNER.load(Ordering::Relaxed) == me + 1 { BKL_DEPTH[me].load(Ordering::Relaxed) } else { 0 }
+    irq_off(|| {
+        let me = cpu_id();
+        if BKL_OWNER.load(Ordering::Relaxed) == me + 1 { BKL_DEPTH[me].load(Ordering::Relaxed) } else { 0 }
+    })
 }
 
 pub fn bkl_set_depth(depth: usize) {
-    let me = cpu_id();
-    debug_assert_eq!(BKL_OWNER.load(Ordering::Relaxed), me + 1);
-    BKL_DEPTH[me].store(depth, Ordering::Relaxed);
+    irq_off(|| {
+        let me = cpu_id();
+        debug_assert_eq!(BKL_OWNER.load(Ordering::Relaxed), me + 1);
+        BKL_DEPTH[me].store(depth, Ordering::Relaxed);
+    })
 }
 
 pub fn bkl_held() -> bool {
-    BKL_OWNER.load(Ordering::Relaxed) == cpu_id() + 1
+    irq_off(|| BKL_OWNER.load(Ordering::Relaxed) == cpu_id() + 1)
 }
 
 /// 스코프를 벗어나면 저절로 한 겹 푸는 잠금. 인터럽트/시스템 호출 처리 함수 맨 앞에서 써요.
@@ -272,10 +303,20 @@ static FLUSH_DONE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPU
 pub fn service_flush_here() {
     let me = cpu_id();
     if FLUSH_SEQ[me].load(Ordering::Relaxed) != FLUSH_DONE[me].load(Ordering::Relaxed) {
-        service_flush(me);
+        // (46단계) 번호를 다시 읽어요: 그새 다른 CPU로 옮겨 갔으면, 비우지도 않은 CPU를 비웠다고 적게 돼요.
+        irq_off(|| service_flush(cpu_id()));
     }
 }
 
+fn flush_all_here() {
+    let cr3: u64;
+    unsafe {
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
+}
+
+/// 인터럽트가 꺼진 동안만 불러요(me가 지금 이 CPU여야 해요).
 fn service_flush(me: usize) {
     let seq = FLUSH_SEQ[me].load(Ordering::Acquire);
     if seq == FLUSH_DONE[me].load(Ordering::Acquire) {
@@ -284,11 +325,7 @@ fn service_flush(me: usize) {
     let req = FLUSH_REQ[me].swap(0, Ordering::AcqRel);
     if req == 0 || req == FLUSH_ALL {
         // req가 0이면 앞선 처리가 이미 가져갔어요. 그래도 번호표를 맞추려면 확실하게 전부 비워요.
-        let cr3: u64;
-        unsafe {
-            asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-            asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
-        }
+        flush_all_here();
     } else {
         unsafe { asm!("invlpg [{}]", in(reg) req, options(nostack, preserves_flags)) };
     }
@@ -300,11 +337,19 @@ fn service_flush(me: usize) {
 /// 비우라고 하고 끝날 때까지 기다려요. 커널 주소(커널 L4)는 모든 주소 공간에 있으니 모든 CPU에게 보내요.
 /// (15단계) 이제 여러 CPU가 동시에 보낼 수 있어요. 요청을 합치고(다르면 "전부"), 번호표로 끝났는지 봐요.
 pub fn shootdown(l4: u64, page: Option<u64>) {
-    let n = online();
-    if n <= 1 {
-        return;
+    if online() > 1 {
+        irq_off(|| shootdown_irqs_off(l4, page));
     }
+}
+
+/// (46단계) 끝까지 한 CPU에서 해요. 부른 쪽이 다른 CPU에서 자기 TLB를 비운 뒤 여기로 옮겨 왔을 수도 있으니,
+/// 이 CPU의 것도 한 번 더 비워요(옛 CPU에게는 아래에서 요청이 가요).
+fn shootdown_irqs_off(l4: u64, page: Option<u64>) {
     let me = cpu_id();
+    match page {
+        Some(p) if p != 0 && p != FLUSH_ALL => unsafe { asm!("invlpg [{}]", in(reg) p, options(nostack, preserves_flags)) },
+        _ => flush_all_here(),
+    }
     let everyone = l4 == memory::kernel_l4();
     let mut tickets = [0u64; MAX_CPUS];
     let mut sent = 0u32;
