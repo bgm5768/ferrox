@@ -17,6 +17,7 @@
 //!   4. 태스크를 만들어 스케줄러에 넣어요. 처음 차례가 오면 enter_user_mode가 링 3으로 내려가요.
 
 use crate::{fs, vfs};
+use crate::oom::Room;
 use crate::memory::{self, NATIVE_START, NO_EXECUTE, PAGE_SIZE, USER, USER_END, USER_START, WRITABLE};
 use crate::scheduler;
 use crate::syscall::SysError;
@@ -387,13 +388,20 @@ fn build(cwd: &str, path: &str, args: Args) -> Result<(u64, Built), SysError> {
         cmdline.push(0);
     }
     let random = crate::seccomp::randomize(&cred);
-    let l4 = memory::new_address_space().ok_or(SysError::NoMemory)?;
-    let result = load_elf(l4, &file, &resolved, PIE_BASE).and_then(|mut elf| {
+    let room = &mut Room::new(file.len() / PAGE_SIZE as usize);
+    let l4 = loop {
+        match memory::new_address_space() {
+            Some(l4) => break l4,
+            None if room.more() => {}
+            None => return Err(SysError::NoMemory),
+        }
+    };
+    let result = load_elf(l4, &file, &resolved, PIE_BASE, room).and_then(|mut elf| {
         drop(file);
         if elf.interp.is_some() {
-            load_interp(l4, &mut elf, &resolved, random)?;
+            load_interp(l4, &mut elf, &resolved, random, room)?;
         }
-        let (sp, arg_ptr, stack_pages, auxv) = setup_stack(l4, &args, &resolved, &elf, &cred, random)?;
+        let (sp, arg_ptr, stack_pages, auxv) = setup_stack(l4, &args, &resolved, &elf, &cred, random, room)?;
         Ok(Built {
             path: resolved.clone(),
             cred,
@@ -444,14 +452,18 @@ fn read_u64(b: &[u8], at: usize) -> Result<u64, SysError> {
     bytes_at(b, at, 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 
-/// (45단계 점검) 프로그램을 올릴 프레임 하나. 모자라면 노는 파일 페이지를 돌려받고 다시 해 봐요.
+/// (45단계 점검) 0으로 채운 새 페이지 하나를 page에 붙이고 그 프레임을 돌려줘요. 모자라면 노는 파일 페이지를 돌려받고 다시 해 봐요.
 /// 안 그러면 `free`에는 빈 메모리가 수십 MB로 보이는데 python3은 "Out of memory"로 안 켜졌어요.
-fn program_page() -> Result<u64, SysError> {
+/// 그래도 없으면 oom.rs가 메모리를 가장 많이 쓰는 프로세스를 끝내요(room).
+fn program_page(l4: u64, page: u64, flags: u64, room: &mut Room) -> Result<u64, SysError> {
     loop {
         if let Some(frame) = memory::alloc_zeroed_frame() {
-            return Ok(frame);
+            if memory::map(l4, page, frame, flags).is_ok() {
+                return Ok(frame);
+            }
+            memory::free_frame(frame); // 페이지 테이블에 쓸 프레임이 모자랐어요.
         }
-        if crate::shm::reclaim(256) == 0 {
+        if !room.more() {
             return Err(SysError::NoMemory);
         }
     }
@@ -494,7 +506,7 @@ impl Elf {
 /// (26단계) 동적 링크 프로그램(PT_INTERP, "공유 라이브러리를 불러 줄 프로그램"이 따로 있는 것)은
 ///            로더 경로를 Elf.interp에 담아 돌려줘요. 로더를 올리는 일은 build()가 해요.
 /// dyn_base: ET_DYN 파일을 올릴 곳 (프로그램은 PIE_BASE, 동적 로더는 INTERP_BASE 근처)
-fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysError> {
+fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64, room: &mut Room) -> Result<Elf, SysError> {
     // ELF 헤더: 0x7f 'E' 'L' 'F', 64비트(2), 리틀 엔디언(1), 실행 파일(2) 또는 위치 독립(3), x86_64(0x3e)
     if elf.get(0..4) != Some(b"\x7fELF") || elf.get(4) != Some(&2) || elf.get(5) != Some(&1) {
         return Err(SysError::BadExec);
@@ -589,8 +601,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
                     t.physical & !(PAGE_SIZE - 1)
                 }
                 None => {
-                    let frame = program_page()?;
-                    memory::map(l4, page, frame, page_flags).map_err(|_| SysError::NoMemory)?;
+                    let frame = program_page(l4, page, page_flags, room)?;
                     pages += 1;
                     frame
                 }
@@ -626,7 +637,7 @@ fn load_elf(l4: u64, elf: &[u8], path: &str, dyn_base: u64) -> Result<Elf, SysEr
 /// (26단계) 동적 링크 프로그램의 로더(ld.so)를 같은 주소 공간에 올려요.
 /// 로더는 위치 독립(ET_DYN)이어야 하고, 로더가 또 로더를 부르면 거절해요(리눅스와 같아요).
 /// 그다음 일(공유 라이브러리 찾기, mmap으로 올리기, 주소 고치기)은 로더가 사용자 공간에서 해요.
-fn load_interp(l4: u64, main: &mut Elf, path: &str, random: bool) -> Result<(), SysError> {
+fn load_interp(l4: u64, main: &mut Elf, path: &str, random: bool, room: &mut Room) -> Result<(), SysError> {
     let interp = main.interp.clone().ok_or(SysError::BadExec)?;
     // (38단계) 동적 로더도 실행하는 코드예요.
     crate::policy::check_exec(&interp, None)?;
@@ -645,7 +656,7 @@ fn load_interp(l4: u64, main: &mut Elf, path: &str, random: bool) -> Result<(), 
         return Err(SysError::BadExec);
     }
     let base = INTERP_BASE + if random { crate::security::random_pages(8192) } else { 0 };
-    let loaded = load_elf(l4, &data, &interp, base)?;
+    let loaded = load_elf(l4, &data, &interp, base, room)?;
     if loaded.interp.is_some() {
         return Err(SysError::BadExec);
     }
@@ -694,7 +705,7 @@ const AT_EXECFN: u64 = 31;
 /// C 프로그램의 _start는 rsp에서 argc를 읽고, 그 위의 배열들을 따라가요.
 /// 우리 OS 프로그램(ulib)은 10단계까지처럼 rdi = 인자 한 줄의 주소, rsi = 길이를 받아요.
 /// 둘 다 같은 스택을 받아서, 커널은 어느 쪽 프로그램인지 구별할 필요가 없어요.
-fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::Cred, aslr: bool) -> Result<(u64, u64, usize, Vec<u8>), SysError> {
+fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::Cred, aslr: bool, room: &mut Room) -> Result<(u64, u64, usize, Vec<u8>), SysError> {
     let total: usize = args.argv.iter().chain(args.envp.iter()).map(|a| a.len() + 1 + 8).sum::<usize>() + args.line.len() + path.len();
     if total > MAX_ARG_BYTES || args.argv.is_empty() {
         return Err(SysError::TooBig);
@@ -758,8 +769,7 @@ fn setup_stack(l4: u64, args: &Args, path: &str, elf: &Elf, cred: &crate::vfs::C
     let mut page = first_page;
     let mut pages = 0;
     while page < USER_STACK_TOP {
-        let frame = program_page()?;
-        memory::map(l4, page, frame, USER | WRITABLE | NO_EXECUTE).map_err(|_| SysError::NoMemory)?;
+        program_page(l4, page, USER | WRITABLE | NO_EXECUTE, room)?;
         pages += 1;
         page += PAGE_SIZE;
     }

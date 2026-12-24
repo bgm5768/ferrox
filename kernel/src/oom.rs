@@ -10,6 +10,7 @@
 //!   4. 프레임을 기다리던 쪽은 잠깐 자고 다시 해 봐요. 끝낸 프로세스의 메모리는 스케줄러가 치울 때 돌아와요.
 //! 고른 게 자기 자신이면 그 자리에서 SIGKILL로 끝나요(셸에는 `Killed`, 137).
 //! 끝내는 중인 프로세스가 있으면 새로 고르지 않고 끝나기를 기다려요(한꺼번에 여럿을 끝내지 않게요).
+//! 새 프로그램을 켜거나 파일을 mmap할 때도 같아요(Room). 전에는 바로 ENOMEM이라, 큰 프로그램 옆의 `ls`가 "Out of memory"로 안 켜졌어요.
 
 use crate::scheduler;
 use alloc::string::String;
@@ -85,29 +86,31 @@ fn pick(list: &[Candidate]) -> Option<u64> {
     list.iter().filter(|c| c.adj > -1000 && !c.dying).max_by_key(|c| (points(c, total), c.tgid)).map(|c| c.tgid)
 }
 
-/// 프레임이 모자라서 부르는 곳이에요. 돌아오면 다시 해 보세요. 지금 프로세스를 끝내기로 했으면 돌아오지 않아요.
-/// tries: 이번 폴트에서 몇 번째로 부르는지(0부터)
-pub fn out_of_memory(tries: u32) {
-    // (45단계 점검) 아무도 안 붙인 파일 페이지가 있으면 그것부터 돌려받아요. 그걸로 되면 아무도 끝내지 않아요.
-    if tries < GIVE_UP && crate::shm::reclaim(512) > 0 {
-        return;
-    }
+/// choose의 답
+enum Step {
+    /// 메모리가 돌아오는 중이거나 조금 돌아왔어요(기다릴 만큼 기다렸어요). 다시 해 보세요.
+    Again,
+    /// 메모리가 모자라지 않은데도 자꾸 실패해요.
+    Enough,
+    /// 지금 프로세스가 이미 끝나는 중이에요.
+    Dying,
+    /// 이 프로세스를 끝낼 차례예요. 0이면 고를 것이 없어요. PICKING을 쥔 채예요(kill 앞에 놓아요).
+    Pick(u64, alloc::vec::Vec<Candidate>),
+}
+
+/// 기다려야 하는지, 끝낼 것을 골라야 하는지 정해요.
+fn choose(tries: u32) -> Step {
     let me = scheduler::current_tgid();
-    if tries >= GIVE_UP {
-        kill(me, &candidates(), "gave up waiting");
-    }
     // (45단계 점검) 한 번에 한 CPU만 골라요. 둘이 함께 고르면, 하나가 방금 끝내라고 한 것을 빼고 엉뚱한 것을 하나 더 끝내요.
     if PICKING.swap(true, Ordering::Acquire) {
         scheduler::sleep(1);
-        return;
+        return Step::Again;
     }
     let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
     let list = candidates();
-    // 이미 끝내라는 말을 들은 프로세스가 더 달라고 했으면 기다리지 말고 지금 끝나요.
     if list.iter().any(|c| c.dying && c.tgid == me) {
         PICKING.store(false, Ordering::Release);
-        drop(list);
-        scheduler::exit_current(scheduler::with_current(|t| t.exiting).unwrap_or(-(scheduler::SIGKILL as i64)));
+        return Step::Dying;
     }
     // 끝내는 중인 프로세스(내가 보낸 SIGKILL이든 다른 이유든)가 있으면 그게 끝나기를 기다려요.
     let v = VICTIM.load(Ordering::Relaxed);
@@ -120,12 +123,12 @@ pub fn out_of_memory(tries: u32) {
         if waiting || tries > 0 {
             scheduler::sleep(1);
         }
-        return;
+        return if waiting { Step::Again } else { Step::Enough };
     }
     // (50단계) 프로세스를 끝내기 전에 되돌리기 기록부터 놓아요.
     if crate::undo::reclaim(None) {
         PICKING.store(false, Ordering::Release);
-        return;
+        return Step::Again;
     }
     // (53단계) list를 만든 뒤 이 CPU가 오래 멈춰 있었으면(가상 CPU는 그럴 수 있어요) 그 사이에 메모리를 다 쓴 프로세스가
     // list에 없을 수 있어요. 그러면 엉뚱한 셸을 끝내요. 지금 다시 골라도 같은 프로세스일 때만 끝내요.
@@ -134,14 +137,91 @@ pub fn out_of_memory(tries: u32) {
     if pick(&list) != victim || list.iter().any(|c| c.dying) || crate::memory::free_frames() >= NEED {
         PICKING.store(false, Ordering::Release);
         scheduler::sleep(1);
+        return Step::Again;
+    }
+    Step::Pick(victim.unwrap_or(0), list)
+}
+
+/// 고른 것을 적고, 다음 사람이 고를 수 있게 놓고, 끝내요.
+fn finish(victim: u64, list: &[Candidate]) {
+    VICTIM.store(victim, Ordering::Relaxed);
+    VICTIM_AT.store(crate::interrupts::TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
+    PICKING.store(false, Ordering::Release);
+    kill(victim, list, "");
+    scheduler::sleep(1);
+}
+
+/// 프레임이 모자라서 부르는 곳이에요. 돌아오면 다시 해 보세요. 지금 프로세스를 끝내기로 했으면 돌아오지 않아요.
+/// tries: 이번 폴트에서 몇 번째로 부르는지(0부터)
+pub fn out_of_memory(tries: u32) {
+    // (45단계 점검) 아무도 안 붙인 파일 페이지가 있으면 그것부터 돌려받아요. 그걸로 되면 아무도 끝내지 않아요.
+    if tries < GIVE_UP && crate::shm::reclaim(512) > 0 {
         return;
     }
-    let victim = victim.unwrap_or(me);
-    VICTIM.store(victim, Ordering::Relaxed);
-    VICTIM_AT.store(now, Ordering::Relaxed);
-    PICKING.store(false, Ordering::Release);
-    kill(victim, &list, "");
-    scheduler::sleep(1);
+    let me = scheduler::current_tgid();
+    if tries >= GIVE_UP {
+        kill(me, &candidates(), "gave up waiting");
+    }
+    match choose(tries) {
+        Step::Again | Step::Enough => {}
+        // 이미 끝내라는 말을 들은 프로세스가 더 달라고 했으면 기다리지 말고 지금 끝나요.
+        Step::Dying => scheduler::exit_current(scheduler::with_current(|t| t.exiting).unwrap_or(-(scheduler::SIGKILL as i64))),
+        Step::Pick(victim, list) => finish(if victim == 0 { me } else { victim }, &list),
+    }
+}
+
+/// 커널이 프로그램이나 파일을 메모리에 올리는 동안(exec, 파일 mmap) 프레임이 모자랄 때 써요.
+/// 부르는 쪽은 새 주소 공간 같은 것을 손에 들고 있어서 여기서 끝나면 안 돼요. 그래서 out_of_memory와 달리 지금 프로세스는 끝내지 않고,
+/// 더 해 봐도 소용없으면 false를 줘요(그러면 치우고 ENOMEM을 돌려주세요).
+pub struct Room {
+    /// 노는 파일 페이지를 돌려받은 횟수, 끝나는 프로세스를 기다린 횟수, 메모리가 있는데도 실패한 횟수
+    reclaimed: u32,
+    tries: u32,
+    odd: u32,
+    /// 이 일에 모두 드는 페이지 수. 이보다 작은 프로세스는 끝내지 않아요(큰 프로그램을 켜려고 작은 것을 줄줄이 끝내지 않게요).
+    need: usize,
+}
+
+impl Room {
+    pub fn new(need: usize) -> Room {
+        Room { reclaimed: 0, tries: 0, odd: 0, need }
+    }
+
+    /// 이 일을 하면서 한 번이라도 모자랐나요? 그러면 조금씩 나눠 해요.
+    pub fn tight(&self) -> bool {
+        self.reclaimed + self.tries + self.odd > 0
+    }
+
+    /// 프레임을 못 받았어요. true면 다시 해 보세요.
+    pub fn more(&mut self) -> bool {
+        if self.reclaimed < 1000 && crate::shm::reclaim(256) > 0 {
+            self.reclaimed += 1;
+            return true;
+        }
+        self.tries += 1;
+        // 5초까지만 기다려요.
+        if self.tries > 500 {
+            return false;
+        }
+        match choose(self.tries) {
+            Step::Again => true,
+            // 메모리가 있는데도 1초 동안 실패하면 다른 까닭이에요.
+            Step::Enough => {
+                self.odd += 1;
+                self.odd <= 100
+            }
+            Step::Dying => false,
+            Step::Pick(victim, list) => {
+                let big = list.iter().any(|c| c.tgid == victim && c.pages > self.need);
+                if !big || victim == scheduler::current_tgid() {
+                    PICKING.store(false, Ordering::Release);
+                    return false;
+                }
+                finish(victim, &list);
+                true
+            }
+        }
+    }
 }
 
 /// victim에게 SIGKILL을 보내고 기록해요. victim이 지금 프로세스면 돌아오지 않아요.

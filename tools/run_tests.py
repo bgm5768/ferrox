@@ -3198,12 +3198,19 @@ wait; flock -n /tmp/l43 echo free43; rm -f /tmp/l43
 def stage45_oom_main(m, check):
     """(45단계 점검) 끝낸 프로세스의 메모리가 돌아오는 중에 또 모자라도, 기다렸다가 쓰고 다른 프로세스는 안 끝내요. 전체판에서만."""
     # 메모리를 다 쓰는 python3 둘을 차례로 끝내는 동안, 옆에서 셸이 쉬지 않고 작은 프로그램을 띄워요.
-    m.run("oom45() { T=$(awk '/^MemTotal/{print $2}' /proc/meminfo); (while :; do ls /bin > /dev/null 2>&1; done) 2>/dev/null & P=$!; for i in 1 2; do "
+    m.run("oom45() { T=$(awk '/^MemTotal/{print $2}' /proc/meminfo); rm -f /tmp/e45; (while :; do ls /bin > /dev/null 2>> /tmp/e45; done) 2>/dev/null & P=$!; for i in 1 2; do "
           "python3 -c \"b=bytearray(($T+65536)*1024)\" 2>/dev/null; echo rc$?; done; "
           "kill $P; wait $P; dmesg | grep 'Out of memory' | grep -v python3; echo end45; } 2>/dev/null")
     out = m.run("oom45", 240) or ""
     check("OOM (45): only the program that asks for too much is killed, also while its memory is still being given back",
           out.count("rc137") == 2 and "Out of memory" not in out and "end45" in out, out)
+    # 메모리를 조금씩 끝까지 쓰는 프로그램 옆에서도 작은 프로그램은 켜져야 해요(전에는 exec가 바로 ENOMEM이었어요).
+    m.run("full45() { rm -f /tmp/s45 /tmp/e45; for w in 1 2 3; do (while [ ! -e /tmp/s45 ]; do ls -l /etc | wc -l > /dev/null; done) 2>> /tmp/e45 & done; "
+          "P=$(printf 'b=[]\\nwhile 1: b.append(bytearray(1<<18))'); for i in 1 2 3; do python3 -c \"$P\" 2>/dev/null; echo rc$?; done; "
+          "touch /tmp/s45; wait; echo failed=$(grep -c . /tmp/e45); head -3 /tmp/e45; rm -f /tmp/s45 /tmp/e45; echo end45b; } 2>/dev/null")
+    out = m.run("full45", 240) or ""
+    check("OOM (45): small programs still start while another one eats all the memory",
+          out.count("rc137") == 3 and "failed=0" in out and "end45b" in out, out)
 
 
 def stage45_user_main(m, check):

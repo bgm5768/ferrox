@@ -2018,12 +2018,16 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
             }
         }
         crate::shm::make_room((len / PAGE_SIZE) as usize);
+        let mut room = crate::oom::Room::new((len / PAGE_SIZE) as usize);
         while page < start + len {
             let file_at = offset + (page - start);
             if page_flags == 0 || file_at >= size {
                 break; // (48단계) 여기부터는 붙일 것이 없어요.
             }
             let Some(frame) = memory::alloc_zeroed_frame() else {
+                if room.more() {
+                    continue;
+                }
                 return unmap_failed(start, len, added);
             };
             let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
@@ -2038,6 +2042,9 @@ fn mmap_file_as(addr: u64, len: u64, prot: u64, flags: u64, file: Option<vfs::Fi
             };
             if read.is_err() || memory::map(l4, page, frame, page_flags).is_err() {
                 memory::free_frame(frame);
+                if read.is_ok() && room.more() {
+                    continue;
+                }
                 let _ = unmap_failed(start, len, added);
                 return Err(read.err().unwrap_or(SysError::NoMemory));
             }
@@ -2063,18 +2070,24 @@ fn map_file_pages(l4: u64, start: u64, len: u64, ino: usize, offset: u64, size: 
     crate::shm::make_room(total);
     let mut frames = Vec::with_capacity(64);
     let mut added = 0usize;
-    while added < total {
-        let got_all = crate::shm::file_pages(ino, offset / PAGE_SIZE + added as u64, total - added, shared, &mut frames);
+    let mut room = crate::oom::Room::new(total);
+    'pages: while added < total {
+        // 모자랄 때는 조금씩 붙여요. 한 번에 다 가져가면 페이지 테이블에 쓸 프레임이 안 남아요.
+        let n = (total - added).min(if room.tight() { 8 } else { usize::MAX });
+        let got_all = crate::shm::file_pages(ino, offset / PAGE_SIZE + added as u64, n, shared, &mut frames);
         for (i, &frame) in frames.iter().enumerate() {
             if memory::map(l4, start + added as u64 * PAGE_SIZE, frame, flags).is_err() {
                 for &f in &frames[i..] {
                     memory::release_frame(f);
                 }
+                if room.more() {
+                    continue 'pages;
+                }
                 return unmap_failed(start, len, added);
             }
             added += 1;
         }
-        if !got_all {
+        if !got_all && !room.more() {
             return unmap_failed(start, len, added);
         }
     }
