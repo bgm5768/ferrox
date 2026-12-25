@@ -2435,7 +2435,11 @@ pub(crate) fn sys_kill(pid: i64, sig: u64) -> SysResult {
     }
     let target = match pid {
         0 => -(scheduler::with_current(|t| t.pgid) as i64),
-        -1 => return Err(SysError::Perm),
+        // 보낼 수 있는 프로세스 모두에게(나와 init 자리인 svd는 빼요). 봉한 기록 안에서는 밖의 것까지 건드리니 안 돼요.
+        -1 => {
+            crate::undo::deny_sealed("kill -1")?;
+            -1
+        }
         p => p,
     };
     if target == 1 && !crate::procfs::user_pid_exists(1) {

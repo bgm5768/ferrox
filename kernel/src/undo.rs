@@ -1890,6 +1890,9 @@ pub fn signal_note(target: i64, sig: u64) -> Option<String> {
     if sig == 0 {
         return None;
     }
+    if target == -1 {
+        return Some(format!("signal {} to every process", sig));
+    }
     let mine = bind(&mut hold(), &me);
     let mut found = None;
     scheduler::with_each(|t| {

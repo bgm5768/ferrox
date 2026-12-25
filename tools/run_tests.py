@@ -1117,6 +1117,12 @@ def stage20_tests(m, check):
     m.screenshot("21-login")
     out = m.run("echo $0 $BASH_VERSION; id -un; pwd") or ""
     check("login: root with password ferrox gets a bash login shell in /root", bool(logged) and "-bash 5.3" in out and "\nroot\n/root" in out, out)
+    # 명령 줄에서 셸이 갑자기 죽어도(SIGKILL) 로그인 화면은 처음 설정으로 시작해요. 전에는 글자도 안 보이고 Enter도 안 들었어요.
+    m.run("stty echo")
+    start = len(m.output())
+    m.type("(sleep 2; kill -9 $$) &\n")
+    again = m.login("root", "ferrox", start, 30)
+    check("login: the login screen works after the shell was killed at its prompt", bool(again) and "login: root" in m.output()[start:], m.output()[start:])
     start = len(m.output())
     m.type("exec /bin/sh -l\n")
     m.wait_for(PROMPT, start + 10, 20)
@@ -3218,6 +3224,33 @@ def stage45_oom_main(m, check):
           out.count("rc137") == 3 and "failed=0" in out and "end45b" in out, out)
 
 
+def lowmem_main(m, check):
+    """메모리가 거의 찼을 때: 자식이 줄줄이 끝나는 셸도 안 죽고(SIGCHLD가 와 있어도 기다려요), 조금 남아 있으면 보통 사용자도 fork할 수 있어요."""
+    # 컴퓨터가 바쁠수록 끝난 자식의 메모리를 다른 자식이 먼저 가져가서, 전에는 셸이 fork를 거절당하거나 10초 뒤에 스스로 끝났어요.
+    m.run("many() { bash -c 'for i in $(seq 90); do python3 -c \"import time; b=bytearray(6<<20); time.sleep(4)\" 2>/dev/null & done; wait; exit 0' 2>/tmp/many; "
+          "echo shell$?; cat /tmp/many; dmesg | grep 'Out of memory' | grep -v python3; dmesg | grep 'gave up'; echo endmany; }")
+    out = m.run("many", 420) or ""
+    check("low memory: a shell whose many python3 children are being killed survives itself",
+          "shell0" in out and "endmany" in out and "Out of memory" not in out and "gave up" not in out, out)
+    m.run("cat > /tmp/hold.py <<E\nimport re, time\nb = []\nwhile int(re.search('MemFree: *([0-9]+)', open('/proc/meminfo').read()).group(1)) > 12500: b.append(bytearray(1 << 18))\n"
+          "open('/tmp/held', 'w').close(); time.sleep(300)\nE")
+    out = m.run("python3 /tmp/hold.py & h=$!; while [ ! -e /tmp/held ]; do sleep 1; done; su user -c 'ls -d /etc; echo u$?'; ls -d /usr; echo r$?; "
+                "kill -0 $h && echo held; kill $h; wait $h; rm -f /tmp/held /tmp/hold.py; echo endhold", 120) or ""
+    check("low memory: with about 12 MB left beside a big program, a normal user and root can still start programs and nothing is killed",
+          "u0" in out and "r0" in out and "held" in out and "endhold" in out, out)
+    # 보통 사용자의 포크 폭탄: 프로세스 수 한도(512)보다 메모리가 먼저 바닥나게, 끝나지 않는(oom_score_adj -1000) 큰 프로그램으로 100 MB만 남겨요.
+    # 커널도 root의 셸과 서비스도 멀쩡해야 하고, 명령이 켜져야 하고, 그 사용자의 kill -1 한 번으로 모두 정리돼야 해요.
+    m.run("cat > /tmp/hold.py <<E\nimport re, time\nopen('/proc/self/oom_score_adj', 'w').write('-1000')\nb = []\n"
+          "while int(re.search('MemFree: *([0-9]+)', open('/proc/meminfo').read()).group(1)) > 100000: b.append(bytearray(1 << 20))\nopen('/tmp/held', 'w').close(); time.sleep(300)\nE")
+    m.run("bomb() { python3 /tmp/hold.py & h=$!; while [ ! -e /tmp/held ]; do sleep 1; done; s=$(pidof svd); "
+          "su user -c 'f() { f|f& }; f' >/dev/null 2>&1 & for i in 1 2 3; do sleep 3; timeout 20 ls -d /usr; echo b$?; done; "
+          "for i in $(seq 20); do su user -c 'kill -9 -1'; sleep 1; ps -o user | grep -q '^user' || { echo cleaned; break; }; done; "
+          "[ \"$s\" = \"$(pidof svd)\" ] && echo svdsame; kill -0 $h && echo held; kill $h; wait $h; rm -f /tmp/held /tmp/hold.py; echo endbomb; } 2>/dev/null")
+    out = m.run("bomb", 200) or ""
+    check("low memory: a normal user's fork bomb leaves the kernel, root's shell and the services alone, and root cleans it up",
+          out.count("b0") == 3 and "cleaned" in out and "svdsame" in out and "held" in out and "endbomb" in out, out)
+
+
 def stage45_user_main(m, check):
     """(45단계) 사용자처럼 써 보다가 찾은 커널 멈춤 둘과, 구역이 아주 많은 프로그램."""
     out = m.run("tail /dev/zero; echo rc=$?; python3 -c 'print(6*7)'; echo end45", timeout=180) or ""
@@ -4080,6 +4113,7 @@ def main():
         stage45_share_main(m, check)
         stage45_plant_main(m, check)
         stage45_oom_main(m, check)
+        lowmem_main(m, check)
         stage45_user_main(m, check)
         stage54_main(m, check)
 

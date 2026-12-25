@@ -834,16 +834,15 @@ fn nproc_room() -> Result<(), SysError> {
         return Err(SysError::Again);
     }
     // (46단계) 프로세스 수백 개가 메모리를 다 쓰기 전에 거절해요. 커널이 일할 몫과 root가 정리하러 들어올 몫을 남겨요.
+    // 남길 몫은 메모리 크기에 맞춰요(root는 0.4%). 보통 사용자는 프로세스가 많을수록 더 남겨서(8개부터 하나에 128 KB씩, 많아야 8 MB), 몇 개 안 쓰는 사용자는
+    // 메모리가 거의 찼어도 명령을 켤 수 있고 포크 폭탄은 먼저 막혀요. 전에는 언제나 8 MB라서, 48 MB 기계에서는 프로그램 하나만 커도 아무것도 안 켜졌어요.
     let root = uid == 0 || euid == 0;
-    let floor = if root { 256 } else { 2048 };
-    // 막 끝난 프로세스의 메모리는 조금 뒤에 돌아와요. 0.5초까지는 기다려 봐요.
-    let mut waits = pic::TIMER_HZ as u64 / 2;
-    while memory::free_frames() < floor {
-        if waits == 0 || scheduler::signal_pending() {
-            return Err(SysError::NoMemory);
-        }
-        waits -= 1;
-        scheduler::sleep(1);
+    let total = (memory::frame_stats().1 / PAGE_SIZE) as usize;
+    let base = (total / 256).clamp(64, 256);
+    let many = if root { 0 } else { scheduler::processes_of(uid) };
+    let floor = if root { base } else { (base + many.saturating_sub(8) * 32).min(2048) };
+    if !crate::oom::fork_room(floor, many > 64) {
+        return Err(SysError::NoMemory);
     }
     // (46단계) 온 기계의 태스크 자리. 메모리가 모자란 것과 달리 EAGAIN이에요(리눅스의 threads-max와 같아요).
     if !crate::kstack::has_room(root) {
@@ -873,7 +872,7 @@ pub fn fork_setup(regs: &Registers, child_stack: Option<u64>, tls: Option<u64>, 
             Some(x) => break x,
             None => {
                 tries += 1;
-                if tries > 200 {
+                if tries > crate::oom::PATIENCE {
                     return Err(SysError::NoMemory);
                 }
                 crate::oom::out_of_memory(tries);

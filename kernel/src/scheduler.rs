@@ -859,6 +859,12 @@ pub fn with_each(mut f: impl FnMut(&mut Task)) {
     }
 }
 
+/// 태스크 전체를 한 번의 락으로 여러 번 훑어야 할 때 써요(끝난 것도 들어 있어요).
+pub fn with_tasks<R>(f: impl FnOnce(&[Box<Task>]) -> R) -> R {
+    let guard = SCHED.lock();
+    f(&guard.as_ref().unwrap().tasks)
+}
+
 /// 살아 있는 태스크 중 하나라도 f를 만족하나요? (열린 파일 확인 같은 데 써요)
 pub fn any_task(f: impl Fn(&Task) -> bool) -> bool {
     let guard = SCHED.lock();
@@ -1588,9 +1594,14 @@ fn signal_inner(target: i64, sig: u64, code: i32, from_user: bool) -> Result<Sig
     // (13단계) 받는 쪽은 프로세스(스레드 그룹) 단위예요. 스레드 번호로 불러도 그 스레드의 프로세스가 받아요.
     let mut targets: Vec<(u64, String)> = Vec::new();
     let me = if from_user { s.tasks.iter().position(|t| t.id == sender) } else { None };
+    let my_tgid = me.map(|i| s.tasks[i].tgid);
     let mut refused = 0;
     for t in s.tasks.iter().filter(|t| t.state != State::Finished && t.is_user()) {
-        let hit = if target > 0 { t.id == target as u64 } else { t.pgid == target.unsigned_abs() };
+        let hit = match target {
+            -1 => Some(t.tgid) != my_tgid && !(t.parent == KERNEL && t.name == "svd" && t.cred.uid == 0),
+            1.. => t.id == target as u64,
+            _ => t.pgid == target.unsigned_abs(),
+        };
         if hit && !targets.iter().any(|(g, _)| *g == t.tgid) {
             if let Some(i) = me {
                 if !may_signal_task(&s.tasks[i], t, sig) {
@@ -1826,6 +1837,15 @@ pub fn preempt_idle() {
 pub fn sleep(ticks: u64) {
     let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
     block_current(State::Sleeping { until: now + ticks });
+}
+
+/// 다음 틱까지 쉬어요. sleep과 달리 시그널이 와 있어도 쉬고, 끝나라는 시그널만 바로 깨워요. 메모리가 돌아오기를 기다리는 곳(oom.rs)에서 써요:
+/// sleep은 SIGCHLD가 와 있으면 바로 돌아와서, 10초를 기다린다던 것이 1초 만에 끝나고 애먼 셸이 죽었어요.
+pub fn nap() {
+    let until = crate::interrupts::TICKS.load(Ordering::Relaxed) + 1;
+    while crate::interrupts::TICKS.load(Ordering::Relaxed) < until && with_current(|t| t.exiting.is_none()) {
+        block_current(State::WaitingForAudit { until });
+    }
 }
 
 /// 키보드 입력을 기다려요. ready()가 이미 참이면 바로 돌아와요.
