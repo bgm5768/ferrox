@@ -14,7 +14,7 @@
   <img alt="Rust で記述" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI と BIOS で起動" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="自動テスト 845 件" src="https://img.shields.io/badge/tests-845%20automated-2ea44f">
+  <img alt="自動テスト 860 件" src="https://img.shields.io/badge/tests-860%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="状態: 実験的" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
@@ -46,7 +46,7 @@ $ cargo run          # OS をビルドして QEMU で 4 CPU 起動
 | ⚡ **マルチコア向け設計** | CPU ごとの実行キューとワークスティーリング、TCP 接続ごとのロック、CPU ごとに受信キューと MSI-X 割り込みを割り当てる virtio-net。組み込みのロック順序チェッカーは負荷の下でも違反 0 件です。 |
 | ↩️ **直前のコマンドを取り消せる** | コマンドごとのファイル変更をカーネルが記録します。`undo` で消したフォルダーや上書きしたファイルが戻り、`undo redo` でやり直せます（段階 50）。 |
 | 🔑 **秘密鍵は VM の外に** | VM にあるのは代わりのトークンだけです。本物の API キーは手元の PC のプロキシが、許可したリクエストにだけ入れます（段階 52）。 |
-| ✅ **段階ごとに自動テスト** | 845 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
+| ✅ **段階ごとに自動テスト** | 860 件の自動テストが OS を実際に起動し、シェルのコマンドやキー入力からパッケージ、ネットワーク、スレッドまで確認します。BIOS・UEFI・PVH、4 CPU と 1 CPU、QEMU microvm のすべてで実行します。 |
 
 ## ひと目で
 
@@ -216,7 +216,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 - **テキスト画面のみです。** グラフィックスとマウスはまだありません。ハングルなどは画面に表示されますが（段階 37）、キーボードで入力するための入力メソッドはまだありません。
 - **動的リンクは musl のものだけです。** glibc でビルドしたプログラム (多くの Linux ディストリビューション) と IPv6 はまだです。
 - **一部はまだ BusyBox です。** bash、nano、man、sudo、git、Python、GNU coreutils (`ls`、`cp`、`sort` …) は本物ですが、`grep`、`sed`、`awk`、`find`、`tar` とシェル `/bin/sh` は BusyBox 版なので、GNU のまれなオプションはないことがあります。
-- **ジャーナルはまだありません。** `/disk` (MyFS v2) はファイル 1 つ 4 GiB まで扱えますが、書き込み中に電源が切れると不整合が残ることがあります。
+- **ジャーナルはまだありません。** `/disk` (MyFS v2) はファイル 1 つ 4 GiB まで扱えますが、電源が突然切れると、同期していない直前 1 秒ほどの書き込みが失われることがあり、名前の変更やフォルダーの変更の途中では半端な状態が残ることがあります。
 - **画面は 1 つ、パスワードは公開されています。** QEMU の画面か SSH でログインします (2 つ目の端末はまだ)。初期パスワードは公開されていて (SSH は 127.0.0.1 にだけ開いています)、HTTPS の証明書は自己署名で、ssh と時計のサービスはまだ root で動きます (Web サービスは段階 38 から `www-data`)。
 - **ページフォールトはまだ巨大カーネルロックの下で処理します。** そのため fork を多用するサーバーは CPU を増やしてもあまり速くなりません。
 - 性能の数字は KVM なしの QEMU で測りました。実機では異なります。
@@ -280,6 +280,7 @@ Ferrox は学びながら作っている趣味のプロジェクトで、まだ 
 | 51 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 署名されたプログラムだけを実行：`off`・`log`・`enforce` を VM 全体または 1 つの作業（`sandbox -S`）に設定。署名のない機械語はどの経路でも実行できない | [段階 51](docs/stages/stage-51.md) |
 | 52 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 秘密鍵はホストに：手元の PC のプロキシが許可したリクエストにだけ本物の API キーを入れ、VM には代わりのトークンだけが見える | [段階 52](docs/stages/stage-52.md) |
 | 53 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | vsock でホストから VM を操作：Python SDK と `ferrox` コマンドでプログラム実行、ファイル転送、取り消し。ネットワークなしでも動く | [段階 53](docs/stages/stage-53.md) |
+| 54 | [`8069cab`](https://github.com/bgm5768/ferrox/tree/8069cabde5d1ef1dcf4b1b4f9c2ed06f149de859) | ディスク書き込みの高速化: `/disk` に書いた内容をメモリにまとめ、約 1 秒後に大きな要求で書き出します。IDE ディスクは DMA を使います。4 MiB の書き込みは 1.3 MB/s から約 22 MB/s になり、大きな書き込み中も他のプログラムが動きます。`fsync` と `O_SYNC` はファイルごとに守られます | [段階 54](docs/stages/stage-54.md) |
 
 さらに読む (韓国語): [ロック設計](docs/LOCKING.md) · [ロードマップ](docs/ROADMAP.md)
 

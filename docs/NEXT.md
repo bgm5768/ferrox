@@ -1,12 +1,14 @@
 # 다음에 할 일 (이어서 시키는 곳)
 
-이 파일만 읽고 다른 컴퓨터(집 PC의 Claude Code 등)에서 이어서 할 수 있게 적었어요. 2026-12-24 기준, main은 53단계까지예요(47·49단계는 아직이에요).
+이 파일만 읽고 다른 컴퓨터(집 PC의 Claude Code 등)에서 이어서 할 수 있게 적었어요. 2026-12-24 기준, 54단계까지 했어요(47·49단계는 아직이에요).
 
 Claude Code에게 이렇게 시키면 돼요:
 
 > `docs/ROADMAP.md`의 "0. 지금 상태"를 읽고 "다시 할 때 이을 순서" 2번부터 해 줘. 단계 관례대로 시험하고 커밋·푸시해.
 
 ## 지금 어디까지 했나
+
+54단계(디스크 쓰기 빠르게)가 끝났어요. 기록과 시험 결과는 [stages/stage-54.md](stages/stage-54.md)에 있어요. 갑자기 꺼지면 무엇을 잃는지도 거기 표로 있어요.
 
 46단계(호환 재기), 48단계(ptrace·seccomp·이름 공간), 50단계(`undo`), 51단계(서명된 프로그램만), 52단계(비밀키는 호스트에), 53단계(호스트 SDK, vsock)가 끝났어요. 기록은 [stages/README.md](stages/README.md)에 있어요. 모두 합친 판의 시험 결과는 [stage-53.md](stages/stage-53.md#시험)에 있어요.
 
@@ -18,7 +20,7 @@ Claude Code에게 이렇게 시키면 돼요:
 
 ## 1. 다음에 할 것
 
-다음은 47단계(Tiny Core 그대로 켜기)예요. 안 고친 것, 막힌 것, 이을 순서는 [ROADMAP.md의 0. 지금 상태](ROADMAP.md#0-지금-상태-2026-12-24)에 모아 두었어요. 단계 번호는 그 문서의 E 묶음 표(42~49)와 C·D 묶음(50~55)을 따라요.
+다음은 55단계(저널: 쓰다가 꺼져도 `/disk`가 안 어긋나게, 되돌리기 기록도 디스크에 남게)예요. 그다음은 56 CPU 여러 개에서 빠르게, 57 스왑, 그 뒤에 에이전트용 기능이에요. 안 고친 것, 막힌 것, 이을 순서는 [ROADMAP.md의 0. 지금 상태](ROADMAP.md#0-지금-상태-2026-12-24)에 모아 두었어요. 단계 번호는 그 문서의 E 묶음 표(42~49)와 그 아래 줄(50~57)을 따라요.
 
 ## 빌드와 시험
 
@@ -27,7 +29,7 @@ Claude Code에게 이렇게 시키면 돼요:
 - 배포 파일: `python3 tools/mkdist.py`(release 빌드, xz -9e라 전체판은 처음에 수십 초 걸려요). xz 디코더 호스트 시험: `python3 tools/test_xz.py`.
 - 켜기: `cargo run -- bios`, `MYOS_PROFILE=core cargo run -- bios`, `cargo run -- microvm`. root 비밀번호 ferrox, user는 user.
 - 핵심판 패키지 손으로 써 보기: `python3 tools/pkgtool.py keygen me` → `cargo build` → `python3 tools/pkgtool.py ports` → `python3 tools/pkgtool.py serve repo-ports` → 다른 터미널에서 `MYOS_PROFILE=core cargo run -- bios`, 안에서 `pkg update; pkg install python`.
-- 시험: `python3 tools/run_tests.py bios|uefi|pvh`(전체, 한 번에 약 50분, `MYOS_SMP=1`로 CPU 하나), `python3 tools/run_tests.py core bios|uefi|pvh`(핵심판, 약 5분). 그 밖에 `tools/stage50_tests.py`(되돌리기), `tools/vsock_tests.py --image test`, `tools/hostctl_test.py`, `tools/test_secret_proxy.py`, `sdk/python/tests`. 한 번에 하나씩만 돌려요(5581, 5582 등 포트를 같이 써요). 시험 중에 다른 cargo 빌드를 돌리면 잠금 때문에 시험이 기다리다 실패할 수 있어요.
+- 시험: `python3 tools/run_tests.py bios|uefi|pvh`(전체, 한 번에 약 50분, `MYOS_SMP=1`로 CPU 하나), `python3 tools/run_tests.py core bios|uefi|pvh`(핵심판, 약 5분). 그 밖에 `tools/stage50_tests.py`(되돌리기), `tools/vsock_tests.py --image test`, `tools/hostctl_test.py`, `tools/test_secret_proxy.py`, `sdk/python/tests`. 파일 시스템 퍼징은 `tools/fs-host-test`에서 `cargo +stable run --release -- disk|crash|wbcrash|wberror SEED ROUNDS OPS`, `-- wbbad`, `-- ram`, `-- shm`, `-- bigdir`. 한 번에 하나씩만 돌려요(5581, 5582 등 포트를 같이 써요). 시험 중에 다른 cargo 빌드를 돌리면 잠금 때문에 시험이 기다리다 실패할 수 있어요.
 - 알려진 흔들림: 시계 맞추기·부팅 시간·`pigz`와 `csched`의 빨라짐(KVM 없는 컴퓨터에서 다른 일을 함께 시킬 때). 전체 시험은 다른 무거운 일 없이 돌려요.
 
 ## 작업 노트
