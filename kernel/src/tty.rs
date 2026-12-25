@@ -77,7 +77,7 @@ pub struct Termios {
 }
 
 impl Termios {
-    const fn default() -> Termios {
+    pub const fn default() -> Termios {
         let mut cc = [0u8; NCCS];
         cc[VINTR] = 3; // Ctrl+C
         cc[VQUIT] = 0x1c; // Ctrl+\

@@ -560,6 +560,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 scheduler::set_foreground(pid);
                 let code = scheduler::wait(pid).unwrap_or(0);
                 scheduler::set_foreground(0);
+                // 셸이 명령 줄에서 죽었으면 터미널이 글자를 되비치지 않는 상태로 남아 있어요. 로그인 화면은 언제나 처음 설정으로 시작해요.
+                tty::CONSOLE.set_termios_raw(tty::Termios::default(), false);
                 WRITER.lock().set_color(Color::Yellow, Color::Black);
                 if path != "/bin/login" {
                     println!("[kernel] shell exited (code {}), starting a new one", code);
