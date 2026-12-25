@@ -1,4 +1,4 @@
-.TH UNDO 1 2026-12-22 "Ferrox 50" "Ferrox Manual"
+.TH UNDO 1 2026-12-25 "Ferrox 55" "Ferrox Manual"
 .SH NAME
 undo \- take back what a command did to files
 .SH SYNOPSIS
@@ -105,8 +105,10 @@ which file and which later command.
 .BI "undo to " ID
 undo command
 .I ID
-and everything after it, newest first. It stops at the first one that
-cannot be undone.
+and everything after it, newest first: the commands of this shell and your
+commands of shells that have ended. Commands of other shells that are still
+open are left alone and named. It stops at the first one that cannot be
+undone.
 .TP
 .BI "undo redo \fR[\fB\-s\fR] [" ID ]
 undo the undo.
@@ -115,10 +117,12 @@ undo the undo.
 the commands that changed something, oldest first. The state is
 .BR running ,
 .BR done ,
-.B undone
-or
+.BR undone ,
 .B lost
-(the old data was not kept). A * after the number means something changed
+(the old data was not kept) or
+.B cut off
+(the power went off while it ran, or within a second after). A command that
+was cut off can be undone like any other. A * after the number means something changed
 the same files later.
 .B \-j
 prints the kernel's JSON lines (/proc/undo) as they are.
@@ -242,6 +246,10 @@ lists such things as \(dqnot undoable\(dq. The same goes for a changed clock or
 host name, and for a message to a service: what crond, svc or another
 program outside the command does later is not part of it.
 .PP
+At most 512 commands are kept; then the oldest goes. The limits set with
+.B undo limit
+last until the next reboot.
+.PP
 One command that alone needs more than 7/8 of the limit is not kept. The
 kernel says so on the terminal, and older history stays.
 .PP
@@ -260,8 +268,22 @@ is not a login shell and is not recorded; use
 .B undo run
 there.
 .PP
-The history is in the kernel's memory: it is gone after a reboot. The files
-themselves are safe on a disk.
+The history of files on a disk is kept on that disk. After a reboot, or after
+the power went out,
+.B undo list
+still shows those commands, with a line at each place where the computer was
+restarted. They belong to shells that are gone, so give the number:
+.BR "undo ID" ,
+.B undo to ID
+and
+.BR "undo redo ID" .
+Files in memory (/ and /tmp when the root file system is the RAM disk) are
+gone after a reboot, and their history with them. A command that changed both
+keeps the part on the disk.
+.PP
+If an older Ferrox (before stage 55) writes to the disk in between, the history
+of that disk is dropped; the files stay. A disk with no room left for the
+history keeps it in memory only.
 .PP
 The shell adds typed lines to its own history file ($HISTFILE). That would make
 every line a command that changed a file, so a login shell that records asks the

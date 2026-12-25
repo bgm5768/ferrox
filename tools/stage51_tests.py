@@ -102,7 +102,14 @@ def machine(tag, append, extra=(), **env):
                     break
                 time.sleep(0.1)
             self.mon = socket.socket(socket.AF_UNIX)
-            self.mon.connect(self.mon_path)
+            for left in range(50, -1, -1):
+                try:
+                    self.mon.connect(self.mon_path)
+                    break
+                except ConnectionRefusedError:  # 소켓 파일은 생겼는데 QEMU가 아직 받을 준비가 안 됐어요(바쁜 컴퓨터).
+                    if not left:
+                        raise
+                    time.sleep(0.1)
             self.mon.settimeout(0.02)
 
         def poweroff(self):

@@ -1,4 +1,4 @@
-.TH FERROX 7 2026-12-24 "Ferrox 54" "Ferrox Manual"
+.TH FERROX 7 2026-12-25 "Ferrox 55" "Ferrox Manual"
 .SH NAME
 ferrox \- a hobby operating system written in Rust
 .SH DESCRIPTION
@@ -398,8 +398,13 @@ or makes it strict. The kernel side is
 .B /proc/undo
 (the history, JSON lines) and
 .BR /proc/undo_status .
-What a command sent over the network cannot be undone, and the history is
-gone after a reboot.
+What a command sent over the network cannot be undone. The history of files on
+a disk is kept on the disk: after a reboot or a power cut,
+.B undo list
+still shows it and
+.B undo ID
+takes a command back. Files in memory are gone after a reboot, with their
+history.
 .SH DISKS AND MOUNTS
 Block devices are named like Linux: virtio disks
 .BR vda ,

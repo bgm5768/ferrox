@@ -156,13 +156,15 @@ impl Fs for Disk {
         self.fs.audit();
         assert_eq!(self.fs.dirty_bytes(), 0);
         let d = self.data.borrow();
-        let r = crate::image::check(&d.bytes);
+        let bytes = crate::image::replay(&d.bytes);
+        let r = crate::image::check(&bytes);
         assert!(r.double.is_empty() && r.freed.is_empty() && r.leaked == 0, "double {:?} freed {:?} leaked {}", r.double, r.freed, r.leaked);
         let s = self.fs.stats().unwrap();
         assert_eq!((s.free_blocks, s.free_inodes), (r.free, r.free_inodes), "counters vs bitmap");
         // 노드에 없는 아이노드는 모두 그림자(링크 0): 그 블록의 합이 held의 합
         let mut shadow = 0;
         for (i, n) in &r.inodes {
+            if crate::image::hidden(n.uid) { continue; }
             match nodes.get(&(*i as u64)) {
                 None => { assert_eq!(n.nlink, 0, "stray inode {i}"); shadow += n.blocks; }
                 Some(m) if !m.is_dir => {
@@ -170,7 +172,7 @@ impl Fs for Disk {
                     assert_eq!(n.size, m.content.size);
                     for (&at, &b) in &n.map {
                         assert!((at as u64) < n.size.div_ceil(B), "block past end in {i}");
-                        assert!(d.bytes[b as usize * 4096..(b as usize + 1) * 4096] == m.content.block(at)[..], "raw content of {i} at {at}");
+                        assert!(bytes[b as usize * 4096..(b as usize + 1) * 4096] == m.content.block(at)[..], "raw content of {i} at {at}");
                     }
                     for (at, c) in &m.content.blocks { assert!(n.map.contains_key(at) || c.iter().all(|&x| x == 0), "lost block {at} of {i}"); }
                 }

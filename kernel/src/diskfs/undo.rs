@@ -2,8 +2,8 @@
 //!
 //! 옛 내용은 "그림자 아이노드"가 들고 있어요: 이름도 링크도 없는 보통 파일(링크 수 0)이고, 파일 안의 같은 자리(블록 번호)에
 //! 옛 블록을 매달아요. 어느 자리를 남겼는지는 메모리의 Saved.kept가 알아요. 남긴 자리인데 그림자에 블록이 없으면 원래
-//! 구멍이었던 거예요(그래서 구멍에 쓸 때는 디스크를 하나도 안 써요). 갑자기 꺼지면 그림자는 링크 수 0인 고아라서 다음 마운트가
-//! 비워 줘요.
+//! 구멍이었던 거예요(그래서 구멍에 쓸 때는 디스크를 하나도 안 써요). (55단계) 되돌리기 쪽지(notes.rs)가 그림자를 붙잡고 있으면 껐다
+//! 켜도 남아요. 아무 쪽지도 안 붙잡은 그림자는 링크 수 0인 고아라서 다음 마운트가 비워 줘요.
 //!
 //! 지키는 약속:
 //!   - 남기지 않은 자리는 지금 파일의 그 자리가 곧 옛 내용이에요(옛 크기까지).
@@ -29,6 +29,10 @@ pub struct Saved {
     shadow: u32,
     /// 옛 내용을 남긴 자리들. 모두 옛 크기 안쪽이에요.
     kept: Ranges,
+    /// (55단계) kept 가운데 그림자의 블록만 보고는 알 수 없는 자리(구멍)가 든 구간들. 디스크의 쪽지에는 이것만 적어요.
+    noted: Ranges,
+    /// 쪽지에 적을 것이 바뀔 때마다 늘어요.
+    rev: u32,
     /// 그림자가 쥔 블록 수(표 블록 포함)
     held: u64,
 }
@@ -42,6 +46,20 @@ impl Saved {
     /// 쥐고 있는 디스크 바이트
     pub fn held(&self) -> u64 {
         self.held * BLOCK_SIZE as u64
+    }
+
+    /// (55단계) 쪽지(notes.rs)를 다시 적어야 하는지 알게: undo_note가 돌려줄 것이 바뀌면 달라져요.
+    pub fn rev(&self) -> u32 {
+        self.rev
+    }
+
+    pub fn shadow(&self) -> u32 {
+        self.shadow
+    }
+
+    fn note(&mut self, lo: usize, hi: usize) {
+        self.noted.insert(lo, hi);
+        self.rev += 1;
     }
 }
 
@@ -85,6 +103,19 @@ impl Ranges {
             hi = hi.max(e);
         }
         self.0.insert(lo, hi);
+    }
+
+    fn remove(&mut self, lo: u32, hi: u32) {
+        let hit: Vec<(u32, u32)> = self.0.range(..hi).rev().take_while(|(_, &e)| e > lo).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in hit {
+            self.0.remove(&s);
+            if s < lo {
+                self.0.insert(s, lo);
+            }
+            if e > hi {
+                self.0.insert(hi, e);
+            }
+        }
     }
 
     /// hi부터 뒤를 버려요.
@@ -162,6 +193,10 @@ impl DiskFs {
     /// 링크 수와 연 사람이 모두 0이 되면 그 자리에서 지워지니, 다시 붙일 거면 먼저 opened()로 잡아 두세요.
     /// 안 잡아 둔 채로 안이 찬 디렉터리를 떼면 안의 파일을 잃어버리니까 NotEmpty로 거절해요.
     pub fn undo_detach(&mut self, dir: u32, name: &str) -> Result<u32, SysError> {
+        self.op(|fs| fs.undo_detach_in(dir, name))
+    }
+
+    fn undo_detach_in(&mut self, dir: u32, name: &str) -> Result<u32, SysError> {
         let (slot, ino) = self.undo_scan(dir, name)?.0.ok_or(SysError::NotFound)?;
         let mut inode = self.live(ino)?;
         let is_dir = inode.is_dir();
@@ -183,6 +218,10 @@ impl DiskFs {
     /// 디렉터리는 이름이 하나뿐이어야 해요: 다른 곳에 붙어 있으면 부른 쪽이 먼저 떼야 해요.
     /// 디렉터리를 늘릴 블록이 모자라면(ENOSPC) 아무것도 안 바뀌어요.
     pub fn undo_attach(&mut self, dir: u32, name: &str, ino: u32) -> Result<(), SysError> {
+        self.op(|fs| fs.undo_attach_in(dir, name, ino))
+    }
+
+    fn undo_attach_in(&mut self, dir: u32, name: &str, ino: u32) -> Result<(), SysError> {
         Self::check_name(name)?;
         let old = self.live(ino)?;
         if ino == ROOT || ino == dir {
@@ -254,12 +293,16 @@ impl DiskFs {
     pub fn undo_begin(&mut self, ino: u32) -> Result<Saved, SysError> {
         let mut n = self.undo_regular(ino)?;
         self.newest(ino, &mut n);
-        Ok(Saved { size: n.size, shadow: 0, kept: Ranges::default(), held: 0 })
+        Ok(Saved { size: n.size, shadow: 0, kept: Ranges::default(), noted: Ranges::default(), rev: 0, held: 0 })
     }
 
     /// [off, off+len)에 쓰기 전에: 덮일 블록 가운데 아직 안 남긴 것을 남겨요. 새로 쥔 바이트를 돌려줘요.
     /// ENOSPC여도 saved는 그대로 쓸 수 있어요(그때까지 남긴 블록은 옳은 내용이에요).
     pub fn undo_save(&mut self, ino: u32, saved: &mut Saved, off: u64, len: u64) -> Result<u64, SysError> {
+        self.op(|fs| fs.undo_save_in(ino, saved, off, len))
+    }
+
+    fn undo_save_in(&mut self, ino: u32, saved: &mut Saved, off: u64, len: u64) -> Result<u64, SysError> {
         let end = off.saturating_add(len).min(saved.size);
         if off >= end || saved.kept.covers((off / BLOCK_SIZE as u64) as usize, blocks(end)) {
             return Ok(0);
@@ -276,6 +319,10 @@ impl DiskFs {
     /// 블록은 복사하지 않고 옮겨요(끝이 블록 가운데면 그 블록 하나만 복사해요). 새로 쥔 바이트를 돌려줘요.
     /// ENOSPC면 파일은 그대로고 saved도 쓸 수 있어요.
     pub fn undo_save_cut(&mut self, ino: u32, saved: &mut Saved, new_len: u64) -> Result<u64, SysError> {
+        self.op(|fs| fs.undo_save_cut_in(ino, saved, new_len))
+    }
+
+    fn undo_save_cut_in(&mut self, ino: u32, saved: &mut Saved, new_len: u64) -> Result<u64, SysError> {
         let end = blocks(saved.size);
         let from = (new_len / BLOCK_SIZE as u64) as usize; // 끝이 걸친 자리
         if new_len >= saved.size || saved.kept.covers(from, end) {
@@ -296,6 +343,7 @@ impl DiskFs {
             let moved = saved.kept.missing(lo, LIMIT);
             self.undo_trade(ino, &mut file, saved, &moved, false)?;
             saved.kept.insert(lo, end);
+            saved.note(lo, end);
         }
         // 파일에 남은 것(남긴 뒤에 새로 쓴 블록들)을 돌려주고 크기를 줄여요.
         self.set_size(ino, new_len)?;
@@ -306,6 +354,10 @@ impl DiskFs {
     /// ENOSPC면 둘 다 그대로예요(입출력 오류는 되돌리지 못해요: 그때는 saved를 버려 주세요).
     /// 권한과 주인은 안 건드려요(mtime, ctime은 지금이 돼요).
     pub fn undo_swap(&mut self, ino: u32, saved: &mut Saved) -> Result<(), SysError> {
+        self.op(|fs| fs.undo_swap_in(ino, saved))
+    }
+
+    fn undo_swap_in(&mut self, ino: u32, saved: &mut Saved) -> Result<(), SysError> {
         if self.ro {
             return Err(SysError::ReadOnly);
         }
@@ -325,11 +377,16 @@ impl DiskFs {
         file.ctime = now;
         if now_end > end || !saved.kept.0.is_empty() {
             self.undo_trade(ino, &mut file, saved, &moved, true)?;
+            // (55단계) 그림자의 블록이 이제 파일의 것이에요. 맞바꾼 일이 확실히 디스크에 가기 전에 그 자리에 덮어쓰면, 꺼졌을 때
+            // 남겨 둔 내용이 망가져요. 그래서 다음 덮어쓰기 앞에서 저널을 적고 flush하게 해요.
+            self.saves_new = true;
         } else {
             self.write_inode(ino, &file)?;
         }
         // 이제 saved는 방금까지의 내용이에요: 바꾼 자리는 모두 그림자에 있어요.
         moved.clip(now_end);
+        saved.noted = moved.clone();
+        saved.rev += 1;
         saved.kept = moved;
         saved.size = now_size;
         Ok(())
@@ -340,7 +397,93 @@ impl DiskFs {
     /// 그 사이 다시 마운트하거나 포맷한 디스크면(연 사람 표에 그림자가 없어요) 같은 번호의 남의 파일을 지우지 않게 그냥 둬요.
     pub fn undo_release(&mut self, saved: Saved) {
         if saved.shadow != 0 && self.opens.remove(&saved.shadow).is_some() {
-            let _ = self.undo_drop(saved.shadow);
+            if self.ro {
+                self.unclaimed.push(saved.shadow); // (55단계) 다시 rw가 되면 sweep이 비워요.
+                return;
+            }
+            let _ = self.op(|fs| fs.undo_drop(saved.shadow));
+        }
+    }
+
+    /// (55단계) 쪽지에 적을 글: 옛 크기와, 그림자의 블록만 보고는 모르는 자리들. 너무 길면 None.
+    pub fn undo_note(&mut self, saved: &Saved) -> Result<Option<Vec<u8>>, SysError> {
+        let mut out = saved.size.to_le_bytes().to_vec();
+        let slim;
+        let list = if saved.noted.0.len() <= 16 {
+            &saved.noted
+        } else {
+            // 그림자에 블록이 있는 자리는 안 적어도 알 수 있어요.
+            let mut left = saved.noted.clone();
+            let mut n = self.undo_shadow_of(saved)?;
+            for (lo, hi) in self.undo_blocks(&mut n)?.0 {
+                left.remove(lo, hi);
+            }
+            slim = left;
+            &slim
+        };
+        for (lo, hi) in &list.0 {
+            out.extend(lo.to_le_bytes());
+            out.extend(hi.to_le_bytes());
+        }
+        Ok(Some(out).filter(|o| o.len() <= notes::NOTE_MAX / 2))
+    }
+
+    fn undo_shadow_of(&mut self, saved: &Saved) -> Result<Inode, SysError> {
+        if saved.shadow == 0 { Ok(Inode::new(S_IFREG, 0, 0)) } else { self.read_inode(saved.shadow) }
+    }
+
+    /// 쪽지에서 되살려요(마운트한 뒤). 그림자를 다시 붙잡아요.
+    pub fn undo_revive(&mut self, shadow: u32, note: &[u8]) -> Result<Saved, SysError> {
+        if note.len() < 8 || note.len() % 8 != 0 {
+            return Err(SysError::Io);
+        }
+        let mut saved = Saved { size: get_u64(note, 0), shadow, kept: Ranges::default(), noted: Ranges::default(), rev: 0, held: 0 };
+        for r in note[8..].chunks_exact(8) {
+            let (lo, hi) = (get_u32(r, 0) as usize, get_u32(r, 4) as usize);
+            if lo >= hi || hi > blocks(saved.size) {
+                return Err(SysError::Io);
+            }
+            saved.noted.insert(lo, hi);
+        }
+        saved.kept = saved.noted.clone();
+        if shadow != 0 {
+            let mut n = self.read_inode(shadow)?;
+            if n.mode != S_IFREG || n.nlink != 0 {
+                return Err(SysError::Io);
+            }
+            saved.held = self.undo_count(&n)?;
+            for (lo, hi) in self.undo_blocks(&mut n)?.0 {
+                saved.kept.insert(lo as usize, hi as usize);
+            }
+            self.opened(shadow);
+        }
+        Ok(saved)
+    }
+
+    /// 블록이 있는 자리들
+    fn undo_blocks(&mut self, n: &mut Inode) -> Result<Ranges, SysError> {
+        let mut out = Ranges::default();
+        for i in (0..DIRECT).filter(|&i| n.direct[i] != 0) {
+            out.insert(i, i + 1);
+        }
+        let mut leaves = vec![(n.indirect, DIRECT)];
+        if n.dindirect != 0 {
+            let top = self.get_block(n.dindirect)?;
+            leaves.extend((0..PTRS).map(|j| (get_u32(&top[..], j * 4), DIRECT + PTRS + j * PTRS)));
+        }
+        for (table, base) in leaves.into_iter().filter(|l| l.0 != 0) {
+            let t = self.get_block(table)?;
+            for i in (0..PTRS).filter(|i| get_u32(&t[..], i * 4) != 0) {
+                out.insert(base + i, base + i + 1);
+            }
+        }
+        Ok(out)
+    }
+
+    /// (55단계) 디스크를 내려요: 그림자를 지우지 않고 놓아요(쪽지가 남아서 다음 마운트 때 다시 잡아요).
+    pub fn undo_leave(&mut self, saved: Saved) {
+        if saved.shadow != 0 {
+            self.leave(saved.shadow);
         }
     }
 
@@ -362,6 +505,7 @@ impl DiskFs {
         n.nlink = 0;
         saved.shadow = self.alloc_inode(&n)?;
         self.opened(saved.shadow);
+        saved.rev += 1;
         Ok(n)
     }
 
@@ -372,7 +516,10 @@ impl DiskFs {
             for i in lo as usize..hi as usize {
                 match self.block_of(file, i, false)? {
                     Some((b, _)) => todo.push((i, b)),
-                    None => saved.kept.insert(i, i + 1),
+                    None => {
+                        saved.kept.insert(i, i + 1);
+                        saved.note(i, i + 1);
+                    }
                 }
                 if todo.len() == COPY_BATCH {
                     self.undo_copy(saved, &todo)?;
@@ -391,6 +538,7 @@ impl DiskFs {
     fn undo_copy(&mut self, saved: &mut Saved, list: &[(usize, u32)]) -> Result<(), SysError> {
         let mut shadow = self.undo_shadow(saved)?;
         let (map, free) = (shadow.map(), self.free_blocks);
+        self.ready(list.len() as u32 + 3)?; // (55단계)
         let new = self.undo_alloc(list.len())?;
         let (linked, mut r) = match self.undo_copy_data(saved.size, list, &new) {
             Ok(()) => self.undo_link(&mut shadow, list, &new),
@@ -421,11 +569,13 @@ impl DiskFs {
             self.disk.write_sectors(new[at] * SECTORS_PER_BLOCK, &buf[at * BLOCK_SIZE..(at + run) * BLOCK_SIZE])?;
             at += run;
         }
+        self.wrote_fresh(new.len()); // (55단계)
+        self.saves_new = true;
         Ok(())
     }
 
     /// 새 블록들을 그림자의 표에 적어요(자리 순서대로). 적은 수를 함께 돌려줘요.
-    fn undo_link(&mut self, shadow: &mut Inode, list: &[(usize, u32)], new: &[u32]) -> (usize, Result<(), SysError>) {
+    pub(super) fn undo_link(&mut self, shadow: &mut Inode, list: &[(usize, u32)], new: &[u32]) -> (usize, Result<(), SysError>) {
         let mut at = 0;
         while at < list.len() {
             if list[at].0 < DIRECT {
@@ -550,6 +700,7 @@ impl DiskFs {
             if !self.undo_moves_any(f, depth, base, moved)? {
                 return Ok(());
             }
+            self.ready(1)?;
             *k = self.alloc_block(true)?;
         }
         if depth == 2 {
@@ -692,7 +843,7 @@ impl DiskFs {
         }
         let (start, end) = (self.sb.data_start, self.sb.total_blocks);
         let hint = self.block_hint.clamp(start, end - 1);
-        let new: Vec<u32> = (hint..end).chain(start..hint).filter(|&b| !self.bit(b)).take(n).collect();
+        let new: Vec<u32> = (hint..end).chain(start..hint).filter(|&b| self.takeable(b)).take(n).collect();
         if new.len() < n {
             return Err(SysError::NoSpace);
         }
@@ -714,11 +865,12 @@ impl DiskFs {
         let ours = |fs: &DiskFs, b: u32| b >= fs.sb.data_start && b < fs.sb.total_blocks && fs.bit(b);
         let good: Vec<u32> = list.iter().copied().filter(|&b| ours(self, b)).collect();
         for &b in &good {
-            self.cache.remove(&b);
+            self.drop_block(b, true);
             self.block_hint = self.block_hint.min(b);
         }
         self.free_blocks += good.len() as u32;
         self.undo_bits(&good, false)?;
+        self.park(&good); // (55단계) 돌려준 일이 확실히 디스크에 간 다음에 다시 써요.
         // 이미 빈 블록이 섞여 있었으면 파일 시스템이 망가진 거예요.
         if good.len() == list.len() { Ok(()) } else { Err(SysError::Io) }
     }

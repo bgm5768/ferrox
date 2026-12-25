@@ -226,12 +226,22 @@ def meminfo(vm):
 def t_leak(vm):
     vm.run(["python3", "-c", FLOOD, "1500", "/tmp/lk"]); [vm.run("echo hi") for i in range(100)]   # 기록 고리(256 KiB)를 먼저 채워요
     a = meminfo(vm); t = time.time()
-    for i in range(200):
-        r = vm.run(["sh", "-c", "cat; exit %d" % (i % 256)], stdin=b"z" * (i * 37 % 9000)) if i % 2 else vm.run(["true"]) if i % 4 else vm.run(["nope"])
-        if i % 2: assert r.code == i % 256 and len(r.out) == i * 37 % 9000, r
-    dt = time.time() - t; b_ = meminfo(vm)
-    for i in range(200): c = Cmd(vm, ["sleep", "7401"]) if i % 2 else Conn(vm.uds, 1000); c.close()
-    wait_until(lambda: not alive(vm, "7401")); c_ = meminfo(vm)
+    def work():
+        for i in range(200):
+            r = vm.run(["sh", "-c", "cat; exit %d" % (i % 256)], stdin=b"z" * (i * 37 % 9000)) if i % 2 else vm.run(["true"]) if i % 4 else vm.run(["nope"])
+            if i % 2: assert r.code == i % 256 and len(r.out) == i * 37 % 9000, r
+    work(); dt = time.time() - t; b_ = meminfo(vm)
+    # 기록을 담는 고리는 256 KiB쯤씩 늘었다 줄어요(54단계도 같아요). 마침 그 꼭대기에서 쟀으면 몇 번 더 해 봐요. 정말 새면 할수록 늘기만 해요.
+    for _ in range(4):
+        if b_[0] - a[0] < 200: break
+        note("heap %d -> %d KiB, once more" % (a[0], b_[0])); work(); b_ = meminfo(vm)
+    def hang_up():
+        for i in range(200): c = Cmd(vm, ["sleep", "7401"]) if i % 2 else Conn(vm.uds, 1000); c.close()
+        wait_until(lambda: not alive(vm, "7401")); return meminfo(vm)
+    c_ = hang_up()
+    for _ in range(4):
+        if c_[0] - b_[0] < 200: break
+        note("heap %d -> %d KiB, once more" % (b_[0], c_[0])); c_ = hang_up()
     note("(heap KiB, frames, tasks): before %s, after 200 commands %s (%.1f s), after 200 hang-ups %s" % (a, b_, dt, c_))
     check("no leak after 200 commands", b_[0] - a[0] < 200 and b_[1] - a[1] < 250 and b_[2] == a[2], (a, b_)); check("no leak after 200 hang-ups", c_[0] - b_[0] < 200 and c_[1] - max(a[1], b_[1]) < 250 and c_[2] == b_[2], (b_, c_))
 

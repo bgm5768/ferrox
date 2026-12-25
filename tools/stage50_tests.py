@@ -17,6 +17,7 @@ Ferrox 안에서 도는 쪽은 tools/stage50_guest.py예요(상황 목록도 거
 
 import functools
 import hashlib
+import json
 import http.server
 import os
 import re
@@ -362,7 +363,7 @@ def inspect(kind, orphans_ok):
         if n["orphans"] and not orphans_ok:
             bad.append("%d orphan inodes left" % n["orphans"])
         wrong += ["%s: %s" % (where, b) for b in bad]
-        text.append("%s: %d inodes, %d blocks used, %d orphans, %d lost blocks" % (where, n["files"], n["used"], n["orphans"], n["lost"]))
+        text.append("%s: %d inodes, %d blocks used, %d orphans, %d lost blocks, %d commands in the history, %d kept files" % (where, n["files"], n["used"], n["orphans"], n["lost"], n["commands"], n["kept"]))
     return wrong, "; ".join(text)
 
 
@@ -383,42 +384,67 @@ def settled_space(m, path):
     return before
 
 
+def last_id(out, what):
+    """undo list -j에서 이런 명령의 번호(가장 나중 것)"""
+    got = [int(c["cmd"]) for c in map(json.loads, re.findall(r"^{.*}$", out, re.M)) if what in c["what"]]
+    return got[-1] if got else 0
+
+
 def after_reboot(kind, check):
-    """기록을 남긴 채 끄고 켜기: 디스크는 깨끗해야 하고 기록은 비어 있어야 해요."""
-    wrong, text = inspect(kind, orphans_ok=True)
-    check("undo (%s root): after poweroff with history, no block on disk is lost or owned twice" % kind, not wrong, "\n".join(wrong[:12]) + "\n" + text)
+    """기록을 남긴 채 끄고 켜기. (55단계) 디스크의 기록은 남아서 다시 켠 뒤에도 되돌릴 수 있어야 해요. 메모리의 것은 사라져요."""
+    wrong, text = inspect(kind, orphans_ok=False)
+    check("undo (%s root): after poweroff with history, no block on disk is lost or owned twice, and no file without a name is left that the history does not hold" % kind,
+          not wrong and "commands" in text, "\n".join(wrong[:12]) + "\n" + text)
     print("        (%s)" % text)
     m = start(kind, fresh=False)
     try:
         boot = m.output()
-        out = m.run("undo; echo rc=$?; undo list -j | wc -l; cat /disk/h50/keep; ls /disk/h50") or ""
-        check("undo (%s root): after a reboot the disk mounts cleanly, the last state of the files is there and the history is empty" % kind,
-              "not shut down cleanly" not in boot and "nothing to undo" in out and "rc=1" in out and re.search(r"^0$", out, re.M) is not None
-              and re.search(r"^changed$", out, re.M) is not None and "big" not in out.split("changed")[-1], out + boot[-300:])
-        if kind == "ram":
-            check("undo (ram root): poweroff works from the unsealed login shell", power_off(m), m.output()[-400:])
-        else:
-            # 전원이 그냥 나간 것처럼: 붙들린 블록이 있는 채로 QEMU를 꺼요.
-            m.run("seq 100000 > /disk/h50/b2; seq 100000 > /root/b2; sync")
-            m.run("echo x | dd of=/disk/h50/b2 bs=1 seek=5000 conv=notrunc; echo x > /root/b2; rm /disk/h50/keep; sync")
+        out = m.run("cat /disk/h50/keep; ls /disk/h50; undo; echo rc=$?") or ""
+        check("undo (%s root): after a reboot the disk mounts cleanly, the last state of the files is there, and undo in the new shell points at the old commands" % kind,
+              "not shut down cleanly" not in boot and "commands of other shells can be undone" in out and "rc=1" in out
+              and re.search(r"^changed$", out, re.M) is not None and "big" not in out.split("changed")[1], out + boot[-300:])
+        listed = m.run("undo list -j") or ""
+        a, b = last_id(listed, "keep"), last_id(listed, "rm /disk/h50/big")
+        out = m.run("undo %d; undo %d; seq 300000 | cmp - /disk/h50/big && seq 9000 | cmp - /disk/h50/keep && echo same50; undo redo %d; cat /disk/h50/keep; undo %d" % (a, b, a, a), 60) or ""
+        check("undo (%s root): a file deleted and a file overwritten before the reboot come back exactly, redo and undo again work" % kind,
+              a and b and "same50" in out and re.search(r"^changed$", out, re.M) is not None, listed[-1500:] + out)
+        out = m.run("cd /; D=$(awk '$2 == \"/disk\" { print $1 }' /proc/mounts); umount /disk; echo out=$?; ls /disk; mount $D /disk; echo in=$?; undo redo %d; cat /disk/h50/keep; undo %d; "
+                    "seq 9000 | cmp - /disk/h50/keep && echo same50" % (a, a), 60) or ""
+        check("undo (%s root): after a reboot, with old contents in the history, /disk can be unmounted, and the history is there again after mounting it" % kind,
+              "out=0" in out and "in=0" in out and "same50" in out and re.search(r"^changed$", out, re.M) is not None, out)
+        m.run("echo x | dd of=/disk/h50/big bs=1 seek=5000 conv=notrunc")
+        m.run("rm /disk/h50/keep")
+        m.run("sync; sleep 2")
+        m.type("sh -c 'echo 1 > /disk/h50/half; sync; echo ha''lf; sleep 30'\n")
+        m.wait_for("half", len(m.output()), 20)
+        time.sleep(0.5)
+        # 전원이 그냥 나간 것처럼 QEMU를 꺼요.
     finally:
         m.quit()
-    wrong, text = inspect(kind, orphans_ok=kind == "disk")
-    if kind == "ram":
-        check("undo (ram root): the next mount freed what the history had held (no orphans, no lost blocks)", not wrong, "\n".join(wrong[:12]) + "\n" + text)
-        return
-    check("undo (disk root): power lost while history holds old blocks: nothing on disk is lost or owned twice", not wrong, "\n".join(wrong[:12]) + "\n" + text)
+    wrong, text = inspect(kind, orphans_ok=True)
+    check("undo (%s root): power lost while history holds old blocks: nothing on disk is lost or owned twice" % kind, not wrong, "\n".join(wrong[:12]) + "\n" + text)
     m = start(kind, fresh=False)
     try:
-        out = m.run("md5sum < /disk/h50/b2; (seq 100000 | head -c 5000; echo x; seq 100000 | tail -c +5003) | md5sum; cat /root/b2") or ""
+        listed = m.run("undo list -j") or ""
+        states = {c["what"]: (c["state"], c["before_boot"]) for c in map(json.loads, re.findall(r"^{.*}$", listed, re.M))}
+        half = [s for w, s in states.items() if "half" in w]
+        shown = m.run("undo list; ls /disk/h50/half") or ""
+        check("undo (%s root): the command that was running when the power went off is marked as cut off, the ones before it are not" % kind,
+              half == [("cut", True)] and states.get("rm /disk/h50/keep") == ("done", True) and " cut off " in shown and "restarted here" in shown, listed[-1500:] + shown)
+        a = last_id(listed, "dd of=")
+        out = m.run("md5sum < /disk/h50/big; (seq 300000 | head -c 5000; echo x; seq 300000 | tail -c +5003) | md5sum; ls /disk/h50; undo to %d; "
+                    "seq 300000 | cmp - /disk/h50/big && seq 9000 | cmp - /disk/h50/keep && [ ! -e /disk/h50/half ] && echo same50" % a, 60) or ""
         sums = re.findall(r"^([0-9a-f]{32})", out, re.M)
-        off = power_off(m)
-        check("undo (disk root): the disk mounts after the power loss and has the new content", len(sums) == 2 and sums[0] == sums[1]
-              and re.search(r"^x$", out, re.M) is not None and off, out)
+        check("undo (%s root): after the power loss the disk has the new content, and undo to takes back all commands from before it" % kind,
+              len(sums) == 2 and sums[0] == sums[1] and "same50" in out, listed[-1500:] + out)
+        m.run("undo forget all")
+        time.sleep(2)
+        check("undo (%s root): poweroff works from the unsealed login shell" % kind, power_off(m), m.output()[-400:])
     finally:
         m.quit()
     wrong, text = inspect(kind, orphans_ok=False)
-    check("undo (disk root): that mount freed what the history had held (no orphans, no lost blocks)", not wrong, "\n".join(wrong[:12]) + "\n" + text)
+    check("undo (%s root): undo forget all lets go of everything the history had held (no orphans, no lost blocks, nothing kept)" % kind,
+          not wrong and " 0 commands" in text and " 0 kept" in text, "\n".join(wrong[:12]) + "\n" + text)
 
 
 # 기계마다 어디서 어떤 상황을 볼지: ram은 RAM 파일 시스템에서, disk는 디스크 파일 시스템(루트)에서 모두 다.
@@ -471,7 +497,9 @@ def machine_tests(kind, check, seconds=12, seed=None, only=None, fake=False):
                   alive and results.get("last") == "ok", str(results) + out[-600:] + m.output()[-300:])
         m.run("rm -rf /tmp/g50*")
         m.run("mkdir -p /disk/h50; seq 300000 > /disk/h50/big; seq 9000 > /disk/h50/keep; seq 100000 > /root/h50")
-        m.run("rm /disk/h50/big; echo changed > /disk/h50/keep; echo short > /root/h50")
+        m.run("rm /disk/h50/big")
+        m.run("echo changed > /disk/h50/keep")
+        m.run("echo short > /root/h50")
         check("undo (%s root): poweroff with history kept shuts the disk down cleanly" % kind, power_off(m), m.output()[-600:])
     finally:
         m.quit()

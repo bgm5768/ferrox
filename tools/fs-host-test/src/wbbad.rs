@@ -5,6 +5,8 @@ use crate::image;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+thread_local! { static LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+
 fn new(blocks: u32) -> (DiskFs, Rc<RefCell<Data>>) {
     let disk = Disk::ram(blocks);
     let data = disk.data.clone();
@@ -12,7 +14,7 @@ fn new(blocks: u32) -> (DiskFs, Rc<RefCell<Data>>) {
 }
 
 fn mount(d: Disk, ro: bool) -> (DiskFs, MountInfo) {
-    DiskFs::mount(d, ro, false).map_err(|e| e.0).unwrap()
+    DiskFs::mount_with(d, ro, false, LOG.get()).map_err(|e| e.0).unwrap()
 }
 
 /// vfs.rs의 writeback 태스크가 1초마다 하는 일
@@ -27,6 +29,7 @@ fn tick(fs: &mut DiskFs, mut between: impl FnMut(&mut DiskFs)) {
         between(fs);
         fs.audit();
     }
+    let _ = fs.commit();
 }
 
 fn on_disk(data: &Rc<RefCell<Data>>, ino: u32) -> u64 {
@@ -35,13 +38,17 @@ fn on_disk(data: &Rc<RefCell<Data>>, ino: u32) -> u64 {
 
 pub fn run() {
     crate::allocator::AVAIL.set(1 << 30);
-    bad_free_block();
-    bad_own_block();
-    bad_inode_block();
-    busy_writer();
-    allocate_cut();
-    read_only_first();
-    tail_cut();
+    // 저널이 있는 디스크와, 자리가 없어서 저널 없이 쓰는 디스크 둘 다요.
+    for log in [true, false] {
+        LOG.set(log);
+        bad_free_block();
+        bad_own_block();
+        bad_inode_block();
+        busy_writer();
+        allocate_cut();
+        read_only_first();
+        tail_cut();
+    }
     println!("wbbad ok");
 }
 
@@ -100,6 +107,7 @@ fn bad_inode_block() {
     assert!(fs.read(a, 0, &mut back).unwrap() == body.len() && back == body);
     fs.unmount().unwrap();
     assert_eq!(image::check(&data.borrow().bytes).leaked, 0);
+    if LOG.get() { return; } // 저널이 있으면 새는 블록이 없어요.
     // 실패한 채로 지우면: 받아 둔 블록은 다음 마운트가 되찾아요.
     let (mut fs, data) = new(3000);
     let a = fs.create(1, "a", 0o644, 0, 0).unwrap();
@@ -164,7 +172,7 @@ fn read_only_first() {
     let bytes = data.borrow().bytes.clone();
     let leaked = image::check(&bytes).leaked as usize;
     let (mut fs, info) = mount(Disk::from_bytes(bytes), false);
-    assert!(leaked > 0 && info.leaked == leaked);
+    assert!((leaked > 0) != LOG.get() && info.leaked == leaked);
     fs.unmount().unwrap();
 }
 

@@ -53,7 +53,9 @@ from stage51_tests import stage51_main, stage51_tests
 from stage52_tests import stage52_tests
 
 # (19단계) ash의 프롬프트. root는 "root@ferrox:~# ", 다른 사용자는 "$ "예요.
-PROMPT = r"(root@ferrox:[^\n]*# |\n\$ )"
+# (55단계) 방금 끝난 프로그램을 정리했다는 커널 메시지가 프롬프트 한가운데에 끼기도 해요("ro[sched] #61 id 정리...\not@ferrox:~# "). 그래도 프롬프트예요.
+_MID = r"(?:\[(?:sched|proc|pty|tcp)\] [^\n]*\n)*"
+PROMPT = "(" + _MID.join("root@ferrox:") + r"[^\n]*" + _MID + "#" + _MID + r" |\n\$ )"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -366,8 +368,8 @@ def stage11_tests(m, check):
           "Hello from C!" in out and "argc = 4" in out and 'argv[2] = "two words"' in out, out)
 
     out = m.run("cinfo") or ""
-    check("C: uname says Linux (54.0-ferrox), environment comes from /etc/profile and /etc/environment",
-          "uname: Linux 54.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
+    check("C: uname says Linux (55.0-ferrox), environment comes from /etc/profile and /etc/environment",
+          "uname: Linux 55.0-ferrox x86_64" in out and "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/bin" in out and "GREETING=annyeong" in out, out)
     check("C: real-time clock (RTC) and nanosleep",
           "year looks right" in out and "slept about right" in out, out)
     check("C: errno and strerror (ENOENT), unknown system call -> ENOSYS",
@@ -894,7 +896,7 @@ def stage19_tests(m, check):
     # 시스템
     ok("system: uname -a, hostname, whoami, id",
        "uname -a; hostname; whoami; id",
-       ["Linux ferrox 54.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
+       ["Linux ferrox 55.0-ferrox", "x86_64", "\nferrox\nroot\nuid=0(root) gid=0(root)"])
     ok("system: uptime, free, date", "uptime; free; date +%Y", ["load average", "Mem:", "re:\\n20[2-9]\\d"])
     ok("system: ps and pstree start at init (pid 1)", "ps; pstree", ["PID", "re:init.*sh"])
     ok("system: /proc and /dev", "head -n 1 /proc/meminfo; cat /proc/1/comm; ls /dev; head -c 5 /dev/urandom | wc -c; echo x > /dev/null && echo null ok",
@@ -1329,7 +1331,7 @@ def stage21_tests(m, check):
     check("ssh: public key login (no password), the command runs as user in /home/user",
           rc == 0 and "uid=1000(user)" in out and "shell=/bin/bash" in out and "/home/user" in out, out)
     rc, out = ssh_run("root", "id -un; uname -r")
-    check("ssh: root logs in with the same key", rc == 0 and "root\n54.0-ferrox" in out, out)
+    check("ssh: root logs in with the same key", rc == 0 and "root\n55.0-ferrox" in out, out)
     # 명령 하나만 보낼 때(로그인 셸이 아님)도 pkg가 프로그램을 까는 /disk/bin에서 찾아요.
     m.run("mkdir -p /disk/bin; printf '#!/bin/sh\\necho disk-bin-ok\\n' > /disk/bin/t21path; chmod 755 /disk/bin/t21path")
     rc, out = ssh_run("user", "t21path")
@@ -2349,9 +2351,9 @@ print('allowed38', ask('www.allowed.test'), conn())
 def stage38_main(m, check, host_port=None):
     """(38단계) 프로세스별 권한: 정책 파일(읽기·쓰기·실행·접속), 커널이 지키고 뗄 수 없어요. 서비스는 www-data로."""
     out = m.run("ps -o pid,user,args | grep -E '[c]epoll|[h]ttpd|[t]lsd' | while read p u a; do echo $u $a; grep ^name /proc/$p/policy; done; head -2 /etc/motd") or ""
-    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 54",
+    check("policy: web, www and https services run as www-data, each inside its own policy (web, www, https); motd says Ferrox 55",
           len(re.findall(r"^www-data\s", out, re.M)) >= 3 and not re.search(r"^root ", out, re.M)
-          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 54" in out, out)
+          and all(("name " + n) in out for n in ("web", "www", "https")) and "Ferrox 55" in out, out)
     out = m.run("wget -q -O - http://127.0.0.1:8080/ | head -c 20; echo; wget -q -O - http://127.0.0.1:8081/ | grep -c Hello") or ""
     check("policy: the sandboxed web and www services still answer", "hello from Ferrox" in out and out.strip().endswith("1"), out)
     m.run("echo top > /root/s38; chmod 600 /root/s38; ln -sf /root/s38 /tmp/l38; rm -f /tmp/h38 /tmp/w38")
@@ -3232,6 +3234,27 @@ def lowmem_main(m, check):
     out = m.run("many", 420) or ""
     check("low memory: a shell whose many python3 children are being killed survives itself",
           "shell0" in out and "endmany" in out and "Out of memory" not in out and "gave up" not in out, out)
+    # (55단계) 메모리를 다 쓰는 프로그램 하나 때문에 디스크에 남긴 되돌리기 기록이 사라지면 안 돼요.
+    m.run("mkdir /disk/lm55; for i in $(seq 100); do echo $i > /disk/lm55/f$i; done")
+    m.run("rm -r /disk/lm55")
+    out = m.run("python3 -c 'b = bytearray(3 << 30)'; echo rc$?; undo; cat /disk/lm55/f* | md5sum; for i in $(seq 100); do echo $i > /tmp/f$i; done; cat /tmp/f? /tmp/f?? /tmp/f??? | wc -c; "
+                "cat /disk/lm55/f* | wc -c; rm -r /disk/lm55 /tmp/f?*; echo end55", 120) or ""
+    check("low memory: a program that uses up all memory does not cost the undo history kept on the disk (55)",
+          "rc137" in out and "100 names restored" in out.replace("101 names", "100 names") and re.findall(r"^(\d+)$", out, re.M)[-2:] == ["292", "292"] and "end55" in out, out)
+    # 램디스크가 꽉 차도 마찬가지예요: 디스크에 남긴 작은 기록은 버려도 메모리가 안 나와요.
+    m.run("mkdir /disk/lm55; echo v1 > /disk/lm55/letter")
+    m.run("echo v2 > /disk/lm55/letter")
+    out = m.run("cat /dev/zero > /tmp/lm55; echo rc$?; rm /tmp/lm55; undo list", 60) or ""
+    check("low memory: filling /tmp does not cost the undo history of small commands on the disk (55)",
+          "rc1" in out and re.search(r"done +1 file .*wrote /disk/lm55/letter", out) is not None, out)
+    # 아주 큰 기록은 메모리가 바닥나면 버려요. 그때 커널이 멈추거나, `undo`가 그것을 건너뛰고 옛 명령을 되돌리면 안 돼요.
+    m.run("python3 -c \"import os; os.mkdir('/disk/lm55/d'); [os.link('/disk/lm55/letter', '/disk/lm55/d/n%d' % i) for i in range(12000)]\"", 90)
+    m.run("echo v3 > /disk/lm55/letter")
+    m.run("rm -r /disk/lm55/d", 90)
+    out = m.run("python3 -c 'b = bytearray(3 << 30)'; echo rc$?", 60) or ""
+    out += m.run("undo; cat /disk/lm55/letter; undo list; rm -r /disk/lm55; echo end55", 60) or ""
+    check("low memory: a huge history dropped for memory is shown as lost, and undo stops at it instead of undoing an older command (55)",
+          "rc137" in out and "it was dropped to make room" in out and "\nv3" in out and re.search(r"lost .*rm -r /disk/lm55/d", out) is not None and "end55" in out, out)
     m.run("cat > /tmp/hold.py <<E\nimport re, time\nb = []\nwhile int(re.search('MemFree: *([0-9]+)', open('/proc/meminfo').read()).group(1)) > 12500: b.append(bytearray(1 << 18))\n"
           "open('/tmp/held', 'w').close(); time.sleep(300)\nE")
     out = m.run("python3 /tmp/hold.py & h=$!; while [ ! -e /tmp/held ]; do sleep 1; done; su user -c 'ls -d /etc; echo u$?'; ls -d /usr; echo r$?; "
@@ -3584,8 +3607,8 @@ def core_main(mode):
             sys.exit(1)
         print("booted the core image (%s). running commands:" % mode)
         out = m.run("cat /etc/ferrox/edition; uname -r; grep -E '^(root|user):' /etc/passwd | cut -d: -f7") or ""
-        check("core: /etc/ferrox/edition says core, uname 54.0-ferrox, root and user log in to ash (/bin/sh)",
-              out.split() == ["core", "54.0-ferrox", "/bin/sh", "/bin/sh"], out)
+        check("core: /etc/ferrox/edition says core, uname 55.0-ferrox, root and user log in to ash (/bin/sh)",
+              out.split() == ["core", "55.0-ferrox", "/bin/sh", "/bin/sh"], out)
         out = m.run("readlink /bin/ls; readlink /usr/bin/sort; ls --help 2>&1 | head -n 1") or ""
         check("core: ls and sort are busybox", out.split()[:2] == ["/bin/busybox", "/bin/busybox"] and "BusyBox" in out, out)
         out = m.run("for p in python3 git bash curl openssl sudo nano mandoc; do command -v $p || echo no-$p; done") or ""
@@ -3703,7 +3726,8 @@ def http_get_host(port):
 
 def stage54_main(m, check):
     """(54단계) /disk 쓰기 모으기: 프로그램에게는 전과 똑같이 보이고, 크게 쓰는 동안 다른 프로그램이 돌아요(c/programs/cdiskload.c)."""
-    out = m.run("cdiskload check /disk/t54; echo rc=$?; rm -r /disk/t54", 180) or ""
+    # (55단계) 앞 시험들이 남긴 기록은 디스크가 차면 버려져서 빈자리가 처음보다 늘어요. 늘거나 준 것을 정확히 보려고 먼저 잊어요.
+    out = m.run("undo forget all; sleep 3; sync; cdiskload check /disk/t54; echo rc=$?; rm -r /disk/t54", 180) or ""
     check("disk writes (54): reads see what was just written, cut, rename, fsync, O_SYNC, a full disk and four writers at once behave "
           "(cdiskload check)", "cdiskload check: ok" in out and "rc=0" in out, out)
     out = m.run("cdiskload append /disk/a54; echo rc=$?; rm -r /disk/a54", 180) or ""
@@ -3764,6 +3788,7 @@ def stage54_power(check, modes=(("pvh", "ata"), ("pvh", "virtio"))):
         os.environ["MYOS_BLK"] = blk
         if os.path.exists(disk):
             os.remove(disk)
+        ran = ""
         try:
             m = Machine(mode, disk)
             try:
@@ -3777,13 +3802,17 @@ def stage54_power(check, modes=(("pvh", "ata"), ("pvh", "virtio"))):
                         break
                 m.run("cd /disk; seq 50000 > synced; seq 300 > over; seq 15000 > orig; seq 25000 > pack; sync; seq 60000 > aged; seq 1000 > conf")
                 m.run("(while :; do dd if=/dev/zero of=busy bs=100000 count=300 conv=notrunc 2>/dev/null; done) &")
-                up = up and "cut-now" in (m.run("sh /tmp/cut54.sh", 120) or "")
+                for _ in range(3):  # 친 글자가 빠져서 시작도 못 했으면 다시 쳐요. 돌다가 멈춘 것은 다시 하지 않아요.
+                    ran = m.run("sh /tmp/cut54.sh", 120) or ""
+                    if "cut-now" in ran or not re.search("not found|can't open|No such file", ran):
+                        break
+                up = up and "cut-now" in ran
             finally:
                 m.quit()
             wrong, n = myfs_inspect.Image(disk).check()
             wrong = [w for w in wrong if not re.search(r"lost|잃", w)]  # 잃어버린 블록은 다음에 켤 때 되찾아요.
             check("power cut (54, %s): in the middle of a big write no block has two owners and no name points nowhere" % blk, up and not wrong,
-                  "\n".join(wrong[:10]) or "the VM did not get to the cut")
+                  "\n".join(wrong[:10]) or "the VM did not get to the cut: " + ran[-1500:])
             m = Machine(mode, disk)
             try:
                 m.boot()
@@ -3802,6 +3831,74 @@ def stage54_power(check, modes=(("pvh", "ata"), ("pvh", "virtio"))):
             wrong, n = myfs_inspect.Image(disk).check()
             check("power cut (54, %s): after the next clean shutdown nothing is lost: %d blocks used, %d lost, %d orphans"
                   % (blk, n["used"], n["lost"], n["orphans"]), not wrong and not n["orphans"], "\n".join(wrong[:10]))
+        finally:
+            if saved is None:
+                os.environ.pop("MYOS_BLK", None)
+            else:
+                os.environ["MYOS_BLK"] = saved
+
+
+def stage55_power(check, blks=("ata", "virtio"), cuts=2):
+    """(55단계) 저널: 이름과 폴더를 쉬지 않고 바꾸는 도중에 전원이 나가도(QEMU를 그냥 꺼요) 반만 된 것이 없고, 그 전에 한 명령을
+    다시 켠 뒤에 되돌릴 수 있어요. 같은 디스크에서 되풀이해요."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import myfs_inspect
+    disk = os.path.join(ROOT, "target", "test-disk55.img")
+    loop = ("cd /disk/p; i=0; while :; do i=$((i+1)); echo v$i > conf.new; mv conf.new conf; mkdir -p t/a$i/b; seq $i 99 > t/a$i/b/f; mv t/a$i/b t/c$i; "
+            "ln conf t/l$i; rm -rf t/a$((i-4)) t/c$((i-4)) t/l$((i-4)); echo at $i; done")
+    saved = os.environ.get("MYOS_BLK")
+    for blk in blks:
+        os.environ["MYOS_BLK"] = blk
+        if os.path.exists(disk):
+            os.remove(disk)
+        try:
+            torn, notes, redone, reached = [], [], 0, []
+            for cut in range(cuts + 1):
+                m = Machine("pvh", disk)
+                try:
+                    if not m.boot():
+                        notes.append("the VM did not boot:\n" + m.output()[-1500:])
+                        break
+                    boot = m.output()
+                    if cut == 0:
+                        m.run("mkdir -p /disk/p")
+                    else:
+                        # 끊기 앞의 모습: conf는 언제나 온전한 한 줄이고, 지운 파일은 되돌아와요.
+                        redone += "from the journal" in boot
+                        out = m.run("cat /disk/p/conf; ls /disk/p/t | wc -l; undo list -j") or ""
+                        conf = re.search(r"^v(\d+)$", out, re.M)
+                        if not conf or int(conf.group(1)) < reached[-1]:
+                            torn.append("cut %d after loop %d: %s" % (cut, reached[-1], out[:300]))
+                        ids = [json.loads(l) for l in re.findall(r"^{.*}$", out, re.M)]
+                        ids = [c["cmd"] for c in ids if c["what"] == "rm /disk/p/note%d" % cut]
+                        out = m.run("undo %d; cat /disk/p/note%d" % (ids[-1] if ids else 0, cut)) or ""
+                        if "first%d" % cut not in out:
+                            notes.append("cut %d: %s" % (cut, out[-400:]))
+                    if cut == cuts:
+                        m.type("poweroff\n")
+                        try:
+                            m.proc.wait(60)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        break
+                    m.run("echo first%d > /disk/p/note%d; sync" % (cut + 1, cut + 1))
+                    m.run("rm /disk/p/note%d" % (cut + 1))
+                    at = len(m.output())
+                    m.type(loop + "\n")
+                    got = m.wait_for(r"at %d\r?\n" % (12 + 7 * cut), at, 60)
+                    time.sleep(0.13 * (cut + 1))
+                    reached.append(int(re.findall(r"^at (\d+)\r?$", m.output()[at:], re.M)[-1]) if got else 0)
+                finally:
+                    m.quit()
+                wrong, n = myfs_inspect.Image(disk).check()
+                torn += ["cut %d: %s" % (cut + 1, w) for w in wrong[:5]]
+            check("power cut (55, %s): %d cuts while names and folders change without a pause: the file renamed over is always whole, no block is lost or owned twice, "
+                  "links and folders agree" % (blk, cuts), len(reached) == cuts and all(reached) and not torn, "\n".join(torn + notes) + str(reached))
+            check("power cut (55, %s): the next boot redoes the last changes from the journal, and a file deleted before the cut comes back with undo" % blk,
+                  redone == cuts and not notes, "\n".join(notes) + " redone %d" % redone)
+            wrong, n = myfs_inspect.Image(disk).check()
+            check("power cut (55, %s): after a clean shutdown an older kernel could read the disk again (version 2), and the history is still there" % blk,
+                  not wrong and n["clean"] and n["version"] == 2 and n["commands"] > 0 and not n["orphans"], "\n".join(wrong[:10]) + str(n))
         finally:
             if saved is None:
                 os.environ.pop("MYOS_BLK", None)
@@ -4194,6 +4291,7 @@ def main():
     stage44_boot_tests(check, "full")
     stage44_net_tests(check, "full")
     stage54_power(check)
+    stage55_power(check)
 
     with open(os.path.join(ROOT, "target", "test-serial.log"), "w") as f:
         f.write(log_all)

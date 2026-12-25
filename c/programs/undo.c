@@ -529,7 +529,7 @@ static void who(const struct line *l, int i) {
             size_t n = json_text(s, e, "what", what, sizeof what);
             if (n) p(" ("), safe(what, n, 40), p(")");
         }
-    } else p("a program that was not recorded");
+    } else p("something that is not in the history");
 }
 
 /* conflict/skipped 줄의 "PATH: 까닭" */
@@ -558,7 +558,7 @@ static void conflict_line(const struct line *l) {
 static void details(int mood, unsigned long long id, int limit, const char *outside) {
     const char *end = answer + answer_len, *at;
     struct line l;
-    int count[KINDS] = {0}, total = 0, noutside = 0, nskipped = 0, shown = 0;
+    int count[KINDS] = {0}, total = 0, lost = 0, noutside = 0, nskipped = 0, shown = 0;
     unsigned long long unseen = 0;
     at = answer;
     next_line(&at, end, &l);
@@ -568,6 +568,7 @@ static void details(int mood, unsigned long long id, int limit, const char *outs
         if (k >= 0) count[k]++, total++;
         else if (is(&l, 0, "outside")) noutside++;
         else if (is(&l, 0, "skipped")) nskipped++;
+        else if (is(&l, 0, "lost") && l.count > 1) lost = 1, p("  it can not be undone: "), safe(l.s[1], l.n[1], 0), p("\n");
         else if (is(&l, 0, "more")) unseen += field_num(&l, 1);
     }
     if (total || nskipped || unseen) {
@@ -586,7 +587,7 @@ static void details(int mood, unsigned long long id, int limit, const char *outs
         /* 커널은 1000줄까지만 자세히 알려 줘요. */
         if (unseen) p(sep), num(unseen), p(" more changes");
         p("\n");
-    } else if (!noutside) p(mood == SHOW ? "  it changed nothing\n" : "  nothing had to change\n");
+    } else if (!noutside && !lost) p(mood == SHOW ? "  it changed nothing\n" : "  nothing had to change\n");
     for (at = body; next_line(&at, end, &l);) {
         int k = kind_of(&l);
         if (k < 0 || l.count < 2) continue;
@@ -597,6 +598,7 @@ static void details(int mood, unsigned long long id, int limit, const char *outs
         p(word);
         spaces(10 - (int)strlen(word));
         safe(l.s[1], l.n[1], 0);
+        if (is(&l, 2, "now")) p(is(&l, 0, "created") ? "  (removed again later)" : "  (put back later)");
         p("\n");
     }
     if ((unsigned long long)total + unseen > (unsigned)shown)
@@ -625,6 +627,13 @@ static void details(int mood, unsigned long long id, int limit, const char *outs
         shown++;
         p("  ");
         conflict_line(&l);
+    }
+    for (at = body; next_line(&at, end, &l);) {
+        if (!is(&l, 0, "others") || l.count < 3) continue;
+        p("  not touched: ");
+        p(field_num(&l, 1) == 1 ? "command " : "commands ");
+        safe(l.s[2], l.n[2], 0);
+        p(" of other shells or users (undo each by its number)\n");
     }
 }
 
@@ -696,9 +705,12 @@ static int refused(const char *verb, unsigned long long id) {
         }
         p("\n");
     } else if (strcmp(code, "running") == 0 && strcmp(verb, "kill") != 0) {
+        /* `undo to`는 도는 명령 앞에서 멈춘 거라, 부탁한 번호가 아니라 도는 명령의 번호를 대요. */
+        const char *m = all && have && l.count > 2 ? memmem(l.s[2], l.n[2], "command ", 8) : NULL;
+        if (m) id = to_num(m + 8, (size_t)(l.s[2] + l.n[2] - m - 8));
         p("  wait for it, or stop it and undo it with \"undo -k");
         if (id) p(" "), num(id);
-        p("\"\n");
+        p(all ? "\", then repeat this\n" : "\"\n");
     } else if (strcmp(code, "denied") == 0 && id && !all && !redo && memmem(l.s[2], l.n[2], "as another user", 15)) {
         /* sudo를 한 번 쓴 뒤의 undo: sudo가 자기 기록 파일을 고쳐서 그 명령에서 막혀요. */
         p("  root can do it with \"undo "), num(id), p("\"; your older commands can still be undone by number: see \"undo list\"\n");
@@ -827,13 +839,30 @@ static int kill_first(const char *id) {
 
 /* ---- 보기 ---------------------------------------------------------------------------------------- */
 
-static void clock_time(unsigned long long t, char out[9]) {
-    time_t when = (time_t)t;
-    struct tm tm;
+/* 오늘이면 "23:59:00", 아니면 "12-20 23:59"(올해가 아니면 "2025-12-20"). 기록은 껐다 켜도 남아서 어제 것일 수 있어요. */
+#define WHEN 12
+static int same_day(unsigned long long t) {
+    time_t when = (time_t)t, now = time(NULL);
+    struct tm a, b;
+    return localtime_r(&when, &a) && localtime_r(&now, &b) && a.tm_year == b.tm_year && a.tm_yday == b.tm_yday;
+}
+
+static void clock_time(unsigned long long t, char out[WHEN]) {
+    time_t when = (time_t)t, now = time(NULL);
+    struct tm tm, today;
     memcpy(out, "--:--:--", 9);
-    if (!localtime_r(&when, &tm)) return;
-    int v[3] = {tm.tm_hour, tm.tm_min, tm.tm_sec};
-    for (int i = 0; i < 3; i++) out[i * 3] = (char)('0' + v[i] / 10), out[i * 3 + 1] = (char)('0' + v[i] % 10);
+    if (!localtime_r(&when, &tm) || !localtime_r(&now, &today)) return;
+    /* strftime은 정적 프로그램에 날짜 이름 표까지 끌고 와서 손으로 적어요(핵심판 크기). */
+    int year = tm.tm_year + 1900, day = same_day(t), old = tm.tm_year != today.tm_year;
+    int a[4] = {tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min}, b[3] = {tm.tm_hour, tm.tm_min, tm.tm_sec}, c[4] = {year / 100 % 100, year % 100, tm.tm_mon + 1, tm.tm_mday};
+    const int *v = day ? b : old ? c : a;
+    const char *gap = day ? "::" : old ? "\0--" : "- :";
+    for (int i = 0; i < (day ? 3 : 4); i++) {
+        *out++ = (char)('0' + v[i] / 10);
+        *out++ = (char)('0' + v[i] % 10);
+        if (i < (day ? 2 : 3) && gap[i]) *out++ = gap[i];
+    }
+    *out = 0;
 }
 
 /* "4 names, 1 file" */
@@ -870,12 +899,14 @@ static int list(int as_json) {
     }
     const char *at, *s, *e;
     char b[24], change[64];
-    int idw = 2, chw = 7, rows = 0, later = 0;
+    int idw = 2, chw = 7, rows = 0, later = 0, whw = 8, cut = 0, old = 0;
+    unsigned long long boot = 0;
     for (at = history; next_record(&at, &s, &e); rows++) {
         int w = (int)strlen(digits(json_num(s, e, "cmd"), b + sizeof b));
         if (w > idw) idw = w;
         change_text(s, e, change, sizeof change);
         if ((int)strlen(change) > chw) chw = (int)strlen(change);
+        if (!same_day(json_num(s, e, "t"))) whw = 11;
     }
     if (rows == 0) {
         to(2);
@@ -883,15 +914,22 @@ static int list(int as_json) {
         return 0;
     }
     int cols = width_of_terminal();
-    int room = cols ? cols - (idw + 1 + 2 + 7 + 2 + chw + 2 + 8 + 2) - 1 : LABEL_COLS;
+    int room = cols ? cols - (idw + 1 + 2 + 7 + 2 + chw + 2 + whw + 2) - 1 : LABEL_COLS;
     if (room < 16) room = 16;
     spaces(idw - 2);
     p("ID   STATE    CHANGES");
     spaces(chw - 7);
-    p("  WHEN      COMMAND\n");
+    p("  WHEN");
+    spaces(whw - 2);
+    p("COMMAND\n");
     for (at = history; next_record(&at, &s, &e);) {
         static char what[1024];
-        char when[9];
+        char when[WHEN];
+        /* 껐다 켤 때마다 그 앞의 명령과 뒤의 명령 사이에 금을 그어요. */
+        unsigned long long b2 = json_num(s, e, "boot");
+        if (boot && b2 != boot) p("--- the computer was restarted here ---\n");
+        boot = b2;
+        old = json_is(s, e, "before_boot", "true");
         char *id = digits(json_num(s, e, "cmd"), b + sizeof b);
         int star = json_count(s, e, "later") > 0 || json_is(s, e, "later_outside", "true");
         later |= star;
@@ -899,6 +937,7 @@ static int list(int as_json) {
         p(id);
         p(star ? "*  " : "   ");
         size_t n = json_text(s, e, "state", what, sizeof what);
+        if (n == 3 && memcmp(what, "cut", 3) == 0) memcpy(what, "cut off", n = 7), cut = 1;
         safe(what, n, 9);
         spaces(9 - (int)(n < 9 ? n : 9));
         change_text(s, e, change, sizeof change);
@@ -906,12 +945,14 @@ static int list(int as_json) {
         spaces(chw + 2 - (int)strlen(change));
         clock_time(json_num(s, e, "t"), when);
         p(when);
-        p("  ");
+        spaces(whw + 2 - (int)strlen(when));
         n = json_text(s, e, "what", what, sizeof what);
         safe(what, n, room);
         p("\n");
     }
+    if (old) p("--- the computer was restarted here ---\n");
     if (later) p("* something changed the same files later (undo -p ID shows what)\n");
+    if (cut) p("cut off: the power went off while it ran, or just after\n");
     return 0;
 }
 
@@ -926,7 +967,7 @@ static int show(const char *id) {
     while (!have && next_line(&at, end, &l)) have = is(&l, 0, "info") && l.count >= 7;
     p("command ");
     if (have) {
-        char when[9];
+        char when[WHEN];
         num(field_num(&l, 1));
         p(": ");
         safe(l.s[3], l.n[3], 0);
@@ -1003,7 +1044,7 @@ static int status(void) {
     size_text(counter(s, sn, "held_disk"));
     p(" of ");
     size_text(counter(s, sn, "limit_disk"));
-    p("\nThe history is kept in the kernel's memory: it is gone after a reboot.\n");
+    p("\nHistory of files on a disk survives a reboot (undo list, then undo ID); files\nin memory, such as /tmp, are gone after one.\n");
     return 0;
 }
 

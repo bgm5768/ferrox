@@ -151,6 +151,10 @@ impl DiskFs {
     /// 파일 길이는 그대로 둬요. 부르는 쪽이 작게 나눠 불러요. 자리가 모자라면 받은 데까지는 남아요.
     /// (54단계) 0을 다 쓴 다음에 표에 이어요. 전에는 먼저 이어서, 그 사이에 꺼지면 지운 파일의 옛 내용이 보였어요.
     pub fn allocate(&mut self, ino: u32, offset: u64, len: u64) -> Result<(), SysError> {
+        self.op(|fs| fs.allocate_in(ino, offset, len))
+    }
+
+    fn allocate_in(&mut self, ino: u32, offset: u64, len: u64) -> Result<(), SysError> {
         if self.ro {
             return Err(SysError::ReadOnly);
         }
@@ -286,16 +290,26 @@ impl DiskFs {
         for _ in 0..STEP_FILES {
             let next = self.dirty.iter().filter(|(_, d)| d.epoch < before).min_by_key(|(_, d)| (d.round, d.epoch)).map(|(i, _)| *i);
             let Some(ino) = next else { break };
-            self.flush_some(ino)?;
+            if !self.flush_part(ino, false)? {
+                self.commit_if_big()?;
+            }
             if start - self.dirty_pages >= BATCH / 2 {
                 break;
             }
+        }
+        if start == self.dirty_pages {
+            self.commit()?; // (55단계) 다 내보냈어요. 새 블록들을 이은 것을 저널에 적어요.
         }
         Ok(start - self.dirty_pages)
     }
 
     /// 파일 하나를 한 묶음 내보내요. 남은 것이 있으면 true.
     pub fn flush_some(&mut self, ino: u32) -> Result<bool, SysError> {
+        self.flush_part(ino, true)
+    }
+
+    /// alone: 이 파일을 다 내보냈으면 저널에도 적어요(아니면 부른 쪽이 여러 파일을 모아서 적어요).
+    fn flush_part(&mut self, ino: u32, alone: bool) -> Result<bool, SysError> {
         let Some(mut d) = self.dirty.remove(&ino) else { return Ok(false) };
         self.rounds += 1;
         d.round = self.rounds;
@@ -304,7 +318,9 @@ impl DiskFs {
         if more {
             self.dirty.insert(ino, d);
         }
-        r.map(|_| more)
+        r?;
+        if more { self.commit_if_big()? } else if alone { self.commit()? }
+        Ok(more)
     }
 
     /// 파일 하나를 다 내보내요.
@@ -375,6 +391,12 @@ impl DiskFs {
         // 지난번에 받아 두고 못 이은 블록이 있으면 그것부터 써요.
         let slots: Vec<u64> = keys.iter().map(|&k| TABLE | k as u64).chain(list.iter().filter(|p| p.1).map(|p| p.0 as u64)).collect();
         let need = slots.iter().filter(|s| !d.given.contains_key(s)).count() as u32;
+        if list.iter().any(|p| !p.1) && (self.saves_new || self.saves_loose) {
+            // (55단계) 있던 블록을 덮어요. 되돌리기 기록에 남긴 옛 내용이 확실히 디스크에 있어야 해요.
+            self.commit_now()?;
+            self.flush_device()?;
+        }
+        self.ready(need)?;
         self.reserved -= need; // 맡아 둔 자리를 이제 써요.
         let new = match if need > 0 { self.undo_alloc(need as usize) } else { Ok(Vec::new()) } {
             Ok(new) => new,
@@ -408,6 +430,9 @@ impl DiskFs {
             self.reserved += need;
             return Err(e);
         }
+        if list.iter().any(|p| p.1) {
+            self.wrote_fresh(list.len()); // (55단계)
+        }
         // 3. 표를 잇고 아이노드를 적어요. 크기는 내보낸 데까지만 늘려요.
         let fresh: Vec<(u32, u32)> = list.iter().zip(&place).filter(|(l, _)| l.1).map(|(_, p)| *p).collect();
         let fresh_table = |k: u32| keys.iter().position(|&x| x == k).map(|i| tables[i]);
@@ -427,7 +452,7 @@ impl DiskFs {
         for (i, b) in place {
             if let Some(p) = d.pages.remove(&i) {
                 self.clock += 1;
-                self.cache.remove(&b);
+                self.drop_block(b, false);
                 self.remember(b, p.data);
             }
         }

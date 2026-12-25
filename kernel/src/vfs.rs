@@ -462,6 +462,14 @@ fn slot_by_name(name: &str) -> Option<u8> {
 
 /// 칸의 MyFS를 마운트해요(이미 마운트했으면 그대로 써요). 칸의 루트 아이노드를 돌려줘요.
 fn mount_slot(slot: u8, ro: bool, erase: bool) -> Result<(u32, Option<MountInfo>), SysError> {
+    let r = mount_slot_in(slot, ro, erase)?;
+    if r.1.is_some() && !disk_is_ro(slot) {
+        crate::undo::adopt(slot, false); // (55단계) 디스크에 남은 되돌리기 기록을 되살려요.
+    }
+    Ok(r)
+}
+
+fn mount_slot_in(slot: u8, ro: bool, erase: bool) -> Result<(u32, Option<MountInfo>), SysError> {
     let mut g = DISK.lock();
     let s = g.get_mut(slot as usize).ok_or(SysError::NoDevice)?;
     if let Some(f) = s.fs.as_ref() {
@@ -693,6 +701,9 @@ fn mount_inner(source: Option<&str>, target: &str, fstype: Option<&str>, flags: 
             d.fs.as_mut().ok_or(SysError::Invalid)?.remount(ro)?;
             d.ro = ro;
         }
+        if !ro {
+            crate::undo::adopt(slot, false); // (55단계) 읽기 전용으로 붙였던 디스크의 기록
+        }
         // (48단계) 디스크의 ro·rw는 그 디스크 전체의 것이라 모든 이름 공간의 표에 적어요.
         each_table(|t| {
             for m in t.iter_mut().filter(|m| matches!(m.root, FileId::Disk(s, _) if s == slot)) {
@@ -813,8 +824,13 @@ fn umount_flushed(target: &str, flags: u64) -> Result<(), SysError> {
         if !detach && mounts <= 1 && opens > crate::undo::pins(slot) {
             return Err(SysError::Busy);
         }
-        crate::undo::leave_disk(slot, "umount")?; // (50단계) 남겨 둔 옛 파일을 놓아야 내릴 수 있어요.
-        unmount_slot(slot, detach)?;
+        if mounts <= 1 {
+            crate::undo::leave_disk(slot, "umount")?; // (50단계) 남겨 둔 옛 파일을 놓아야 내릴 수 있어요.
+        }
+        if let Err(e) = unmount_slot(slot, detach) {
+            crate::undo::adopt(slot, true); // (55단계) 못 내렸어요. 놓은 기록을 도로 챙겨요.
+            return Err(e);
+        }
     }
     MOUNTS.lock().retain(|x| x.id != m.id);
     drop_tmpfs(m.sb);
@@ -2195,7 +2211,7 @@ pub fn sync() -> Result<(), SysError> {
                 Err(_) => return Ok(()), // 마운트하지 않은 칸
             };
             let flushed = flush_until(s, cut);
-            disk(s, |d| d.sync()).and(flushed)
+            calm(s, |d| d.sync()).and(flushed)
         });
         r = r.and(one);
     }
@@ -2226,6 +2242,18 @@ fn between_steps() {
     }
 }
 
+/// (55단계) 디스크 하나에 f를 하는데, 누가 여러 일을 묶는 중(diskfs의 hold)이면 끝날 때까지 기다려요. 안 그러면 반만 된 일이
+/// 저널에 들어가거나, fsync가 아직 안 적은 것을 두고 돌아가요. 묶는 쪽은 큰 커널 잠금을 쥐고 멈추지 않으니 금방 끝나요. 우리는 큰
+/// 커널 잠금을 놓은 채로 불러야 해요.
+fn calm<R>(slot: u8, mut f: impl FnMut(&mut DiskFs) -> Result<R, SysError>) -> Result<R, SysError> {
+    loop {
+        if let Some(r) = disk(slot, |d| if d.is_held() { Ok(None) } else { f(d).map(Some) })? {
+            return Ok(r);
+        }
+        between_steps();
+    }
+}
+
 /// 너무 많이 쌓였으면 쓰는 쪽이 직접 내보내요. 하나도 못 내보내는데 그 가운데 이 파일(ino)의 것이 있으면 오류예요.
 fn make_room(slot: u8, ino: u32) -> Result<(), SysError> {
     if !disk(slot, |d| Ok(d.over_limit()))? {
@@ -2235,12 +2263,13 @@ fn make_room(slot: u8, ino: u32) -> Result<(), SysError> {
     without_bkl(|| {
         let mut tries = diskfs::Tries::default();
         loop {
-            let (r, files) = disk(slot, |d| Ok((if d.over_limit() { d.flush_step(u64::MAX) } else { Ok(0) }, d.dirty_files())))?;
+            let (r, files) = calm(slot, |d| Ok((if d.over_limit() { d.flush_step(u64::MAX) } else { Ok(0) }, d.dirty_files())))?;
             if !tries.go_on(r, files) {
                 break;
             }
             between_steps();
         }
+        let _ = calm(slot, |d| d.commit()); // (55단계) 오류면 다음에 다시 적어 봐요.
         if disk(slot, |d| Ok(d.over_limit() && d.dirty_of(ino) > 0))? { tries.result() } else { Ok(()) }
     })
 }
@@ -2363,14 +2392,15 @@ fn flush_until(slot: u8, cut: u64) -> Result<(), SysError> {
     let mut left = disk(slot, |d| Ok(d.dirty_bytes()))? as usize / diskfs::BLOCK_SIZE * 2;
     let mut tries = diskfs::Tries::default(); // 못 내보내는 파일이 있어도 나머지는 내보내요.
     while left > 0 {
-        let (r, files) = disk(slot, |d| Ok((d.flush_step(cut), d.dirty_files())))?;
+        let (r, files) = calm(slot, |d| Ok((d.flush_step(cut), d.dirty_files())))?;
         left = left.saturating_sub(r.unwrap_or(0));
         if !tries.go_on(r, files) {
             break;
         }
         between_steps();
     }
-    tries.result()
+    let logged = calm(slot, |d| d.commit()); // (55단계) 새로 이은 블록들을 저널에
+    tries.result().and(logged)
 }
 
 /// 파일 하나에 모아 둔 것을 내보내요(장치의 쓰기 캐시는 그대로).
@@ -2382,12 +2412,12 @@ pub fn flush_file(id: FileId) -> Result<(), SysError> {
     }
     without_bkl(|| {
         for _ in 0..pages / diskfs::BATCH * 2 + 2 {
-            if !disk(s, |d| d.flush_some(i))? {
+            if !calm(s, |d| d.flush_some(i))? {
                 return Ok(());
             }
             between_steps();
         }
-        disk(s, |d| d.settle(i)) // 옆에서 계속 쓰면 여기서 한 번에 끝내요.
+        calm(s, |d| d.settle(i)) // 옆에서 계속 쓰면 여기서 한 번에 끝내요.
     })
 }
 
@@ -2398,7 +2428,7 @@ pub fn fsync(id: FileId) -> Result<(), SysError> {
         return Ok(());
     }
     flush_file(id)?;
-    without_bkl(|| disk(s, |d| d.fsync(i)))
+    without_bkl(|| calm(s, |d| d.fsync(i)))
 }
 
 /// 1초마다, 그때까지 쓴 것을 내보내는 커널 태스크. 갑자기 꺼지면 잃는 것은 마지막 1초쯤이에요.
@@ -2414,6 +2444,7 @@ pub fn writeback_task(_: usize) {
                 // 오류면 페이지가 그대로 남아요. fsync와 다음 쓰기가 프로그램에 알리고, 여기서는 1초 뒤에 다시 해 봐요.
                 let _ = flush_until(s, cut);
             }
+            let _ = calm(s, |d| d.tidy()); // (55단계) 저널이 반 넘게 찼으면 한가할 때 비워 둬요.
         }
     }
 }

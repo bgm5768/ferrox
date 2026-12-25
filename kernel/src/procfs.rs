@@ -233,7 +233,7 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "54.0-ferrox";
+pub const RELEASE: &str = "55.0-ferrox";
 pub const VERSION_TEXT: &str = "#53 SMP Ferrox stage 53 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)

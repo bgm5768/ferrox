@@ -695,7 +695,7 @@ fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<Strin
 }
 
 const CORE_MOTD: &str = "
-  Ferrox 54 core - a hobby OS written in Rust, made to host AI agents. (small edition)
+  Ferrox 55 core - a hobby OS written in Rust, made to host AI agents. (small edition)
   Linux commands: busybox (ash, ls -al, vi, less, top, tar, wget, ...). More: pkg search
   Big programs come as signed packages: pkg install python git curl bash nano lua
   Sandbox a job: sandbox -f agent -- sh   Ferrox notes: cat /README.txt

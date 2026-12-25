@@ -350,8 +350,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                     source, if root_ro { "ro" } else { "rw" }, sb.map(|s| s.total_blocks).unwrap_or(0),
                     sb.map(|s| s.inode_count).unwrap_or(0), sb.map(|s| s.mount_count).unwrap_or(0)));
                 serial_println!("[disk] root {} mounted", source);
-                if info.is_some_and(|i| i.was_unclean) {
-                    println!("[!!] root disk was not shut down cleanly last time. The last second or two of writes may be missing.");
+                if info.as_ref().is_some_and(|i| i.was_unclean) {
+                    println!("[!!] root disk was not shut down cleanly last time. files and folders are whole; the last second or two of writes may be missing.");
+                }
+                if let Some(i) = info {
+                    disk_notes(&i);
                 }
             }
             Err(e) => panic!("cannot mount root {}: {:?}", dev, e),
@@ -372,9 +375,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
             if info.was_unclean {
                 WRITER.lock().set_color(Color::Yellow, Color::Black);
-                println!("[!!] disk was not shut down cleanly last time (no 'shutdown'). The last second or two of writes may be missing.");
-                serial_println!("[!!] disk was not shut down cleanly last time");
+                println!("[!!] disk was not shut down cleanly last time (no 'shutdown').");
+                serial_println!("[!!] disk was not shut down cleanly last time; redid {} changes from the journal", info.replayed);
                 println!("     what programs wrote in the last second may be missing. everything synced before is kept.");
+                if info.replayed > 0 {
+                    println!("     names and folders are whole: redid the last {} changes from the journal.", info.replayed);
+                }
                 WRITER.lock().set_color(Color::LightGray, Color::Black);
             }
             if let Some((files, dirs)) = info.migrated {
@@ -385,6 +391,15 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
             if info.orphans > 0 {
                 ok_fmt(format_args!("freed {} deleted-but-open files left from last time", info.orphans));
+            }
+            disk_notes(&info);
+            let n = undo::undoable();
+            if n > 0 {
+                ok_fmt(format_args!("{} command{} from before can still be undone (undo list)", n, if n == 1 { "" } else { "s" }));
+                let cut = undo::cut_off();
+                if cut > 0 {
+                    ok_fmt(format_args!("{} of them {} running when the power went off (\"cut off\" in the list)", cut, if cut == 1 { "was" } else { "were" }));
+                }
             }
             if let Some(sb) = vfs::data_superblock() {
                 ok_fmt(format_args!("MyFS v2 mounted on {}: {} blocks of 4 KiB, {} inodes, mount #{}",
@@ -688,4 +703,13 @@ fn panic(info: &PanicInfo) -> ! {
     println!("KERNEL PANIC: {}", info);
     serial_println!("[my_os] 커널 패닉: {}", info);
     halt_forever()
+}
+
+/// (55단계) 붙인 디스크의 저널에 관해 알려 줄 것
+fn disk_notes(info: &diskfs::MountInfo) {
+    if info.journal_made && !info.formatted {
+        ok_fmt(format_args!("made a journal on this disk: from now on a power cut cannot leave a change half done"));
+    } else if !info.journal && !info.formatted {
+        println!("[!!] this disk has no journal (it is too small or too full): a power cut can leave a change half done");
+    }
 }

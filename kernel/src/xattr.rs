@@ -70,7 +70,7 @@ pub fn forget(ino: usize) {
 
 const MAGIC: &[u8; 4] = b"XATR";
 
-fn encode(a: &Attrs) -> Result<Vec<u8>, SysError> {
+pub(crate) fn encode(a: &Attrs) -> Result<Vec<u8>, SysError> {
     let mut b = Vec::new();
     b.extend_from_slice(MAGIC);
     b.extend_from_slice(&(a.len() as u16).to_le_bytes());
@@ -91,7 +91,7 @@ fn encode(a: &Attrs) -> Result<Vec<u8>, SysError> {
 }
 
 /// 디스크에서 온 것은 믿지 않아요. 길이가 안 맞으면 EIO.
-fn decode(b: &[u8]) -> Result<Attrs, SysError> {
+pub(crate) fn decode(b: &[u8]) -> Result<Attrs, SysError> {
     let u16_at = |i: usize| b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize).ok_or(SysError::Io);
     if b.get(..4) != Some(&MAGIC[..]) {
         return Err(SysError::Io);

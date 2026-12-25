@@ -13,7 +13,8 @@
 //! 아이노드(128바이트, 블록 하나에 32개):
 //!     모드 u32 (리눅스 st_mode: 종류 + 권한, 0이면 빈칸) | uid u32 | gid u32 | 링크 수 u32 | 크기 u64 |
 //!     atime 초 i64 | mtime 초 i64 | ctime 초 i64 | 세 시각의 나노초 u32 x 3 |
-//!     직접 블록 u32 x 12 | 간접 블록 u32 | 이중 간접 블록 u32 | 확장 속성 블록 u32 (48단계, 0이면 없음) | 예비 8바이트
+//!     직접 블록 u32 x 12 | 간접 블록 u32 | 이중 간접 블록 u32 | 확장 속성 블록 u32 (48단계, 0이면 없음) | 세대 u32 (55단계) |
+//!     예비 4바이트
 //!   직접 12개(48 KiB) + 간접 1024개(4 MiB) + 이중 간접 1024 x 1024개(4 GiB)까지 가리켜요.
 //!   블록 번호 0은 "아직 없음"(구멍)이에요. 0번 아이노드는 안 쓰고 1번이 루트예요.
 //! 디렉터리: 내용이 256바이트짜리 항목의 배열인 파일이에요.
@@ -46,6 +47,12 @@ pub use undo::Saved as SavedDisk;
 mod writeback; // (54단계) 파일 내용 쓰기 모으기
 #[allow(unused_imports)] // 호스트 시험(tools/fs-host-test)은 안 써요.
 pub use writeback::{Tries, BATCH};
+mod notes; // (55단계) 되돌리기 기록을 디스크에
+#[allow(unused_imports)]
+pub use notes::{note_bytes, Note, NOTE_MAX};
+mod journal; // (55단계) 꺼져도 구조가 안 어긋나게
+#[allow(unused_imports)]
+pub use journal::LogStats;
 
 pub const BLOCK_SIZE: usize = 4096;
 const SECTORS_PER_BLOCK: u32 = (BLOCK_SIZE / SECTOR_SIZE) as u32;
@@ -53,6 +60,8 @@ type Block = [u8; BLOCK_SIZE];
 
 const MAGIC: &[u8; 8] = b"MYOSDISK";
 const VERSION: u32 = 2;
+/// (55단계) 저널이 켜진 채로 쓰는 중인 디스크. 저널을 모르는 옛 커널은 이 번호를 모르니 건드리지 않아요. 깔끔히 내리면 2로 돌아와요.
+const VERSION_LOGGED: u32 = 3;
 
 const INODE_SIZE: usize = 128;
 const INODES_PER_BLOCK: u32 = (BLOCK_SIZE / INODE_SIZE) as u32;
@@ -95,6 +104,12 @@ pub struct SuperBlock {
     pub data_start: u32,
     pub state: u32,
     pub mount_count: u32,
+    /// (55단계) 저널의 아이노드(0이면 없음). 54단계까지는 예비(0)였고, 옛 커널이 쓰면 0으로 돌아가요(그러면 표시를 보고 찾아요).
+    pub journal: u32,
+    /// (55단계) 되돌리기 쪽지의 아이노드(notes.rs, 0이면 없음)
+    pub notes: u32,
+    /// (55단계) 저널에 아직 제자리에 안 쓴 일이 있을 수 있어요(디스크의 버전이 3).
+    pub logged: bool,
 }
 
 impl SuperBlock {
@@ -102,8 +117,8 @@ impl SuperBlock {
         let mut b = Box::new([0u8; BLOCK_SIZE]);
         b[..8].copy_from_slice(MAGIC);
         let fields = [
-            VERSION, BLOCK_SIZE as u32, self.total_blocks, self.inode_count, self.bitmap_start, self.bitmap_blocks,
-            self.inode_start, self.inode_blocks, self.data_start, self.state, self.mount_count,
+            if self.logged { VERSION_LOGGED } else { VERSION }, BLOCK_SIZE as u32, self.total_blocks, self.inode_count, self.bitmap_start, self.bitmap_blocks,
+            self.inode_start, self.inode_blocks, self.data_start, self.state, self.mount_count, self.journal, self.notes,
         ];
         for (i, v) in fields.iter().enumerate() {
             put_u32(&mut b[..], 8 + i * 4, *v);
@@ -112,13 +127,14 @@ impl SuperBlock {
     }
 
     fn from_block(b: &[u8], disk_blocks: u32) -> Option<SuperBlock> {
-        if &b[..8] != MAGIC || get_u32(b, 8) != VERSION || get_u32(b, 12) != BLOCK_SIZE as u32 {
+        if &b[..8] != MAGIC || !matches!(get_u32(b, 8), VERSION | VERSION_LOGGED) || get_u32(b, 12) != BLOCK_SIZE as u32 {
             return None;
         }
         let f = |i: usize| get_u32(b, 16 + i * 4);
         let sb = SuperBlock {
             total_blocks: f(0), inode_count: f(1), bitmap_start: f(2), bitmap_blocks: f(3), inode_start: f(4),
-            inode_blocks: f(5), data_start: f(6), state: f(7), mount_count: f(8),
+            inode_blocks: f(5), data_start: f(6), state: f(7), mount_count: f(8), journal: f(9), notes: f(10),
+            logged: get_u32(b, 8) == VERSION_LOGGED,
         };
         let sane = sb.total_blocks <= disk_blocks
             && sb.bitmap_start == 1
@@ -147,13 +163,15 @@ struct Inode {
     dindirect: u32,
     /// (48단계) 확장 속성을 적은 블록(모양은 xattr.rs). 47단계까지는 예비(0)여서 옛 디스크는 "없음"이에요.
     xattr: u32,
+    /// (55단계) 세대: 아이노드를 새로 만들 때마다 달라요(되돌리기 쪽지가 번호가 다시 쓰인 것을 알아봐요). 54단계까지는 예비(0)예요.
+    gen: u32,
 }
 
 impl Inode {
     fn new(mode: u32, uid: u32, gid: u32) -> Inode {
         let now = Time::now();
         let nlink = if mode & S_IFMT == S_IFDIR { 2 } else { 1 };
-        Inode { mode, uid, gid, nlink, size: 0, atime: now, mtime: now, ctime: now, direct: [0; DIRECT], indirect: 0, dindirect: 0, xattr: 0 }
+        Inode { mode, uid, gid, nlink, size: 0, atime: now, mtime: now, ctime: now, direct: [0; DIRECT], indirect: 0, dindirect: 0, xattr: 0, gen: 0 }
     }
 
     fn decode(b: &[u8]) -> Inode {
@@ -175,6 +193,7 @@ impl Inode {
             indirect: get_u32(b, 108),
             dindirect: get_u32(b, 112),
             xattr: get_u32(b, 116),
+            gen: get_u32(b, 120),
         }
     }
 
@@ -197,6 +216,7 @@ impl Inode {
         put_u32(b, 108, self.indirect);
         put_u32(b, 112, self.dindirect);
         put_u32(b, 116, self.xattr);
+        put_u32(b, 120, self.gen);
     }
 
     fn is_dir(&self) -> bool {
@@ -222,11 +242,18 @@ pub struct MountInfo {
     pub orphans: usize,
     /// (54단계) 지난번에 쓰다가 꺼져서 아무도 안 가리키던 블록을 되찾은 수
     pub leaked: usize,
+    /// (55단계) 저널에서 다시 한 기록 수
+    pub replayed: usize,
+    /// (55단계) 저널이 있나요, 이번에 처음 만들었나요
+    pub journal: bool,
+    pub journal_made: bool,
 }
 
 struct CacheEntry {
     data: Box<Block>,
     used: u64,
+    /// (55단계) 제자리에 아직 안 썼어요. 캐시에서 빼면 안 돼요.
+    pin: bool,
 }
 
 /// 마운트된 디스크 파일 시스템
@@ -268,6 +295,31 @@ pub struct DiskFs {
     rewritten: BTreeSet<u32>,
     /// (54단계) 최근에 지운, 내용이 있던 파일의 (폴더, 이름). 같은 이름으로 다시 만들면 비우고 다시 쓴 것과 똑같이 다뤄요.
     removed: VecDeque<(u32, String)>,
+    /// (55단계) 저널(없으면 블록을 제자리에 바로 써요)
+    log: Option<journal::Log>,
+    log_stats: LogStats,
+    /// 묶는 중인 일의 깊이. 0이 될 때 저널에 적어요.
+    depth: u32,
+    /// 묶은 일이 반만 된 때예요: 묶은 것을 풀 때까지 저널을 적으면 안 돼요.
+    whole: bool,
+    /// 돌려줬지만 아직 다시 쓰면 안 되는 블록(비트맵과 같은 모양), 아직 안 적은 일이 돌려준 것, 적었지만 flush 전인 것
+    held: Vec<u8>,
+    wait_txn: Vec<u32>,
+    wait_flush: Vec<u32>,
+    /// 마지막으로 적은 뒤에 파일에 이은 새 블록 수
+    linked: usize,
+    /// 되돌리기 기록으로 남긴 옛 내용이 아직 저널에 없어요 / 있지만 flush 전이에요. 그 자리를 덮어쓰기 전에 확실히 해야 해요.
+    saves_new: bool,
+    saves_loose: bool,
+    /// 캐시가 이만큼 차면 오래된 것을 빼요.
+    evict_at: usize,
+    /// 되돌리기 쪽지 파일, 마운트할 때 읽은 쪽지들, 이름이 없는데 쪽지가 붙잡고 있을지 모르는 아이노드들
+    notes: Option<notes::Notes>,
+    found: Vec<Note>,
+    unclaimed: Vec<u32>,
+    doomed: Vec<u32>,
+    /// 다음 아이노드의 세대
+    next_gen: u32,
 }
 
 /// (32단계) 힙 가운데 비어 있는 곳의 1/4까지 캐시로 써요. 디스크 칸 여러 개가 나눠 써요.
@@ -325,8 +377,13 @@ impl DiskFs {
     /// (32단계) ro면 디스크에 아무것도 쓰지 않아요: 빈 디스크·옛 버전은 포맷하지 않고 거절해요(EINVAL).
     /// 안 되면 디스크를 돌려줘요(다시 마운트할 수 있게).
     pub fn mount(disk: Disk, ro: bool, erase: bool) -> Result<(DiskFs, MountInfo), (SysError, Option<Disk>)> {
+        Self::mount_with(disk, ro, erase, true)
+    }
+
+    /// (55단계) journal이 false면 저널을 새로 만들지 않아요(시험용).
+    pub fn mount_with(disk: Disk, ro: bool, erase: bool, journal: bool) -> Result<(DiskFs, MountInfo), (SysError, Option<Disk>)> {
         let disk_blocks = disk.sectors / SECTORS_PER_BLOCK;
-        let mut info = MountInfo { formatted: false, was_unclean: false, migrated: None, orphans: 0, leaked: 0 };
+        let mut info = MountInfo { formatted: false, was_unclean: false, migrated: None, orphans: 0, leaked: 0, replayed: 0, journal, journal_made: false };
         let mut first = vec![0u8; BLOCK_SIZE];
         if let Err(e) = disk.read_sectors(0, &mut first) {
             return Err((e.into(), Some(disk)));
@@ -369,6 +426,8 @@ impl DiskFs {
             cache: BTreeMap::new(), names: BTreeMap::new(), clock: 0, opens: BTreeMap::new(), cache_hits: 0, cache_misses: 0,
             readahead_blocks: 0, cache_limit: cache_limit(), ro,
             dirty: BTreeMap::new(), dirty_pages: 0, reserved: 0, epoch: 1, rounds: 0, leaked: false, rewritten: BTreeSet::new(), removed: VecDeque::new(),
+            log: None, log_stats: LogStats::default(), depth: 0, whole: false, held: Vec::new(), wait_txn: Vec::new(), wait_flush: Vec::new(), linked: 0, saves_new: false, saves_loose: false,
+            evict_at: 0, notes: None, found: Vec::new(), unclaimed: Vec::new(), doomed: Vec::new(), next_gen: { let t = Time::now(); (t.sec as u32).wrapping_mul(0x9E37_79B1) ^ t.nsec },
         };
         match fs.load(info, old) {
             Ok(info) => Ok((fs, info)),
@@ -378,6 +437,24 @@ impl DiskFs {
 
     fn load(&mut self, mut info: MountInfo, old: Option<Vec<V1File>>) -> Result<MountInfo, SysError> {
         let fs = self;
+        fs.held = vec![0u8; fs.sb.bitmap_blocks as usize * BLOCK_SIZE];
+        // (55단계) 저널에 남은 일부터 다시 해요. 그다음에야 디스크의 나머지를 믿을 수 있어요.
+        if fs.sb.journal != 0 && !fs.open_log(fs.sb.journal)? {
+            if fs.sb.logged && !fs.ro {
+                crate::serial_println!("[disk] 저널이 망가졌어요. 읽기 전용(mount -o ro)으로만 붙일 수 있어요");
+                return Err(SysError::Io);
+            }
+            fs.sb.journal = 0;
+        }
+        if fs.sb.logged && fs.log.is_some() {
+            info.replayed = fs.replay()?;
+            if !fs.ro {
+                fs.close_log()?;
+            }
+        }
+        if fs.sb.logged {
+            fs.sb.notes = 0; // 쪽지 파일은 켠 뒤에 지워지고 새로 생겼을 수 있어요. 아래에서 표시를 보고 찾아요.
+        }
         let sb = fs.sb;
         fs.bitmap = vec![0u8; sb.bitmap_blocks as usize * BLOCK_SIZE];
         for i in 0..sb.bitmap_blocks {
@@ -387,22 +464,45 @@ impl DiskFs {
         }
         fs.free_blocks = (sb.data_start..sb.total_blocks).filter(|&b| !fs.bit(b)).count() as u32;
         // 아이노드 표를 한 번 훑어요: 빈칸 세기 + 이름 없는 아이노드(열어 둔 채 지운 파일) 비우기
-        let mut orphans = Vec::new();
+        let (mut orphans, mut stale) = (Vec::new(), Vec::new());
         for ino in 2..sb.inode_count {
             let inode = fs.read_inode(ino)?;
             if inode.mode == 0 {
                 fs.free_inodes += 1;
             } else if inode.nlink == 0 {
                 orphans.push(ino);
+            } else if Self::is_log(&inode) && ino != fs.sb.journal {
+                // (55단계) 옛 커널이 쓴 디스크예요: 슈퍼블록의 저널 번호는 지워졌지만 저널은 그대로 있어요.
+                if fs.log.is_none() && fs.open_log(ino)? {
+                    fs.sb.journal = ino;
+                } else {
+                    stale.push(ino);
+                }
+            } else if Self::is_notes(&inode) && ino != fs.sb.notes {
+                // 켠 뒤에 만든 쪽지 파일이면 슈퍼블록에 아직 없어요. 옛 커널이 다녀갔으면(버전 2) 믿을 수 없어요.
+                if sb.logged && fs.sb.notes == 0 { fs.sb.notes = ino } else { stale.push(ino) }
+            }
+        }
+        if fs.sb.notes != 0 && !(fs.ro || fs.log.is_some() && fs.load_notes(fs.sb.notes)?) {
+            let ino = core::mem::take(&mut fs.sb.notes);
+            if ino < sb.inode_count && Self::is_notes(&fs.read_inode(ino)?) {
+                stale.push(ino);
             }
         }
         if fs.ro {
             // 읽기 전용: 고아 아이노드도 그대로 두고 슈퍼블록도 안 건드려요. (54단계) 나중에 rw로 바꿨다 내려도 정리할 것이 남았다고 적어요.
             fs.leaked = info.was_unclean || !orphans.is_empty();
+            info.journal = fs.log.is_some();
             return Ok(info);
         }
-        for ino in &orphans {
-            fs.destroy(*ino)?;
+        // (55단계) 되돌리기 쪽지가 붙잡은 파일은 남겨요. 쪽지를 챙긴 다음 sweep이 나머지를 비워요.
+        let noted = fs.noted_inodes();
+        fs.unclaimed = orphans.iter().copied().filter(|i| noted.contains(i)).collect();
+        orphans.retain(|i| !noted.contains(i));
+        for ino in orphans.iter().chain(&stale) {
+            if *ino < sb.inode_count && fs.read_inode(*ino)?.mode != 0 {
+                fs.op(|fs| fs.destroy(*ino))?;
+            }
         }
         info.orphans = orphans.len();
         if info.was_unclean {
@@ -411,9 +511,14 @@ impl DiskFs {
                 fs.clean_tails()?;
             }
         }
+        // (55단계) 저널이 없으면 만들어요(54단계까지의 디스크, 새로 포맷한 디스크).
+        if fs.log.is_none() && info.journal {
+            info.journal_made = fs.make_log()?;
+        }
+        info.journal = fs.log.is_some();
         fs.sb.state = STATE_MOUNTED;
         fs.sb.mount_count += 1;
-        fs.write_superblock()?;
+        fs.start_writing()?;
         if let Some(files) = old {
             info.migrated = Some(fs.restore_v1(files)?);
         }
@@ -450,33 +555,49 @@ impl DiskFs {
             }
         }
         let lost: Vec<u32> = (self.sb.data_start..self.sb.total_blocks).filter(|&b| self.bit(b) && owned[b as usize / 8] & (1 << (b % 8)) == 0).collect();
-        self.undo_free(&lost)?;
+        self.op(|fs| fs.undo_free(&lost))?;
         Ok(Some(lost.len()))
     }
 
     /// (54단계) 이어 쓰다가 꺼진 파일은 끝 뒤에 쓰다 만 내용이 남을 수 있어요. 나중에 파일을 늘리면 0이 아니라 그게 보이니 치워요.
     fn clean_tails(&mut self) -> Result<(), SysError> {
+        // (55단계) 되돌리기의 그림자는 크기가 0이고 블록만 쥐고 있어요. 끝 뒤가 아니라 옛 내용이에요.
+        let shadows: BTreeSet<u32> = self.found.iter().map(|n| n.shadow).collect();
         for ino in 2..self.sb.inode_count {
-            let mut n = self.read_inode(ino)?;
-            if n.mode & S_IFMT != S_IFREG {
-                continue;
+            let n = self.read_inode(ino)?;
+            if n.mode & S_IFMT == S_IFREG && !shadows.contains(&ino) {
+                self.op(|fs| fs.clean_tail(ino, n))?;
             }
-            let (size, mut gone) = (n.size, Vec::new());
-            self.free_from(&mut n, size.div_ceil(BLOCK_SIZE as u64) as usize, &mut gone)?;
-            if !gone.is_empty() {
-                self.write_inode(ino, &n)?;
-                self.undo_free(&gone)?;
-            }
-            let within = (size % BLOCK_SIZE as u64) as usize;
-            if within > 0 {
-                if let Some((b, _)) = self.block_of(&mut n, (size / BLOCK_SIZE as u64) as usize, false)? {
-                    let mut t = self.get_block(b)?;
-                    if t[within..].iter().any(|&x| x != 0) {
-                        t[within..].fill(0);
-                        self.put_block(b, &t)?;
-                    }
+        }
+        Ok(())
+    }
+
+    fn clean_tail(&mut self, ino: u32, mut n: Inode) -> Result<(), SysError> {
+        let (size, mut gone) = (n.size, Vec::new());
+        self.free_from(&mut n, size.div_ceil(BLOCK_SIZE as u64) as usize, &mut gone)?;
+        if !gone.is_empty() {
+            self.write_inode(ino, &n)?;
+            self.undo_free(&gone)?;
+        }
+        let within = (size % BLOCK_SIZE as u64) as usize;
+        if within > 0 {
+            if let Some((b, _)) = self.block_of(&mut n, (size / BLOCK_SIZE as u64) as usize, false)? {
+                let mut t = self.get_block(b)?;
+                if t[within..].iter().any(|&x| x != 0) {
+                    t[within..].fill(0);
+                    self.put_block(b, &t)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// (55단계) 이제부터 써요: 슈퍼블록에 "쓰는 중"과 저널이 켜졌음을 적어요.
+    fn start_writing(&mut self) -> Result<(), SysError> {
+        self.sb.logged = self.log.is_some();
+        self.write_superblock()?;
+        if self.log.is_some() {
+            self.flush_device()?; // 저널에 첫 기록을 쓰기 전에 장치에 가 있어야 해요.
         }
         Ok(())
     }
@@ -511,7 +632,16 @@ impl DiskFs {
         } else {
             self.ro = false;
             self.sb.state = STATE_MOUNTED;
-            self.write_superblock()?;
+            // (55단계) 읽기 전용으로 붙였던 디스크면 되돌리기 쪽지를 이제 읽어요(sb.logged가 아직 디스크에 적힌 그대로일 때).
+            if self.notes.is_none() && self.sb.notes != 0 && !(self.log.is_some() && self.load_notes(self.sb.notes).unwrap_or(false)) {
+                self.sb.notes = 0; // 못 믿을 쪽지예요. 다음 마운트가 치워요.
+            }
+            let r = self.close_log().and_then(|_| self.start_writing()); // 읽기 전용일 때 메모리에서만 다시 한 일을 제자리에 써요.
+            if r.is_err() {
+                self.ro = true;
+                return r;
+            }
+            self.clear_doomed()?;
         }
         Ok(())
     }
@@ -547,7 +677,7 @@ impl DiskFs {
     /// 디스크 내용을 모두 지우고 새로 포맷한 뒤 다시 마운트해요(format 명령).
     pub fn reformat(self) -> Result<DiskFs, SysError> {
         let sb = format(&self.disk)?;
-        let info = MountInfo { formatted: true, was_unclean: false, migrated: None, orphans: 0, leaked: 0 };
+        let info = MountInfo { formatted: true, was_unclean: false, migrated: None, orphans: 0, leaked: 0, replayed: 0, journal: true, journal_made: false };
         DiskFs::finish_mount(self.disk, sb, info, None, false).map(|(fs, _)| fs).map_err(|(e, _)| e)
     }
 
@@ -561,39 +691,37 @@ impl DiskFs {
 
     fn write_superblock(&mut self) -> Result<(), SysError> {
         let b = self.sb.to_block();
-        self.put_block(0, &b)
+        self.put_through(0, &b)
     }
 
     /// 모은 내용을 모두 내보내고 장치의 쓰기 캐시도 비워요.
     pub fn sync(&mut self) -> Result<(), SysError> {
         self.settle_all()?;
+        self.commit_now()?;
         self.flush_device()
     }
 
     /// (54단계) 파일 하나만: 내용을 내보내고 장치의 쓰기 캐시를 비워요.
     pub fn fsync(&mut self, ino: u32) -> Result<(), SysError> {
         self.settle(ino)?;
+        self.commit_now()?; // 옆에서 하던 일도 함께 적어요.
         self.flush_device()
-    }
-
-    /// 장치의 쓰기 캐시만 비워요.
-    pub fn flush_device(&self) -> Result<(), SysError> {
-        self.disk.flush()?;
-        Ok(())
     }
 
     /// 깔끔하게 내리기: 상태를 CLEAN으로 적고 캐시를 비워요. shutdown 직전에 불러요.
     pub fn unmount(&mut self) -> Result<(), SysError> {
         self.settle_all()?; // (54단계) 내용이 다 나간 다음에야 CLEAN이라고 적어요.
-        if self.leaked {
-            return self.flush_device(); // 다음 마운트가 잃어버린 블록을 찾게 MOUNTED로 둬요.
+        self.op(|fs| fs.sign_notes())?;
+        self.close_log()?; // (55단계) 저널의 일도 다 제자리에 가야 해요.
+        if !self.leaked {
+            self.sb.state = STATE_CLEAN; // 아니면 다음 마운트가 잃어버린 블록을 찾게 MOUNTED로 둬요.
         }
-        self.sb.state = STATE_CLEAN;
+        self.sb.logged = false;
         let r = self.write_superblock().and_then(|_| self.flush_device());
         if r.is_err() {
             // 못 내렸으면 계속 쓸 수 있어요. CLEAN이라고 적힌 채로 쓰다가 꺼지면 다음 마운트가 정리를 건너뛰어요.
             self.sb.state = STATE_MOUNTED;
-            let _ = self.write_superblock();
+            let _ = self.start_writing();
         }
         r
     }
@@ -616,33 +744,19 @@ impl DiskFs {
         Ok(data)
     }
 
-    /// 캐시와 디스크에 함께 써요.
-    fn put_block(&mut self, block: u32, data: &Block) -> Result<(), SysError> {
-        if self.ro {
-            return Err(SysError::ReadOnly);
-        }
-        self.disk.write_sectors(block * SECTORS_PER_BLOCK, &data[..])?;
-        self.clock += 1;
-        match self.cache.get_mut(&block) {
-            Some(e) => {
-                e.data.copy_from_slice(data);
-                e.used = self.clock;
-            }
-            None => self.remember(block, Box::new(*data)),
-        }
-        Ok(())
-    }
-
     fn remember(&mut self, block: u32, data: Box<Block>) {
-        if self.cache.len() >= self.cache_limit {
+        if self.cache.len() >= self.evict_at.max(self.cache_limit) {
             // (32단계) 가장 오래 안 쓴 블록 1/16을 한꺼번에 빼요(한 블록씩 빼면 넣을 때마다 다 훑어요).
+            // (55단계) 제자리에 안 쓴 블록은 못 빼요. 그런 것이 많으면 캐시가 잠깐 더 커져요.
             let n = (self.cache_limit / 16).max(1);
-            let mut ages: Vec<u64> = self.cache.values().map(|e| e.used).collect();
+            let mut ages: Vec<u64> = self.cache.values().filter(|e| !e.pin).map(|e| e.used).collect();
             ages.sort_unstable();
-            let cut = ages[n.min(ages.len()) - 1];
-            self.cache.retain(|_, e| e.used > cut);
+            if let Some(&cut) = ages.get(n.min(ages.len()).wrapping_sub(1)) {
+                self.cache.retain(|_, e| e.pin || e.used > cut);
+            }
+            self.evict_at = self.cache.len() + n;
         }
-        self.cache.insert(block, CacheEntry { data, used: self.clock });
+        self.cache.insert(block, CacheEntry { data, used: self.clock, pin: false });
     }
 
     /// 블록 캐시 크기(KiB)
@@ -678,7 +792,7 @@ impl DiskFs {
         }
         let (start, end) = (self.sb.data_start, self.sb.total_blocks);
         let hint = self.block_hint.clamp(start, end - 1);
-        let found = (hint..end).chain(start..hint).find(|&b| !self.bit(b));
+        let found = (hint..end).chain(start..hint).find(|&b| self.takeable(b));
         let block = found.ok_or(SysError::NoSpace)?;
         self.set_bit(block, true)?;
         self.free_blocks -= 1;
@@ -729,7 +843,8 @@ impl DiskFs {
         let hint = self.inode_hint.clamp(2, count - 1);
         for ino in (hint..count).chain(2..hint) {
             if self.read_inode(ino)?.mode == 0 {
-                self.write_inode(ino, inode)?;
+                self.next_gen = self.next_gen.wrapping_add(1).max(1);
+                self.write_inode(ino, &Inode { gen: self.next_gen, ..*inode })?;
                 self.free_inodes -= 1;
                 self.inode_hint = ino + 1;
                 return Ok(ino);
@@ -1132,6 +1247,7 @@ impl DiskFs {
         if self.find(dir, name).is_ok() {
             return Err(SysError::Exists);
         }
+        Self::not_hidden(&inode)?;
         let ino = self.alloc_inode(&inode)?;
         if let Err(e) = self.dir_add(dir, name, ino, inode.mode) {
             let _ = self.destroy(ino);
@@ -1146,28 +1262,37 @@ impl DiskFs {
     }
 
     pub fn create(&mut self, dir: u32, name: &str, perm: u32, uid: u32, gid: u32) -> Result<u32, SysError> {
-        self.make(dir, name, Inode::new(S_IFREG | (perm & 0o7777), uid, gid))
+        self.op(|fs| fs.make(dir, name, Inode::new(S_IFREG | (perm & 0o7777), uid, gid)))
     }
 
     pub fn mknod(&mut self, dir: u32, name: &str, mode: u32, uid: u32, gid: u32) -> Result<u32, SysError> {
-        self.make(dir, name, Inode::new(mode, uid, gid))
+        self.op(|fs| fs.make(dir, name, Inode::new(mode, uid, gid)))
     }
 
     pub fn mkdir(&mut self, dir: u32, name: &str, perm: u32, uid: u32, gid: u32) -> Result<u32, SysError> {
-        self.make(dir, name, Inode::new(S_IFDIR | (perm & 0o7777), uid, gid))
+        self.op(|fs| fs.make(dir, name, Inode::new(S_IFDIR | (perm & 0o7777), uid, gid)))
     }
 
     pub fn symlink(&mut self, dir: u32, name: &str, target: &str, uid: u32, gid: u32) -> Result<u32, SysError> {
         if target.is_empty() {
             return Err(SysError::NotFound);
         }
-        let ino = self.make(dir, name, Inode::new(S_IFLNK | 0o777, uid, gid))?;
-        let mut inode = self.live(ino)?;
-        self.write_data(ino, &mut inode, 0, target.as_bytes())?;
-        Ok(ino)
+        self.op(|fs| {
+            let ino = fs.make(dir, name, Inode::new(S_IFLNK | 0o777, uid, gid))?;
+            let mut inode = fs.live(ino)?;
+            if let Err(e) = fs.write_data(ino, &mut inode, 0, target.as_bytes()) {
+                let _ = fs.detach(dir, name, false); // (55단계) 어디도 안 가리키는 링크를 남기지 않아요.
+                return Err(e);
+            }
+            Ok(ino)
+        })
     }
 
     pub fn link(&mut self, dir: u32, name: &str, ino: u32) -> Result<(), SysError> {
+        self.op(|fs| fs.link_in(dir, name, ino))
+    }
+
+    fn link_in(&mut self, dir: u32, name: &str, ino: u32) -> Result<(), SysError> {
         Self::check_name(name)?;
         let mut inode = self.live(ino)?;
         if inode.is_dir() {
@@ -1215,14 +1340,18 @@ impl DiskFs {
     }
 
     pub fn unlink(&mut self, dir: u32, name: &str) -> Result<(), SysError> {
-        self.detach(dir, name, false)
+        self.op(|fs| fs.detach(dir, name, false))
     }
 
     pub fn rmdir(&mut self, dir: u32, name: &str) -> Result<(), SysError> {
-        self.detach(dir, name, true)
+        self.op(|fs| fs.detach(dir, name, true))
     }
 
     pub fn rename(&mut self, odir: u32, oname: &str, ndir: u32, nname: &str) -> Result<(), SysError> {
+        self.op(|fs| fs.rename_in(odir, oname, ndir, nname))
+    }
+
+    fn rename_in(&mut self, odir: u32, oname: &str, ndir: u32, nname: &str) -> Result<(), SysError> {
         Self::check_name(nname)?;
         let (oslot, ino) = self.find(odir, oname)?;
         if odir == ndir && oname == nname {
@@ -1266,6 +1395,10 @@ impl DiskFs {
     /// (48단계) renameat2(RENAME_EXCHANGE): 두 이름이 가리키는 것을 맞바꿔요. 칸 두 개를 고쳐 써요
     /// (도중에 꺼지면 한 파일의 이름이 둘이 될 수는 있어도, 디렉터리 칸이 깨지지는 않아요).
     pub fn exchange(&mut self, a: u32, an: &str, b: u32, bn: &str) -> Result<(), SysError> {
+        self.op(|fs| fs.exchange_in(a, an, b, bn))
+    }
+
+    fn exchange_in(&mut self, a: u32, an: &str, b: u32, bn: &str) -> Result<(), SysError> {
         let ((aslot, x), (bslot, y)) = (self.find(a, an)?, self.find(b, bn)?);
         if x == y {
             return Ok(());
@@ -1303,6 +1436,10 @@ impl DiskFs {
     /// (48단계) 확장 속성을 통째로 바꿔요(None이면 지워요). 새 블록을 다 쓴 다음 아이노드가 가리키게 하고 옛 블록을
     /// 돌려줘요. 그래서 도중에 꺼져도 옛것이나 새것 가운데 하나가 그대로 있어요.
     pub fn xattr_write(&mut self, ino: u32, data: Option<&[u8]>) -> Result<(), SysError> {
+        self.op(|fs| fs.xattr_write_in(ino, data))
+    }
+
+    fn xattr_write_in(&mut self, ino: u32, data: Option<&[u8]>) -> Result<(), SysError> {
         let mut n = self.live(ino)?;
         let old = n.xattr;
         n.xattr = match data {
@@ -1325,6 +1462,10 @@ impl DiskFs {
 
     /// (48단계) 파일 길이 뒤로 받아 둔 블록을 돌려줘요(fallocate가 도중에 ENOSPC로 멈췄을 때).
     pub fn trim_tail(&mut self, ino: u32) -> Result<(), SysError> {
+        self.op(|fs| fs.trim_tail_in(ino))
+    }
+
+    fn trim_tail_in(&mut self, ino: u32) -> Result<(), SysError> {
         self.settle(ino)?;
         let mut n = self.live(ino)?;
         let keep = n.size.div_ceil(BLOCK_SIZE as u64) as usize;
@@ -1380,6 +1521,15 @@ impl DiskFs {
     }
 
     pub fn setattr(&mut self, ino: u32, attr: &SetAttr) -> Result<(), SysError> {
+        self.op(|fs| fs.setattr_in(ino, attr))
+    }
+
+    /// (55단계) 저널과 되돌리기 쪽지의 표시(uid와 gid)는 아무 파일도 못 가져요. 꾸민 쪽지로 남의 파일을 "되돌리게" 하면 안 돼요.
+    fn not_hidden(n: &Inode) -> Result<(), SysError> {
+        if (n.uid == journal::LOG_UID || n.uid == notes::NOTE_UID) && n.gid == journal::LOG_GID { Err(SysError::Invalid) } else { Ok(()) }
+    }
+
+    fn setattr_in(&mut self, ino: u32, attr: &SetAttr) -> Result<(), SysError> {
         if let Some(len) = attr.size {
             self.set_size(ino, len)?;
         }
@@ -1393,6 +1543,7 @@ impl DiskFs {
         if let Some(g) = attr.gid {
             n.gid = g;
         }
+        Self::not_hidden(&n)?;
         if let Some(t) = attr.atime {
             n.atime = t;
         }
@@ -1421,7 +1572,7 @@ impl DiskFs {
         if n.mode & S_IFMT == S_IFREG {
             return self.write_dirty(ino, n, offset, bytes); // (54단계)
         }
-        self.write_data(ino, &mut n, offset, bytes)
+        self.op(|fs| fs.write_data(ino, &mut n, offset, bytes))
     }
 
     /// 파일 길이를 len으로. 줄이면 뒤 블록을 돌려주고, 마지막 블록의 남는 부분은 0으로 지워요.
@@ -1435,6 +1586,10 @@ impl DiskFs {
     }
 
     pub fn set_size(&mut self, ino: u32, len: u64) -> Result<(), SysError> {
+        self.op(|fs| fs.set_size_in(ino, len))
+    }
+
+    fn set_size_in(&mut self, ino: u32, len: u64) -> Result<(), SysError> {
         if len == 0 {
             self.rewriting(ino)?;
             self.discard(ino); // (54단계) 버릴 내용은 내보내지 않아요.
@@ -1503,7 +1658,11 @@ impl DiskFs {
             self.opens.remove(&ino);
             self.rewritten.remove(&ino);
             if matches!(self.read_inode(ino), Ok(n) if n.mode != 0 && n.nlink == 0) {
-                let _ = self.destroy(ino);
+                if self.ro {
+                    self.unclaimed.push(ino); // (55단계) 다시 rw가 되면 sweep이 비워요.
+                    return;
+                }
+                let _ = self.op(|fs| fs.destroy(ino)); // 못 적어도 메모리에서는 지웠고, 다음 일과 함께 적혀요.
             }
         }
     }
@@ -1581,6 +1740,9 @@ fn format(disk: &Disk) -> Result<SuperBlock, SysError> {
         data_start: 1 + bitmap_blocks + inode_blocks,
         state: STATE_CLEAN,
         mount_count: 0,
+        journal: 0,
+        notes: 0,
+        logged: false,
     };
     let zero = vec![0u8; BLOCK_SIZE];
     let wb = |block: u32, data: &[u8]| -> Result<(), SysError> { Ok(disk.write_sectors(block * SECTORS_PER_BLOCK, data)?) };

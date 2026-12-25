@@ -854,7 +854,8 @@ pub fn with_current<R>(f: impl FnOnce(&mut Task) -> R) -> R {
 /// (8단계) 모든 태스크에 f를 해요(setpgid가 자식의 그룹을 바꿀 때 써요). f 안에서 다른 스케줄러 함수를 부르면 안 돼요.
 pub fn with_each(mut f: impl FnMut(&mut Task)) {
     let mut guard = SCHED.lock();
-    for t in guard.as_mut().unwrap().tasks.iter_mut().filter(|t| t.state != State::Finished) {
+    let Some(s) = guard.as_mut() else { return }; // (55단계) 부팅 중에 디스크를 붙일 때는 아직 태스크가 없어요.
+    for t in s.tasks.iter_mut().filter(|t| t.state != State::Finished) {
         f(t);
     }
 }
