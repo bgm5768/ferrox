@@ -626,7 +626,9 @@ fn call(regs: &mut Registers) -> SysResult {
         nr::UMASK => lfs::sys_umask(a),
         nr::TRUNCATE => lfs::sys_truncate(a, b),
         nr::FTRUNCATE => lfs::sys_ftruncate(a, b),
-        nr::FSYNC | nr::FDATASYNC | nr::SYNC | nr::SYNCFS => vfs::sync().map(|_| 0),
+        nr::FSYNC | nr::FDATASYNC => sys_fsync(a),
+        nr::SYNC => vfs::sync().map(|_| 0),
+        nr::SYNCFS => syscall::file(a).and_then(|f| if f.path_only() { Err(SysError::BadFd) } else { drop(f); vfs::sync() }).map(|_| 0),
         nr::STATFS => lfs::sys_statfs(a, b),
         nr::FSTATFS => lfs::sys_fstatfs(a, b),
         nr::FADVISE64 => Ok(0),
@@ -946,7 +948,11 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
     match syscall::handle(fd)? {
         Handle::Null => syscall::user_bytes(ptr, len.min(syscall::MAX_IO)).map(|_| len),
         Handle::File { writable: false, .. } => Err(SysError::BadFd),
-        Handle::File { .. } => chunked(ptr, len, |p, n| syscall::sys_write(fd, p, n)),
+        Handle::File { file, .. } => {
+            // (54단계) 여러 번에 나눠 쓰는 큰 쓰기도 남의 쓰기와 섞이지 않게 차례를 끝까지 쥐어요.
+            let _turn = if len > syscall::MAX_IO { vfs::begin_write(file)? } else { None };
+            chunked(ptr, len, |p, n| syscall::sys_write(fd, p, n))
+        }
         _ => syscall::sys_write(fd, ptr, len.min(syscall::MAX_IO)),
     }
 }
@@ -966,18 +972,35 @@ pub(crate) fn sys_pread(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     }
 }
 
+/// (54단계) fsync, fdatasync: 그 파일을 디스크까지 내보내요. 53단계까지는 번호를 보지 않고 모든 디스크를 비웠어요.
+pub(crate) fn sys_fsync(fd: u64) -> SysResult {
+    let open = syscall::file(fd)?;
+    let id = match &open.handle {
+        _ if open.path_only() => return Err(SysError::BadFd),
+        Handle::File { file, .. } | Handle::Dir { file, .. } => *file,
+        _ => return Err(SysError::Invalid),
+    };
+    drop(open);
+    vfs::fsync(id).map(|_| 0)
+}
+
 pub(crate) fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> SysResult {
     if (offset as i64) < 0 {
         return Err(SysError::Invalid); // (46단계)
     }
     match syscall::handle(fd)? {
         Handle::File { file, writable: true } => chunked(ptr, len, |p, n| {
+            let turn = vfs::begin_write(file)?; // (54단계) 차례를 받은 다음에 버퍼와 자리를 봐요.
             let bytes = syscall::user_bytes(p, n)?;
             // (46단계) O_APPEND로 연 파일이면 자리를 줘도 끝에 써요(리눅스와 같아요).
-            let append = syscall::file(fd)?.flags.load(core::sync::atomic::Ordering::Relaxed) & 0x400 != 0;
+            let flags = syscall::file(fd)?.flags.load(core::sync::atomic::Ordering::Relaxed);
+            let append = flags & 0x400 != 0;
             let at = if append { vfs::size(file.clone())? as u64 } else { offset.saturating_add(p - ptr) };
             let room = crate::rlimit::file_room(at, n)? as usize; // (33단계) RLIMIT_FSIZE
-            vfs::write(file.clone(), at as usize, &bytes[..room]).map(|n| n as u64)
+            let n = vfs::write(file.clone(), at as usize, &bytes[..room])?;
+            drop(turn);
+            syscall::sync_write(flags, file)?;
+            Ok(n as u64)
         }),
         Handle::File { .. } => Err(SysError::BadFd),
         _ => Err(SysError::Spipe),
@@ -1040,6 +1063,11 @@ pub(crate) fn sys_writev(fd: u64, iov: u64, count: u64) -> SysResult {
             return syscall::write_bytes(fd, &all);
         }
     }
+    // (54단계) 파일이면 조각들 사이에 남의 쓰기가 끼어들지 않게 차례를 끝까지 쥐어요(로그 한 줄이 글과 줄바꿈 두 조각인 경우).
+    let _turn = match syscall::handle(fd)? {
+        Handle::File { file, writable: true } if count > 1 => vfs::begin_write(file)?,
+        _ => None,
+    };
     let mut total = 0;
     for i in 0..count.min(1024) {
         let base = read_u64(iov + i * 16)?;
@@ -1179,7 +1207,7 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SysResult {
             Handle::File { .. } | Handle::Dir { .. } | Handle::Keyboard | Handle::PipeRead(_) => 0,
             Handle::Console | Handle::PipeWrite(_) => O_WRONLY,
             _ => O_RDWR,
-        } | (open.flags.load(core::sync::atomic::Ordering::Relaxed) & (crate::task::O_NONBLOCK | 0x400 | crate::task::O_PATH)) as u64),
+        } | (open.flags.load(core::sync::atomic::Ordering::Relaxed) & (crate::task::O_NONBLOCK | 0x400 | crate::task::O_PATH | crate::task::O_SYNC)) as u64),
         // (12단계) O_NONBLOCK만 바꿀 수 있어요: 읽을 게 없으면 기다리지 않고 바로 EAGAIN.
         F_SETFL => {
             // (19단계) O_APPEND(0x400)도 바꿀 수 있어요.

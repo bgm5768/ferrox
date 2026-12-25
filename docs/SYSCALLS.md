@@ -12,8 +12,8 @@ python3 tools/syscall_count.py --check   # 지금 소스와 같은지 보기
 
 | 상태 | 개수 | 뜻 |
 |---|---:|---|
-| 답함 | 183 | 커널이 그 일을 해요 |
-| 일부만 | 102 | 플래그·명령·인자 일부가 안 되거나, 받기만 하고 하지 않는 것이 있어요 |
+| 답함 | 185 | 커널이 그 일을 해요 |
+| 일부만 | 100 | 플래그·명령·인자 일부가 안 되거나, 받기만 하고 하지 않는 것이 있어요 |
 | 늘 거절 | 4 | 번호는 알지만 무엇을 부탁해도 오류를 줘요 |
 | 없음 | 85 | `ENOSYS` |
 
@@ -26,7 +26,7 @@ python3 tools/syscall_count.py --check   # 지금 소스와 같은지 보기
 |---:|---|---|---|---|
 | 0 | read | 답함 | `linux.rs` |  |
 | 1 | write | 답함 | `linux.rs` |  |
-| 2 | open | 일부만 | `linuxfs.rs` | O_SYNC, O_DSYNC, O_DIRECT, O_ASYNC, O_NOATIME은 받기만 하고 지키지 않아요. O_TMPFILE은 EISDIR이에요. |
+| 2 | open | 일부만 | `linuxfs.rs` | O_DIRECT, O_ASYNC, O_NOATIME은 받기만 하고 지키지 않아요. O_DSYNC는 O_SYNC와 똑같이 해요. O_TMPFILE은 EISDIR이에요. |
 | 3 | close | 답함 | `syscall.rs` |  |
 | 4 | stat | 답함 | `linuxfs.rs` |  |
 | 5 | fstat | 답함 | `linuxfs.rs` |  |
@@ -98,8 +98,8 @@ python3 tools/syscall_count.py --check   # 지금 소스와 같은지 보기
 | 71 | msgctl | 답함 | `sysvipc.rs` |  |
 | 72 | fcntl | 일부만 | `linux.rs` | 번호 복사, FD·FL 플래그, 잠금(POSIX·OFD), 파이프 크기(64 KiB까지), memfd 봉인만 돼요. F_SETOWN, F_SETLEASE, F_NOTIFY 등은 EINVAL이에요. F_SETFL은 O_APPEND와 O_NONBLOCK만 바꾸고 나머지는 말없이 무시해요. |
 | 73 | flock | 답함 | `fsmisc.rs` |  |
-| 74 | fsync | 일부만 | `vfs.rs` | fd를 보지 않고 늘 모든 디스크를 비워요. 없는 fd여도 성공이라고 답해요. |
-| 75 | fdatasync | 일부만 | `vfs.rs` | fd를 보지 않고 늘 모든 디스크를 비워요. 없는 fd여도 성공이라고 답해요. |
+| 74 | fsync | 답함 | `linux.rs` |  |
+| 75 | fdatasync | 답함 | `linux.rs` |  |
 | 76 | truncate | 답함 | `linuxfs.rs` |  |
 | 77 | ftruncate | 답함 | `linuxfs.rs` |  |
 | 78 | getdents | 답함 | `linuxfs.rs` |  |
@@ -281,7 +281,7 @@ python3 tools/syscall_count.py --check   # 지금 소스와 같은지 보기
 | 254 | inotify_add_watch | 일부만 | `linuxext.rs` | IN_EXCL_UNLINK는 받기만 해요. |
 | 255 | inotify_rm_watch | 답함 | `linuxext.rs` |  |
 | 256 | migrate_pages | 없음 |  |  |
-| 257 | openat | 일부만 | `linuxfs.rs` | O_SYNC, O_DSYNC, O_DIRECT, O_ASYNC, O_NOATIME은 받기만 하고 지키지 않아요. O_TMPFILE은 EISDIR이에요. |
+| 257 | openat | 일부만 | `linuxfs.rs` | O_DIRECT, O_ASYNC, O_NOATIME은 받기만 하고 지키지 않아요. O_DSYNC는 O_SYNC와 똑같이 해요. O_TMPFILE은 EISDIR이에요. |
 | 258 | mkdirat | 답함 | `linuxfs.rs` |  |
 | 259 | mknodat | 일부만 | `linuxfs.rs` | 보통 파일과 FIFO만 만들어요. 장치와 소켓은 EPERM이에요. |
 | 260 | fchownat | 답함 | `linuxfs.rs` |  |
@@ -301,7 +301,7 @@ python3 tools/syscall_count.py --check   # 지금 소스와 같은지 보기
 | 274 | get_robust_list | 답함 | `sysmisc.rs` |  |
 | 275 | splice | 답함 | `fsmisc.rs` | 페이지를 넘기지 않고 복사해요. |
 | 276 | tee | 답함 | `fsmisc.rs` | 페이지를 넘기지 않고 복사해요. |
-| 277 | sync_file_range | 답함 | `fsmisc.rs` | 쓰기는 시스템 호출이 끝날 때 이미 장치에 가 있어서 인자만 봐요. 장치의 쓰기 캐시는 fsync가 비워요. |
+| 277 | sync_file_range | 답함 | `fsmisc.rs` | 범위와 플래그를 가리지 않고 파일 전체를 장치로 보내고 기다려요. 장치의 쓰기 캐시는 fsync가 비워요. |
 | 278 | vmsplice | 답함 | `fsmisc.rs` | 페이지를 넘기지 않고 복사해요. SPLICE_F_GIFT도요. |
 | 279 | move_pages | 없음 |  |  |
 | 280 | utimensat | 답함 | `linuxfs.rs` |  |
@@ -330,7 +330,7 @@ python3 tools/syscall_count.py --check   # 지금 소스와 같은지 보기
 | 303 | name_to_handle_at | 늘 거절 | `fsmisc.rs` | EOPNOTSUPP예요. 파일 손잡이를 만들지 않아요. |
 | 304 | open_by_handle_at | 늘 거절 | `fsmisc.rs` | EOPNOTSUPP예요. 파일 손잡이를 만들지 않아요. |
 | 305 | clock_adjtime | 일부만 | `linux.rs` | REALTIME만 돼요. ADJ_OFFSET은 조금씩이 아니라 한 번에 옮겨요. ADJ_FREQUENCY와 상태(PLL)는 적어 두기만 해요. ADJ_TICK은 EINVAL이에요. |
-| 306 | syncfs | 일부만 | `vfs.rs` | fd를 보지 않고 늘 모든 디스크를 비워요. 없는 fd여도 성공이라고 답해요. |
+| 306 | syncfs | 일부만 | `linux.rs` | 번호가 가리키는 디스크만이 아니라 모든 디스크를 비워요. |
 | 307 | sendmmsg | 일부만 | `sysmisc.rs` | 한 통씩 sendmsg와 같아요. MSG_DONTWAIT와 MSG_NOSIGNAL만 봐요. MSG_OOB도 보통 데이터로 나가요. 인터넷 소켓의 제어 메시지(IP_PKTINFO 등)는 안 봐요. |
 | 308 | setns | 일부만 | `ns.rs` | /proc/<pid>/ns의 마운트, UTS, IPC만 돼요. pidfd로 들어가기는 EINVAL이에요. |
 | 309 | getcpu | 답함 | `linux.rs` |  |
@@ -352,7 +352,7 @@ python3 tools/syscall_count.py --check   # 지금 소스와 같은지 보기
 | 325 | mlock2 | 일부만 | `linuxext.rs` | 스왑이 없어서 페이지가 쫓겨나지는 않아요. 하지만 주소를 확인하지 않고, 페이지를 미리 붙이지도 않아요. |
 | 326 | copy_file_range | 답함 | `linuxext.rs` |  |
 | 327 | preadv2 | 일부만 | `linuxext.rs` | RWF_NOWAIT와 RWF_HIPRI는 받기만 해요. |
-| 328 | pwritev2 | 일부만 | `linuxext.rs` | RWF_NOWAIT와 RWF_HIPRI는 받기만 해요. RWF_APPEND는 성공이라고 답하지만 끝이 아니라 준 위치에 써요. RWF_DSYNC와 RWF_SYNC는 장치의 쓰기 캐시를 비우지 않아요. |
+| 328 | pwritev2 | 일부만 | `linuxext.rs` | RWF_NOWAIT와 RWF_HIPRI는 받기만 해요. RWF_APPEND는 성공이라고 답하지만 끝이 아니라 준 위치에 써요. |
 | 329 | pkey_mprotect | 일부만 | `linux.rs` | 키 -1만 돼요(mprotect와 같아요). 다른 키는 EINVAL이에요. |
 | 330 | pkey_alloc | 늘 거절 | `sysmisc.rs` | ENOSPC예요(인자가 틀리면 EINVAL). CPU의 PKU 기능을 켜지 않아요. |
 | 331 | pkey_free | 늘 거절 | `sysmisc.rs` | EINVAL이에요. CPU의 PKU 기능을 켜지 않아요. |

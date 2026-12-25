@@ -62,6 +62,10 @@ static BKL_DEPTH: [AtomicUsize; MAX_CPUS] = {
     d[0] = AtomicUsize::new(1);
     d
 };
+/// (54단계) 지금 큰 커널 잠금을 기다리는 CPU 수
+static BKL_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// (54단계) bkl_yield가 상대를 기다리며 도는 바퀴 수의 한도. 기다리는 CPU가 (VM이라) 잠깐 안 돌고 있을 수도 있어서요.
+const GIVE_WAY: usize = 1000;
 /// 잠금을 기다린 횟수(통계: 커널 잠금이 얼마나 붐비는지)
 pub static BKL_CONTENDED: AtomicU64 = AtomicU64::new(0);
 /// CPU끼리 보낸 인터럽트(IPI) 수
@@ -147,12 +151,20 @@ pub fn bkl_lock_at(site: usize) {
         })
     };
     // 기다리는 동안은 인터럽트를 부르기 전 그대로 둬요(켜져 있었으면 그 사이 다른 CPU로 옮겨 가도 괜찮아요).
+    let mut waiting = false;
     while !take() {
+        if !waiting {
+            waiting = true;
+            BKL_WAITERS.fetch_add(1, Ordering::Relaxed);
+        }
         while BKL_OWNER.load(Ordering::Relaxed) != 0 {
             spins += 1;
             service_flush_here();
             core::hint::spin_loop();
         }
+    }
+    if waiting {
+        BKL_WAITERS.fetch_sub(1, Ordering::Relaxed);
     }
     let site = site.min(SITE_COUNT - 1);
     SITE_TAKES[site].fetch_add(1, Ordering::Relaxed);
@@ -212,6 +224,31 @@ fn leave(me: usize) {
     if online() > 1 && crate::scheduler::take_kick() {
         crate::scheduler::kick_idle_cpus();
     }
+}
+
+/// (54단계) 다른 CPU가 큰 커널 잠금을 기다리고 있나요?
+pub fn bkl_wanted() -> bool {
+    BKL_WAITERS.load(Ordering::Relaxed) > 0
+}
+
+/// (54단계) 기다리는 CPU가 있으면 큰 커널 잠금을 한 번 넘겨주고 다시 잡아요. 이 잠금은 줄을 세우지 않아서, 놓자마자 다시 잡으면
+/// 기다리던 CPU가 알아채기 전에 또 잡게 돼요. 그래서 누가 가져갈 때까지(한도까지) 기다렸다 줄을 서요. 시스템 호출 안에서만 불러요
+/// (인터럽트가 꺼져 있어요). 그사이 주소 공간이 바뀔 수 있으니 부른 쪽은 사용자 버퍼를 다시 확인해야 해요.
+pub fn bkl_yield() {
+    if !bkl_wanted() {
+        return;
+    }
+    let depth = bkl_switch_out();
+    if depth == 0 {
+        return;
+    }
+    let mut n = 0;
+    while n < GIVE_WAY && BKL_OWNER.load(Ordering::Relaxed) == 0 {
+        n += 1;
+        service_flush_here();
+        core::hint::spin_loop();
+    }
+    bkl_switch_in(depth);
 }
 
 /// (15단계) 태스크를 바꾸기 직전: 이 태스크가 쥔 큰 커널 잠금을 몇 겹이든 내놓고, 몇 겹이었는지 돌려줘요.

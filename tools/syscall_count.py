@@ -64,8 +64,7 @@ SEND = "MSG_DONTWAIT와 MSG_NOSIGNAL만 봐요. MSG_OOB도 보통 데이터로 �
 RECV = "MSG_OOB는 인터넷 소켓이면 EINVAL이에요. AF_UNIX의 MSG_OOB와 MSG_ERRQUEUE는 몰라서 보통 데이터를 읽어요."
 SENDMSG = SEND + " 인터넷 소켓의 제어 메시지(IP_PKTINFO 등)는 안 봐요."
 RECVMSG = RECV + " 제어 메시지는 AF_UNIX의 것과 IPv6 홉 제한만 줘요."
-OPEN = "O_SYNC, O_DSYNC, O_DIRECT, O_ASYNC, O_NOATIME은 받기만 하고 지키지 않아요. O_TMPFILE은 EISDIR이에요."
-FSYNC = "fd를 보지 않고 늘 모든 디스크를 비워요. 없는 fd여도 성공이라고 답해요."
+OPEN = "O_DIRECT, O_ASYNC, O_NOATIME은 받기만 하고 지키지 않아요. O_DSYNC는 O_SYNC와 똑같이 해요. O_TMPFILE은 EISDIR이에요."
 SEMOP = "SEM_UNDO는 받기만 해요. 프로세스가 끝나도 되돌리지 않아요."
 LIMIT = "CPU, FSIZE, DATA, NPROC, NOFILE, AS, MSGQUEUE만 지켜요. STACK, CORE, MEMLOCK 등은 적어 두기만 해요. NOFILE은 4096까지예요."
 MLOCK = "스왑이 없어서 페이지가 쫓겨나지는 않아요. 하지만 주소를 확인하지 않고, 페이지를 미리 붙이지도 않아요."
@@ -103,8 +102,6 @@ PARTIAL = {
     70: "MSG_COPY는 EINVAL이에요.",
     72: "번호 복사, FD·FL 플래그, 잠금(POSIX·OFD), 파이프 크기(64 KiB까지), memfd 봉인만 돼요. F_SETOWN, F_SETLEASE, F_NOTIFY 등은 EINVAL이에요. "
         "F_SETFL은 O_APPEND와 O_NONBLOCK만 바꾸고 나머지는 말없이 무시해요.",
-    74: FSYNC,
-    75: FSYNC,
     79: "폴더 이름을 적어 두고 돌려줘요. 그 폴더(나 위 폴더)의 이름이 바뀌거나 지워져도 옛 경로예요(리눅스는 새 경로나 ENOENT).",
     96: "둘째 인자(시간대)는 채우지 않아요.",
     98: "CPU 시간만 재요. 커널에서 쓴 시간도 사용자 칸에 들어가요. 최대 메모리, 폴트, 문맥 전환 수는 0이에요.",
@@ -165,7 +162,7 @@ PARTIAL = {
     299: "한 통씩 recvmsg와 같아요. " + RECVMSG,
     302: LIMIT,
     305: "REALTIME만 돼요. " + ADJ,
-    306: FSYNC,
+    306: "번호가 가리키는 디스크만이 아니라 모든 디스크를 비워요.",
     307: "한 통씩 sendmsg와 같아요. " + SENDMSG,
     308: "/proc/<pid>/ns의 마운트, UTS, IPC만 돼요. pidfd로 들어가기는 EINVAL이에요.",
     312: "KCMP_EPOLL_TFD는 EOPNOTSUPP예요.",
@@ -177,7 +174,7 @@ PARTIAL = {
     324: "RSEQ 명령과 CPU 하나만 고르기는 EINVAL이에요(QUERY도 없다고 답해요).",
     325: MLOCK,
     327: RWF,
-    328: RWF + " RWF_APPEND는 성공이라고 답하지만 끝이 아니라 준 위치에 써요. RWF_DSYNC와 RWF_SYNC는 장치의 쓰기 캐시를 비우지 않아요.",
+    328: RWF + " RWF_APPEND는 성공이라고 답하지만 끝이 아니라 준 위치에 써요.",
     329: "키 -1만 돼요(mprotect와 같아요). 다른 키는 EINVAL이에요.",
     332: "만든 시각(btime)과 마운트 번호는 주지 않아요(돌려주는 마스크에도 없다고 적어요).",
     424: "플래그는 0만 돼요.",
@@ -201,7 +198,7 @@ NOTES = {
     252: "적어 둔 값을 돌려줘요. 디스크 순서는 그 값을 보지 않아요.",
     275: "페이지를 넘기지 않고 복사해요.",
     276: "페이지를 넘기지 않고 복사해요.",
-    277: "쓰기는 시스템 호출이 끝날 때 이미 장치에 가 있어서 인자만 봐요. 장치의 쓰기 캐시는 fsync가 비워요.",
+    277: "범위와 플래그를 가리지 않고 파일 전체를 장치로 보내고 기다려요. 장치의 쓰기 캐시는 fsync가 비워요.",
     278: "페이지를 넘기지 않고 복사해요. SPLICE_F_GIFT도요.",
     295: "위치가 -1이면 EINVAL 대신 지금 위치를 써요.",
     296: "위치가 -1이면 EINVAL 대신 지금 위치를 써요.",

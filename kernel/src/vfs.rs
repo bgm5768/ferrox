@@ -437,7 +437,7 @@ pub fn probe_disks(pci: &[crate::pci::Device]) -> usize {
                 let disk = Disk::ata(disk, place);
                 // 첫 자리는 보통 켜진 디스크 이미지예요. CD로 켰을 때처럼 사용자의 데이터 디스크(MyFS거나 빈 디스크)일 때만 써요.
                 if name != "hda" || crate::diskfs::usable(&disk) {
-                    found.push((String::from(name), devno, disk));
+                    found.push((String::from(name), devno, disk.with_dma(bus, pci))); // (54단계)
                 } else {
                     crate::serial_println!("[disk] {} 자리: 켜진 디스크이거나 다른 것이 들어 있어서 쓰지 않아요", place);
                 }
@@ -505,7 +505,10 @@ fn unmount_slot(slot: u8, force: bool) -> Result<(), SysError> {
     }
     let mut f = s.fs.take().ok_or(SysError::Invalid)?;
     if !s.ro {
-        f.unmount()?;
+        if let Err(e) = f.unmount() {
+            s.fs = Some(f); // (54단계) 못 내보낸 내용이 있을 수 있으니 붙인 채로 둬요.
+            return Err(e);
+        }
     }
     s.raw = Some(f.into_disk());
     s.mounts = 0;
@@ -666,6 +669,9 @@ fn mount_inner(source: Option<&str>, target: &str, fstype: Option<&str>, flags: 
     let canon = canonical(target)?;
     let ro = flags & MS_RDONLY != 0 || data.split(',').any(|o| o == "ro");
     if flags & MS_REMOUNT != 0 {
+        if ro {
+            flush_pages(); // (54단계)
+        }
         let mut t = MOUNTS.lock();
         let m = t.iter_mut().rev().find(|m| m.path == canon).ok_or(SysError::Invalid)?;
         let FileId::Disk(slot, _) = m.root else {
@@ -673,6 +679,11 @@ fn mount_inner(source: Option<&str>, target: &str, fstype: Option<&str>, flags: 
             return if ro { Err(SysError::Invalid) } else { Ok(()) };
         };
         drop(t);
+        // (54단계) 쓰려고 열어 둔 파일이 있으면 거절해요(리눅스처럼 EBUSY). 안 그러면 쓰던 프로그램이 도중에 막혀요.
+        let writer = |h: &crate::task::Fd| matches!(h.handle, crate::task::Handle::File { file: FileId::Disk(s, _), writable: true } if s == slot);
+        if ro && !disk_is_ro(slot) && crate::scheduler::any_task(|t| t.files.lock().fds.iter().flatten().any(writer)) {
+            return Err(SysError::Busy);
+        }
         {
             let mut g = DISK.lock();
             let d = g.get_mut(slot as usize).ok_or(SysError::NoDevice)?;
@@ -774,6 +785,13 @@ fn mount_inner(source: Option<&str>, target: &str, fstype: Option<&str>, flags: 
 pub fn do_umount(target: &str, flags: u64) -> Result<(), SysError> {
     crate::undo::deny_sealed("umount")?; // (50단계)
     release_roots(); // (43단계 점검) 끝난 chroot 때문에 EBUSY가 나지 않게요.
+    drop_dead_turns();
+    flush_pages();
+    umount_flushed(target, flags)
+}
+
+/// 여기서부터는 큰 커널 잠금을 놓지 않아요(표에서 본 마운트를 옆에서 먼저 내리면 두 번 내리게 돼요).
+fn umount_flushed(target: &str, flags: u64) -> Result<(), SysError> {
     let canon = canonical(target)?;
     let m = MOUNTS.lock().iter().rev().find(|m| m.path == canon).cloned().ok_or(SysError::Invalid)?;
     if m.at.is_none() {
@@ -786,10 +804,15 @@ pub fn do_umount(target: &str, flags: u64) -> Result<(), SysError> {
         return Err(SysError::Busy);
     }
     for c in children {
-        let _ = do_umount(&c.path, MNT_DETACH);
+        let _ = umount_flushed(&c.path, MNT_DETACH);
     }
     if let FileId::Disk(slot, _) = m.root {
         // 같은 디스크의 다른 마운트(bind)가 남아 있으면 칸은 그대로 두고 수만 줄여요(unmount_slot).
+        // (54단계) 쓰는 프로그램이 있어서 어차피 못 내리면 되돌리기 기록을 버리지 않아요.
+        let (opens, mounts) = DISK.lock().get(slot as usize).map_or((0, 0), |d| (d.fs.as_ref().map_or(0, |f| f.open_count()), d.mounts));
+        if !detach && mounts <= 1 && opens > crate::undo::pins(slot) {
+            return Err(SysError::Busy);
+        }
         crate::undo::leave_disk(slot, "umount")?; // (50단계) 남겨 둔 옛 파일을 놓아야 내릴 수 있어요.
         unmount_slot(slot, detach)?;
     }
@@ -859,7 +882,8 @@ pub fn release_mounts(table: Vec<Mount>) {
             if unmount_slot(slot, false).is_err() {
                 if let Some(d) = DISK.lock().get_mut(slot as usize) {
                     d.mounts = 0;
-                    let _ = d.fs.as_ref().filter(|_| !d.ro).map(|f| f.sync());
+                    let ro = d.ro;
+                    let _ = d.fs.as_mut().filter(|_| !ro).map(|f| f.sync());
                 }
             }
         }
@@ -1315,6 +1339,8 @@ pub fn symlink(target: &str, path: &str) -> Result<(), SysError> {
 
 /// 하드 링크: old가 가리키는 아이노드에 새 이름 new를 하나 더 붙여요(같은 파일 시스템 안에서만).
 pub fn link(old: &str, new: &str, follow: bool) -> Result<(), SysError> {
+    // (54단계) 이름 바꾸기처럼, 새 이름이 디스크에 남기 전에 내용부터 내보내요. git은 임시 파일을 다 쓴 다음 링크로 진짜 이름을 붙여요.
+    flush_file(walk(old, follow)?.id)?;
     let c = cred();
     let src = walk(old, follow)?.id;
     let m = meta(src)?;
@@ -1377,7 +1403,27 @@ pub(crate) fn is_mountpoint(dir: FileId, name: &str) -> bool {
     }
 }
 
+/// (54단계) id의 옛 내용을 없애기(지우기, 비우기, 덮어 옮기기) 전에: 다른 프로그램이 다 쓰고 닫은 새 파일들의 내용을 먼저 디스크로 보내요.
+/// 지우기는 디스크에 바로 가니까, 안 그러면 `gzip 파일`이나 `cp 가 나; rm 가` 바로 뒤에 꺼졌을 때 옛 파일도 새 파일도 없어요.
+fn copies_first(id: FileId) {
+    let FileId::Disk(s, i) = id else { return };
+    for x in disk(s, |d| Ok(d.copies_before(i))).unwrap_or_default() {
+        let _ = flush_file(FileId::Disk(s, x)); // 오류는 그 파일의 fsync가 알려요.
+    }
+}
+
+/// copies_first를 경로로. 큰 커널 잠금을 놓을 수 있으니, 부르는 쪽은 일을 시작하기(경로를 풀기) 전에 불러요.
+pub fn copies_first_at(path: &str, follow: bool) {
+    // 아직 안 내보낸 내용이 있는 디스크가 없으면 경로를 풀어 볼 까닭도 없어요.
+    if DISK.lock().iter().any(|d| d.fs.as_ref().is_some_and(|f| f.dirty_files() > 0)) {
+        if let Ok(w) = walk(path, follow) {
+            copies_first(w.id);
+        }
+    }
+}
+
 pub fn unlink(path: &str) -> Result<(), SysError> {
+    copies_first_at(path, false);
     let c = cred();
     let (dir, name) = walk_parent(path)?;
     // (38단계) 정책: 이 자리에 쓰기(만들기·지우기)가 되나요? (이미 있는 이름이면 먼저 EEXIST: mkdir -p가 조용하게요)
@@ -1400,7 +1446,7 @@ pub fn unlink(path: &str) -> Result<(), SysError> {
         FileId::Disk(s, d) => disk(s, |x| x.unlink(d, &name)),
         _ => Err(SysError::Access),
     };
-    u.done(r.is_ok(), false);
+    let more = u.done(r.is_ok(), false);
     if r.is_ok() && vm.nlink <= 1 && matches!(vm.mode & S_IFMT, S_IFIFO | S_IFSOCK) {
         crate::linuxfs::name_gone(victim);
     }
@@ -1411,6 +1457,9 @@ pub fn unlink(path: &str) -> Result<(), SysError> {
             crate::inotify::target(victim, crate::inotify::IN_DELETE_SELF);
         }
         crate::inotify::child(dir, &name, crate::inotify::IN_DELETE, false);
+    }
+    if more {
+        crate::undo::clear_free();
     }
     r
 }
@@ -1437,10 +1486,13 @@ pub fn rmdir(path: &str) -> Result<(), SysError> {
         FileId::Disk(s, d) => disk(s, |x| x.rmdir(d, &name)),
         _ => Err(SysError::Access),
     };
-    u.done(r.is_ok(), false);
+    let more = u.done(r.is_ok(), false);
     if r.is_ok() && crate::inotify::active() {
         crate::inotify::target(victim, crate::inotify::IN_DELETE_SELF);
         crate::inotify::child(dir, &name, crate::inotify::IN_DELETE, true);
+    }
+    if more {
+        crate::undo::clear_free();
     }
     r
 }
@@ -1456,6 +1508,11 @@ pub fn remove(path: &str) -> Result<(), SysError> {
 pub fn rename(old: &str, new: &str) -> Result<(), SysError> {
     let c = cred();
     let busy = |e| if e == SysError::Exists { SysError::Busy } else { e };
+    // (54단계) 새 이름보다 내용이 먼저 디스크에 가게, 모아 둔 쓰기를 조금씩 나눠 내보내 둬요(남은 것은 DiskFs::rename이 해요).
+    if let Ok(id) = lookup_nofollow(old) {
+        flush_file(id)?;
+    }
+    copies_first_at(new, false);
     let (odir, oname) = walk_parent(old).map_err(busy)?;
     let (ndir, nname) = walk_parent(new).map_err(busy)?;
     // (38단계) 정책: 옛 자리와 새 자리 모두 쓰기가 돼야 해요.
@@ -1838,9 +1895,13 @@ pub fn write(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysError>
     if offset.checked_add(bytes.len()).is_none_or(|e| e > i64::MAX as usize) {
         return Err(SysError::FileTooBig); // (48단계)
     }
-    let r = write_inner(id, offset, bytes);
-    if matches!(r, Ok(n) if n > 0) && matches!(id, FileId::Ram(_) | FileId::Disk(..)) {
+    let file = matches!(id, FileId::Ram(_) | FileId::Disk(..));
+    // (54단계) 쓰기 전에 꺼요(리눅스처럼). 큰 쓰기의 조각 사이에 누가 반만 바뀐 setuid 프로그램을 실행하면 안 돼요.
+    if file && !bytes.is_empty() {
         drop_set_id(id);
+    }
+    let r = write_inner(id, offset, bytes);
+    if matches!(r, Ok(n) if n > 0) && file {
         crate::inotify::target(id, crate::inotify::IN_MODIFY);
     }
     r
@@ -1880,7 +1941,14 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
             writable(id)?;
             let mut done = 0;
             while done < bytes.len() {
-                let end = (done + DISK_CHUNK).min(bytes.len());
+                // (54단계) 큰 커널 잠금을 기다리는 CPU가 있으면 더 잘게 나눠요(조각마다 make_room에서 한 번 양보해요).
+                let chunk = if crate::smp::bkl_wanted() { DISK_CHUNK / 4 } else { DISK_CHUNK };
+                let end = (done + chunk).min(bytes.len());
+                // (54단계) 조각 사이마다 자리를 만들어요(첫 조각은 begin_write가 했어요). 그동안 큰 커널 잠금을 놓으니 차례와
+                // 사용자 버퍼를 다시 확인해요.
+                if done > 0 && make_room(s, i).and_then(|_| my_turn(id)).and_then(|_| crate::syscall::still_user(&bytes[done..], false)).is_err() {
+                    break;
+                }
                 if let Err(e) = crate::undo::before_write(id, offset + done, end - done) {
                     // (50단계) strict: 옛 내용을 남길 자리가 없으면 쓰지 않아요.
                     return if done == 0 { Err(e) } else { Ok(done) };
@@ -1900,7 +1968,10 @@ fn write_inner(id: FileId, offset: usize, bytes: &[u8]) -> Result<usize, SysErro
                     }
                     break;
                 }
-                let_interrupts_in();
+                // 마지막 조각 뒤에는 안 열어요. 부른 쪽이 열린 파일의 자리를 옮기기 전에 다른 태스크로 바뀌면 안 돼요.
+                if done < bytes.len() {
+                    let_interrupts_in();
+                }
             }
             Ok(done)
         }
@@ -1956,6 +2027,19 @@ fn set_size_inner(id: FileId, len: u64) -> Result<(), SysError> {
         }
         FileId::Disk(s, i) => {
             writable(id)?;
+            // (54단계) 디스크 락을 오래 쥐지 않게 미리 나눠 내보내요. 그동안 큰 커널 잠금을 놓으니 파일을 붙잡아 둬요. 아직 안 연 파일이면
+            // (truncate, 드물게 open의 O_TRUNC) 옆에서 지울 때 번호가 새 파일에게 넘어가서 엉뚱한 파일을 비울 수 있거든요.
+            opened(id);
+            let flushed = if len > 0 { flush_file(id) } else { Ok(copies_first(id)) };
+            let gone = disk(s, |d| Ok(d.only_held(i)));
+            close_id(id);
+            flushed?;
+            if gone? {
+                return Err(SysError::NotFound);
+            }
+            if len == 0 {
+                disk(s, |d| d.rewriting(i))?;
+            }
             crate::undo::before_resize(id, len)?; // (50단계)
             disk(s, |d| d.set_size(i, len))
         }
@@ -2007,7 +2091,18 @@ pub fn closed(id: FileId) {
     close_id(id);
 }
 
-fn close_id(id: FileId) {
+/// (54단계) 쓰려고 연 파일을 닫기 바로 앞: 비우고 다시 쓴 파일이면 내용을 디스크로 보내요.
+pub fn closing(id: FileId) {
+    if let FileId::Disk(s, i) = id {
+        let _ = disk(s, |d| {
+            d.closing(i);
+            Ok(())
+        });
+    }
+}
+
+/// opened로 잠깐 붙잡아 둔 것을 놓아요(되돌리기 기록, 쓰기 차례). 프로그램이 파일을 닫은 것은 아니에요.
+pub fn close_id(id: FileId) {
     match id {
         FileId::Ram(i) => {
             if let Some(r) = FS.lock().as_mut() {
@@ -2089,13 +2184,238 @@ pub fn stat(path: &str) -> Result<FsStat, SysError> {
     statfs_id(lookup(path)?).map(|(_, s)| s)
 }
 
+/// 모든 디스크: 모은 내용을 내보내고 장치의 쓰기 캐시를 비워요.
 pub fn sync() -> Result<(), SysError> {
-    for d in DISK.lock().iter() {
-        if let Some(f) = d.fs.as_ref() {
-            f.sync()?;
+    let slots = DISK.lock().len() as u8;
+    let mut r = Ok(());
+    for s in 0..slots {
+        let one = without_bkl(|| {
+            let cut = match disk(s, |d| Ok(d.next_epoch())) {
+                Ok(cut) => cut,
+                Err(_) => return Ok(()), // 마운트하지 않은 칸
+            };
+            let flushed = flush_until(s, cut);
+            disk(s, |d| d.sync()).and(flushed)
+        });
+        r = r.and(one);
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// (54단계) 모아 둔 쓰기 내보내기 (모으는 일은 diskfs/writeback.rs)
+//
+// 디스크를 기다리는 동안 큰 커널 잠금은 놓고, 디스크 락은 한 묶음(128 KiB)마다 놓아요. 그래서 크게 쓰는 프로그램이 있어도
+// 다른 프로그램의 시스템 호출이 한 묶음보다 오래 기다리지 않아요.
+// ---------------------------------------------------------------------------
+
+/// 큰 커널 잠금을 놓고 f를 해요(잠들 때와 같은 방식). 끝나면 전과 같은 깊이로 다시 잡아요.
+pub(crate) fn without_bkl<R>(f: impl FnOnce() -> R) -> R {
+    let depth = crate::lock::irq_off(crate::smp::bkl_switch_out);
+    let r = f();
+    crate::lock::irq_off(|| crate::smp::bkl_switch_in(depth));
+    r
+}
+
+/// 한 묶음과 다음 묶음 사이: 밀린 인터럽트를 받고, 디스크 락을 기다리는 CPU가 잡을 틈을 줘요. 락에 줄이 없어서, 놓자마자 다시
+/// 잡으면 기다리는 쪽이 (큰 커널 잠금을 쥔 채) 몇십 ms씩 굶어요.
+fn between_steps() {
+    let_interrupts_in();
+    for _ in 0..200 {
+        core::hint::spin_loop();
+    }
+}
+
+/// 너무 많이 쌓였으면 쓰는 쪽이 직접 내보내요. 하나도 못 내보내는데 그 가운데 이 파일(ino)의 것이 있으면 오류예요.
+fn make_room(slot: u8, ino: u32) -> Result<(), SysError> {
+    if !disk(slot, |d| Ok(d.over_limit()))? {
+        crate::lock::irq_off(crate::smp::bkl_yield); // 큰 쓰기의 조각 사이에서 다른 CPU에게 한 번 양보해요.
+        return Ok(());
+    }
+    without_bkl(|| {
+        let mut tries = diskfs::Tries::default();
+        loop {
+            let (r, files) = disk(slot, |d| Ok((if d.over_limit() { d.flush_step(u64::MAX) } else { Ok(0) }, d.dirty_files())))?;
+            if !tries.go_on(r, files) {
+                break;
+            }
+            between_steps();
+        }
+        if disk(slot, |d| Ok(d.over_limit() && d.dirty_of(ino) > 0))? { tries.result() } else { Ok(()) }
+    })
+}
+
+// ---- 쓰기 차례 ---------------------------------------------------------------------------------
+//
+// 큰 쓰기는 조각 사이에 큰 커널 잠금을 놓아요. 그동안 다른 프로세스가 같은 파일에 쓰면 "파일 끝"이나 열린 파일의 자리를 둘이 같이
+// 보고 서로 덮어요(리눅스는 아이노드 락으로 막아요). 그래서 디스크 파일에 쓰는 쪽은 자리를 정하기 전에 파일마다 줄을 서요.
+// 줄에 있는 동안은 파일이 열린 것으로 쳐서, 옆에서 지우고 닫아도 아이노드가 다른 파일에게 넘어가지 않아요.
+
+struct Turn {
+    file: FileId,
+    task: u64,
+    /// 줄을 섰나요(false면 아직 자리를 만드는 중)
+    queued: bool,
+}
+
+pub static TURNS_CLASS: crate::lock::LockClass = crate::lock::LockClass::new("write-turns", crate::lock::rank::TURNS);
+static TURNS: crate::lock::IrqLock<Vec<Turn>> = crate::lock::IrqLock::named(&TURNS_CLASS, Vec::new());
+
+/// 이 파일에 쓸 차례. 버리면 다음 차례로 넘어가요.
+pub struct Writing {
+    file: FileId,
+    task: u64,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        leave_turn(self.file, self.task);
+    }
+}
+
+fn leave_turn(file: FileId, task: u64) {
+    let (found, others) = {
+        let mut t = TURNS.lock();
+        let at = t.iter().position(|x| x.file == file && x.task == task);
+        if let Some(i) = at {
+            t.remove(i);
+        }
+        (at.is_some(), t.iter().any(|x| x.file == file && x.queued))
+    };
+    if found {
+        close_id(file);
+    }
+    if others {
+        crate::scheduler::wake_turn_waiters();
+    }
+}
+
+/// 끝난 태스크의 차례를 치워요(exec가 옆 스레드를 그 자리에서 끝내면 Drop이 안 불려요).
+fn drop_dead_turns() {
+    let all: Vec<(FileId, u64)> = TURNS.lock().iter().map(|t| (t.file, t.task)).collect();
+    for (file, task) in all {
+        if !crate::scheduler::any_task(|t| t.id == task) {
+            leave_turn(file, task);
         }
     }
-    Ok(())
+}
+
+/// 아직 내 차례인가요? 기다리는 동안 이 태스크가 끝난 것으로 치워졌으면 아니에요.
+fn my_turn(file: FileId) -> Result<(), SysError> {
+    let me = crate::scheduler::current_id();
+    if TURNS.lock().iter().any(|t| t.file == file && t.task == me) { Ok(()) } else { Err(SysError::Interrupted) }
+}
+
+/// 디스크 파일에 쓰기 전에: 자리를 만들고(그동안 큰 커널 잠금을 놓아요) 이 파일의 쓸 차례를 기다려요. 자리(파일 끝, 열린 파일의
+/// 자리)와 사용자 버퍼는 이걸 부른 다음에 봐야 해요. 이미 내 차례면 None(바깥에서 쥔 차례 안이에요).
+pub fn begin_write(file: FileId) -> Result<Option<Writing>, SysError> {
+    let FileId::Disk(slot, ino) = file else { return Ok(None) };
+    let task = crate::scheduler::current_id();
+    if my_turn(file).is_ok() {
+        if disk(slot, |d| Ok(d.over_limit()))? {
+            make_room(slot, ino)?;
+        }
+        return Ok(None);
+    }
+    opened(file);
+    TURNS.lock().push(Turn { file, task, queued: false });
+    let turn = Writing { file, task };
+    make_room(slot, ino)?;
+    let mut queued = false;
+    loop {
+        let seq = crate::scheduler::poll_seq();
+        {
+            let mut t = TURNS.lock();
+            if !queued {
+                queued = true;
+                if let Some(i) = t.iter().position(|x| x.file == file && x.task == task) {
+                    let mut x = t.remove(i);
+                    x.queued = true;
+                    t.push(x);
+                }
+            }
+            match t.iter().find(|x| x.file == file && x.queued) {
+                Some(x) if x.task == task => return Ok(Some(turn)),
+                Some(_) => {}
+                None => return Err(SysError::Interrupted),
+            }
+        }
+        let until = crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed) + crate::pic::TIMER_HZ as u64 / 4;
+        if !crate::scheduler::wait_for_turn(until, seq) {
+            return Err(SysError::Interrupted); // 끝나는 중이에요.
+        }
+        drop_dead_turns();
+    }
+}
+
+/// 내리기 전에: 모아 둔 것을 조금씩 나눠 내보내 둬요. 그래야 내릴 때(디스크 락을 쥔 채) 할 일이 적어요. 오류는 내리는 쪽이 알려요.
+fn flush_pages() {
+    let slots = DISK.lock().len() as u8;
+    without_bkl(|| {
+        for s in 0..slots {
+            let _ = flush_until(s, u64::MAX);
+        }
+    });
+}
+
+/// cut보다 먼저 더러워진 파일들을 내보내요. 누가 옆에서 같은 파일에 계속 써도 끝나게, 지금 쌓인 양의 두 배까지만 해요.
+fn flush_until(slot: u8, cut: u64) -> Result<(), SysError> {
+    let mut left = disk(slot, |d| Ok(d.dirty_bytes()))? as usize / diskfs::BLOCK_SIZE * 2;
+    let mut tries = diskfs::Tries::default(); // 못 내보내는 파일이 있어도 나머지는 내보내요.
+    while left > 0 {
+        let (r, files) = disk(slot, |d| Ok((d.flush_step(cut), d.dirty_files())))?;
+        left = left.saturating_sub(r.unwrap_or(0));
+        if !tries.go_on(r, files) {
+            break;
+        }
+        between_steps();
+    }
+    tries.result()
+}
+
+/// 파일 하나에 모아 둔 것을 내보내요(장치의 쓰기 캐시는 그대로).
+pub fn flush_file(id: FileId) -> Result<(), SysError> {
+    let FileId::Disk(s, i) = id else { return Ok(()) };
+    let pages = disk(s, |d| Ok(d.dirty_of(i)))?;
+    if pages == 0 {
+        return Ok(());
+    }
+    without_bkl(|| {
+        for _ in 0..pages / diskfs::BATCH * 2 + 2 {
+            if !disk(s, |d| d.flush_some(i))? {
+                return Ok(());
+            }
+            between_steps();
+        }
+        disk(s, |d| d.settle(i)) // 옆에서 계속 쓰면 여기서 한 번에 끝내요.
+    })
+}
+
+/// fsync, fdatasync: 이 파일의 내용을 내보내고 장치의 쓰기 캐시를 비워요. 이름과 권한은 이미 장치에 가 있어요.
+pub fn fsync(id: FileId) -> Result<(), SysError> {
+    let FileId::Disk(s, i) = id else { return Ok(()) };
+    if disk_is_ro(s) {
+        return Ok(());
+    }
+    flush_file(id)?;
+    without_bkl(|| disk(s, |d| d.fsync(i)))
+}
+
+/// 1초마다, 그때까지 쓴 것을 내보내는 커널 태스크. 갑자기 꺼지면 잃는 것은 마지막 1초쯤이에요.
+pub fn writeback_task(_: usize) {
+    crate::smp::bkl_release_all(); // 커널 태스크는 큰 커널 잠금을 쥔 채로 시작해요. 이 일은 디스크 락만 있으면 돼요.
+    loop {
+        crate::scheduler::sleep(crate::pic::TIMER_HZ as u64);
+        drop_dead_turns();
+        crate::undo::clear_rest();
+        let slots = DISK.lock().len() as u8;
+        for s in 0..slots {
+            if let Ok(cut) = disk(s, |d| if d.dirty_bytes() > 0 { Ok(d.next_epoch()) } else { Err(SysError::NotFound) }) {
+                // 오류면 페이지가 그대로 남아요. fsync와 다음 쓰기가 프로그램에 알리고, 여기서는 1초 뒤에 다시 해 봐요.
+                let _ = flush_until(s, cut);
+            }
+        }
+    }
 }
 
 /// /disk를 모두 지우고 새로 포맷해요. 디스크 파일을 열어 둔 프로세스가 있으면 거절해요.

@@ -439,12 +439,19 @@ fn waitid(idtype: u64, id: u64, info: u64, options: u64) -> SysResult {
 
 /// offset이 -1이면(preadv2/pwritev2만) 지금 위치를 써요(readv/writev와 같아요).
 fn vec_io(fd: u64, iov: u64, count: u64, offset: i64, flags: u64, write: bool) -> SysResult {
-    // RWF_HIPRI 1, RWF_DSYNC 2, RWF_SYNC 4, RWF_NOWAIT 8, RWF_APPEND 0x10: 쓰기는 언제나 바로 끝나서 받기만 해요.
+    // RWF_HIPRI 1, RWF_DSYNC 2, RWF_SYNC 4, RWF_NOWAIT 8, RWF_APPEND 0x10: DSYNC와 SYNC는 다 쓴 뒤 fsync해요(54단계). 나머지는 받기만 해요.
     if flags & !0x1f != 0 {
         return Err(SysError::OpNotSupp);
     }
     if count > 1024 {
         return Err(SysError::Invalid);
+    }
+    if write && flags & 6 != 0 {
+        let n = vec_io(fd, iov, count, offset, flags & !6, write)?;
+        if matches!(syscall::handle(fd)?, Handle::File { .. }) {
+            crate::linux::sys_fsync(fd)?;
+        }
+        return Ok(n);
     }
     if offset == -1 {
         return if write { crate::linux::sys_writev(fd, iov, count) } else { crate::linux::sys_readv(fd, iov, count) };
@@ -500,6 +507,8 @@ fn copy_file_range(fd_in: u64, off_in: u64, fd_out: u64, off_out: u64, len: u64,
     if fout.flags.load(Ordering::Relaxed) & 0x400 != 0 {
         return Err(SysError::BadFd); // O_APPEND
     }
+    let flags = fout.flags.load(Ordering::Relaxed);
+    let turn = crate::vfs::begin_write(dst)?; // (54단계) 자리를 정하기 전에 차례를 받아요.
     let mut pin = if off_in != 0 { read_u64(off_in)? } else { fin.offset.load(Ordering::Relaxed) as u64 };
     let mut pout = if off_out != 0 { read_u64(off_out)? } else { fout.offset.load(Ordering::Relaxed) as u64 };
     if (pin as i64) < 0 || (pout as i64) < 0 {
@@ -549,6 +558,8 @@ fn copy_file_range(fd_in: u64, off_in: u64, fd_out: u64, off_out: u64, len: u64,
     } else {
         fout.offset.store(pout as usize, Ordering::Relaxed);
     }
+    drop(turn);
+    syscall::sync_write(flags, dst)?;
     Ok(done)
 }
 

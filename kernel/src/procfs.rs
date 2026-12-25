@@ -233,7 +233,7 @@ const PID: &[(u16, &str, u32)] = &[
 // 이름과 시스템 정보
 // ---------------------------------------------------------------------------
 
-pub const RELEASE: &str = "53.0-ferrox";
+pub const RELEASE: &str = "54.0-ferrox";
 pub const VERSION_TEXT: &str = "#53 SMP Ferrox stage 53 (hobby OS in Rust)";
 
 /// 호스트 이름(sethostname, /etc/hostname, /proc/sys/kernel/hostname)
@@ -1253,6 +1253,7 @@ fn meminfo(s: &mut String) {
     let heap = crate::allocator::stats();
     // (40단계) initrd를 그대로 가리키는 파일은 RAM(MemTotal) 밖이라 빼요.
     let ram_used = crate::fs::FS.lock().as_ref().map(|r| r.heap_bytes()).unwrap_or(0);
+    let dirty: u64 = crate::vfs::DISK.lock().iter().filter_map(|d| d.fs.as_ref()).map(|f| f.dirty_bytes()).sum(); // (54단계)
     let cache: u64 = crate::vfs::DISK.lock().iter().filter_map(|d| d.fs.as_ref()).map(|f| f.cache_kib() as u64 * 1024).sum();
     // 커널 힙 중 아직 안 쓴 부분도 "사용 가능"으로 쳐 줘요(램디스크 파일과 디스크 캐시가 거기서 받아요).
     // (45단계 점검) 아무도 안 붙인 파일 페이지(shm.rs)는 모자라면 바로 돌려받으니 그것도요.
@@ -1268,7 +1269,7 @@ fn meminfo(s: &mut String) {
     let _ = writeln!(s, "Inactive:       {:8} kB", 0);
     let _ = writeln!(s, "SwapTotal:      {:8} kB", 0);
     let _ = writeln!(s, "SwapFree:       {:8} kB", 0);
-    let _ = writeln!(s, "Dirty:          {:8} kB", 0);
+    let _ = writeln!(s, "Dirty:          {:8} kB", kb(dirty));
     let _ = writeln!(s, "Shmem:          {:8} kB", kb(ram_used as u64));
     // (45단계) 램디스크 파일 페이지 표(shm.rs)의 프레임: MAP_SHARED와, 복사 없이 나눠 붙인 MAP_PRIVATE(동적 라이브러리)
     let _ = writeln!(s, "Mapped:         {:8} kB", crate::shm::pages() as u64 * 4);

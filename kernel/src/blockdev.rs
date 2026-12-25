@@ -28,6 +28,14 @@ impl Disk {
         Disk { sectors: disk.sectors, model, kind: Kind::Ata(disk) }
     }
 
+    /// (54단계) IDE 디스크면 DMA를 켜요. 쓰기로 정한 디스크에만 불러요(버퍼로 쓸 메모리를 받아요).
+    pub fn with_dma(self, bus: crate::ata::Bus, pci: &[crate::pci::Device]) -> Disk {
+        match self.kind {
+            Kind::Ata(d) => Disk { kind: Kind::Ata(d.with_dma(bus, pci)), ..self },
+            kind => Disk { kind, ..self },
+        }
+    }
+
     pub fn virtio(disk: VirtioBlk) -> Disk {
         let model = alloc::format!("{}{}", disk.place, if disk.read_only { ", read-only" } else { "" });
         Disk { sectors: disk.sectors.min(u32::MAX as u64) as u32, model, kind: Kind::Virtio(disk) }
@@ -65,6 +73,20 @@ impl Disk {
                 Ok(())
             }
             Kind::Virtio(d) => d.write_sectors(lba as u64, buf),
+        }
+    }
+
+    /// (54단계) 메모리에 흩어진 4 KiB 페이지들을 lba부터 이어서 써요. 큰 버퍼에 먼저 모으지 않고 장치 버퍼로 바로 복사해요
+    /// (64 KiB가 넘는 커널 버퍼는 받고 돌려줄 때마다 모든 CPU의 TLB를 비워야 해서 비싸요).
+    pub fn write_pages(&self, lba: u32, pages: &[&[u8; 4096]]) -> Result<(), AtaError> {
+        match &self.kind {
+            Kind::Ata(d) => {
+                for (i, part) in pages.chunks(ATA_CHUNK / 8).enumerate() {
+                    d.write_pages(lba + (i * ATA_CHUNK) as u32, part)?;
+                }
+                Ok(())
+            }
+            Kind::Virtio(d) => d.write_pages(lba as u64, pages),
         }
     }
 

@@ -481,6 +481,9 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
             }
         }
     }
+    if flags & O_TRUNC != 0 && writable {
+        vfs::copies_first_at(&path, true); // (54단계) `cp 가 나; echo 새것 > 가`: 나의 내용이 먼저 디스크로 가요.
+    }
     let slash = path.len() > 1 && path.ends_with('/');
     let follow = flags & O_NOFOLLOW == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0);
     // (38단계) 정책: O_PATH가 아니면 읽기·쓰기를 진짜 경로로 검사해요. 그 경로를 열린 파일에 적어 둬요(mmap 실행 검사).
@@ -605,6 +608,7 @@ fn open_file(path: String, known: Option<FileId>, flags: u64, mode: u64) -> SysR
     if flags & O_NONBLOCK != 0 {
         fl |= O_NONBLOCK as u32;
     }
+    fl |= flags as u32 & crate::task::O_SYNC; // (54단계)
     open.flags.store(fl, Ordering::Relaxed);
     let fd = syscall::alloc_fd(open)?;
     if flags & O_CLOEXEC != 0 {

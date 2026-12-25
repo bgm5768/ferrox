@@ -25,6 +25,7 @@ const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 
 /// 명령 레지스터 비트
+pub const CMD_IO_SPACE: u16 = 1 << 0; // I/O 포트 BAR를 쓰게 함
 pub const CMD_MEMORY_SPACE: u16 = 1 << 1; // 메모리(MMIO) BAR를 쓰게 함
 pub const CMD_BUS_MASTER: u16 = 1 << 2; // 장치가 스스로 메모리를 읽고 쓰게(DMA) 함
 pub const CMD_INTERRUPT_DISABLE: u16 = 1 << 10; // 1이면 장치가 인터럽트를 못 보냄

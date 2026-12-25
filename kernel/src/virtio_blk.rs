@@ -285,6 +285,23 @@ impl VirtioBlk {
         Ok(())
     }
 
+    /// (54단계) 흩어진 페이지들을 lba부터 이어서 써요.
+    pub fn write_pages(&self, lba: u64, pages: &[&[u8; PAGE]]) -> Result<(), AtaError> {
+        self.check(lba, pages.len() * PAGE)?;
+        if self.read_only {
+            return Err(AtaError::DeviceError(0));
+        }
+        let mut inner = self.inner.lock();
+        let per = inner.max_pages;
+        for (i, part) in pages.chunks(per).enumerate() {
+            for (p, &(_, v)) in part.iter().zip(inner.pages.iter()) {
+                unsafe { core::slice::from_raw_parts_mut(v as *mut u8, PAGE) }.copy_from_slice(&p[..]);
+            }
+            inner.submit(T_OUT, lba + (i * per * PAGE / SECTOR_SIZE) as u64, part.len() * PAGE)?;
+        }
+        Ok(())
+    }
+
     /// 장치의 쓰기 캐시를 비워요. FLUSH 기능이 없으면 장치가 바로바로 쓰는 것이라 할 일이 없어요.
     pub fn flush(&self) -> Result<(), AtaError> {
         if !self.flush {

@@ -475,6 +475,11 @@ pub(crate) fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
     write_bytes(fd, user_bytes(ptr, len)?)
 }
 
+/// (54단계) O_SYNC·O_DSYNC로 연 파일이면 방금 쓴 것을 디스크까지 보내요.
+pub(crate) fn sync_write(flags: u32, file: vfs::FileId) -> Result<(), SysError> {
+    if flags & crate::task::O_SYNC != 0 { vfs::fsync(file) } else { Ok(()) }
+}
+
 pub(crate) fn write_bytes(fd: u64, bytes: &[u8]) -> SysResult {
     let open = file(fd)?;
     match open.handle.clone() {
@@ -493,8 +498,17 @@ pub(crate) fn write_bytes(fd: u64, bytes: &[u8]) -> SysResult {
             t.master_write(bytes)
         }
         Handle::File { file, writable: true } => {
+            drop(open); // 기다리는 동안에는 Arc를 쥐고 있지 않아요.
+            // (54단계) 차례를 받은 다음에 자리를 정해요. 그래야 여럿이 한 파일에 이어 써도 서로 덮지 않아요.
+            let turn = vfs::begin_write(file)?;
+            still_user(bytes, false)?;
+            let open = self::file(fd)?;
+            if !matches!(open.handle, Handle::File { file: now, writable: true } if now == file) {
+                return Err(SysError::BadFd); // 그사이 다른 스레드가 이 번호를 닫았어요.
+            }
             // (19단계) O_APPEND로 열었으면 언제나 파일 끝에 붙여 써요(>> 와 로그 파일).
-            let append = open.flags.load(Ordering::Relaxed) & 0x400 != 0;
+            let flags = open.flags.load(Ordering::Relaxed);
+            let append = flags & 0x400 != 0;
             let offset = if append { vfs::size(file)? } else { open.offset.load(Ordering::Relaxed) };
             let ipath = if crate::inotify::active() { Some(open.path.clone()) } else { None };
             drop(open); // 디스크 쓰기 중에 인터럽트가 잠깐 켜져요. Arc를 쥐고 있지 않아요.
@@ -507,6 +521,8 @@ pub(crate) fn write_bytes(fd: u64, bytes: &[u8]) -> SysResult {
             if let Ok(open) = self::file(fd) {
                 open.offset.store(offset + n, Ordering::Relaxed);
             }
+            drop(turn);
+            sync_write(flags, file)?;
             Ok(n as u64)
         }
         // (8단계) 파이프: 다 넣을 때까지 자리가 나기를 기다리며 넣어요.

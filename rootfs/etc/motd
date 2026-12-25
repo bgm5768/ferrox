@@ -1,5 +1,5 @@
 
-  Ferrox 53 - a hobby OS written in Rust, made to host AI agents.
+  Ferrox 54 - a hobby OS written in Rust, made to host AI agents.
   Linux commands: bash, nano, man, sudo, su, ls -al, vi, less, top, tar, wget, git, python3, ...
   Sandbox a job: sandbox -f agent -- bash   (rules: man ferrox, /etc/ferrox/policy)
   Undo the last command: undo   (history: undo list, see it work: undo demo, man undo)

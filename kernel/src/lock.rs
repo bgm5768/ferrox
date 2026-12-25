@@ -97,6 +97,8 @@ pub mod rank {
     pub const PIPE: u8 = 25;
     /// (48단계) 파일 잠금 표(flock, fcntl). 깨우기는 놓은 뒤에 해요.
     pub const FILE_LOCKS: u8 = 26;
+    /// (54단계) 디스크 파일 쓰기 차례표. 이걸 쥔 채로 다른 락을 잡지 않아요.
+    pub const TURNS: u8 = 26;
     /// (50단계) 되돌리기 기록. 이걸 쥔 채로 파일 시스템 락을 잡아요.
     pub const UNDO: u8 = 27;
     pub const DISK: u8 = 28;
@@ -151,7 +153,7 @@ pub mod rank {
 }
 
 /// lockstat이 보여 줄 락 종류 목록(lock.rs가 아닌 곳에서 만든 것들). 각 파일이 자기 종류를 여기 알려요.
-pub fn classes() -> [&'static LockClass; 41] {
+pub fn classes() -> [&'static LockClass; 42] {
     [
         &crate::undo::UNDO_CLASS,
         &crate::signed::CLASS,
@@ -187,6 +189,7 @@ pub fn classes() -> [&'static LockClass; 41] {
         &crate::eventfd::EVENTFD_CLASS,
         &crate::ptimer::PTIMER_CLASS,
         &crate::fsmisc::LOCK_CLASS,
+        &crate::vfs::TURNS_CLASS,
         &crate::fsmisc::SEAL_CLASS,
         &crate::xattr::CLASS,
         &crate::vsock::SOCK_CLASS,

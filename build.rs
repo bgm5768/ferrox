@@ -520,6 +520,8 @@ pub const TEST_PROGRAMS: &[&str] = &[
     // (48단계) 리눅스 호환
     "cptrace", "ctrap", "cseccomp", "cposixtimer", "cpidfd", "cxattr", "cfsmisc", "cnamespace", "csysmisc", "strace",
     "csecfix", "capk", "cchroot", "cflock", "cshare",
+    // (54단계) 디스크에 크게 쓰는 빠르기와 그동안 다른 프로그램이 도는 정도
+    "cdiskload",
 ];
 const TEST_FILES: &[&str] = &["/lib/libgreet.so"];
 
@@ -693,7 +695,7 @@ fn core_profile(full: &BTreeMap<String, Entry>, applets: &str) -> BTreeMap<Strin
 }
 
 const CORE_MOTD: &str = "
-  Ferrox 53 core - a hobby OS written in Rust, made to host AI agents. (small edition)
+  Ferrox 54 core - a hobby OS written in Rust, made to host AI agents. (small edition)
   Linux commands: busybox (ash, ls -al, vi, less, top, tar, wget, ...). More: pkg search
   Big programs come as signed packages: pkg install python git curl bash nano lua
   Sandbox a job: sandbox -f agent -- sh   Ferrox notes: cat /README.txt

@@ -47,7 +47,7 @@ pub enum State {
     /// (13단계) futex WAIT: 주소 공간 l4의 addr 주소를 누가 FUTEX_WAKE할 때까지(또는 until까지) 자는 중.
     /// until이 u64::MAX면 시간 제한 없음
     WaitingForFutex { l4: u64, addr: u64, until: u64 },
-    /// (53단계) 커널 기록을 받아 가는 호스트가 따라잡기를 until까지 기다리는 중(audit::throttle).
+    /// (53단계) 커널 기록을 받아 가는 호스트가 따라잡기를 until까지 기다리는 중(audit::throttle). (54단계) 파일에 쓸 차례를 기다릴 때도 써요.
     /// 시그널로는 깨지 않아요(시그널을 자꾸 보내서 기다림을 건너뛰지 못하게). 끝내라는 부탁에는 깨요.
     WaitingForAudit { until: u64 },
     /// (19단계) 멈춤(SIGSTOP, SIGTSTP = Ctrl+Z). SIGCONT가 올 때까지 차례를 받지 않아요.
@@ -317,6 +317,9 @@ pub struct OpenFile {
 pub const O_NONBLOCK: u32 = 0x800;
 /// (48단계) 열 때 적어 두는 것(F_SETFL로는 못 바꿔요)
 pub const O_WRONLY: u32 = 1;
+/// (54단계) O_DSYNC(0x1000)와 O_SYNC(0x101000): 쓰기 호출이 끝나기 전에 디스크까지 보내요. 둘을 똑같이 다뤄요.
+pub const O_DSYNC: u32 = 0x1000;
+pub const O_SYNC: u32 = 0x10_1000;
 pub const O_PATH: u32 = 0x20_0000;
 
 pub type Fd = Arc<OpenFile>;
@@ -421,6 +424,9 @@ impl Drop for OpenFile {
                 if *writable && crate::inotify::active() {
                     crate::inotify::target(*file, crate::inotify::IN_CLOSE_WRITE);
                     crate::inotify::in_parent_real(&self.path, *file, crate::inotify::IN_CLOSE_WRITE);
+                }
+                if *writable {
+                    crate::vfs::closing(*file); // (54단계)
                 }
                 crate::vfs::closed(*file)
             }

@@ -178,7 +178,7 @@ fn promote(h: &Arc<Handle>) {
     if scheduler::current_is_multithreaded() {
         return;
     }
-    let mut st = STATE.lock();
+    let mut st = hold();
     let id = st.next_session;
     st.next_session += 1;
     let mut outer = h.session.outer.clone();
@@ -269,6 +269,8 @@ struct NodeRec {
     xattr_cost: u64,
     /// 이 명령이 지워서 이름이 없어진 파일의 크기
     unlinked: u64,
+    /// (54단계) 이 명령이 만든 파일이면 만든 디렉터리(이름은 path의 마지막 부분이에요)
+    home: Option<Node>,
     later_data: Vec<u64>,
     later_attr: Vec<u64>,
     later_times: Vec<u64>,
@@ -347,7 +349,16 @@ impl Ignored {
     }
 }
 
+/// (54단계) 버린 기록이 쥐고 있던 것. 락을 놓은 뒤 조금씩 나눠 치워요(파일 수천 개를 한 번에 치우면 모든 CPU가 몇 초씩 멈춰요).
+enum Late {
+    /// 되살릴 길 없이 지워진 파일(gone_for_good의 n, bytes, uid)
+    Gone(Node, u64, u32),
+    Data(Saved),
+    Close(Node),
+}
+
 struct State {
+    late: VecDeque<Late>,
     cmds: BTreeMap<u64, Cmd>,
     next: u64,
     next_session: u64,
@@ -380,7 +391,7 @@ struct State {
 impl State {
     const fn new() -> State {
         State {
-            cmds: BTreeMap::new(), next: 1, next_session: 1, next_undo: 1, groups: BTreeMap::new(), names: BTreeMap::new(), nodes: BTreeMap::new(),
+            late: VecDeque::new(), cmds: BTreeMap::new(), next: 1, next_session: 1, next_undo: 1, groups: BTreeMap::new(), names: BTreeMap::new(), nodes: BTreeMap::new(),
             ignore: BTreeMap::new(), replies: BTreeMap::new(), held: [0; STORES], pinned: [0; STORES], limit_ram: 0, limit_disk: 25, gone: VecDeque::new(),
             notes: Vec::new(), tell: Vec::new(), fds: VecDeque::new(), dropped: 0, undos: 0, redos: 0, refused: 0,
         }
@@ -587,6 +598,19 @@ fn live_cmds() -> BTreeSet<u64> {
     set
 }
 
+/// 기록하는 셸 자신이 하는 일(내장 명령)이 속할 묶음: 지금 치고 있는 줄
+fn shell_group(s: &Session) -> u64 {
+    s.epoch.load(Relaxed) << 1 | !s.tty.load(Relaxed) as u64
+}
+
+/// 손잡이가 이미 붙어 있는 명령(없으면 0). bind와 달리 새로 만들지 않아요.
+fn bound(st: &State, h: &Handle) -> u64 {
+    match h.cmd.load(Relaxed) {
+        0 if h.recorder => st.groups.get(&(h.session.id, shell_group(&h.session))).copied().unwrap_or(0),
+        c => c,
+    }
+}
+
 /// 손잡이가 붙을 명령(없으면 새로)
 fn bind(st: &mut State, h: &Arc<Handle>) -> u64 {
     let usable = |st: &State, id: u64| st.cmds.get(&id).is_some_and(|c| !c.undone);
@@ -597,7 +621,7 @@ fn bind(st: &mut State, h: &Arc<Handle>) -> u64 {
     let s = &h.session;
     let group = if h.recorder {
         s.dirty.store(true, Relaxed);
-        s.epoch.load(Relaxed) << 1 | !s.tty.load(Relaxed) as u64
+        shell_group(s)
     } else {
         h.group.load(Relaxed)
     };
@@ -630,7 +654,7 @@ fn sweep(st: &mut State) {
     let live = live_cmds();
     let empty: Vec<u64> = st.cmds.values().filter(|c| !live.contains(&c.id) && !c.changed() && c.lost.is_none()).map(|c| c.id).collect();
     for id in empty {
-        forget(st, id);
+        forget(st, id); // 쥐고 있던 것은 다음 `with`나 매초 도는 태스크가 치워요.
     }
     // 끝난 명령은 더 쓰지 않으니 "연 파일" 표가 필요 없어요(한도에 안 세는 메모리예요).
     for c in st.cmds.values_mut().filter(|c| !live.contains(&c.id)) {
@@ -655,7 +679,34 @@ fn sweep(st: &mut State) {
     }
 }
 
-/// 기록 칸들을 모두 놓아요(색인, 남긴 내용, 붙잡아 둔 아이노드).
+/// (54단계) 아이노드 n이 되살릴 길 없이 지워졌어요(지운 명령을 포기했거나 버렸거나 기록 밖에서 지움). 다른 명령이 붙잡고 있으면:
+/// 만든 명령에서는 처음부터 안 만든 것처럼 빼고, 고치기만 한 명령에게는(지운 사람과 같은 사용자면) 자리 값을 넘겨요. 안 그러면
+/// 되돌릴 수도 없는 큰 파일이 아무 한도에도 안 걸린 채 디스크를 차지해요. 돌려주는 값: 자리 값을 넘겨받은 명령.
+fn gone_for_good(st: &mut State, n: Node, bytes: u64, uid: u32) -> Option<u64> {
+    let mut heir = None;
+    for o in st.nodes.get(&n).cloned().unwrap_or_default().into_iter().rev() {
+        let Some(mut h) = st.cmds.remove(&o) else { continue };
+        if h.nodes.get(&n).is_some_and(|x| x.created) && !h.undone && !alive(n) {
+            // 만들기 전에 없었고 지금도 없는 이름은 되돌릴 것이 없어요(이 파일의 이름만요. 다른 이름은 지운 명령을 되돌리면 돌아와요).
+            let x = &h.nodes[&n];
+            if let Some(d) = x.home {
+                let key = (d, String::from(x.path.rsplit('/').next().unwrap_or("")));
+                if h.names.get(&key).is_some_and(|x| x.before.is_none()) && fs_lookup(d, &key.1).is_none() {
+                    unname(st, &mut h, d, &key.1);
+                }
+            }
+            unknow(st, &mut h, n);
+        } else if let Some(x) = h.nodes.get_mut(&n).filter(|x| heir.is_none() && x.unlinked == 0 && h.uid == uid) {
+            x.unlinked = bytes;
+            heir = Some(o);
+            charge(st, &mut h, store_of(n), 0, bytes);
+        }
+        st.cmds.insert(o, h);
+    }
+    heir
+}
+
+/// 기록 칸들을 모두 놓아요. 색인은 여기서, 남긴 내용과 붙잡아 둔 아이노드는 나중에(clear_some) 조금씩 놓아요.
 fn release(st: &mut State, c: &mut Cmd) {
     let id = c.id;
     for ((dir, name), _) in core::mem::take(&mut c.names) {
@@ -663,11 +714,13 @@ fn release(st: &mut State, c: &mut Cmd) {
     }
     for (n, r) in core::mem::take(&mut c.nodes) {
         unindex_node(st, n, id, true);
-        if let Some(d) = r.data {
-            data_release(d);
+        st.late.extend(r.data.map(Late::Data));
+        if r.unlinked > 0 {
+            st.late.push_back(Late::Gone(n, r.unlinked, c.uid));
         }
-        vfs::closed(id_of(n));
+        st.late.push_back(Late::Close(n));
     }
+    LATE.store(st.late.len(), Relaxed);
     if c.moves_dirs {
         for o in st.cmds.values_mut() {
             settle_who(&mut o.later_moves, id);
@@ -683,6 +736,90 @@ fn release(st: &mut State, c: &mut Cmd) {
     c.rec_bytes = 0;
     c.hints.clear();
     c.opens.clear();
+}
+
+/// 치울 것(State::late)의 수. 락 없이 "할 일이 없다"를 알려고요.
+static LATE: AtomicUsize = AtomicUsize::new(0);
+
+/// 버린 기록이 쥐고 있던 것을 1밀리초어치쯤 치워요. 남았으면 true.
+fn clear_some(st: &mut State) -> bool {
+    let start = crate::clock::now_ns();
+    while let Some(x) = st.late.pop_front() {
+        match x {
+            Late::Data(d) => data_release(d),
+            Late::Close(n) => vfs::close_id(id_of(n)),
+            Late::Gone(n, bytes, uid) => {
+                if let Some(h) = gone_for_good(st, n, bytes, uid) {
+                    settle(st, h);
+                }
+            }
+        }
+        crate::smp::service_flush_here(); // 인터럽트를 끈 채라, 페이지 표를 고치고 우리를 기다리는 CPU에게 답해요.
+        if crate::clock::now_ns().saturating_sub(start) > 1_000_000 {
+            break;
+        }
+    }
+    LATE.store(st.late.len(), Relaxed);
+    !st.late.is_empty()
+}
+
+/// 락을 쥔 채로 다 치워요: 디스크 자리가 당장 필요하거나 디스크를 내릴 때. 치운 것이 있으면 true.
+fn clear_all(st: &mut State) -> bool {
+    let any = !st.late.is_empty();
+    while clear_some(st) {}
+    any
+}
+
+/// clear_free로 치우고 있는 태스크 수. 그동안 clear_late는 돕지 않아요: 큰 커널 잠금을 쥔 채라서 모두가 기다리게 돼요.
+static FREEING: AtomicUsize = AtomicUsize::new(0);
+
+/// 락 밖에서 부르고, 조금씩 다 치워요. 조각 사이에 다른 CPU가 락을 잡을 틈을 줘요. 인터럽트는 안 열어요: 부른 쪽은 아직 하던 일이
+/// 남아서(쓸 자리를 이미 정했거나 막 만든 파일을 열기 전) 다른 태스크로 바뀌면 안 돼요.
+fn clear_late() {
+    while FREEING.load(Relaxed) == 0 && LATE.load(Relaxed) > 0 && locked(clear_some) {
+        give_way();
+    }
+}
+
+/// STATE를 기다리는 CPU 수
+static WANT: AtomicUsize = AtomicUsize::new(0);
+
+/// STATE를 잡아요. 기다리는 동안 WANT에 세요.
+fn hold() -> crate::lock::IrqLockGuard<'static, State> {
+    WANT.fetch_add(1, Relaxed);
+    let g = STATE.lock();
+    WANT.fetch_sub(1, Relaxed);
+    g
+}
+
+/// 락에 줄이 없어서, 놓자마자 다시 잡으면 기다리는 CPU가 내리 못 잡아요. 기다리던 쪽이 다 잡을 때까지(길어도 2밀리초) 비켜 줘요.
+fn give_way() {
+    let start = crate::clock::now_ns();
+    while WANT.load(Relaxed) > 0 && crate::clock::now_ns().saturating_sub(start) < 2_000_000 {
+        core::hint::spin_loop();
+    }
+}
+
+/// `clear_late`와 같은데 조각 사이에 인터럽트를 받고 큰 커널 잠금도 놓아요. 할 일을 마친 곳(큰 기록을 버리게 한 지우기, `undo` 부탁)이
+/// 불러요. 작은 파일 하나 지운 프로그램이 남의 일을 떠맡아 몇 초씩 멈추면 안 돼요.
+pub fn clear_free() {
+    if LATE.load(Relaxed) > 0 {
+        FREEING.fetch_add(1, Relaxed);
+        vfs::without_bkl(|| {
+            while LATE.load(Relaxed) > 0 && locked(clear_some) {
+                vfs::let_interrupts_in();
+                give_way();
+            }
+        });
+        FREEING.fetch_sub(1, Relaxed);
+    }
+}
+
+/// 매초 도는 writeback 태스크가 불러요: 아무도 안 치우고 있는 나머지를 치워요.
+pub fn clear_rest() {
+    if FREEING.load(Relaxed) == 0 {
+        clear_free();
+    }
 }
 
 /// 색인에서 빼요. for_good이면 이 명령을 다시 되돌릴 수 없으니, 다른 명령의 "나중에 바꾼 쪽"을 기록 밖으로 바꿔요.
@@ -762,7 +899,8 @@ fn lose(st: &mut State, id: u64, why: &'static str) {
         crate::audit::field(&mut f, "why", why);
         st.notes.push(("lost", f, 0));
         if !c.session.sealed && why != UNMOUNTED {
-            st.tell.push(format!("undo: command {} ({}) can NOT be undone: {}\r\n", id, esc(&c.what()), why));
+            let what = if c.undone { "redone" } else { "undone" }; // 방금 되돌린 명령이면 다시 하는 것만 안 돼요.
+            st.tell.push(format!("undo: command {} ({}) can NOT be {}: {}\r\n", id, esc(&c.what()), what, why));
         }
     }
     st.cmds.insert(id, c);
@@ -873,10 +1011,22 @@ fn inside() -> bool {
     HOLDER.load(Relaxed) == crate::smp::cpu_id() + 1
 }
 
-/// 락을 잡고 f를 한 뒤, 락 밖에서 감사 기록을 적어요.
+/// 락을 잡고 f를 한 뒤, 락 밖에서 버린 기록을 치우고 감사 기록을 적어요.
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let (r, more) = locked(|st| {
+        let had = st.late.len();
+        let r = f(st);
+        (r, st.late.len() > had)
+    });
+    if more {
+        clear_late();
+    }
+    r
+}
+
+fn locked<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let (r, notes, tell) = {
-        let mut st = STATE.lock();
+        let mut st = hold();
         HOLDER.store(crate::smp::cpu_id() + 1, Relaxed);
         let r = f(&mut st);
         HOLDER.store(0, Relaxed);
@@ -909,7 +1059,7 @@ pub fn walked(h: &Arc<Handle>, path: &str, id: FileId) {
     if inside() {
         return;
     }
-    let mut st = STATE.lock();
+    let mut st = hold();
     if is_history(&st, h, path) {
         st.ignore.entry(h.session.id).or_default().add(n);
     }
@@ -929,7 +1079,7 @@ pub fn walked(h: &Arc<Handle>, path: &str, id: FileId) {
 pub fn opened(id: FileId, path: &str) {
     let (Some(h), Some(n)) = (current(), node_of(id)) else { return };
     let real = if h.recorder { real(path) } else { String::new() };
-    let mut st = STATE.lock();
+    let mut st = hold();
     if h.recorder {
         st.fds.retain(|(s, m, _)| (*s, *m) != (h.session.id, n));
         if st.fds.len() >= 128 {
@@ -970,7 +1120,7 @@ fn know(st: &mut State, c: &mut Cmd, n: Node, path: impl FnOnce(&Cmd) -> String,
     c.seq += 1;
     c.nodes.insert(n, NodeRec {
         path, seq: c.seq, created, is_dir: meta.is_some_and(|m| m.is_dir()), attr: if created { None } else { meta }, explicit: false, inherited: false, data: None, data_held: 0, xattr: None, xattr_cost: 0,
-        unlinked: 0, later_data: Vec::new(), later_attr: Vec::new(), later_times: Vec::new(), gone_by: Vec::new(),
+        unlinked: 0, home: None, later_data: Vec::new(), later_attr: Vec::new(), later_times: Vec::new(), gone_by: Vec::new(),
     });
     c.rec_bytes += cost;
     charge(st, c, 0, 0, cost);
@@ -1030,7 +1180,7 @@ fn unknow(st: &mut State, c: &mut Cmd, n: Node) {
             unname(st, c, n, &name);
         }
     }
-    vfs::closed(id_of(n));
+    vfs::close_id(id_of(n));
 }
 
 fn unname(st: &mut State, c: &mut Cmd, dir: Node, name: &str) {
@@ -1138,20 +1288,23 @@ fn made(n: Node) {
 impl Drop for Naming {
     fn drop(&mut self) {
         if let Some(v) = self.victim {
-            vfs::closed(id_of(v));
+            vfs::close_id(id_of(v));
         }
     }
 }
 
 impl Naming {
     /// 이름을 바꾸는 일이 끝났어요. created면 새 아이노드를 만든 거예요.
-    pub fn done(self, ok: bool, created: bool) {
+    /// 돌려주는 값: 이 일로 큰 기록을 버려서 치울 것이 생겼나요(부른 쪽이 마지막에 clear_free를 불러요. 이름이 남는 일이면 여기서 치워요).
+    pub fn done(self, ok: bool, created: bool) -> bool {
         if !self.active {
-            return;
+            return false;
         }
+        let mut more = false;
         let now = if ok { fs_lookup(self.dir, &self.name) } else { self.victim };
         if ok && now != self.victim {
-            with(|st| {
+            more = locked(|st| {
+                let had = st.late.len();
                 // 이름이 바뀐 옛 아이노드는 번호가 다시 쓰일 수 있으니 "빼 둘 파일"에서 꺼내요.
                 for ig in st.ignore.values_mut() {
                     ig.nodes.retain(|&m| Some(m) != self.victim);
@@ -1159,12 +1312,17 @@ impl Naming {
                 if let (Some(n), true) = (now, self.ignored != 0) {
                     st.ignore.entry(self.ignored).or_default().add(n);
                 }
-                self.record(st, now, created)
+                self.record(st, now, created);
+                st.late.len() > had
             });
             if let (true, Some(n)) = (created, now) {
                 made(n);
             }
+            if more && now.is_some() {
+                clear_late();
+            }
         }
+        more
     }
 
     fn record(&self, st: &mut State, now: Option<Node>, created: bool) {
@@ -1194,7 +1352,12 @@ impl Naming {
                 }
             }
         }
-        if who == OUTSIDE {
+        if who == OUTSIDE || st.cmds.get(&who).is_some_and(|c| c.lost.is_some()) {
+            if let (Some(v), Some(m)) = (gone, self.victim_meta) {
+                if let Some(h) = gone_for_good(st, v, kept_bytes(v, &m), vfs::cred().uid) {
+                    settle(st, h);
+                }
+            }
             return;
         }
         // 2. 내 기록
@@ -1226,6 +1389,9 @@ impl Naming {
             if let Some(n) = now {
                 if created {
                     know(st, &mut c, n, |c| join(&c.nodes[&dir].path, name), true);
+                    if let Some(r) = c.nodes.get_mut(&n).filter(|r| r.created) {
+                        r.home.get_or_insert(dir);
+                    }
                 } else if let Some(r) = c.nodes.get_mut(&n) {
                     // 옮겨 왔거나 다시 이름이 생겼어요.
                     let old = core::mem::take(&mut r.unlinked);
@@ -1254,7 +1420,7 @@ pub fn dir_moved(u: &Naming) {
     if !u.active {
         return;
     }
-    let mut st = STATE.lock();
+    let mut st = hold();
     for c in st.cmds.values_mut() {
         if c.id == u.who {
             c.moves_dirs = true;
@@ -1328,9 +1494,12 @@ fn before_data(id: FileId, what: Touch) -> Result<(), SysError> {
         // 자리가 없으면 옛 기록을 버리며 다시 해 봐요.
         let store = store_of(n);
         while r == Err(SysError::NoSpace) && !strict {
-            let live = live_cmds();
-            let Some(v) = victim(st, who, Some(c.session.id), &live, store, c.uid, c.uid == 0) else { break };
-            drop_old(st, v);
+            if !clear_all(st) {
+                let live = live_cmds();
+                let Some(v) = victim(st, who, Some(c.session.id), &live, store, c.uid, c.uid == 0) else { break };
+                drop_old(st, v);
+                clear_all(st);
+            }
             r = keep_data(st, &mut c, n, what);
         }
         st.cmds.insert(who, c);
@@ -1392,6 +1561,7 @@ fn keep_data(st: &mut State, c: &mut Cmd, n: Node, what: Touch) -> Result<(), Sy
             c.nodes.get_mut(&n).unwrap().data = Some(saved);
             return Err(SysError::NoSpace);
         }
+        clear_all(st);
     }
     let res = match what {
         Touch::Write(off, len) => data_save(n, &mut saved, off, len),
@@ -1497,30 +1667,62 @@ pub fn before_attr(id: FileId) -> Result<(), SysError> {
 }
 
 /// 자리가 없어요(파일 시스템이 ENOSPC, 또는 메모리가 모자라요): 오래된 기록 하나를 버려요. 버렸으면 true(다시 해 보세요).
+/// (54단계) 버릴 옛 기록이 없는데 지금 명령이 바로 이 파일의 옛 내용을 쥐고 있으면, 지금 명령의 기록을 포기해요. 꽉 찬 디스크에서
+/// `echo 새것 > 설정파일`이 옛 내용의 자리를 못 써서 빈 파일만 남기던 것이에요(리눅스에서는 되는 일이에요).
 pub fn reclaim(id: Option<FileId>) -> bool {
-    if KEPT.load(Relaxed) == 0 {
+    if KEPT.load(Relaxed) == 0 && LATE.load(Relaxed) == 0 {
         return false;
     }
     let store = id.and_then(node_of).map(store_of).unwrap_or(0);
     let h = current();
     with(|st| {
+        if clear_all(st) {
+            return true;
+        }
         let live = live_cmds();
         // 파일 쓸 자리 때문이면 보통 사용자는 자기 기록만 버려요. 메모리가 모자랄 때(id가 없어요)는 누구의 것이든요.
         let uid = vfs::cred().uid;
-        match victim(st, u64::MAX, h.as_ref().map(|h| h.session.id), &live, store, uid, id.is_none()) {
+        // 지금 명령은 옛 기록이 아니에요. 셸 내장 명령의 것을 여기서 말없이 버리면, 이어지는 쓰기가 막 비운 파일을 "옛 내용"으로 새로 적어서
+        // `undo`가 빈 파일을 돌려줬어요.
+        let me = h.as_ref().map_or(0, |h| bound(st, h));
+        let shell = h.as_ref().is_some_and(|h| h.recorder);
+        match victim(st, me, h.as_ref().map(|h| h.session.id), &live, store, uid, id.is_none()) {
             Some(v) => {
                 drop_old(st, v);
+                clear_all(st);
                 true
             }
-            None => false,
+            None => {
+                let holds = |c: &&Cmd| {
+                    let this = id.and_then(node_of).and_then(|n| c.nodes.get(&n)).is_some_and(|r| r.data_held > 0);
+                    !c.session.strict && (this || shell && c.held[store] > 0)
+                };
+                let mine = st.cmds.get(&me).filter(holds).is_some();
+                if mine {
+                    lose(st, me, "the disk is full, and the new content needed the room of the old");
+                    clear_all(st);
+                }
+                mine
+            }
         }
+    })
+}
+
+/// (54단계) 기록이 이 디스크에서 붙잡고 있는 아이노드 수(DiskFs::open_count에서 빼면 프로그램이 연 것만 남아요)
+pub fn pins(slot: u8) -> usize {
+    if KEPT.load(Relaxed) == 0 && LATE.load(Relaxed) == 0 {
+        return 0;
+    }
+    with(|st| {
+        clear_all(st);
+        st.cmds.values().map(|c| c.nodes.keys().filter(|&&n| store_of(n) == 1 + slot as usize).count()).sum()
     })
 }
 
 /// 디스크를 내리거나 포맷해요: 그 디스크가 든 기록을 모두 버려요. 봉한 기록 안에서는 못 해요.
 pub fn leave_disk(slot: u8, op: &str) -> Result<(), SysError> {
     deny_sealed(op)?;
-    if KEPT.load(Relaxed) == 0 {
+    if KEPT.load(Relaxed) == 0 && LATE.load(Relaxed) == 0 {
         return Ok(());
     }
     let store = 1 + slot as usize;
@@ -1529,17 +1731,19 @@ pub fn leave_disk(slot: u8, op: &str) -> Result<(), SysError> {
         for id in hit {
             lose(st, id, UNMOUNTED);
         }
+        clear_all(st); // 락을 놓기 전에요. 디스크를 내린 뒤에는 놓을 곳이 없어요.
     });
     Ok(())
 }
 
 /// 끄기 직전: 붙잡아 둔 파일을 모두 놓아서 디스크를 깔끔하게 해요.
 pub fn shutdown() {
-    let mut st = STATE.lock();
+    let mut st = hold();
     let ids: Vec<u64> = st.cmds.keys().copied().collect();
     for id in ids {
         forget(&mut st, id);
     }
+    clear_all(&mut st);
 }
 
 // ---------------------------------------------------------------------------
@@ -1552,7 +1756,7 @@ pub fn tag(h: &Option<Arc<Handle>>) -> Option<u64> {
     if inside() {
         return Some(h.cmd.load(Relaxed)).filter(|&c| c != 0);
     }
-    Some(bind(&mut STATE.lock(), h))
+    Some(bind(&mut hold(), h))
 }
 
 /// 프로그램 실행: 명령의 이름은 처음 실행한 프로그램의 인자예요(커널이 본 그대로).
@@ -1565,7 +1769,7 @@ pub fn on_exec(argv: &[Vec<u8>]) {
     if !h.recorder && h.labeled.swap(true, Relaxed) {
         return;
     }
-    let mut st = STATE.lock();
+    let mut st = hold();
     let id = bind(&mut st, &h);
     let Some(c) = st.cmds.get_mut(&id) else { return };
     if h.recorder {
@@ -1613,7 +1817,7 @@ fn argv_text(argv: &[Vec<u8>]) -> String {
 /// 되돌릴 수 없는 바깥일을 지금 명령에 적어요.
 pub fn outside(text: &str) {
     let Some(h) = current() else { return };
-    let mut st = STATE.lock();
+    let mut st = hold();
     let id = bind(&mut st, &h);
     if let Some(c) = st.cmds.get_mut(&id) {
         if c.outside.iter().any(|t| t == text) {
@@ -1656,7 +1860,7 @@ pub fn socket_note(pid: u64, name: &str) {
     if name == "/dev/log" {
         return;
     }
-    let mine = bind(&mut STATE.lock(), &me);
+    let mine = bind(&mut hold(), &me);
     let mut other = Some(String::from("gone"));
     scheduler::with_each(|t| {
         if t.id == pid {
@@ -1686,7 +1890,7 @@ pub fn signal_note(target: i64, sig: u64) -> Option<String> {
     if sig == 0 {
         return None;
     }
-    let mine = bind(&mut STATE.lock(), &me);
+    let mine = bind(&mut hold(), &me);
     let mut found = None;
     scheduler::with_each(|t| {
         let hit = if target > 0 { t.id == target as u64 } else { t.pgid == target.unsigned_abs() };
@@ -2447,9 +2651,13 @@ pub fn request(bytes: &[u8]) -> Result<usize, SysError> {
     let a = Asker { who: vfs::cred(), h: current(), pid: scheduler::current_tgid(), maps };
     let r = match words.first().copied() {
         Some("kill") if words.len() == 2 => kill(&a, words[1]),
-        Some(_) => with(|st| serve(st, &a, &words)),
+        Some(_) => locked(|st| {
+            clear_all(st); // 옆에서 아직 치우는 중이면 그 자리까지 쓸 수 있게요.
+            serve(st, &a, &words)
+        }),
         None => Err(Fail::Bad(String::from("empty request"))),
     };
+    clear_free();
     let (reply, r) = match r {
         Ok(s) => (s, Ok(bytes.len())),
         Err(f) => {
@@ -2462,7 +2670,7 @@ pub fn request(bytes: &[u8]) -> Result<usize, SysError> {
         crate::audit::field(&mut f, "what", &text.chars().take(64).collect::<String>());
         crate::audit::undo("refused", &f, -(*r.as_ref().unwrap_err() as i64));
     }
-    let mut st = STATE.lock();
+    let mut st = hold();
     if st.replies.len() > 32 {
         let mut pids = BTreeSet::new();
         scheduler::with_each(|t| {
@@ -2795,7 +3003,7 @@ pub fn text_of(pid: u64, uid: u32, h: &Option<Arc<Handle>>) -> Result<String, Sy
     if !mine && me.euid != 0 && uid != me.uid {
         return Err(SysError::Access);
     }
-    let st = STATE.lock();
+    let st = hold();
     if mine {
         if let Some(r) = st.replies.get(&pid) {
             return Ok(r.clone());
@@ -2818,7 +3026,7 @@ pub fn list_text() -> String {
     let who = vfs::cred();
     let h = current();
     let live = live_cmds();
-    let st = STATE.lock();
+    let st = hold();
     let mut s = String::new();
     for c in st.cmds.values().filter(|c| (c.changed() || c.lost.is_some()) && visible(c, &who, &h)) {
         let _ = write!(s, "{{\"cmd\":{},\"session\":{},\"pid\":{},\"uid\":{},\"t\":{}.{:06}", c.id, c.session.id, c.pid, c.uid, c.time_ns / 1_000_000_000, c.time_ns / 1000 % 1_000_000);
@@ -2853,7 +3061,7 @@ pub fn list_text() -> String {
 /// /proc/undo_status
 pub fn status_text() -> String {
     let live = live_cmds();
-    let mut st = STATE.lock();
+    let mut st = hold();
     let mut s = String::new();
     let kept = st.cmds.values().filter(|c| c.changed()).count();
     let undone = st.cmds.values().filter(|c| c.undone).count();

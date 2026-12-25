@@ -1957,6 +1957,17 @@ pub fn wait_for_audit(until: u64, seq: u64) -> bool {
     true
 }
 
+/// (54단계) 파일에 쓸 차례를 기다리며 잠들어요(vfs::begin_write). 기록을 기다릴 때처럼 시그널로는 깨지 않고, 끝내라는 부탁에는 깨요.
+/// 돌려주는 값: 계속 기다려도 되나요?
+pub fn wait_for_turn(until: u64, seq: u64) -> bool {
+    wait_for_audit(until, seq)
+}
+
+/// (54단계) 파일 쓰기 차례가 넘어갔어요.
+pub fn wake_turn_waiters() {
+    wake_audit_waiters();
+}
+
 /// (53단계) 호스트가 커널 기록을 받아 갔어요: 기다리던 프로그램을 깨워요.
 pub fn wake_audit_waiters() {
     POLL_SEQ.fetch_add(1, Ordering::SeqCst);

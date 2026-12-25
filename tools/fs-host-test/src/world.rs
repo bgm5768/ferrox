@@ -37,6 +37,8 @@ pub trait Fs {
     fn max_write(&self) -> u64;
     fn inject(&mut self, _r: &mut Rng) {}
     fn calm(&mut self) {}
+    /// (54단계) 모아 둔 쓰기를 조금 내보내기(writeback 태스크가 아무 때나 하는 일)
+    fn background(&mut self, _r: &mut Rng) {}
 }
 
 pub struct Ram(pub crate::fs::FileSystem, pub bool);
@@ -138,7 +140,21 @@ impl Fs for Disk {
     fn release(&mut self, s: Self::Saved) { self.fs.undo_release(s) }
     fn held(s: &Self::Saved) -> u64 { crate::diskfs::DiskFs::undo_held(s) }
     fn counters(&self) -> (u64, u64) { let s = self.fs.stats().unwrap(); (s.free_blocks as u64, s.free_inodes as u64) }
+    fn background(&mut self, r: &mut Rng) {
+        // 가끔은 메모리가 모자란 척해요(담자마자 내보내야 하는 때).
+        if r.chance(50) { crate::allocator::AVAIL.set(if r.chance(2) { 0 } else { 1 << 30 }); }
+        match r.below(6) {
+            0 => { let cut = self.fs.next_epoch(); for _ in 0..r.below(3) { self.fs.flush_step(cut).unwrap(); } }
+            1 if r.chance(4) => self.fs.sync().unwrap(),
+            _ => while self.fs.over_limit() { self.fs.flush_step(u64::MAX).unwrap(); },
+        }
+        self.fs.audit();
+    }
     fn check(&mut self, held: u64, nodes: &BTreeMap<u64, Node<Self::Saved>>) {
+        self.fs.audit();
+        self.fs.settle_all().unwrap();
+        self.fs.audit();
+        assert_eq!(self.fs.dirty_bytes(), 0);
         let d = self.data.borrow();
         let r = crate::image::check(&d.bytes);
         assert!(r.double.is_empty() && r.freed.is_empty() && r.leaked == 0, "double {:?} freed {:?} leaked {}", r.double, r.freed, r.leaked);
@@ -437,6 +453,7 @@ impl<F: Fs> World<F> {
     }
     pub fn step(&mut self) {
         self.st.ops += 1;
+        self.fs.background(&mut self.r);
         let files = self.files();
         if files.is_empty() || self.r.chance(5) { self.name_op(); return; }
         let i = *self.r.pick(&files[..files.len().min(12)]);

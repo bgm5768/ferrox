@@ -192,7 +192,7 @@ impl DiskFs {
         if found.is_some() {
             return Err(SysError::Exists);
         }
-        if self.undo_need(dir, slot * DIRENT_SIZE / BLOCK_SIZE)? > self.free_blocks {
+        if self.undo_need(dir, slot * DIRENT_SIZE / BLOCK_SIZE)? > self.room() {
             return Err(SysError::NoSpace);
         }
         // 링크 수를 먼저 올리고 이름을 적어요. 거꾸로 하다 꺼지면 링크 수 0인 아이노드를 가리키는 이름이 남고,
@@ -235,7 +235,13 @@ impl DiskFs {
     // 내용
     // -----------------------------------------------------------------------
 
+    /// (54단계) 여기서부터는 디스크 쪽 블록을 만지니까, 모아 둔 내용을 먼저 내보내요.
     fn undo_file(&mut self, ino: u32) -> Result<Inode, SysError> {
+        self.settle(ino)?;
+        self.undo_regular(ino)
+    }
+
+    fn undo_regular(&mut self, ino: u32) -> Result<Inode, SysError> {
         let n = self.live(ino)?;
         match n.mode & S_IFMT {
             S_IFREG => Ok(n),
@@ -246,7 +252,8 @@ impl DiskFs {
 
     /// 지금 크기를 기억해요. 디스크는 안 건드려요. 보통 파일만 돼요(디렉터리 IsDir, 나머지 Invalid).
     pub fn undo_begin(&mut self, ino: u32) -> Result<Saved, SysError> {
-        let n = self.undo_file(ino)?;
+        let mut n = self.undo_regular(ino)?;
+        self.newest(ino, &mut n);
         Ok(Saved { size: n.size, shadow: 0, kept: Ranges::default(), held: 0 })
     }
 
@@ -258,8 +265,10 @@ impl DiskFs {
             return Ok(0);
         }
         let before = saved.held();
-        let mut file = self.undo_file(ino)?;
-        self.undo_keep(&mut file, saved, (off / BLOCK_SIZE as u64) as usize, blocks(end))?;
+        let (from, to) = ((off / BLOCK_SIZE as u64) as usize, blocks(end));
+        // (54단계) 남길 자리가 디스크에 있는 그대로면 다른 자리에 모아 둔 것은 건드리지 않아요.
+        let mut file = if self.dirty_in(ino, from, to) { self.undo_file(ino)? } else { self.undo_regular(ino)? };
+        self.undo_keep(&mut file, saved, from, to)?;
         Ok(saved.held() - before)
     }
 
@@ -612,7 +621,7 @@ impl DiskFs {
     /// 파일이 정말 쓰는 바이트(구멍은 빼고, 표 블록은 넣고). 지운 파일을 붙잡아 두는 값이에요.
     pub fn undo_used(&mut self, ino: u32) -> Result<u64, SysError> {
         let inode = self.live(ino)?;
-        Ok(self.undo_count(&inode)? * BLOCK_SIZE as u64)
+        Ok((self.undo_count(&inode)? + self.dirty_blocks(ino)) * BLOCK_SIZE as u64)
     }
 
     /// 아이노드가 가리키는 블록 수(표 포함)
@@ -674,11 +683,11 @@ impl DiskFs {
     }
 
     /// 빈 데이터 블록 n개를 받아요(되도록 이어진 자리). 비트맵 블록은 한 번씩만 써요. 모자라면 하나도 안 받아요.
-    fn undo_alloc(&mut self, n: usize) -> Result<Vec<u32>, SysError> {
+    pub(super) fn undo_alloc(&mut self, n: usize) -> Result<Vec<u32>, SysError> {
         if self.ro {
             return Err(SysError::ReadOnly);
         }
-        if (self.free_blocks as usize) < n {
+        if (self.room() as usize) < n {
             return Err(SysError::NoSpace);
         }
         let (start, end) = (self.sb.data_start, self.sb.total_blocks);
@@ -689,7 +698,14 @@ impl DiskFs {
         }
         self.block_hint = new.last().map_or(hint, |b| b + 1);
         self.free_blocks -= n as u32;
-        self.undo_bits(&new, true)?;
+        if let Err(e) = self.undo_bits(&new, true) {
+            // (54단계) 디스크에 못 적었으면 메모리의 비트맵도 되돌려요. 다시 해 볼 때마다 자리를 잃지 않게요.
+            for &b in &new {
+                self.bitmap[b as usize / 8] &= !(1 << (b % 8));
+            }
+            self.free_blocks += n as u32;
+            return Err(e);
+        }
         Ok(new)
     }
 

@@ -119,7 +119,14 @@ fn write_out(fd: u64, bytes: &[u8]) -> SysResult {
     let nonblock = open.nonblocking();
     match open.handle.clone() {
         Handle::File { file, writable: true } => {
+            drop(open); // 기다리는 동안에는 Arc를 쥐고 있지 않아요.
+            let turn = vfs::begin_write(file)?; // (54단계)
+            let open = syscall::file(fd)?;
+            if !matches!(open.handle, Handle::File { file: now, writable: true } if now == file) {
+                return Err(SysError::BadFd);
+            }
             let offset = open.offset.load(Ordering::Relaxed);
+            let flags = open.flags.load(Ordering::Relaxed);
             let ipath = crate::inotify::active().then(|| open.path.clone());
             drop(open); // 디스크 쓰기 중에 인터럽트가 잠깐 켜져요. Arc를 쥐고 있지 않아요.
             let room = crate::rlimit::file_room(offset as u64, bytes.len() as u64)? as usize;
@@ -130,6 +137,8 @@ fn write_out(fd: u64, bytes: &[u8]) -> SysResult {
             if let Ok(open) = syscall::file(fd) {
                 open.offset.store(offset + n, Ordering::Relaxed);
             }
+            drop(turn);
+            syscall::sync_write(flags, file)?;
             Ok(n as u64)
         }
         Handle::PipeWrite(_) | Handle::PipeBoth(_) => {
@@ -322,7 +331,7 @@ fn splice(input: u64, off_in: u64, out: u64, off_out: u64, len: u64, flags: u64)
         // 파이프 -> 파일·소켓·파이프. 못 보낸 바이트는 파이프 맨 앞에 되돌려요.
         let target = match (&fout.handle, off_out) {
             (_, 0) => None,
-            (Handle::File { file, writable: true }, _) => Some((*file, read_offset(off_out)?)),
+            (Handle::File { file, writable: true }, _) => Some((*file, read_offset(off_out)?, fout.flags.load(Ordering::Relaxed))),
             (Handle::File { .. }, _) => return Err(SysError::BadFd),
             _ => return Err(SysError::Spipe),
         };
@@ -340,10 +349,13 @@ fn splice(input: u64, off_in: u64, out: u64, off_out: u64, len: u64, flags: u64)
             return Ok(0);
         }
         let r = match target {
-            Some((file, at)) => {
-                let w = crate::rlimit::file_room(at, n as u64).and_then(|room| vfs::write(file, at as usize, &buf[..room as usize]));
-                w.map(|w| w as u64)
-            }
+            Some((file, at, flags)) => vfs::begin_write(file).and_then(|turn| {
+                let room = crate::rlimit::file_room(at, n as u64)?;
+                let w = vfs::write(file, at as usize, &buf[..room as usize])?;
+                drop(turn);
+                syscall::sync_write(flags, file)?;
+                Ok(w as u64)
+            }),
             None => write_out(out, &buf[..n]),
         };
         let moved = *r.as_ref().unwrap_or(&0) as usize;
@@ -352,7 +364,7 @@ fn splice(input: u64, off_in: u64, out: u64, off_out: u64, len: u64, flags: u64)
                 p.unread(&buf[moved..n]);
             }
         }
-        if let (Some((_, at)), Ok(w)) = (target, &r) {
+        if let (Some((_, at, _)), Ok(w)) = (target, &r) {
             write_user(off_out, &(at + w).to_le_bytes())?;
         }
         return r;
@@ -514,6 +526,7 @@ fn fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> SysResult {
                 return Err(SysError::NoSpace);
             }
             // 블록을 모두 받은 다음에야 길이를 늘려요. 도중에 멈추면 파일 끝 뒤로 받은 것은 돌려줘요.
+            vfs::flush_file(FileId::Disk(slot, ino))?; // (54단계) 디스크 락을 오래 쥐지 않게 미리 나눠 내보내요.
             let mut at = offset as u64;
             while at < end {
                 let n = (CHUNK as u64 - at % CHUNK as u64).min(end - at);
@@ -561,7 +574,7 @@ fn readahead(fd: u64, offset: i64, count: u64) -> SysResult {
     Ok(0)
 }
 
-/// 디스크 쓰기는 시스템 호출이 끝날 때 이미 장치에 가 있어요(diskfs.rs의 write-through). 그래서 인자만 봐요.
+/// (48단계) sync_file_range
 fn sync_file_range(fd: u64, offset: i64, len: i64, flags: u64) -> SysResult {
     if flags & !7 != 0 || offset < 0 || len < 0 || offset.checked_add(len).is_none() {
         return Err(SysError::Invalid);
@@ -569,7 +582,12 @@ fn sync_file_range(fd: u64, offset: i64, len: i64, flags: u64) -> SysResult {
     let open = syscall::file(fd)?;
     match &open.handle {
         _ if open.path_only() => Err(SysError::BadFd),
-        Handle::File { .. } | Handle::Dir { .. } => Ok(0),
+        // (54단계) 범위와 플래그를 가리지 않고 파일 전체를 장치로 보내요. 장치의 쓰기 캐시는 (리눅스처럼) 비우지 않아요.
+        Handle::File { file, .. } | Handle::Dir { file, .. } => {
+            let id = *file;
+            drop(open);
+            vfs::flush_file(id).map(|_| 0)
+        }
         _ => Err(SysError::Spipe),
     }
 }

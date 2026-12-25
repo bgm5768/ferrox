@@ -351,7 +351,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                     sb.map(|s| s.inode_count).unwrap_or(0), sb.map(|s| s.mount_count).unwrap_or(0)));
                 serial_println!("[disk] root {} mounted", source);
                 if info.is_some_and(|i| i.was_unclean) {
-                    println!("[!!] root disk was not shut down cleanly last time.");
+                    println!("[!!] root disk was not shut down cleanly last time. The last second or two of writes may be missing.");
                 }
             }
             Err(e) => panic!("cannot mount root {}: {:?}", dev, e),
@@ -372,12 +372,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
             if info.was_unclean {
                 WRITER.lock().set_color(Color::Yellow, Color::Black);
-                println!("[!!] disk was not shut down cleanly last time (no 'shutdown').");
-                println!("     files written before that are kept: every write goes straight to disk.");
+                println!("[!!] disk was not shut down cleanly last time (no 'shutdown'). The last second or two of writes may be missing.");
+                serial_println!("[!!] disk was not shut down cleanly last time");
+                println!("     what programs wrote in the last second may be missing. everything synced before is kept.");
                 WRITER.lock().set_color(Color::LightGray, Color::Black);
             }
             if let Some((files, dirs)) = info.migrated {
                 ok_fmt(format_args!("old MyFS v1 disk converted to v2: {} files, {} folders kept", files, dirs));
+            }
+            if info.leaked > 0 {
+                ok_fmt(format_args!("took back {} disk blocks lost when the power went off last time", info.leaked));
             }
             if info.orphans > 0 {
                 ok_fmt(format_args!("freed {} deleted-but-open files left from last time", info.orphans));
@@ -437,6 +441,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // (19단계) /proc/loadavg를 5초마다 셈하는 커널 태스크
     let _ = scheduler::spawn_kernel("loadavg", procfs::loadavg_task, 0);
+    // (54단계) 모아 둔 디스크 쓰기를 1초마다 내보내는 커널 태스크
+    if ndisks > 0 {
+        let _ = scheduler::spawn_kernel("writeback", vfs::writeback_task, 0);
+    }
 
     // (22단계) 로컬 APIC를 켜고 타이머와 TSC 빠르기를 한 번에 재요. 네트워크 스택도 이 TSC 값을 써요.
     // (44단계) 50 ms → 8 ms(PIT 카운터를 직접 읽어요, apic::calibrate).
