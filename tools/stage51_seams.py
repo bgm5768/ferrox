@@ -52,7 +52,7 @@ PRIVATE, ANON = 2, 0x20
 def race(path):
     """목록에 있는 파일을 다른 스레드가 계속 고쳤다 되돌리는 동안 실행으로 붙여요. 붙은 것은 언제나 원래 바이트여야 해요."""
     good = open(path, "rb").read()
-    fd, stop, got, refused, bad = os.open(path, os.O_RDWR), [], 0, 0, 0
+    fd, stop, got, refused, bad, tries = os.open(path, os.O_RDWR), [], 0, 0, 0, 0
 
     def spoil():
         while not stop:
@@ -61,7 +61,9 @@ def race(path):
 
     t = threading.Thread(target=spoil)
     t.start()
-    for _ in range(400):
+    # 400번이 모두 고친 순간에 걸릴 때도 있어요(서른 번에 한 번쯤). 붙은 것이 있어야 볼 것이 있으니, 하나라도 붙을 때까지 더 해 봐요.
+    while tries < 400 or not got and tries < 20000:
+        tries += 1
         p = mm(8192, RX, PRIVATE, fd)
         if p > 0:
             got += 1
@@ -72,7 +74,7 @@ def race(path):
     stop.append(1)
     t.join()
     os.close(fd)
-    show("race", got and not bad and got + refused == 400, "mapped", got, "refused", refused, "wrong", bad)
+    show("race", got and not bad and got + refused == tries, "mapped", got, "refused", refused, "wrong", bad)
 
 
 def raise_mode():
