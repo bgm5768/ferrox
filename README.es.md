@@ -14,7 +14,7 @@
   <img alt="Escrito en Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Arranca con UEFI y BIOS" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="860 pruebas automáticas" src="https://img.shields.io/badge/tests-860%20automated-2ea44f">
+  <img alt="882 pruebas automáticas" src="https://img.shields.io/badge/tests-882%20automated-2ea44f">
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Estado: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
@@ -44,9 +44,9 @@ $ cargo run          # compila el sistema y lo arranca en QEMU con 4 CPU
 | 💾 **Tus archivos se quedan** | `/disk` es un sistema de archivos real en disco. Lo que escribes ahí sigue ahí después de reiniciar, sin listas de copias de seguridad que mantener. |
 | 🔁 **Servicios que vuelven** | El gestor de servicios `svd` arranca tus servidores al iniciar, los reinicia si fallan (esperas de 1, 2, 4 … 30 s) y guarda sus registros en `/var/log`. Se controla con `svc`. |
 | ⚡ **Pensado para muchos núcleos** | SMP con colas de ejecución por CPU y robo de trabajo, bloqueos por conexión TCP y virtio-net con una cola de recepción e interrupción MSI-X por CPU. Un verificador del orden de bloqueos integrado informa de 0 infracciones bajo carga. |
-| ↩️ **Deshaz la última orden** | El núcleo anota lo que cada orden cambia en los archivos. `undo` devuelve una carpeta borrada o un archivo sobrescrito y `undo redo` lo repite (etapa 50). |
+| ↩️ **Deshaz la última orden** | El núcleo anota lo que cada orden cambia en los archivos. `undo` devuelve una carpeta borrada o un archivo sobrescrito y `undo redo` lo repite (etapa 50), también después de reiniciar o de un corte de luz (etapa 55). |
 | 🔑 **Tus claves se quedan fuera** | En la VM solo hay fichas sustitutas. La clave real la añade un proxy en tu equipo, y solo a las peticiones que permitiste (etapa 52). |
-| ✅ **Probado en cada etapa** | 860 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS, UEFI y PVH, con 4 CPU y con 1 CPU, y en una microvm de QEMU. |
+| ✅ **Probado en cada etapa** | 882 pruebas automáticas arrancan el sistema y comprueban desde las órdenes de la shell y las teclas hasta los paquetes, la red y los hilos, en BIOS, UEFI y PVH, con 4 CPU y con 1 CPU, y en una microvm de QEMU. |
 
 ## De un vistazo
 
@@ -216,7 +216,7 @@ Ferrox es un proyecto personal para aprender; todavía no sustituye a Linux.
 - **Solo consola de texto.** Todavía no hay gráficos ni ratón. El coreano y otras escrituras se ven en pantalla (etapa 37), pero aún no hay un método de entrada para escribirlos con el teclado.
 - **El enlace dinámico es solo con musl.** Los programas compilados con glibc (la mayoría de distribuciones de Linux) aún no funcionan, ni hay IPv6.
 - **En parte BusyBox.** bash, nano, man, sudo, git, Python y GNU coreutils (`ls`, `cp`, `sort` ...) son los de verdad, pero `grep`, `sed`, `awk`, `find`, `tar` y la shell `/bin/sh` siguen siendo los de BusyBox, así que ahí pueden faltar opciones poco comunes de GNU.
-- **Todavía sin diario (journal).** `/disk` (MyFS v2) admite archivos de hasta 4 GiB, pero un corte de luz puede perder más o menos el último segundo de escrituras sin sincronizar, y si ocurre en mitad de un cambio de nombre o de carpeta puede dejarlo a medias.
+- **Un corte de luz puede perder el último segundo.** El diario (journal, etapa 55) mantiene íntegros los nombres y las carpetas de `/disk` y conserva el historial de deshacer, pero puede faltar el contenido escrito más o menos en el último segundo y sin sincronizar. Un archivo en `/disk` puede ocupar hasta 4 GiB.
 - **Una sola pantalla, contraseñas públicas.** Se inicia sesión en la pantalla de QEMU o por SSH (todavía sin segunda terminal), las contraseñas por defecto son públicas (SSH solo se reenvía a 127.0.0.1), el certificado HTTPS es autofirmado y ssh y el servicio del reloj aún se ejecutan como root (los servicios web, como `www-data` desde la etapa 38).
 - **Los fallos de página siguen tomando el gran bloqueo del núcleo,** así que los servidores que hacen muchos fork aún no escalan con más CPU.
 - Las mediciones se hicieron en QEMU sin KVM. En hardware real los números serán distintos.
@@ -281,6 +281,7 @@ Cada etapa es un commit, así que puedes ver cómo crece un sistema operativo de
 | 52 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Los secretos se quedan en el anfitrión: un proxy en tu equipo pone la clave real en las peticiones permitidas y la VM solo ve fichas sustitutas | [etapa 52](docs/stages/stage-52.md) |
 | 53 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Controlar la VM desde el anfitrión por vsock: un SDK de Python y la orden `ferrox` ejecutan programas, copian archivos y deshacen, sin red | [etapa 53](docs/stages/stage-53.md) |
 | 54 | [`8069cab`](https://github.com/bgm5768/ferrox/tree/8069cabde5d1ef1dcf4b1b4f9c2ed06f149de859) | Escrituras en disco más rápidas: `/disk` reúne el contenido en memoria y lo escribe en peticiones grandes alrededor de un segundo después, los discos IDE usan DMA y los demás programas siguen funcionando durante una escritura grande (4 MiB pasaron de 1,3 a unos 22 MB/s); `fsync` y `O_SYNC` se respetan por archivo | [etapa 54](docs/stages/stage-54.md) |
+| 55 | [`314bc92`](https://github.com/bgm5768/ferrox/tree/314bc9204476e076c52c29cf418b79ff0233d550) | Archivos que sobreviven a un corte de luz: con el diario (journal), cada cambio de nombres y carpetas en `/disk` ocurre por completo o no ocurre. El historial de deshacer se guarda en el disco, así que `undo` funciona después de reiniciar o de un corte, y `undo list` marca la orden que quedó cortada | [etapa 55](docs/stages/stage-55.md) |
 
 Para leer más (en coreano): [diseño de bloqueos](docs/LOCKING.md) · [hoja de ruta](docs/ROADMAP.md)
 

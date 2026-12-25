@@ -8,6 +8,7 @@ Ferrox를 만들면서 단계마다 남긴 설명이에요. 무엇을 왜 바꿨
 
 | 단계 | 설명 | 커밋 |
 |---|---|---|
+| 55 | [전원이 나가도 안 깨지는 파일(저널), 껐다 켜도 남는 되돌리기](stage-55.md) | [`314bc92`](https://github.com/bgm5768/ferrox/tree/314bc9204476e076c52c29cf418b79ff0233d550) |
 | 54 | [디스크 쓰기 빠르게(모아서 쓰기, IDE DMA, 쓰는 동안에도 다른 프로그램이 돌기)](stage-54.md) | [`8069cab`](https://github.com/bgm5768/ferrox/tree/8069cabde5d1ef1dcf4b1b4f9c2ed06f149de859) |
 | 53 | [호스트에서 vsock으로 VM 다루기(파이썬 SDK, `ferrox` 명령)](stage-53.md) | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) |
 | 52 | [비밀키는 호스트의 프록시에, VM에는 대역 토큰만](stage-52.md) | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) |

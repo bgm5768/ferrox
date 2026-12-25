@@ -14,7 +14,7 @@
   <img alt="Rust로 작성" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="UEFI와 BIOS 부팅" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="자동 테스트 860개" src="https://img.shields.io/badge/tests-860%20automated-2ea44f">
+  <img alt="자동 테스트 882개" src="https://img.shields.io/badge/tests-882%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="상태: 실험 중" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
@@ -44,9 +44,9 @@ $ cargo run          # OS를 빌드해서 QEMU에서 CPU 4개로 켜요
 | 💾 **파일이 그대로 남아요** | `/disk`는 진짜 디스크 파일 시스템이에요. 거기 쓴 파일은 재부팅해도 그대로 있고, 백업 목록을 따로 챙길 필요가 없어요. |
 | 🔁 **죽어도 다시 살아나는 서비스** | 서비스 관리자 `svd`가 부팅 때 서버를 띄우고, 죽으면 1, 2, 4 … 30초 간격으로 다시 띄우고, 로그를 `/var/log`에 남겨요. `svc`로 다뤄요. |
 | ⚡ **여러 CPU에 맞게** | CPU별 실행 대기열과 작업 훔치기, TCP 연결마다 따로인 락, CPU마다 받기 대기열과 MSI-X 인터럽트를 나눠 주는 virtio-net. 락 순서 검사기가 부하 속에서도 위반 0개를 보여 줘요. |
-| ↩️ **방금 한 명령을 되돌려요** | 명령마다 파일에서 바꾼 것을 커널이 적어 둬요. `undo`로 지운 폴더나 덮어쓴 파일이 돌아오고, `undo redo`로 다시 해요(50단계). |
+| ↩️ **방금 한 명령을 되돌려요** | 명령마다 파일에서 바꾼 것을 커널이 적어 둬요. `undo`로 지운 폴더나 덮어쓴 파일이 돌아오고, `undo redo`로 다시 해요(50단계). 껐다 켜거나 전원이 나간 뒤에도 돼요(55단계). |
 | 🔑 **비밀키는 VM 밖에** | VM에는 대역 토큰만 있어요. 진짜 API 키는 내 컴퓨터의 프록시가, 허락한 요청에만 넣어요(52단계). |
-| ✅ **단계마다 자동 시험** | 자동 테스트 860개가 OS를 직접 켜서 셸 명령과 키 입력부터 패키지, 네트워크, 스레드까지 확인해요. BIOS·UEFI·PVH, CPU 4개와 1개, QEMU microvm에서 모두 돌려요. |
+| ✅ **단계마다 자동 시험** | 자동 테스트 882개가 OS를 직접 켜서 셸 명령과 키 입력부터 패키지, 네트워크, 스레드까지 확인해요. BIOS·UEFI·PVH, CPU 4개와 1개, QEMU microvm에서 모두 돌려요. |
 
 ## 한눈에 보기
 
@@ -216,7 +216,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 - **글자 화면뿐이에요.** 그래픽과 마우스는 아직 없어요. 한글은 화면에 보이지만(37단계), 키보드로 한글을 치는 입력기는 아직 없어요.
 - **동적 링크는 musl 것만 돼요.** glibc로 만든 프로그램(대부분의 리눅스 배포판)과 IPv6는 아직이에요.
 - **아직 일부는 BusyBox예요.** bash, nano, man, sudo, git, Python, GNU coreutils(`ls`, `cp`, `sort` ...)는 진짜지만 `grep`, `sed`, `awk`, `find`, `tar`와 셸 `/bin/sh`는 BusyBox판이라 GNU의 드문 옵션은 없을 수 있어요.
-- **저널이 아직 없어요.** `/disk`(MyFS 버전 2)는 파일 하나 4 GiB까지 되지만, 전원이 갑자기 나가면 `sync`하지 않은 마지막 1초쯤의 쓰기를 잃을 수 있고, 이름 바꾸기나 폴더 고치기 도중이면 반만 될 수 있어요.
+- **전원이 나가면 마지막 1초쯤은 잃을 수 있어요.** 저널(55단계)이 있어서 `/disk`의 이름과 폴더는 온전하고 되돌리기 기록도 남지만, `sync`하지 않은 마지막 1초쯤의 파일 내용은 없을 수 있어요. `/disk`의 파일 하나는 4 GiB까지예요.
 - **화면은 하나, 비밀번호는 공개돼 있어요.** QEMU 화면이나 SSH로 들어가요(두 번째 터미널은 아직). 기본 비밀번호는 공개돼 있고(SSH는 127.0.0.1에만 열려요), HTTPS 인증서는 자체 서명이고, ssh와 시계 서비스는 아직 root로 돌아요(웹 서비스는 38단계부터 `www-data`).
 - **페이지 폴트는 아직 큰 커널 잠금 아래에서 처리해요.** 그래서 fork를 많이 하는 서버는 CPU를 늘려도 잘 빨라지지 않아요.
 - 성능 숫자는 KVM 없는 QEMU에서 쟀어요. 진짜 하드웨어에서는 다를 거예요.
@@ -281,6 +281,7 @@ Ferrox는 배우면서 만드는 취미 프로젝트예요. 아직 리눅스를 
 | 52 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 비밀키는 호스트에: 내 컴퓨터의 프록시가 허락한 요청에만 진짜 API 키를 넣고, VM은 대역 토큰만 봐요 | [52단계](docs/stages/stage-52.md) |
 | 53 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | 호스트에서 vsock으로 VM 다루기: 파이썬 SDK와 `ferrox` 명령으로 프로그램 돌리기, 파일 옮기기, 되돌리기. 네트워크가 없어도 돼요 | [53단계](docs/stages/stage-53.md) |
 | 54 | [`8069cab`](https://github.com/bgm5768/ferrox/tree/8069cabde5d1ef1dcf4b1b4f9c2ed06f149de859) | 디스크 쓰기 빠르게: `/disk`에 쓴 내용을 메모리에 모았다가 1초쯤 뒤에 큰 요청으로 내보내고, IDE 디스크는 DMA를 써요. 4 MiB 쓰기가 초당 1.3 MB에서 약 22 MB가 됐고, 크게 쓰는 동안에도 다른 프로그램이 돌아요. `fsync`와 `O_SYNC`를 파일마다 지켜요 | [54단계](docs/stages/stage-54.md) |
+| 55 | [`314bc92`](https://github.com/bgm5768/ferrox/tree/314bc9204476e076c52c29cf418b79ff0233d550) | 전원이 나가도 안 깨지는 파일: 저널이 있어서 `/disk`의 이름과 폴더를 바꾸는 일은 다 되거나 하나도 안 돼요. 되돌리기 기록도 디스크에 남아서 껐다 켜거나 갑자기 꺼져도 `undo`가 되고, 도중에 끊긴 명령은 `undo list`에 표시돼요 | [55단계](docs/stages/stage-55.md) |
 
 더 읽을거리: [락 설계](docs/LOCKING.md) · [로드맵](docs/ROADMAP.md)
 

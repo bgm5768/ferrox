@@ -14,7 +14,7 @@
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e?logo=rust&logoColor=white">
   <img alt="x86_64" src="https://img.shields.io/badge/arch-x86__64-555">
   <img alt="Boots with UEFI, BIOS and PVH" src="https://img.shields.io/badge/boot-UEFI%20%7C%20BIOS%20%7C%20PVH-2f6fb0">
-  <img alt="860 automated tests" src="https://img.shields.io/badge/tests-860%20automated-2ea44f">
+  <img alt="882 automated tests" src="https://img.shields.io/badge/tests-882%20automated-2ea44f">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
@@ -44,9 +44,9 @@ $ cargo run          # builds the OS and boots it in QEMU with 4 CPUs
 | 💾 **Your files stay** | `/disk` is a real on-disk file system. What you write there is still there after a reboot, with no backup lists to maintain. |
 | 🔁 **Services that come back** | The service manager `svd` starts your servers at boot, restarts them if they crash (1, 2, 4 … 30 s backoff) and keeps their logs in `/var/log`. Control it with `svc`. |
 | ⚡ **Built for many cores** | SMP with per-CPU run queues and work stealing, per-connection TCP locks, and virtio-net with one receive queue and MSI-X interrupt per CPU. A built-in lock-order checker reports 0 violations under load. |
-| ↩️ **Undo the last command** | The kernel records what every command changes in files. `undo` brings back a deleted folder or an overwritten file, and `undo redo` repeats it (stage 50). |
+| ↩️ **Undo the last command** | The kernel records what every command changes in files. `undo` brings back a deleted folder or an overwritten file, and `undo redo` repeats it (stage 50), also after a reboot or a power cut (stage 55). |
 | 🔑 **Your keys stay outside** | The VM only ever holds stand-in tokens. A proxy on your computer adds the real API key, and only to the requests you allowed (stage 52). |
-| ✅ **Tested at every step** | 860 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS, UEFI and PVH, with 4 CPUs and 1 CPU, and in a QEMU microvm. |
+| ✅ **Tested at every step** | 882 automated tests boot the system and check everything from shell commands and key presses to packages, networking and threads, on BIOS, UEFI and PVH, with 4 CPUs and 1 CPU, and in a QEMU microvm. |
 
 ## At a glance
 
@@ -216,7 +216,7 @@ Ferrox is a learning and hobby project, not a Linux replacement yet.
 - **Text console only.** No graphics or mouse yet. Korean and other scripts show on the screen (stage 37), but there is no input method to type them on the keyboard yet.
 - **Dynamic linking is musl only.** Programs built against glibc (most Linux distributions) do not run yet, and there is no IPv6 yet.
 - **Part BusyBox.** bash, nano, man, sudo, git, Python and GNU coreutils (`ls`, `cp`, `sort` ...) are the real ones, but `grep`, `sed`, `awk`, `find`, `tar` and the shell `/bin/sh` are still BusyBox's, so some rarer GNU options are missing there.
-- **No journal yet.** `/disk` (MyFS v2) holds files up to 4 GiB, but a power cut can lose about the last second of writes that were not synced, and one in the middle of a rename or folder change can leave that change half done.
+- **A power cut can lose the last second.** The journal (stage 55) keeps names and folders on `/disk` whole and the undo history survives, but file contents written in about the last second and not synced can be missing. A file on `/disk` can hold up to 4 GiB.
 - **One screen, public passwords.** You log in on the QEMU screen or over SSH (no second terminal yet), the default passwords are public (SSH is forwarded to 127.0.0.1 only), the HTTPS certificate is self-signed, and ssh and the clock service still run as root (the web services run as `www-data` since stage 38).
 - **Page faults still take the big kernel lock,** so fork-heavy servers do not scale with CPUs yet.
 - Benchmarks were measured in QEMU without KVM. Real hardware will differ.
@@ -281,6 +281,7 @@ Every stage is one commit, so you can watch an OS grow from nothing. Click a com
 | 52 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Secrets stay on the host: a proxy on your computer puts the real API key into allowed requests, the VM only sees stand-in tokens | [stage 52](docs/stages/stage-52.md) |
 | 53 | [`33cf209`](https://github.com/bgm5768/ferrox/tree/33cf209c3538b8cb17d972966856eacb75ad814c) | Control the VM from the host over vsock: a Python SDK and the `ferrox` command run programs, copy files and undo, without a network | [stage 53](docs/stages/stage-53.md) |
 | 54 | [`8069cab`](https://github.com/bgm5768/ferrox/tree/8069cabde5d1ef1dcf4b1b4f9c2ed06f149de859) | Faster disk writes: `/disk` collects file contents in memory and writes them out in large requests about a second later, IDE disks use DMA, and other programs keep running during a big write (a 4 MiB write went from 1.3 to about 22 MB/s); `fsync` and `O_SYNC` are honoured per file | [stage 54](docs/stages/stage-54.md) |
+| 55 | [`314bc92`](https://github.com/bgm5768/ferrox/tree/314bc9204476e076c52c29cf418b79ff0233d550) | Files that survive a power cut: a journal makes every change of names and folders on `/disk` happen fully or not at all, and the undo history is kept on the disk, so `undo` still works after a reboot or a power cut; `undo list` marks the command that was cut off | [stage 55](docs/stages/stage-55.md) |
 
 More reading (Korean): [locking design](docs/LOCKING.md) · [roadmap](docs/ROADMAP.md)
 
